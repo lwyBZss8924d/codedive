@@ -47,8 +47,9 @@ test.concurrent("only consistent terminal Responses evidence releases a full res
                 inputMicrosPerMillion: 1, cachedMicrosPerMillion: 1 } });
             try {
                 const a = relay.openAttempt();
-                await (await post(a.rootUrl + "/responses", { stream })).text();
-                const child = await post(a.childUrl + "/responses", { stream, max_output_tokens: 20 });
+                const input = "x".repeat(LIMITS.tokens);
+                await (await post(a.rootUrl + "/responses", { stream, input })).text();
+                const child = await post(a.childUrl + "/responses", { stream, input, max_output_tokens: 20 });
                 await child.text();
                 const valid = status === "completed" || (!stream && status === "failed");
                 expect(child.status).toBe(valid ? 200 : 429);
@@ -311,11 +312,14 @@ for (const cap of ["tokens", "costMicros"] as const) {
         const relay = startRelay({ upstream: mock.url.origin, tariff: rates });
         try {
             const a = relay.openAttempt();
-            const pending = post(a.rootUrl + "/responses");
+            const pending = post(a.rootUrl + "/responses", { input: "x".repeat(maxInputTokens) });
             await entered.promise;
-            expect((await post(a.childUrl + "/responses")).status).toBe(429);
+            const child = post(a.childUrl + "/responses");
+            await Bun.sleep(20);
+            expect(count).toBe(1);
             release.resolve();
             expect((await pending).status).toBe(200);
+            expect((await child).status).toBe(429);
             expect((await post(a.childUrl + "/responses")).status).toBe(429);
             expect(count).toBe(1);
             const result = await a.finish();
@@ -522,7 +526,7 @@ test.concurrent("controller kills a TERM-resistant grandchild after leader exit 
             setInterval(() => {}, 1000);
         `;
         const timeoutMs = 1_500;
-        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], timeoutMs);
+        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], timeoutMs, { graceMs: 100 });
         expect(observation).toMatchObject({ outcome: "timeout", tokens: 17, costMicros: 30 });
         expect(observation.postCutoffWork).toBeUndefined();
         expect(audit).toMatchObject({ cutoff: true, signals: ["SIGTERM", "SIGKILL"], exitCode: 0, violations: [] });
@@ -557,7 +561,7 @@ test.concurrent("the shutdown probe recognizes a real unreaped group leader", as
     }
 });
 
-test("a call from a TERM handler stays a violation across a denied shutdown probe", async () => {
+test("a 410 in the TERM handler stays unbilled across a denied shutdown probe", async () => {
     let requests = 0;
     const mock = upstreamMock(() => { requests++; return Response.json({ usage: responseUsage }); });
     const relay = startRelay({ upstream: mock.url.origin, tariff });
@@ -576,11 +580,13 @@ test("a call from a TERM handler stays a violation across a denied shutdown prob
             });
             setInterval(() => {}, 1000);
         `;
-        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], 1_500);
-        expect(observation.outcome).toBe("error");
-        expect(observation.postCutoffWork).toBe(true);
+        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], 1_500, { graceMs: 500 });
+        expect(observation.outcome).toBe("timeout");
+        expect(observation.postCutoffWork).toBeUndefined();
         expect(audit.exitCode).toBe(0);
-        expect(audit.violations).toContain("post-cutoff relay call");
+        expect(audit.violations).toEqual([]);
+        expect(audit.refusedCallsAfterCutoff).toBe(1);
+        expect(observation.relay.refusedCallsAfterCutoff).toBe(1);
         expect(probes).toBeGreaterThan(1);
         const expired = relay.openAttempt(performance.now() - 1);
         expect((await post(expired.rootUrl + "/responses")).status).toBe(410);
@@ -721,5 +727,385 @@ test.concurrent("crashes, missing exports and unmetered pass claims cannot earn 
     } finally {
         await relay.stop();
         await mock.stop(true);
+    }
+});
+
+test.concurrent("provider HTTP errors are forwarded byte-for-byte and do not poison the next call", async () => {
+    const statuses = [429, 500, 502, 503];
+    const replies = ["rate limited", '{"error":"busy"}\n', "gateway", '{"usage":{"output_tokens":0}}'];
+    let i = 0;
+    const mock = upstreamMock(() => i < statuses.length ? new Response(replies[i], { status: statuses[i++] })
+        : Response.json({ status: "completed", usage: responseUsage }));
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        for (const [index, status] of statuses.entries()) {
+            const response = await post(a.rootUrl + (index % 2 ? "/chat/completions" : "/responses"));
+            expect(response.status).toBe(status);
+            expect(await response.text()).toBe(replies[index]!);
+        }
+        expect((await post(a.rootUrl + "/responses")).status).toBe(200);
+        const result = await a.finish();
+        expect(result.violations).toEqual([]);
+        expect(result.refused).toBe(false);
+        expect(result.relay.calls.slice(0, 4)).toMatchObject(statuses.map(httpStatus =>
+            ({ httpStatus, failed: true, inputTokens: 0, outputTokens: 0, costMicros: 0 })));
+        expect(result.relay.calls[4]!.costMicros).toBe(30);
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
+test.concurrent("a pre-admitted timeout call drains to its actual terminal bill", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const mock = upstreamMock(async () => {
+        entered.resolve();
+        await release.promise;
+        return Response.json({ status: "completed", usage: responseUsage });
+    });
+    const relay = startRelay({ upstream: mock.url.origin, tariff, drainMs: 2_000 });
+    try {
+        const a = relay.openAttempt();
+        const pending = post(a.rootUrl + "/responses");
+        await entered.promise;
+        a.cutoff(true);
+        const settled = a.finish();
+        release.resolve();
+        await pending;
+        const result = await settled;
+        expect(result.violations).toEqual([]);
+        expect(result.relay.calls).toMatchObject([{ inputTokens: 12, outputTokens: 5, costMicros: 30 }]);
+        expect(result.relay.calls[0]!.estimated).toBeUndefined();
+    } finally {
+        release.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
+test.concurrent("a silent provider at the actual controller deadline consumes the full reservation once", async () => {
+    const release = Promise.withResolvers<void>();
+    let bytes = 0;
+    const mock = upstreamMock(async req => {
+        bytes = (await req.bytes()).length;
+        await release.promise;
+        return Response.json({ status: "completed", usage: responseUsage });
+    });
+    const relay = startRelay({ upstream: mock.url.origin, tariff: { ...tariff, cacheWriteMicrosPerMillion: 4_000_000 },
+        drainMs: 80 });
+    try {
+        const command = [process.execPath, "-e", `
+            import { env } from "node:process";
+            await fetch(env.OPENAI_BASE_URL + "/responses", {method:"POST",body:'{"model":"fixture"}'});
+        `];
+        const { observation, audit } = await runAttempt(relay, slot, command, 1_500, { graceMs: 100 });
+        expect(bytes).toBeGreaterThan(0);
+        expect(observation).toMatchObject({ outcome: "timeout", tokens: bytes + 20, costMicros: 4 * bytes + 60 });
+        expect(observation.relay.calls).toMatchObject([{ estimated: true, inputTokens: bytes, outputTokens: 20 }]);
+        expect(audit.violations).toEqual([]);
+        expect(audit.providerStoppedByCutoff).toBe(false);
+        expect(audit.cleanupLagMs).toBeGreaterThanOrEqual(65);
+        expect(relay.violations.size).toBe(0);
+    } finally {
+        release.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+}, 10_000);
+
+test.concurrent("all output fields clamp to the common ceiling and malformed ceilings never dispatch", async () => {
+    const bodies: any[] = [];
+    const mock = upstreamMock(async req => {
+        bodies.push(await req.json());
+        return req.url.endsWith("completions") ? Response.json({ usage: chatUsage }) :
+            Response.json({ status: "completed", usage: responseUsage });
+    });
+    const relay = startRelay({ upstream: mock.url.origin, tariff: { ...tariff, maxOutputTokens: undefined } });
+    try {
+        const a = relay.openAttempt();
+        for (const field of ["max_output_tokens", "max_completion_tokens", "max_tokens"]) {
+            const url = a.rootUrl + (field === "max_output_tokens" ? "/responses" : "/chat/completions");
+            for (const value of [32_000, 100]) {
+                expect((await post(url, { [field]: value })).status).toBe(200);
+                expect(bodies.at(-1)[field]).toBe(Math.min(value, 8_000));
+            }
+            for (const value of [null, "5", 0, -1, 1.5, {}, false]) {
+                expect((await post(url, { [field]: value })).status).toBe(400);
+            }
+        }
+        expect(bodies).toHaveLength(6);
+        expect((await a.finish()).violations).toEqual([]);
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+}, 15_000);
+
+const primeRates = { model: tariff.model, maxInputTokens: 1_050_000, inputMicrosPerMillion: 2_000_000,
+    cachedMicrosPerMillion: 100_000, cacheWriteMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 10_000_000 };
+
+test.concurrent("four 48 KB Prime calls overlap with a pinned synthetic input bound and 8000 output clamp", async () => {
+    const release = Promise.withResolvers<void>();
+    const four = Promise.withResolvers<void>();
+    const seen: number[] = [];
+    const mock = upstreamMock(async req => {
+        const body = await req.json() as any;
+        seen.push(body.max_output_tokens);
+        if (seen.length === 4) four.resolve();
+        await release.promise;
+        return Response.json({ status: "completed", usage: { input_tokens: 11_000, output_tokens: 8_000 } });
+    });
+    const rates = { ...primeRates, inputBytesPerToken: 3 };
+    const relay = startRelay({ upstream: mock.url.origin, tariff: rates });
+    try {
+        expect(policySha256(rates)).not.toBe(policySha256(primeRates));
+        const a = relay.openAttempt();
+        const calls = [a.rootUrl, a.childUrl, a.childUrl, a.childUrl].map(url =>
+            post(url + "/responses", { input: "x".repeat(47_950), max_output_tokens: 32_000 }));
+        await Promise.race([four.promise, Bun.sleep(3_000)]);
+        expect(seen).toEqual([8_000, 8_000, 8_000, 8_000]);
+        release.resolve();
+        expect((await Promise.all(calls)).map(r => r.status)).toEqual([200, 200, 200, 200]);
+        const result = await a.finish();
+        expect(result.violations).toEqual([]);
+        expect(result.relay.calls.reduce((sum, c) => sum + c.costMicros, 0)).toBe(408_000);
+    } finally {
+        release.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+}, 10_000);
+
+test.concurrent("sibling reservations wake a queued child on settlement or refuse it on cutoff", async () => {
+    for (const stop of [false, true]) {
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let requests = 0;
+        const mock = upstreamMock(async () => {
+            requests++;
+            entered.resolve();
+            await release.promise;
+            return Response.json({ status: "completed", usage: responseUsage });
+        });
+        const relay = startRelay({ upstream: mock.url.origin, tariff: primeRates, drainMs: 2_000 });
+        try {
+            const a = relay.openAttempt();
+            const body = { input: "x".repeat(110_000) };
+            const root = post(a.rootUrl + "/responses", body);
+            await entered.promise;
+            const child = post(a.childUrl + "/responses", body);
+            await Bun.sleep(50);
+            expect(requests).toBe(1);
+            if (stop) {
+                a.cutoff(true);
+                expect((await child).status).toBe(410);
+            }
+            release.resolve();
+            await root;
+            if (!stop) expect((await child).status).toBe(200);
+            expect(requests).toBe(stop ? 1 : 2);
+            const result = await a.finish();
+            expect(result.violations).toEqual([]);
+            expect(result.relay.refusedCallsAfterCutoff).toBe(stop ? 1 : 0);
+        } finally {
+            release.resolve();
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+}, 10_000);
+
+test.concurrent("cache writes use their own rate and cannot overlap cached input", async () => {
+    const rates = { ...tariff, cacheWriteMicrosPerMillion: 2_500_000 };
+    expect(policySha256(rates)).not.toBe(policySha256(tariff));
+    for (const count of [4, 7, -1, 1.5]) {
+        const mock = upstreamMock(req => req.url.endsWith("completions")
+            ? Response.json({ usage: { ...chatUsage, cache_creation_input_tokens: count } })
+            : sse({ type: "response.completed", response: { status: "completed", usage: { ...responseUsage,
+                input_tokens_details: { cached_tokens: 6, cache_write_tokens: count } } } }));
+        const relay = startRelay({ upstream: mock.url.origin, tariff: rates });
+        try {
+            const a = relay.openAttempt();
+            const replies = await Promise.all([post(a.rootUrl + "/responses", { stream: true }),
+                post(a.childUrl + "/chat/completions")]);
+            await Promise.all(replies.map(r => r.text()));
+            const result = await a.finish();
+            if (count === 4) {
+                expect(result.violations).toEqual([]);
+                expect(result.relay.calls).toHaveLength(2);
+                for (const call of result.relay.calls) expect(call).toMatchObject({
+                    inputTokens: 12, cachedInputTokens: 6, cacheWriteTokens: 4, outputTokens: 5, costMicros: 32 });
+            } else expect(result.violations.length).toBeGreaterThan(0);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("prepare and verify share the workspace but cannot consume run time or override an agent failure", async () => {
+    const mock = upstreamMock();
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    const run = [join(buildDir, "adapter"), "prime", "1", "harbor", "pilot-phases"];
+    const prepare = [process.execPath, "-e", 'await Bun.sleep(300); await Bun.write("ready", "ok")'];
+    const verify = [process.execPath, "-e", `
+        import { env } from "node:process";
+        await Bun.sleep(300);
+        if (env.OPENAI_BASE_URL || !await Bun.file("result.json").exists() || await Bun.file("ready").text() !== "ok")
+            process.exit(2);`];
+    try {
+        const before = performance.now();
+        const result = await runAttempt(relay, slot, { prepare, run }, 500, { verify });
+        const elapsed = performance.now() - before;
+        expect(result.observation.outcome).toBe("pass");
+        expect(result.audit.prepare!.timeMs).toBeGreaterThanOrEqual(290);
+        expect(result.audit.verify!.timeMs).toBeGreaterThanOrEqual(290);
+        expect(elapsed - result.observation.timeMs).toBeGreaterThan(570);
+        expect((await runAttempt(relay, slot, { run, verify: ["false"] })).observation.outcome).toBe("fail");
+        const failed = [join(buildDir, "adapter"), "prime", "0", "harbor", "pilot-phases"];
+        expect((await runAttempt(relay, slot, { run: failed, verify: ["true"] })).observation.outcome).toBe("fail");
+        const sleep = [process.execPath, "-e", "setInterval(() => {}, 1000)"];
+        const setupError = await runAttempt(relay, slot, { prepare: sleep, run }, 500, { prepareTimeoutMs: 50, graceMs: 50 });
+        expect(setupError.observation).toMatchObject({ outcome: "error", timeMs: 0, tokens: 0 });
+        expect(setupError.audit.prepare?.timeout).toBe(true);
+        const verifyError = await runAttempt(relay, slot, { run, verify: sleep }, 500, { verifyTimeoutMs: 50, graceMs: 50 });
+        expect(verifyError.audit.verify?.timeout).toBe(true);
+        expect(verifyError.observation).toMatchObject({ outcome: "error", tokens: 17, postCutoffWork: false });
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+}, 15_000);
+
+test.concurrent("resume skips durable slots including provider failures and rejects mismatches before dispatch", async () => {
+    let calls = 0;
+    const mock = upstreamMock(req => {
+        if (++calls === 1) return Response.json({ error: "busy" }, { status: 429 });
+        return req.url.endsWith("completions") ? Response.json({ usage: chatUsage }) :
+            Response.json({ status: "completed", usage: responseUsage });
+    });
+    const dir = await mkdtemp(join(tmpdir(), "c02-resume-"));
+    try {
+        const journal = join(dir, "progress.jsonl");
+        const plan = config("diagnostic", mock.url.origin);
+        const cmd = [join(buildDir, "adapter"), "prime", "1", "{stratum}", "{taskId}"];
+        for (const arm of ARMS) plan.commands[arm] = { run: cmd, verify: ["true"] };
+        plan.prepare = ["true"];
+        plan.resumeJournal = journal;
+        const saved: string[] = [];
+        await expect(runMatrix(plan, undefined, attempt => {
+            saved.push(attempt.observation.relay.calls[0]!.callId);
+            if (saved.length === 3) throw new Error("synthetic interruption");
+        })).rejects.toThrow(/interruption/);
+        expect(calls).toBe(3);
+        const partial = await Bun.file(journal).text();
+        expect(partial.trimEnd().split("\n")).toHaveLength(3);
+        await expect(runMatrix({ ...plan, manifest: { ...plan.manifest, runId: "other" } })).rejects.toThrow(/journal/);
+        await expect(runMatrix({ ...plan, prepare: ["false"] })).rejects.toThrow(/journal/);
+        for (const invalid of [partial + partial, partial.trimEnd(), partial.replace('"tokens":0', '"tokens":1')]) {
+            await Bun.write(journal, invalid);
+            await expect(runMatrix(plan)).rejects.toThrow(/journal/);
+        }
+        expect(calls).toBe(3);
+        await Bun.write(journal, partial);
+        const { input, gate, receipts } = await runMatrix(plan);
+        expect(calls).toBe(48);
+        expect(gate.pilotComplete).toBe(true);
+        expect(input.observations[0]).toMatchObject({ outcome: "error", tokens: 0, costMicros: 0 });
+        expect(input.observations[0]!.relay.calls[0]!.httpStatus).toBe(429);
+        expect(input.observations.slice(0, 3).map(row => row.relay.calls[0]!.callId)).toEqual(saved);
+        expect(receipts[1]!.verify?.code).toBe(0);
+        expect(receipts[1]!.prepare?.code).toBe(0);
+        const file = join(dir, "plan.json");
+        delete plan.resumeJournal;
+        await Bun.write(file, JSON.stringify(plan));
+        const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), "--resume", journal, file],
+            { stdout: "pipe", stderr: "ignore" });
+        const [exit, output] = await Promise.all([cli.exited, new Response(cli.stdout).text()]);
+        expect(exit).toBe(0);
+        expect(JSON.parse(output)).toEqual(input);
+        expect(calls).toBe(48);
+    } finally {
+        await mock.stop(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 30_000);
+
+test.concurrent("a timeout drain estimates a transport reset but rejects malformed completed replies", async () => {
+    for (const reset of [true, false]) {
+        const ready = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const upstream = Bun.listen({
+            hostname: "127.0.0.1", port: 0,
+            socket: {
+                data(socket) {
+                    ready.resolve();
+                    release.promise.then(() => {
+                        const length = reset ? 100 : 2;
+                        socket.end("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            length + "\r\nConnection: close\r\n\r\n{}");
+                    });
+                },
+            },
+        });
+        const relay = startRelay({ upstream: "http://127.0.0.1:" + upstream.port, tariff, drainMs: 2_000 });
+        try {
+            const a = relay.openAttempt();
+            const pending = post(a.rootUrl + "/responses");
+            await ready.promise;
+            a.cutoff(true);
+            release.resolve();
+            const result = await a.finish();
+            await pending;
+            if (reset) {
+                expect(result.violations).toEqual([]);
+                expect(result.relay.calls).toMatchObject([{ estimated: true, outputTokens: 20 }]);
+            } else {
+                expect(result.violations).toContain("missing provider usage");
+                expect(result.relay.calls).toEqual([]);
+            }
+        } finally {
+            release.resolve();
+            await relay.stop();
+            upstream.stop(true);
+        }
+    }
+}, 10_000);
+
+test.concurrent("generated output in an HTTP error cannot become a free failed receipt", async () => {
+    for (const body of [
+        JSON.stringify({ usage: { output_tokens: 0 }, response: { usage: { output_tokens: 1 } } }),
+        'data: {"type":"response.output_text.delta","delta":"generated"}\n\n',
+    ]) {
+        const mock = upstreamMock(() => new Response(body, { status: 500 }));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            await post(a.rootUrl + "/responses");
+            const result = await a.finish();
+            expect(result.violations.length).toBeGreaterThan(0);
+            expect(result.relay.calls).toEqual([]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("a journaled invalid bill cannot be silently retried", async () => {
+    let count = 0;
+    const mock = upstreamMock(() => { count++; return Response.json({}); });
+    const dir = await mkdtemp(join(tmpdir(), "c02-invalid-"));
+    try {
+        const plan = config("diagnostic", mock.url.origin);
+        plan.resumeJournal = join(dir, "journal.jsonl");
+        await expect(runMatrix(plan)).rejects.toThrow(/missing provider usage/);
+        await expect(runMatrix(plan)).rejects.toThrow(/journal/);
+        expect(count).toBe(1);
+    } finally {
+        await mock.stop(true);
+        await rm(dir, { recursive: true, force: true });
     }
 });

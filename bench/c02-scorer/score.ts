@@ -31,6 +31,10 @@ export interface RelayCall {
     /** Includes the cached subset. Count this field once, even for a repeated prompt. */
     inputTokens: number;
     cachedInputTokens: number;
+    cacheWriteTokens?: number;
+    failed?: boolean;
+    httpStatus?: number;
+    estimated?: boolean;
     /** Includes any billed reasoning subset. */
     outputTokens: number;
     costMicros: number;
@@ -52,6 +56,7 @@ export interface Observation {
     relay: {
         policySha256: string;
         enforcedCostCapMicros: number;
+        refusedCallsAfterCutoff?: number;
         calls: readonly RelayCall[];
     };
 }
@@ -144,7 +149,7 @@ function readRelay(
         const callId = idAt(raw.callId, `${callPath}.callId`);
         if (usedCallIds.has(callId)) throw new Error(`${callPath} repeats a relay call ID`);
         usedCallIds.add(callId);
-        const call = {
+        const call: RelayCall = {
             callId,
             scope: enumAt(raw.scope, CALL_SCOPES, `${callPath}.scope`),
             inputTokens: numberAt(raw.inputTokens, `${callPath}.inputTokens`, true),
@@ -154,6 +159,28 @@ function readRelay(
         };
         if (call.cachedInputTokens > call.inputTokens) {
             throw new Error(`${callPath} cached input exceeds its included input tokens`);
+        }
+        if (raw.cacheWriteTokens !== undefined) {
+            call.cacheWriteTokens = numberAt(raw.cacheWriteTokens, `${callPath}.cacheWriteTokens`, true);
+            if (call.cacheWriteTokens > call.inputTokens - call.cachedInputTokens) {
+                throw new Error(`${callPath} cached and written input exceed input tokens`);
+            }
+        }
+        for (const flag of ["failed", "estimated"] as const) {
+            if (raw[flag] !== undefined && typeof raw[flag] !== "boolean") throw new Error(`${callPath} invalid ${flag}`);
+        }
+        if (raw.failed || raw.httpStatus !== undefined) {
+            const status = numberAt(raw.httpStatus, `${callPath}.httpStatus`, true);
+            if (!raw.failed || status < 400 || status > 599 || call.inputTokens || call.outputTokens || call.costMicros) {
+                throw new Error(`${callPath} invalid failed HTTP receipt`);
+            }
+            call.httpStatus = status;
+            call.failed = true;
+        }
+        if (raw.estimated) {
+            if (outcome !== "timeout" || !call.inputTokens || !call.outputTokens ||
+                call.cachedInputTokens || call.cacheWriteTokens) throw new Error(`${callPath} invalid timeout estimate`);
+            call.estimated = true;
         }
         billedTokens += BigInt(call.inputTokens) + BigInt(call.outputTokens);
         costMicros += BigInt(call.costMicros);
@@ -167,7 +194,9 @@ function readRelay(
     if (billedTokens !== BigInt(expectedTokens) || costMicros !== BigInt(expectedCostMicros)) {
         throw new Error(`${path} totals differ from the observation usage`);
     }
-    return { policySha256, enforcedCostCapMicros: LIMITS.costMicros, calls };
+    const refusedCallsAfterCutoff = relay.refusedCallsAfterCutoff === undefined ? 0 :
+        numberAt(relay.refusedCallsAfterCutoff, `${path}.refusedCallsAfterCutoff`, true);
+    return { policySha256, enforcedCostCapMicros: LIMITS.costMicros, calls, refusedCallsAfterCutoff };
 }
 
 function readManifest(input: unknown) {
@@ -213,7 +242,7 @@ export function validateRunManifest(input: unknown): RunManifest {
     return readManifest(input).manifest;
 }
 
-function readMatrix(input: unknown) {
+function readRows(input: unknown) {
     const frame = objectAt(input, "input");
     const { manifest, tasks, byStratum } = readManifest(frame.manifest);
     const { stage, runRole, runId, environmentId, relayPolicySha256 } = manifest;
@@ -267,6 +296,20 @@ function readMatrix(input: unknown) {
         });
     }
 
+    return { stage, runRole, runId, environmentId, relayPolicySha256, byStratum };
+}
+
+export function validatePartialRun(input: unknown) {
+    const { byStratum } = readRows(input);
+    for (const tasks of Object.values(byStratum)) for (const task of tasks) {
+        for (const arms of task.seeds.values()) for (const row of arms.values()) {
+            if (row.breaches.length) throw new Error("cannot resume a run with budget breaches");
+        }
+    }
+}
+
+function readMatrix(input: unknown) {
+    const { stage, runRole, runId, environmentId, relayPolicySha256, byStratum } = readRows(input);
     // Canonical ordering makes the report and resampling independent of input ordering.
     const clusters = (stratum: Stratum) => byStratum[stratum].map((task, taskIndex) => {
         const rows = byArm((): ScoredObservation[] => []);
@@ -316,7 +359,13 @@ function armSummary(rows: readonly ScoredObservation[]) {
     let totalTokens = 0n;
     const elapsed: number[] = [];
     const deadlineReceiptLag = { count: 0, maxMs: 0 };
+    const relaySummary = { failedCalls: 0, estimatedCalls: 0, refusedCallsAfterCutoff: 0 };
     for (const row of rows) {
+        relaySummary.refusedCallsAfterCutoff += row.relay.refusedCallsAfterCutoff ?? 0;
+        for (const call of row.relay.calls) {
+            if (call.failed) relaySummary.failedCalls++;
+            if (call.estimated) relaySummary.estimatedCalls++;
+        }
         observedOutcomes[row.outcome]++;
         if (row.outcome !== "pass" && !row.breaches.includes("timeMs") && row.timeMs > LIMITS.timeMs) {
             deadlineReceiptLag.count++;
@@ -335,7 +384,7 @@ function armSummary(rows: readonly ScoredObservation[]) {
         meanPenalizedTimeMs: penalizedMs / n,
         totalCostMicros: totalCostMicros.toString(),
         totalTokens: totalTokens.toString(),
-        observedOutcomes, failures, exceededLimits, deadlineReceiptLag,
+        observedOutcomes, failures, exceededLimits, deadlineReceiptLag, relaySummary,
     };
 }
 

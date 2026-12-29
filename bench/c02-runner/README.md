@@ -37,7 +37,7 @@ A run config has three required fields.
   requires a key. Tests may omit it for an HTTP mock bound to IPv4 loopback.
   Never put the key value in the config or the adapter command.
 * `commands` maps each of `prime`, `off`, `on`, `prime_high` to a nonempty argv
-  array. Use trusted adapter executables. For example, an entry could be
+  array or a phase object. Use trusted adapter executables. An entry could be
   `["./adapter", "{stratum}", "{taskId}", "{seed}", "{arm}"]`. The adapter
   resolves tasks in the appropriate Prime Envs or Harbor installation, invokes
   the pinned client and runs the external verifier. Use the same Codedive build
@@ -56,13 +56,16 @@ Example synthetic tariff in integer microdollars per million tokens
   "model": "fixture",
   "maxInputTokens": 100,
   "maxOutputTokens": 20,
+  "inputBytesPerToken": 1,
   "inputMicrosPerMillion": 2000000,
   "cachedMicrosPerMillion": 500000,
+  "cacheWriteMicrosPerMillion": 2500000,
   "outputMicrosPerMillion": 3000000
 }
 ```
 
-Set `manifest.relayPolicySha256` to the output of the first command before
+Revision 5 changes the policy digest. Set `manifest.relayPolicySha256` to
+the output of the first command before
 freezing manifests. Run each authorized stage separately. Preserve the exact
 pilot and primary stdout bytes, including the trailing newline. Obtain both
 trusted SHA-256 digests from independent authenticated records. Replay requires
@@ -93,18 +96,67 @@ gate. Exit 2 indicates refusal or incomplete evidence. A relay violation
 such as a duplicate SSE bill produces exit 2 and no score on stdout.
 Independent acceptance remains unverified.
 
+## Resuming a matrix
+
+Use a separate private JSONL journal for each stage and run role. Supply it
+from the first launch via `RunConfig.resumeJournal` or the CLI. Repeat the
+same invocation to continue a stopped run.
+
+```sh
+bun bench/c02-runner/cli.ts --resume progress.jsonl pilot-config.json > pilot.json 2> audit.jsonl
+```
+
+The runner appends and syncs each completed slot before reporting it to the
+caller. A checksum binds the slot, observation and audit to the manifest,
+cohort, effective phase commands, upstream, controller settings and external
+pins. Restore checks these bindings, usage totals and call IDs before
+dispatch. Valid failures and timeouts stay in the matrix. A partial line,
+duplicate slot, corrupted entry or recorded violation blocks continuation.
+The final stdout includes both restored and new rows. The callback and
+stderr report only newly executed attempts plus the CLI's final summary.
+
+Use one writer and a trusted journal of at most 64 MiB. The checksum detects
+accidental changes. It cannot authenticate the writer or detect deletion of a
+complete tail. Reconcile any in-flight calls with the provider before restart.
+Only completed, durable slots are guaranteed to be skipped.
+
 ## Adapter interface
 
-Commands run without a shell in fresh temporary directories. A relative
+An argv array runs the agent alone. For separate setup and grading, use an
+object like this for an arm.
+
+```json
+{
+  "prepare": ["./stage-task", "{taskId}", "{seed}"],
+  "run": ["./adapter", "{arm}", "{taskId}", "{seed}"],
+  "verify": ["./grade-task", "{taskId}"]
+}
+```
+
+Top-level `prepare` and `verify` arrays supply defaults across arms. A
+per-arm command overrides its shared default. Each attempt uses one fresh
+working directory. Only `run` receives relay environment variables. Its
+600,000 ms clock starts after setup and ends after shutdown and final usage
+settlement, before grading. Setup and grading each have their own 600,000 ms
+default limit, adjustable with `prepareTimeoutMs` and `verifyTimeoutMs`.
+Setup must exit zero. Grading exit 0 confirms success, 1 means failed task
+and other exits mean error. A grader cannot upgrade an explicit failure.
+Setup or grading timeouts are errors. These phase durations are audited
+separately. When the grader supplies the verdict, the agent may omit
+`outcome` but must still export its trajectory and digest.
+
+Commands run without a shell. A relative
 executable starting with a dot resolves from the launch directory. Whole
 arguments may be replaced with `{stage}`, `{runId}`, `{environmentId}`,
 `{stratum}`, `{taskId}`, `{seed}`, `{arm}`, `{attemptId}`, `{rootUrl}` or
 `{childUrl}`. The adapter gets PATH, isolated HOME and TMPDIR, plus
 `CODEDIVE_ATTEMPT_ID`, `OPENAI_BASE_URL` and `CODEDIVE_CHILD_BASE_URL`.
-Use the latter base for all descendant requests. The adapter and relay must
+Use the latter base for all descendant requests. A client using only the
+root base cannot provide distinct child attribution. The adapter and relay must
 share a loopback namespace. Keep all processes in the adapter process group.
 The custodian must independently prevent direct provider access and process
-escape. A temporary directory alone provides no sandbox.
+escape. Use a PID namespace or equivalent containment for detached jobs.
+A temporary directory alone provides no sandbox.
 
 Write two regular files of at most 64 MiB each in the working directory.
 Exit zero after exporting the verifier result. Standard streams are discarded.
@@ -135,26 +187,41 @@ The relay binds `127.0.0.1:0`. Clients POST JSON to
 `/attempt/<id>/<scope>/v1/responses`. Plain `/v1` routes accept
 `x-codedive-attempt-id` and `x-codedive-call-scope` (`root` or `child`).
 Only the relay supplies upstream authorization. It requests final chat SSE
-usage. Responses JSON must report `completed`, `incomplete`, `failed` or
+usage. Successful Responses JSON must report `completed`, `incomplete`, `failed` or
 `cancelled`. A terminal Responses SSE event must match the embedded status.
 Interim counters cannot release reservations. Any reported reasoning count
 must be a nonnegative integer no larger than total output.
 
-All calls share 524,288 billed tokens and 500,000 microdollars. Reserve the
-provider-enforced maximum input at the higher input rate and the requested
-output ceiling before dispatch. Omitted output limits use the frozen maximum.
-Verify the provider's hard input bound and token-only pricing before use.
-The relay has no tokenizer and cannot undo an upstream overcharge. A provider
-that exceeds its reservation invalidates the run. Cached tokens are part of
-input, and reasoning is part of output. Apply the ordinary input rate to
-uncached input, add cached and output charges, then round up once per call
-using integer arithmetic. Missing or ambiguous bills block score output.
+All calls share 524,288 billed tokens and 500,000 microdollars. Clamp
+`max_output_tokens`, `max_completion_tokens` or `max_tokens` to the common
+`maxOutputTokens` ceiling (default 8,000). Omission uses the ceiling.
+The input reservation uses the larger original or forwarded UTF-8 size
+divided by `inputBytesPerToken` (default 1), rounded up and capped at the
+provider's hard input limit. Require an independently established bound
+before changing the divisor. The relay cannot tokenize hidden context or
+undo overcharges. A bill above the reservation invalidates the run.
+
+Reserve input at the highest input rate. Wait for same-attempt siblings
+when their reservations hold capacity. Refuse with 429 when the budget
+still falls short after settlement. Price cache reads and writes separately
+as disjoint input subsets. `cacheWriteMicrosPerMillion` defaults to the
+ordinary input rate. Round the sum up once per call using integer arithmetic.
+HTTP 4xx and 5xx replies without generated output release capacity and reach
+the client with their original status and body. The receipt records
+`failed: true`, `httpStatus` and zero usage. Missing or contradictory
+evidence on a completed successful HTTP response blocks scoring.
 
 At 600,000 ms the controller closes admission and sends SIGTERM to the group,
-then SIGKILL to survivors after 100 ms. Only cleanup and settlement of existing
-requests are allowed. The relay aborts any provider request still active at
-cutoff and invalidates the run. A downstream disconnect alone does not
-cancel metering. The audit records elapsed milliseconds through confirmed
+then SIGKILL to survivors after `graceMs` (default 10,000). Admission after
+cutoff returns 410 and increments `refusedCallsAfterCutoff` without billing
+or disqualifying the matrix. Upstream fetch uses the controller deadline.
+On a controller timeout, already admitted calls can drain for `relay.drainMs`
+(default 120,000) from cutoff, with no more output sent to the agent.
+If transport is lost or the window expires without a terminal bill, the
+relay charges the entire reservation once with `estimated: true`.
+An open provider call at any non-timeout cutoff is aborted and disqualifies
+the run. A downstream disconnect alone does not cancel metering.
+The audit records elapsed milliseconds through confirmed
 group shutdown (`workStoppedMs`) and settlement (`finalReceiptMs`). A late
 `fail` or `error` retains its outcome and full penalty with `postCutoffWork: false`
 only when shutdown was timely, the ATIF export verified and the relay confirmed
@@ -162,8 +229,9 @@ every dispatched call had a terminal bill and ended before cutoff
 (`providerStoppedByCutoff`). Only receipt processing may lag. Missing proof
 invalidates a late failure. Controller timeouts
 keep their full penalty. The audit reports eligible `cleanupLagMs`, count and
-maximum. A late pass always breaches the deadline. Post-cutoff calls or ATIF
-steps set `postCutoffWork: true` and block score output. An adapter crash or
+maximum. A late pass always breaches the deadline. Continued provider work
+on a non-timeout exit or post-cutoff ATIF steps set `postCutoffWork: true`
+and block score output. An adapter crash or
 absent export earns no credit. External verification of provider cancellation,
 trajectory authenticity, actual isolation and replay independence is still required.
 

@@ -316,7 +316,7 @@ test("replay requires externally pinned primary bytes before preflight", () => {
         ...evidence, primaryRun: bytes, trustedPrimaryRunSha256: sha256(bytes),
     })).toThrow("pinned primary does not match the approved primary manifest and cohort");
     expect(preflightHeldOut(replay.manifest, evidence).evidenceBinding.primaryRunSha256)
-        .toBe(evidence.trustedPrimaryRunSha256);
+        .toBe(evidence.trustedPrimaryRunSha256!);
 }, 20_000);
 
 test("a role change or even one reused relay ID cannot qualify as an independent replay", () => {
@@ -363,8 +363,8 @@ test("the pooled margin includes exactly minus five points with paired tasks and
     }
     // Every draw loses 67 OFF passes in the primary and none in replay.
     expect(measureThresholds(primary, approved(primary)).failures).toEqual(["offMinusPrime confidence margin"]);
-    replay.observations.reverse();
-    replay.manifest.tasks.reverse();
+    replay.observations = [...replay.observations].reverse();
+    replay.manifest.tasks = [...replay.manifest.tasks].reverse();
     const result = measureThresholds(replay, pinned(primary, replay));
     expect(result.pooledPassRateDifferenceLowerBounds?.offMinusPrime).toBe(-67 / 1340);
     expect(result.failures).toEqual([]);
@@ -422,4 +422,16 @@ test("four and six seeds per task cannot impersonate the fixed five with the sam
     const result = measureThresholds(primary, approved(primary));
     expect(result.report.attempts).toBe(2680);
     expect(result.failures).toEqual(["cohort size or seed count mismatch for stage"]);
+}, 20_000);
+
+test("preflight checks journaled slots against the pinned primary before spending", () => {
+    const primary = run("held_out", "primary");
+    const replay = run("held_out", "replay");
+    const evidence = pinned(primary, replay);
+    const row = replay.observations[0]!;
+    expect(preflightHeldOut(replay.manifest, evidence, [row]).evidenceBindingsValid).toBe(true);
+    expect(() => preflightHeldOut(replay.manifest, evidence, [row, row])).toThrow(/duplicates/);
+    expect(() => preflightHeldOut(replay.manifest, evidence, [{ ...row, postCutoffWork: true }])).toThrow(/budget/);
+    row.relay.calls[0]!.callId = primary.observations[0]!.relay.calls[0]!.callId;
+    expect(() => preflightHeldOut(replay.manifest, evidence, [row])).toThrow(/reuse relay call IDs/);
 }, 20_000);

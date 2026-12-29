@@ -1,7 +1,7 @@
 // Check staged evidence bindings and numerical conditions offline. The caller
 // supplies the trusted approval digest from a separately authenticated decision.
 import {
-    ARMS, LIMITS, pooledPassRateBounds, scoreEvaluation, validateRunManifest,
+    ARMS, LIMITS, pooledPassRateBounds, scoreEvaluation, validatePartialRun, validateRunManifest,
     type Observation, type RunManifest, type ScoreInput,
 } from "./score";
 import protocol from "./protocol.json";
@@ -175,16 +175,17 @@ function verifyHeldOutEvidence(
     return { binding, pinned };
 }
 
-export function preflightHeldOut(input: unknown, evidence: HeldOutEvidence) {
+export function preflightHeldOut(input: unknown, evidence: HeldOutEvidence, observations: readonly Observation[] = []) {
     const manifest = validateRunManifest(input);
     if (manifest.stage !== "held_out" || !hasStageShape(manifest)) {
         throw new Error("preflight requires the v2 held-out manifest and exact cohort shape");
     }
+    if (observations.length) validatePartialRun({ manifest, observations });
     return {
         stage: manifest.stage,
         runRole: manifest.runRole,
         evidenceBindingsValid: true,
-        evidenceBinding: verifyHeldOutEvidence(manifest, evidence).binding,
+        evidenceBinding: verifyHeldOutEvidence(manifest, evidence, observations).binding,
         runAuthority: false,
         independentAcceptance: "UNVERIFIED",
     };

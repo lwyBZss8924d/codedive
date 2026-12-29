@@ -2,8 +2,9 @@ import { policySha256 } from "./relay";
 import { runMatrix } from "./runner";
 
 const args = process.argv.slice(2);
-if (args[0] === "--policy" ? args.length !== 2 : ![1, 4, 6].includes(args.length)) {
-    console.error("Usage: bun bench/c02-runner/cli.ts config.json [pilot.json approval.json trusted-sha256 [primary.json trusted-primary-sha256]]");
+const resume = args[0] === "--resume" ? args.splice(0, 2)[1] : undefined;
+if (args[0] === "--policy" ? args.length !== 2 || resume !== undefined : ![1, 4, 6].includes(args.length)) {
+    console.error("Usage: bun bench/c02-runner/cli.ts [--resume journal.jsonl] config.json [pilot.json approval.json trusted-sha256 [primary.json trusted-primary-sha256]]");
     console.error("       bun bench/c02-runner/cli.ts --policy tariff.json");
     process.exitCode = 2;
 } else {
@@ -12,6 +13,10 @@ if (args[0] === "--policy" ? args.length !== 2 : ![1, 4, 6].includes(args.length
             console.log(policySha256(await Bun.file(args[1]!).json()));
         } else {
             const config = await Bun.file(args[0]!).json();
+            if (resume !== undefined) {
+                if (config.resumeJournal !== undefined && config.resumeJournal !== resume) throw new Error("journal mismatch");
+                config.resumeJournal = resume;
+            }
             if ((config.manifest.runRole === "replay") !== (args.length === 6)) {
                 throw new Error("primary evidence is required only for replay");
             }

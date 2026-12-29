@@ -47,7 +47,10 @@ matched measurements. Preserve all raw attempts, failures and prior decisions.
 Protocol v2 revision 2 clarified deadline accounting before pilot admission.
 Revision 3 fixed the timing unit and the inclusive threshold comparison.
 Revision 4 binds the primary artifact to replay, separates cleanup from
-continued work and pairs the two runs for the quality margins. Earlier
+continued work and pairs the two runs for the quality margins. Revision 5
+defines the common relay ceiling, request-sized reservations, cache writes,
+timeouts, phase boundaries and resumption. Regenerate the relay digest and
+freeze fresh manifests and approvals before using the new policy. Earlier
 revisions required a nonnegative observed difference for all three pairs
 and a separate lower bound strictly above minus five points in each run.
 Keep those proposals and any original results. Weights, sample counts,
@@ -55,10 +58,20 @@ the speed and quality composite, and spending caps stay unchanged.
 
 Each attempt has a 600-second wall-clock limit, a cumulative billed-token
 limit of **524,288**, and a provider-relay-enforced cost limit of **USD 0.50**.
-The elapsed limit includes child work within the attempt's wall time. Reserve
-worst-case call usage before launch and reconcile each reservation from
+The elapsed limit covers the agent's run phase, including descendants. A
+bounded prepare command may set up the task before the clock starts. Close
+the relay, terminate the group and collect final receipts before stopping
+the clock. Run an optional bounded verifier afterward. Record setup and
+verification times separately. A setup failure or phase timeout is an error
+with the full penalty. Only an eligible agent result with a verified
+trajectory and a billed root call can earn a pass.
+
+Reserve worst-case call usage before launch and reconcile each reservation from
 authoritative receipts. Count repeated prompt input on every billed request.
-Cached input is a subset of that call's input and counts once. Include billed
+Cache reads and writes are disjoint subsets of input. Subtract both before
+pricing ordinary input. Use the frozen cache-write rate, defaulting to the
+ordinary input rate when omitted. Sum the four tariff products and round
+up once per call to integer microdollars. Include billed
 output and reasoning without double counting a reported subset. Include root,
 child, parallel and canceled calls in one attempt ledger. Distinct billed
 provider requests must have distinct relay call IDs even when their inputs
@@ -67,19 +80,36 @@ match. Retain detailed usage and pricing evidence outside the scoring report.
 Cap concurrent work against the remaining attempt budgets. Stop before any
 cap would be exceeded. An overrun fails the attempt and invalidates the run's
 numerical eligibility. Retain paid usage from overruns, canceled work and
-other failures. Usage with unavailable evidence must remain unknown outside
-the scorer and cannot be scored as zero. Under the proposed limits, the
+other failures. An HTTP 4xx or 5xx reply without generated output is a failed
+call with zero usage, zero cost and the actual HTTP status. Forward the
+status and body and release its reservation. A malformed 2xx receipt,
+invalid reasoning subset or contradictory terminal lifecycle still blocks
+scoring. The only estimated charges permitted are the timeout reservations
+described below. Under the proposed limits, the
 model-only worst case is USD 24 for the pilot, USD 1,340 for one held-out run
 and USD 2,680 for its primary and independent replay together. Compute,
 storage and network require separate accounting. None of these ceilings
 allocates a budget.
 
-**Open before the pilot.** Verify worst-case reservation headroom for the
-first and subsequent requests at the actual tariff. A planned context and
-maximum response can exceed the entire per-attempt allowance before dispatch.
-Use separate baseline evidence to size a common per-call output ceiling.
-Do not silently shorten one arm, authorize an overrun or assume a cheaper
-cache tier. Keep the live pilot on hold until this is resolved.
+**Common admission policy.** Apply the same output ceiling to every arm,
+defaulting to 8,000 tokens. Clamp larger positive requests, preserve smaller
+ones and fill missing limits. Reject invalid limits. Reserve the larger
+of original and forwarded UTF-8 byte counts divided by the frozen
+`inputBytesPerToken`, rounded up to at least one and bounded by the
+provider-enforced input limit. Default to one token per byte. Reserve input
+at the highest of the three input rates and output at its clamped limit.
+When another call holds capacity, wait within the same attempt and recheck
+both caps on settlement. If no sibling remains and the call cannot fit,
+refuse it with 429. The queue grants no extra time or retries.
+
+The custodian must establish an upper bound for the actual model and
+allowed request shapes before admission. Include tokenization overhead and
+exclude unbounded implicit context or tool expansion. A measured average
+compression ratio cannot justify a divisor above one. For example, at
+2.50 USD per million worst-case input tokens and 10 USD per million output
+tokens, four calls reserving 8,000 outputs each have room for at most
+18,000 inputs apiece. The offline 48 KB fixture uses a known bound of
+three bytes per token. A live workload needs its own verified bound.
 
 Every assigned task, seed and arm stays in the denominator. Only a verified
 pass within all limits counts as success. Timeouts, bad answers, crashes,
@@ -90,6 +120,17 @@ unknown outcomes, environment drift and cross-stage evidence reuse.
 
 Use `timeout` only when the supervisor has enforced the cutoff across the
 whole tree. Preserve the cutoff signal, task shutdown and final relay receipts.
+Close admission immediately. Count requests refused with 410 separately.
+They cannot generate provider work or charges. Allow 10 seconds by default
+between TERM and KILL for container teardown. The provider fetch has no
+independent 300-second timer. Only a controller timeout permits already
+admitted calls to drain, for up to 120 seconds by default from cutoff.
+Never deliver further generated content to the adapter. Use authoritative
+terminal usage when available. If transport remains unsettled, abort it
+and charge its full reserved input, output and maximum cost exactly once
+with `estimated: true`. A timed-out attempt remains a failure. Preserve
+the explicit violations for malformed completed responses and ATIF work
+after cutoff. The phase limits, grace and drain must be frozen across arms.
 The raw `timeMs` includes cleanup through the final receipt. For example, a
 600,037 ms receipt after a 600,000 ms timeout yields a failed attempt charged
 600,000 ms and 37 ms of reported lag. `deadlineReceiptLag` gives the count
@@ -101,10 +142,21 @@ scorer cannot independently establish when a process stopped.
 
 For a late `fail` or `error`, require the controller to record
 `postCutoffWork: false` after verifying that all work ended on time.
+An open provider request at a non-timeout cutoff is canceled and invalidates
+the run. Only a terminal bill and timely end of every admitted request,
+timely group shutdown and verified ATIF steps can establish this proof.
 Retain the outcome, full time penalty, cleanup lag and every charge.
 Preserve both the time when work stopped and the final receipt time outside
 the scoring report. A missing declaration on a late failure, any late pass,
 any `postCutoffWork: true` or any token or cost breach invalidates the run.
+
+**Resumption.** A private, single-writer completion journal may carry finished
+slots forward. Bind it to the manifest, cohort, effective commands, controller
+settings and approval and replay pins. Validate slot identities, checksums,
+receipts and cross-run call IDs before dispatch. Preserve failures and timeouts
+as completed slots. Stop on duplicate, damaged or mismatched evidence. Reconcile
+an interrupted in-flight call separately before resuming. A completion journal
+alone cannot prove its billing status or authenticate its writer.
 
 ## Score and quality guard
 
@@ -190,7 +242,10 @@ bun bench/c02-scorer/check.ts replay.json pilot.json approved-budget.json truste
   `tokens` and `costMicros`. The `relay` object specifies `policySha256`,
   `enforcedCostCapMicros` and `calls`. Each call supplies a relay-qualified
   `callId`, `scope` (`root` or `child`), `inputTokens`, `cachedInputTokens`,
-  `outputTokens` and `costMicros`. Input and output totals already include
+  `outputTokens` and `costMicros`. Revision 5 adds optional `cacheWriteTokens`,
+  `failed` with `httpStatus`, and `estimated` for timeout ceilings. The
+  relay records `refusedCallsAfterCutoff` outside the billed calls array.
+  Arm reports include the three event counts in `relaySummary`. Input and output totals already include
   their reported cached and reasoning subsets, respectively. The scorer
   verifies ledger sums against the observation totals and checks receipt
   consistency. A pass requires a root call with billed tokens. A recorded
