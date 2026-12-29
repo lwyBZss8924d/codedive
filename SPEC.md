@@ -22,3 +22,7 @@ Both invocations must return the same result and digest. A duplicate run must le
 * **0.2.** Add an opt-in `ULTRA_SWARM_CODE_MODE` with ordinary mode as the default. Compare Prime, OFF and ON at fixed model, reasoning, task manifests, permissions, hardware and aggregate budgets. Require ON/Prime at least 1.30 without a quality decline.
 
 Freeze the protocol before candidate testing. Keep unsuccessful cases and account for children, CPU, memory, tail latency, inference and end-to-end time. Preserve raw measurements, replication commands, uncertainty and independent reruns. [Architecture](docs/ARCHITECTURE.md) explains the runtime boundaries. [Parity](docs/PARITY_MATRIX.md) tracks what still needs evidence.
+
+## Hosted dependencies
+
+The hosted Linux target uses glibc for worker control and the system OpenSSL 3 libraries for authenticated transport. Product instructions remain in Rattle. Upstream compiler bootstrap and generated foreign-call glue require Rust, AnTT, Bazel and GNU toolchain components including `ld.bfd`. External verification uses Bun, shell and a Python TLS peer managed with uv. Record each tool and library version and distinguish foreign targets from verified pure crates. Full source and runtime dependency review remains an acceptance condition.

@@ -35,3 +35,9 @@ bash crates/codedive-rlm/restart.sh bazel-bin/crates/codedive-rlm/offline_loop
 * Check the committed program in the target toolchain. Tests of a shared syntax subset on a host compiler can find logic errors. Keep those results separate from native compilation, process readiness and performance.
 * Verify the expected task, workspace, ownership and resulting artifact after any scheduled run. A completed scheduler record can describe an empty workspace. Stop a misrouted check before it can duplicate work.
 * Capture failures, timeouts, absent measurements and unreviewed changes. A claim can advance only after its original acceptance checks run on the exact candidate and an independent reviewer verifies the evidence.
+
+## Check target compatibility
+
+* A host build accepted platform-specific conditional attributes that the pinned Rattle parser rejects. Keep operating-system adaptations in the external verifier. Check the exact committed source for conditional attributes other than item-level test selection.
+* Keep the parser and policy libraries independent of foreign symbols. Every binary that reaches the hosted OpenSSL or worker backend must declare the foreign dependency path and disable proof claims for that target. Check the linked library versions. Run a real handshake and test a silent peer before treating transport as usable.
+* The pinned toolchain uses Bazel 9.3.1 and `rules_cc` 0.2.18. A source-only Bazel declaration cannot prove native linkage. Exercise the integrated targets with `bazel test --test_env=PATH //crates/codedive-tls:handshake_test //crates/codedive-http:sse_stream_test` through the repository helper.
