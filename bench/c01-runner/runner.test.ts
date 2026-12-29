@@ -1,11 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { env as host } from "node:process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliDecompressSync } from "node:zlib";
 import { primeReference, scenarios, score as scoreObservations } from "../c01-scorer/score";
 import { TerminalScreen } from "./pty";
-import { fresh, runBenchmark, runTrial, type Config } from "./runner";
+import { fresh, freezeCatalog, runBenchmark, runTrial, type Config } from "./runner";
 
 const root = mkdtempSync(join(tmpdir(), "c01-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -24,6 +25,8 @@ writeFileSync(bundle, brotliDecompressSync(Buffer.from(catalogFixture(), "base64
 // Compile once so the 1,848 real launches measure a small client without interpreter startup.
 const source = String.raw`#include <assert.h>
 #include <stdio.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -55,7 +58,18 @@ static void expect_keys(const char *keys) {
     while (*keys) assert(getchar() == *keys++);
 }
 
-static void daemon_loop(void) {
+static int start_job(int listener) {
+    int pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        close(listener);
+        execlp("sleep", "sleep", "777", NULL);
+        _exit(10);
+    }
+    return pid;
+}
+
+static void daemon_loop(const char *sentinel) {
     assert(chdir(getenv("C01_STATE")) == 0);
     const char *cache = "models/provider-model-catalog.v1.json";
     static unsigned char bytes[1000000], digest[32];
@@ -85,12 +99,30 @@ static void daemon_loop(void) {
     }
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     assert(bind(listener, (void *)&addr, sizeof addr) == 0 && listen(listener, 8) == 0);
+    int job = getpid();
+    if (IS("reconnect") && !FAULT("static") && !FAULT("command")) job = start_job(listener);
     for (int i = 0; ; i++) {
         int fd = accept(listener, NULL, NULL);
         assert(fd >= 0);
-        int job = i && FAULT("lost") ? -1 : getpid();
+        if (i && FAULT("lost")) job = -1;
+        if (i && FAULT("replace")) {
+            assert(kill(job, SIGKILL) == 0 && waitpid(job, NULL, 0) == job);
+            start_job(listener);
+        }
         assert(write(fd, &job, sizeof job) == sizeof job);
-        close(fd);
+        if (IS("cold") && (FAULT("crash") || FAULT("instant"))) {
+            usleep(900000);
+            FILE *marker = fopen(sentinel, "w");
+            assert(marker);
+            fclose(marker);
+            _exit(0);
+        }
+        if (!i && FAULT("command")) {
+            char byte;
+            assert(read(fd, &byte, 1) == 1);
+            start_job(listener);
+        }
+        if (!IS("cold")) close(fd);
     }
 }
 
@@ -100,7 +132,7 @@ int main(int argc, char **argv) {
     scenario = getenv("C01_SCENARIO");
     assert(strlen(getenv("C01_SOCKET")) < sizeof addr.sun_path);
     strcpy(addr.sun_path, getenv("C01_SOCKET"));
-    if (!getenv("C01_CLIENT")) daemon_loop();
+    if (!getenv("C01_CLIENT")) daemon_loop(argv[3]);
     int client = atoi(getenv("C01_CLIENT"));
     struct winsize size;
     struct termios tty;
@@ -115,30 +147,45 @@ int main(int argc, char **argv) {
         assert(pid >= 0);
         if (!pid) {
             assert(setsid() >= 0);
-            daemon_loop();
+            daemon_loop(argv[3]);
         }
         frame("▗▄▄█▀");
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0), job;
     while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
     assert(read(fd, &job, sizeof job) == sizeof job);
-    close(fd);
+    if (FAULT("dead")) {
+        assert(kill(job, SIGKILL) == 0 && waitpid(job, NULL, 0) == job);
+        assert(access(addr.sun_path, F_OK) == 0);
+    }
+    if (FAULT("crash")) { usleep(300000); return 9; }
+    if (FAULT("instant")) return 9;
+    if (FAULT("disconnected")) close(fd);
     assert(access("src/path.txt", R_OK) == 0);
     char text[200];
     if (IS("reconnect")) {
         if (client && delay) usleep(delay);
         snprintf(text, sizeof text, "%s[session:reconnect][event:1]%s[job:%d:running][tail:reconnect]ready>",
             FAULT("extra") ? "[session:other]" : "", FAULT("duplicate") ? "[event:1]" : "", job);
-        frame(text);
+        if (FAULT("static") || FAULT("command"))
+            frame("[session:reconnect][event:1][job:build:running][tail:reconnect]ready>");
+        else frame(text);
+        if (!client && FAULT("command")) {
+            expect_keys("!sleep 777\r");
+            assert(write(fd, "!", 1) == 1);
+        }
         if (!client) { expect_keys("\004"); return 0; }
     } else if (IS("cold")) {
         if (delay) usleep(delay);
         frame("0 (0%)");
     } else if (IS("tui")) {
-        frame("0 (0%)");
+        frame(FAULT("stale") ? "0 (0%)\033[2;1H> src/" : "0 (0%)");
         expect_keys("@");
+        if (FAULT("allocation")) assert(rename(argv[3], argv[4]) == 0);
         if (!FAULT("plain")) fputs(BEGIN, stdout);
-        fputs(CLEAR "\033[2;1H> src/\033[36;1HEnter", stdout);
+        if (FAULT("stale")) fputs("\033[36;1Hclock", stdout);
+        else fputs(CLEAR "\033[2;1H> src/\033[36;1HEnter", stdout);
+        if (FAULT("erased")) fputs("\033[2;3H\033[4X", stdout);
         if (FAULT("timeout")) pause();
         if (delay) usleep(delay);
         if (!FAULT("plain")) fputs(END, stdout);
@@ -146,7 +193,8 @@ int main(int argc, char **argv) {
         frame(IS("switch") ? "corpus switch marker a 2a" : "0 (0%)");
         for (int i = 0; i < 25; i++) {
             expect_keys("\033[D");
-            frame("Inactive (102)");
+            frame(FAULT("sticky") ? "navigate" : "Inactive (102)");
+            if (FAULT("sticky")) expect_keys("\025");
             if (IS("switch")) {
                 expect_keys("target zqmark");
                 frame("switch target zqmark");
@@ -161,8 +209,21 @@ int main(int argc, char **argv) {
             frame(text);
             expect_keys("\r");
             if (delay) usleep(delay / 25);
+            if (i == 24 && client == 3 && FAULT("late")) {
+                while (access("released", F_OK) != 0) usleep(1000);
+            }
             snprintf(text, sizeof text, "[session:c01-%03d][tail:c01-%03d]", FAULT("wrong") && id == 27 ? 0 : id, id);
             frame(text);
+            if (i == 24 && !client) {
+                if (FAULT("late")) usleep(20000);
+                if (FAULT("double")) frame(text);
+                if (FAULT("late") || FAULT("final")) frame("[session:wrong][tail:wrong]");
+                if (FAULT("late")) {
+                    FILE *release = fopen("released", "w");
+                    assert(release);
+                    fclose(release);
+                }
+            }
         }
     }
     pause();
@@ -297,6 +358,91 @@ for (const scenario of ["tui", "switch"] as const) {
   }, 10_000);
 }
 
+test("observer applies ECH, insert/delete characters and insert/delete lines", () => {
+  const { paint } = observer();
+  expect(paint("> src/\x1b[3G\x1b[4X")[0]).toBe(">");
+  expect(paint("\rABC\x1b[2G\x1b[2@")[0]).toBe("A  BC");
+  expect(paint("\x1b[2P")[0]).toBe("ABC");
+  expect(paint("\x1b[2;1Htwo\x1b[2L").slice(0, 4)).toEqual(["ABC", "", "", "two"]);
+  expect(paint("\x1b[2M")[1]).toBe("two");
+});
+
+test("wall-clock checks reject future, expired and reversed ages even with a fresh monotonic origin", async () => {
+  const clock = Date.now;
+  const snapshot = freezeCatalog(bundle)!;
+  try {
+    for (const [start, end] of [[-1, 0], [3600000, 3600001], [0, -1], [1, 3600000], [5, 4]]) {
+      let reads = 0;
+      Date.now = () => snapshot.fetchedAt + (reads++ === 0 ? start : end);
+      const row = await runTrial(config(true), "prime", client(0), "tui", Bun.nanoseconds(), 3000, snapshot);
+      expect(row).toMatchObject({ status: "fail", catalog_age_ms_at_start: start, catalog_age_ms_at_end: end });
+    }
+  } finally { Date.now = clock; }
+}, 10_000);
+
+for (const [scenario, fault, reason] of [
+  ["tui", "stale", "timeout"], ["tui", "erased", "timeout"],
+  ["throughput", "final", "unexpected extra tail"], ["throughput", "double", "unexpected extra tail"],
+  ["throughput", "late", "unexpected extra tail"],
+  ["cold", "dead", "missing live daemon attachment"], ["cold", "disconnected", "missing live daemon attachment"],
+  ["reconnect", "static", "no live job under daemon"], ["reconnect", "replace", "reconnect discontinuity"],
+] as const) {
+  test.concurrent("rejects " + scenario + " / " + fault, async () => {
+    const row = await runTrial(config(true), "prime", client(0, fault), scenario, Bun.nanoseconds(),
+      scenario === "tui" ? 500 : 5000);
+    expect(row).toMatchObject({ status: reason === "timeout" ? "timeout" : "fail", issues: [reason], surviving_processes: 0 });
+    if (scenario === "throughput") expect(row).toHaveProperty("wrong_session_checks_passed", false);
+  }, 10_000);
+}
+
+test.concurrent("Prime-style sticky search clears before every query even without the inactive heading", async () => {
+  const adapter = { ...client(0, "sticky"), clear: "\x15", roster: "navigate" };
+  for (const scenario of ["throughput", "switch"] as const) {
+    const row = await runTrial(config(true), "prime", adapter, scenario, Bun.nanoseconds(), 5000);
+    expect(row).toMatchObject({ status: "pass", issues: [] });
+  }
+}, 12_000);
+
+test.concurrent("a new job launched through the client survives both reconnect boundaries", async () => {
+  const adapter = { ...client(0, "command"), path: host.PATH, jobCommand: "!sleep 777", jobProcess: "sleep" };
+  const row = await runTrial(config(true), "prime", adapter, "reconnect", Bun.nanoseconds(), 3000);
+  expect(row).toMatchObject({ status: "pass", session_integrity_passed: true, surviving_processes: 0 });
+  expect(row).toHaveProperty("job_pid");
+  expect(row).toHaveProperty("job_start");
+});
+
+test.concurrent("cleanup retains a detached daemon after an immediate or delayed cold launcher crash", async () => {
+  const sentinel = join(root, "survivor");
+  for (const fault of ["instant", "crash"]) {
+    const adapter = client(0, fault);
+    adapter.command.push(sentinel);
+    const row = await runTrial(config(true), "prime", adapter, "cold", Bun.nanoseconds(), 3000);
+    expect(row).toMatchObject({ status: "fail", issues: ["early PTY exit"], tracked_descendants: 1, surviving_processes: 0 });
+  }
+  expect((await runTrial(config(true), "prime", client(0), "tui", Bun.nanoseconds(), 3000)).status).toBe("pass");
+  await Bun.sleep(900);
+  expect(existsSync(sentinel)).toBe(false);
+}, 10_000);
+
+test.concurrent("CLI retains the successful prefix and a failed allocation when the temporary parent vanishes", async () => {
+  const parent = join(root, "temporary");
+  mkdirSync(parent);
+  const candidate = config(true);
+  candidate.codedive = client(0, "allocation");
+  candidate.codedive.command.push(parent, parent + "-moved");
+  const file = join(root, "allocation.json");
+  writeFileSync(file, JSON.stringify(candidate));
+  const child = Bun.spawn([process.execPath, runner, "--config", file, "--out", output + ".partial",
+    "--score", report + ".partial"], { env: { ...host, TMPDIR: parent }, stderr: "pipe" });
+  expect(await child.exited).toBe(1);
+  const raw = await Bun.file(output + ".partial").json();
+  const rows = raw.blocks[0].arms[0].trials;
+  expect(rows[0].status).toBe("pass");
+  expect(rows[2]).toMatchObject({ status: "fail", issues: ["temporary directory allocation failed"] });
+  expect(rows[3].status).toBe("not_run");
+  expect(await Bun.file(report + ".partial").json()).toMatchObject({ status: "invalid", raw_input: raw });
+}, 15_000);
+
 const failures = [
   ["cold", "refresh", { catalog_refresh_or_fallback: true }],
   ["cold", "drift", { catalog_refresh_or_fallback: true }],
@@ -342,12 +488,15 @@ for (const fast of [true, false]) {
     expect(JSON.parse(cli.stdout.toString())).toEqual(result);
 
     let end = 0;
-    let age = 0;
-    const first = observations.blocks[0].arms[0].trials[0];
+    let fetchedAt = 0;
     for (const { block, arms } of observations.blocks) {
+      const first = arms[0].trials[0];
+      expect(first.catalog_fetched_at_ms).toBeGreaterThanOrEqual(fetchedAt);
+      fetchedAt = first.catalog_fetched_at_ms;
       expect(arms.map((a: { arm: string }) => a.arm)).toEqual(
         block % 2 === 0 ? ["prime", "codedive"] : ["codedive", "prime"]);
       for (const { trials } of arms) {
+        let age = 0;
         expect(trials.map((t: { scenario: string }) => t.scenario)).toEqual([...scenarios]);
         expect(trials[0].first_paint_ns).toBeGreaterThan(0);
         expect(trials[0].first_paint_ns).toBeLessThanOrEqual(trials[0].elapsed_ns);
@@ -360,9 +509,9 @@ for (const fast of [true, false]) {
           expect(row.catalog_fetched_at_ms).toBe(first.catalog_fetched_at_ms);
           expect(row.snapshot_sha256).toBe(first.snapshot_sha256);
           expect(row.catalog_age_ms_at_start).toBeGreaterThanOrEqual(age);
-          expect(row.catalog_age_ms_at_start).toBeLessThanOrEqual(Math.floor(row.started_ns / 1e6));
           age = row.catalog_age_ms_at_end;
-          expect(age).toBeGreaterThanOrEqual(Math.floor(end / 1e6));
+          expect(age).toBeGreaterThanOrEqual(row.catalog_age_ms_at_start);
+          expect(row.surviving_processes).toBe(0);
           expect(row.snapshot_end_sha256).toBe(row.snapshot_sha256);
           expect(row.tree_samples).toBeGreaterThan(0);
         }
@@ -372,7 +521,7 @@ for (const fast of [true, false]) {
 }
 
 for (const [scenario, fault, expected] of failures) {
-  test("withholds score for " + scenario + " / " + fault, async () => {
+  test.concurrent("withholds score for " + scenario + " / " + fault, async () => {
     const bad = structuredClone(await fastRun());
     const row = await runTrial(config(true), "prime", client(0, fault), scenario,
       Bun.nanoseconds(), fault === "timeout" ? 500 : 10_000);

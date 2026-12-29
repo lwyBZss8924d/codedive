@@ -45,23 +45,32 @@ function readDigest(path: string) {
 function version(client: Client) {
   if (!Array.isArray(client.command) || !client.command.length ||
       !client.command.every(arg => typeof arg === "string") ||
-      [client.ready, client.paint, client.prompt, client.roster].some(s => s !== undefined && !s?.trim()))
+      [client.ready, client.paint, client.prompt, client.roster, client.path, client.jobCommand, client.jobProcess]
+        .some(s => s !== undefined && !s?.trim()) ||
+      (client.clear !== undefined && typeof client.clear !== "string") ||
+      !!client.jobCommand !== !!client.jobProcess)
     throw new Error("invalid client command or markers");
   const [executable, ...command] = client.command;
-  const binary = Bun.which(executable);
+  const binary = Bun.which(executable, { PATH: client.path });
   if (!binary) throw new Error("missing executable");
   return { ...client, command: [binary, ...command], sha256: sha(readFileSync(binary)) };
 }
 
+// Every re-read must still match the complete byte sequence pinned by the protocol.
+let pinnedBundle: Buffer | undefined;
 function verifiedBundle(path: string) {
   try {
     const data = readFileSync(path);
-    if (data.length === catalog.bundled_bytes && sha(data) === catalog.bundled_sha256) return data;
+    if (pinnedBundle) return data.equals(pinnedBundle) ? pinnedBundle : null;
+    if (data.length === catalog.bundled_bytes && sha(data) === catalog.bundled_sha256) {
+      pinnedBundle = data;
+      return data;
+    }
   } catch {}
   return null;
 }
 
-function freezeCatalog(path: string) {
+export function freezeCatalog(path: string) {
   const fetchedAt = Date.now();
   const bundle = verifiedBundle(path);
   if (!bundle) return null;
@@ -72,42 +81,44 @@ function freezeCatalog(path: string) {
 
 export async function runTrial(
   config: Config, arm: Arm, client: Client, scenario: Scenario, origin: number, timeout: number,
-  snapshot = freezeCatalog(config.bundle),
+  snapshot = freezeCatalog(config.bundle), previousAge = 0,
 ) {
-  const ageMs = () => Math.floor((Bun.nanoseconds() - origin) / 1e6);
-  const root = mkdtempSync(join(tmpdir(), "c01-"));
-  const state = join(root, "agent");
-  const cache = join(state, "models", "provider-model-catalog.v1.json");
-  const proof = join(state, "catalog-use.json");
-  const row: Record<string, unknown> = { scenario, catalog_cache_hit: false };
+  let root: string | undefined;
+  const row: Record<string, unknown> & { scenario: Scenario; catalog_age_ms_at_end?: number } =
+    { scenario, catalog_cache_hit: false };
   const issues: string[] = [];
   try {
-    cpSync(join(config.fixtures, "project"), join(root, "project"), { recursive: true });
-    cpSync(join(config.fixtures, arm), state, { recursive: true });
-    if (lstatSync(proof, { throwIfNoEntry: false })) throw new Error("preexisting proof");
     const bundle = verifiedBundle(config.bundle);
     if (arm === "prime") row.bundled_catalog_present = !!bundle;
     row.catalog_sha256 = bundle ? catalog.bundled_sha256 : readDigest(config.bundle);
     if (!bundle || !snapshot) {
       issues.push("missing or changed bundle");
     } else {
+      root = mkdtempSync(join(tmpdir(), "c01-"));
+      const state = join(root, "agent");
+      const cache = join(state, "models", "provider-model-catalog.v1.json");
+      const proof = join(state, "catalog-use.json");
+      cpSync(join(config.fixtures, "project"), join(root, "project"), { recursive: true });
+      cpSync(join(config.fixtures, arm), state, { recursive: true });
+      if (lstatSync(proof, { throwIfNoEntry: false })) throw new Error("preexisting proof");
       const { fetchedAt, bytes, expected } = snapshot;
       mkdirSync(join(state, "models"), { recursive: true });
       writeFileSync(cache, bytes, { flag: "wx" });
       const before = lstatSync(cache, { bigint: true });
       row.snapshot_sha256 = readDigest(cache);
       row.catalog_fetched_at_ms = fetchedAt;
-      row.catalog_age_ms_at_start = ageMs();
-      if (row.snapshot_sha256 !== expected || !fresh(row.catalog_age_ms_at_start)) {
+      const startAge = Date.now() - fetchedAt;
+      row.catalog_age_ms_at_start = startAge;
+      if (row.snapshot_sha256 !== expected || !fresh(startAge) || startAge < previousAge) {
         issues.push("invalid initial cache");
       } else {
         const { issues: failures, ...metrics } = await drive(client, root, scenario, config.seed, origin, timeout);
         Object.assign(row, metrics);
         issues.push(...failures);
       }
-      const age = ageMs();
+      const age = Date.now() - fetchedAt;
       row.catalog_age_ms_at_end = age;
-      if (!fresh(age) || age < Number(row.catalog_age_ms_at_start)) issues.push("invalid cache age");
+      if (!fresh(age) || age < startAge) issues.push("invalid cache age");
       const after = lstatSync(cache, { bigint: true, throwIfNoEntry: false });
       row.snapshot_end_sha256 = readDigest(cache);
       const changed = !after || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs ||
@@ -126,10 +137,10 @@ export async function runTrial(
       }
     }
   } catch {
-    issues.push("trial setup or verification failed");
+    issues.push(root ? "trial setup or verification failed" : "temporary directory allocation failed");
   } finally {
     try {
-      rmSync(root, { recursive: true, force: true });
+      if (root) rmSync(root, { recursive: true, force: true });
     } catch {
       issues.push("temporary directory cleanup failed");
     }
@@ -141,7 +152,14 @@ export function fresh(age: unknown) {
   return typeof age === "number" && Number.isSafeInteger(age) && age >= 0 && age < catalog.max_age_ms_exclusive;
 }
 
-export async function runBenchmark(config: Config) {
+type ArmResult = {
+  arm: Arm;
+  environment_id: string;
+  fixture_sha256: string;
+  trials: Awaited<ReturnType<typeof runTrial>>[];
+};
+
+export async function runBenchmark(config: Config, onStart?: (observations: unknown) => void) {
   const { environment_id } = config;
   if (!Number.isSafeInteger(config.seed) || config.seed < 0 || !environment_id.trim() ||
       typeof config.functional_parity_passed !== "boolean" ||
@@ -161,20 +179,37 @@ export async function runBenchmark(config: Config) {
     platform: process.platform, architecture: process.arch, model_access: "offline",
   };
   const origin = Bun.nanoseconds();
-  const snapshot = freezeCatalog(config.bundle);
-  const results = [];
+  const results: { block: number; phase: string; arms: ArmResult[] }[] = [];
+  const observations = { schema: inputSchema, manifest, blocks: results };
+  onStart?.(observations);
+  let lastFetchedAt = 0;
+  let stopReason = "";
   for (let block = 1; block <= warmup_blocks + blocks; block++) {
+    const snapshot = stopReason ? null : freezeCatalog(config.bundle);
+    if (snapshot) {
+      if (snapshot.fetchedAt < lastFetchedAt) stopReason = "block catalog timestamp decreased";
+      lastFetchedAt = snapshot.fetchedAt;
+    }
     const warmup = block <= warmup_blocks;
     const order: Arm[] = block % 2 === 0 ? ["prime", "codedive"] : ["codedive", "prime"];
-    const arms = [];
-    for (const arm of order) {
-      const trials = [];
-      for (const scenario of scenarios) {
-        trials.push(await runTrial(config, arm, clients[arm], scenario, origin, deadline, snapshot));
-      }
-      arms.push({ arm, environment_id, fixture_sha256, trials });
-    }
+    const arms: ArmResult[] = [];
     results.push({ block, phase: warmup ? "warmup" : "measured", arms });
+    for (const arm of order) {
+      const trials: ArmResult["trials"] = [];
+      arms.push({ arm, environment_id, fixture_sha256, trials });
+      let lastAge = 0;
+      for (const scenario of scenarios) {
+        if (stopReason) {
+          trials.push({ scenario, status: "not_run", issues: [stopReason] });
+          continue;
+        }
+        const row = await runTrial(config, arm, clients[arm], scenario, origin, deadline, snapshot, lastAge);
+        trials.push(row);
+        lastAge = Math.max(lastAge, row.catalog_age_ms_at_end ?? 0);
+        stopReason = row.issues.find(issue => issue === "temporary directory allocation failed" ||
+          issue === "process cleanup failed") ?? "";
+      }
+    }
   }
   let stable = false;
   try {
@@ -189,5 +224,5 @@ export async function runBenchmark(config: Config) {
     last.issues.push("fixture or executable drift");
     if (last.status === "pass") last.status = "fail";
   }
-  return { schema: inputSchema, manifest, blocks: results };
+  return observations;
 }

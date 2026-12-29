@@ -10,7 +10,7 @@ bun bench/c01-runner/cli.ts --config manifest.json --out observations.json --sco
 bun bench/c01-scorer/cli.ts observations.json
 ```
 
-Use fresh output paths. The runner writes `codedive.c01-observations.v2` before the optional report. Exit 0 means scored, including a miss on the 10× target. Exit 1 means invalid observations. Exit 2 indicates an invocation, setup or I/O error. Preserve the input manifest, fixture tree, adapter sources, binaries and outputs together.
+Use fresh output paths. The runner writes `codedive.c01-observations.v3` before the optional report. Exit 0 means scored, including a miss on the 10× target. Exit 1 means invalid observations. If trial directory allocation or process cleanup fails, the runner saves the completed prefix, the failure and remaining `not_run` rows. Exit 2 indicates an invocation, initial configuration or I/O error. Preserve the input manifest, fixture tree, adapter sources, binaries and outputs together.
 
 ## Input
 
@@ -27,6 +27,10 @@ The commands in this example stand for local, instrumented launchers for the two
   "functional_parity_passed": false,
   "prime": {
     "command": ["./prime-observer"],
+    "roster": "navigate",
+    "clear": "\u0015",
+    "jobCommand": "!sleep 777",
+    "jobProcess": "sleep",
     "client_args": {
       "switch": ["--daemon-socket", "{socket}", "--resume", "{state}/sessions/switch-a.jsonl"],
       "reconnect": ["--daemon-socket", "{socket}", "--resume", "{state}/sessions/reconnect.jsonl"]
@@ -41,7 +45,10 @@ Paths are relative to the invoking directory. Commands are trusted argument arra
 * Prepare `project/` with a visible `src/` match and `prime/` and `codedive/` with equivalent client state under the fixture root. Use regular files and directories only. Include onboarding settings, switch transcripts, the durable reconnect job and the 100 indexed sessions. Omit generated cache and proof files. Each trial gets a fresh copy of the project and its own arm's state.
 * By default the runner appends `--daemon-socket {socket}` to the client command. A scenario entry in `client_args` replaces those arguments. Outside cold start, the runner launches the same command with `daemon_args` defaulting to `["--mode","daemon","--daemon-socket","{socket}"]` and waits for its Unix socket. Both argument lists expand `{socket}` and `{state}`.
 * Launchers receive `C01_SOCKET`, `C01_STATE`, `C01_SCENARIO` and, for clients, zero-based `C01_CLIENT`. The runner sets an isolated home and temporary directory, `PRIME_AGENT_CODING_AGENT_DIR`, `PI_OFFLINE=1`, `DO_NOT_TRACK=1`, a UTF-8 locale and Ghostty terminal settings. Run only offline fixtures. Arrange host allocation, network isolation and resource limits externally.
-* Use the intact Prime Agent v0.10.10 package and point `bundle` at its shipped file. The runner verifies its byte count and digest before and after each trial. It freezes one public snapshot with a single `fetchedAt` timestamp at run start and copies those bytes into each isolated `models/provider-model-catalog.v1.json`. It checks the snapshot digest, file identity and change time. Both arms use elapsed monotonic milliseconds from the same origin for cache age, including across the warmup boundary.
+* The observer inherits the runner's `PATH` unless the client supplies `path`. Include the utilities used by the observer and daemon job in that search path. A launcher that sets its own `PATH` must preserve those entries.
+* Use the intact Prime Agent v0.10.10 package and point `bundle` at its shipped file. The runner verifies its byte count and digest before and after each trial. Each block gets one new public snapshot, copied byte for byte into all ten isolated `models/provider-model-catalog.v1.json` files. Check the snapshot digest, file identity and change time. Block timestamps cannot decrease. Actual wall time minus `fetchedAt` must stay in [0, 3,600,000) ms at both boundaries and cannot decrease within a block and arm.
+
+Prime retains filter text across searches and can hide the inactive heading. The example waits for its footer and sends Ctrl+U before each query. Clients that reset the filter can omit `clear` and use the default `Inactive (` heading. Prime's corpus generator can repeat a switch marker turn. In a copy of the fixture, replace earlier repetitions with neutral text so only the final A or B marker remains. Preserve event identities and ordering.
 
 ## Required observations
 
@@ -53,17 +60,19 @@ Each 120×36 PTY has its own persistent screen. The runner applies cursor moveme
 
 | Scenario | Trigger and verification |
 | --- | --- |
-| Cold | Start the client with no daemon. It must launch one on the assigned socket. Record the first splash `▗▄▄█▀` separately. End on the attached session usage indicator `0 (0%)`. |
-| TUI | After readiness, time `@` through the first actionable `src/` row. |
+| Cold | Start the client with no daemon. Record the first splash `▗▄▄█▀` separately. End on the attached session usage indicator `0 (0%)` and verify a live client connection to a daemon on the assigned socket. |
+| TUI | After readiness, time `@` through a newly actionable `src/` completion. An existing row or text erased before the frame closes cannot complete the trial. |
 | Switch | Resume A with `corpus switch marker a <hex seed>`. Open the roster with Left, wait for `Inactive (`, then type `target zqmark`. Time Enter on the unique `switch target zqmark` row through `corpus switch marker b <hex seed>`. |
-| Reconnect | Show `[session:reconnect]`, ordered unique `[event:...]` identifiers, one `[job:...:running]`, `[tail:reconnect]` and `ready>`. Detach on Ctrl-D with exit 0. Time a fresh attach through the same evidence and prompt. Keep the daemon and socket alive, preserve the prior event sequence and the same running job. |
+| Reconnect | Show `[session:reconnect]`, ordered unique `[event:...]` identifiers, `[tail:reconnect]` and a ready prompt. Detach on Ctrl-D with exit 0. Time a fresh attach through the same evidence and prompt. Verify the same live job under the daemon before detach, while detached and after reattachment. |
 | Throughput | Four ready clients share a start barrier. Each uses Left, filter, Enter for 25 distinct sessions. Client 0 gets `c01-000` through `c01-024`, continuing through client 3 and `c01-099`. The row is `session <key>`. Independently verify both `[session:<key>]` and `[tail:<key>]` for every result. End after the last verified tail. |
+
+For a client that displays a real job PID, use `[job:<pid>:running]`. For Prime, supply both `jobCommand` and `jobProcess` as above. The runner types the command and Enter before detach, finds a single new daemon descendant with that executable name and checks its PID and process start time. This works when the fresh client omits job status. A saved job label alone is insufficient. Process checks run outside the measured attach interval. Throughput clients remain subject to duplicate and wrong-session checks until the last client finishes.
 
 ## Interpretation
 
 The runner keeps all 330 rows across three warmups and 30 measured pairs. Codedive starts every odd block and Prime starts every even block, including block 4, the first measured pair. A single monotonic origin covers the run. Only throughput overlaps clients within a run. Each attempt has a 120-second watchdog including setup of the live processes. Failed trials retain diagnostics and partial counts without retries. A preflight failure has no fabricated timing.
 
-Resource figures cover the full process lifetime including setup. The runner combines reaped child usage with live descendants at teardown. It samples aggregate RSS every 250 ms and at teardown using Linux process statistics or macOS process groups and child IDs with a `ps` fallback, retaining individual high-water marks too. Short-lived peaks between samples and workers that leave the process tree can escape observation. Keep workers owned until teardown.
+Resource figures cover the full process lifetime including setup. Linux uses process statistics and Unix socket descriptors. macOS uses libproc. The runner retains discovered descendants by PID and process start time across launcher exits, samples aggregate RSS every 100 ms and checks for surviving processes after teardown. Very short peaks between samples can escape observation. Keep workers within the trial's process groups and private working directories.
 
 The manifest records hashes of the command executables, harness and fixtures. With a launcher, retain the underlying product hashes separately. The pinned Prime release digest, source identities, allocation and parity are operator declarations. A score cannot establish their provenance or independent acceptance. The offline tests exercise both directions of the threshold and failure handling. Their timings describe mock clients only.
 

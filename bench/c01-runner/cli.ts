@@ -22,8 +22,14 @@ try {
              lstatSync(out, { throwIfNoEntry: false }) || (score && lstatSync(score, { throwIfNoEntry: false }))) {
     throw new Error("invalid paths");
   } else {
-    const observations = await runBenchmark(await Bun.file(config).json());
-    save(out, observations);
+    const manifest = await Bun.file(config).json();
+    let observations: unknown;
+    try {
+      await runBenchmark(manifest, current => { observations = current; });
+    } finally {
+      // Preserve the live prefix even if setup of a later block throws.
+      if (observations) save(out, observations);
+    }
     const report = scoreObservations(observations);
     if (score) save(score, report);
     if (report.status === "invalid") {
