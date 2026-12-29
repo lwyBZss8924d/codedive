@@ -24,6 +24,18 @@ test("portable examples remain usable", () => {
   expect(checkBlob("README.md", bytes("https://example.org/home/read/me"))).toBeUndefined();
 });
 
+test("reject tracked runtime paths independently of harmless contents", () => {
+  for (const parts of [
+    [".teamloom", "sessions", "fixture.jsonl"],
+    [".codex-test", "state", "fixture.json"],
+    [".agents", "specs", "recall", "private", "fixture.txt"],
+    ["nested", ".teamloom", "workspace", "fixture.txt"],
+  ]) {
+    expect(checkBlob(parts.join("/"), bytes("ordinary"))).toBe("machine-local path");
+  }
+  expect(checkBlob("docs/teamloom/notes.md", bytes("ordinary"))).toBeUndefined();
+});
+
 test("never inspect an implicit branch head or a mismatched revision", () => {
   expect(() => inspect("HEAD")).toThrow(/full commit/);
   expect(() => inspect("0".repeat(40))).toThrow(/differs/);

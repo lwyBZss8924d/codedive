@@ -3,8 +3,14 @@ set -euo pipefail
 head_sha=${1:?candidate SHA required}
 base_sha=${2:?base SHA required}
 [[ "$head_sha" =~ ^[0-9a-f]{40}$ && "$base_sha" =~ ^[0-9a-f]{40}$ ]]
-test "$(git rev-parse --verify HEAD)" = "$head_sha"
-test -z "$(git status --porcelain --untracked-files=no)"
+check_candidate() {
+    local status_output revision
+    revision=$(git rev-parse --verify HEAD) || return 1
+    test "$revision" = "$head_sha" || return 1
+    status_output=$(git status --porcelain --untracked-files=no) || return 1
+    test -z "$status_output"
+}
+check_candidate
 test "$(bun --version)" = 1.3.14
 
 if [[ "$base_sha" = 0000000000000000000000000000000000000000 ]]; then
@@ -22,7 +28,9 @@ bun test tools/ci
 
 for name in c01 c02; do
     dir="bench/$name-scorer"
-    if git cat-file -e "$head_sha:$dir" 2>/dev/null; then
+    candidate_type=$(git ls-tree --format='%(objecttype)' "$head_sha" -- "$dir") || exit 1
+    base_type=$(git ls-tree --format='%(objecttype)' "$base" -- "$dir") || exit 1
+    if [[ "$candidate_type" = tree ]]; then
         for required in protocol.json score.ts score.test.ts; do
             test -f "$dir/$required"
         done
@@ -32,12 +40,11 @@ for name in c01 c02; do
         fi
         bun test "$dir"
         printf '%s scorer suite passed on %s\n' "$name" "$head_sha"
-    elif git cat-file -e "$base:$dir" 2>/dev/null; then
-        echo "Candidate removed the $name suite." >&2
+    elif [[ -n "$candidate_type" || -n "$base_type" ]]; then
+        echo "Candidate removed or replaced the $name suite." >&2
         exit 1
     else
         printf '%s suite absent on both revisions. No scorer result.\n' "$name"
     fi
 done
-test "$(git rev-parse --verify HEAD)" = "$head_sha"
-test -z "$(git status --porcelain --untracked-files=no)"
+check_candidate

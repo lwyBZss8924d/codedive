@@ -9,6 +9,10 @@ const privateHeader = /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/;
 
 export function checkBlob(path: string, bytes: Uint8Array): string | undefined {
   if (privateFilename.test(path)) return "private file name";
+  const normalized = path.replaceAll("\\", "/");
+  if (localState.test(normalized) || /(?:^|\/)\.(?:teamloom|codex-test)(?:\/|$)/i.test(normalized)) {
+    return "machine-local path";
+  }
   const text = new TextDecoder().decode(bytes);
   if (localPath.test(text) || localState.test(text)) return "machine-local path";
   if (privateHeader.test(text)) return "private key header";
