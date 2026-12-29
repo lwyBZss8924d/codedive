@@ -5,19 +5,28 @@ Every row is open until the corresponding executable check has passed with a pin
 | Capability | Acceptance check | Status |
 |---|---|---|
 | Platform | Verify guest resources, exact cat bytes, stack test and project smoke | Unverified |
-| CLI and journal | Run a fixed task, exit, verify two restores, reject corruption and races | Offline fixture available |
-| TUI and input | Measure prompt readiness, repaint and session switch on a PTY | Row damage and picker fixture only |
+| CLI and journal | Run a fixed task, exit, verify two restores, reject corruption and races | Planned |
+| TUI and input | Measure prompt readiness, repaint and session switch on a PTY | Open |
 | Processes and PTY | Verify arguments, split streams, status, deadlines, reaping and terminal control | Standard library launch gap |
-| Persistent CodeAct | Execute two cells, restore variables and enforce tool permissions | Bounded text commands and observation replay only |
-| Recursive calls | Spawn, enforce depth and spending limits, collect once, cancel descendants | Offline job tree only |
-| Daemon | Detach mid-job, reattach after supervisor restart and verify one completion | Local replay and controlled worker fixtures |
-| Provider transport | Authenticate TLS and service identity, stream HTTP events and reconcile model usage | Loopback TLS and streaming fixtures, no live parity |
+| Persistent CodeAct | Execute two cells, restore variables and enforce tool permissions | Open |
+| Recursive calls | Spawn, enforce depth and spending limits, collect once, cancel descendants | Open |
+| Daemon | Detach mid-job, reattach after supervisor restart and verify one completion | Open |
 | Multi-session concurrency | Isolate state, test fairness, measure successful throughput | Open |
 | Context | Compact a long session and verify references and usage across turns | Open |
 | Fully Rattle delivery | Verify dependency inventory, install from clean source and run offline | Open |
 | Client speed | Compare cold start, TUI, switch, reconnect and throughput with matched hardware | Unmeasured |
-| Swarm mode | Replay ON and OFF, enforce aggregate caps and verify fallback | Default-off pure work experiment only |
+| Swarm mode | Replay ON and OFF, enforce aggregate caps and verify fallback | Open |
 | Harness quality | Run matched Prime and Harbor tasks with all failures included | Unmeasured |
+
+## Offline checks available on assembled sources
+
+The table above tracks full parity. Use the smaller checks below to locate failures while each capability remains open.
+
+* Session commands exercise the journal, deterministic child operations, completion and restart.
+* The terminal controls cover line input, damaged rows, file selection, detach and a fresh attachment. They use a fixed ASCII viewport.
+* A private socket fixture forces a lost response and service restart. Supervisor tests separately verify child termination and reaping.
+* A loopback HTTPS peer exercises certificate policy and bounded event streaming. The offline client accepts a complete framed response as text.
+* An optional recursive workload checks budget reservations, immutable context, trajectory export and ordinary fallback.
 
 ## Assembled CLI controls
 
