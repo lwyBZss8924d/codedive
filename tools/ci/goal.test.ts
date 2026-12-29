@@ -1,0 +1,91 @@
+import { expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
+import publicContract from "../../workspace/harness-config/goal-contract.json";
+import { validateGoalContract } from "./goal";
+
+const cli = fileURLToPath(new URL("./goal.ts", import.meta.url));
+const contractFile = fileURLToPath(
+    new URL("../../workspace/harness-config/goal-contract.json", import.meta.url),
+);
+
+test("validates the public GoalContract and permits order-independent additions", () => {
+    expect(validateGoalContract(publicContract)).toEqual([]);
+    expect(validateGoalContract({
+        ...publicContract,
+        required_gates: [...publicContract.required_gates].reverse().concat("additional-public-check"),
+    })).toEqual([]);
+});
+
+test("requires each of the ten acceptance gates independently", () => {
+    expect(publicContract.required_gates).toHaveLength(10);
+    for (const missing of publicContract.required_gates) {
+        const errors = validateGoalContract({
+            ...publicContract,
+            required_gates: publicContract.required_gates.filter(gate => gate !== missing),
+        });
+        expect(errors).toContain(`required_gates must include "${missing}".`);
+    }
+});
+
+test("rejects malformed, ambiguous and unrecognized schema fields", () => {
+    expect(validateGoalContract(null)).toEqual(["GoalContract must be a JSON object."]);
+    const errors = validateGoalContract({
+        ...publicContract,
+        schema_version: "goal_contract.v2",
+        objective: "  ",
+        prohibited_statuses: [false],
+        required_gates: [...publicContract.required_gates, "env-ready"],
+        unknown_property: "unused",
+    });
+    expect(errors).toContain('schema_version must be "goal_contract.v1".');
+    expect(errors).toContain("objective must be a nonblank string.");
+    expect(errors).toContain("prohibited_statuses must be an array of nonblank strings.");
+    expect(errors).toContain("required_gates contains duplicate entries.");
+    expect(errors).toContain("GoalContract contains an unknown property.");
+});
+
+test("preserves checkout-local scope and standalone acceptance", () => {
+    const errors = validateGoalContract({
+        ...publicContract,
+        workspace_roots: ["/other/workspace", "."],
+        parent_contract_digest: "sha256:" + "0".repeat(64),
+        terminal_claims: publicContract.terminal_claims.filter(claim => claim !== "standalone delivery verified"),
+    });
+    expect(errors).toContain("workspace_roots must contain exactly the documented Codedive entries.");
+    expect(errors).toContain("parent_contract_digest must be null.");
+    expect(errors).toContain('terminal_claims must include "standalone delivery verified".');
+});
+
+test("preserves human terminal authority and independent verification", () => {
+    const errors = validateGoalContract({
+        ...publicContract,
+        approval_policy_id: "other-policy",
+        hitl_required: false,
+        terminal_authority_types: ["direct_human_hitl", "delegated_hitl"],
+        independent_roles: ["pm-header", "pr-verifier"],
+        required_evidence: [],
+        prohibited_statuses: publicContract.prohibited_statuses.filter(status => status !== "self-accepted"),
+        allowed_mutations: [...publicContract.allowed_mutations, "any checkout"],
+    });
+    expect(errors).toContain('approval_policy_id must be "default".');
+    expect(errors).toContain("hitl_required must be true.");
+    expect(errors).toContain("terminal_authority_types must contain exactly the documented Codedive entries.");
+    expect(errors).toContain('independent_roles must include "delivery-reviewer".');
+    expect(errors).toContain('required_evidence must include "precommitted scoring, raw data and paired uncertainty".');
+    expect(errors).toContain('prohibited_statuses must include "self-accepted".');
+    expect(errors).toContain("allowed_mutations must contain exactly the documented Codedive entries.");
+});
+
+test("the CLI uses its public checkout when started outside it and accepts an explicit file", () => {
+    for (const args of [[], [contractFile]]) {
+        const result = Bun.spawnSync([process.execPath, cli, ...args], { cwd: "/", env: {} });
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout.toString()).toContain("schema and Codedive acceptance requirements verified");
+    }
+});
+
+test("the CLI returns nonzero for a file that cannot be parsed as JSON", () => {
+    const result = Bun.spawnSync([process.execPath, cli, cli], { cwd: "/", env: {} });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr.toString()).toContain("Could not read the selected GoalContract as JSON.");
+});
