@@ -246,7 +246,10 @@ function readMatrix(input: unknown) {
             timeMs: numberAt(raw.timeMs, `${path}.timeMs`, false),
             relay: readRelay(raw.relay, `${path}.relay`, relayPolicySha256, usedCallIds, tokens, costMicros, outcome),
         };
-        const breaches = BUDGET_FIELDS.filter(field => observation[field] > LIMITS[field]);
+        // A controller timeout means the deadline fired. Its last receipt
+        // can arrive after teardown. Never grant credit for that interval.
+        const breaches = BUDGET_FIELDS.filter(field =>
+            !(field === "timeMs" && observation.outcome === "timeout") && observation[field] > LIMITS[field]);
         const effective = breaches.length > 0 ? "overBudget" : observation.outcome;
         slot.set(arm, {
             ...observation,
@@ -304,8 +307,13 @@ function armSummary(rows: readonly ScoredObservation[]) {
     let totalCostMicros = 0n;
     let totalTokens = 0n;
     const elapsed: number[] = [];
+    const deadlineReceiptLag = { count: 0, maxMs: 0 };
     for (const row of rows) {
         observedOutcomes[row.outcome]++;
+        if (row.outcome === "timeout" && row.timeMs > LIMITS.timeMs) {
+            deadlineReceiptLag.count++;
+            deadlineReceiptLag.maxMs = Math.max(deadlineReceiptLag.maxMs, row.timeMs - LIMITS.timeMs);
+        }
         if (row.effective !== "pass") failures[row.effective]++;
         for (const field of row.breaches) exceededLimits[field]++;
         totalCostMicros += BigInt(row.costMicros);
@@ -319,7 +327,7 @@ function armSummary(rows: readonly ScoredObservation[]) {
         meanPenalizedTimeMs: penalizedMs / n,
         totalCostMicros: totalCostMicros.toString(),
         totalTokens: totalTokens.toString(),
-        observedOutcomes, failures, exceededLimits,
+        observedOutcomes, failures, exceededLimits, deadlineReceiptLag,
     };
 }
 

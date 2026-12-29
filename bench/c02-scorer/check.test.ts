@@ -55,6 +55,45 @@ function approved(
     return { pilotRun, budgetApproval, trustedBudgetApprovalSha256: sha256(budgetApproval) };
 }
 
+test("a late timeout receipt fails one attempt and preserves evidence for both stages", () => {
+    const pilot = run("pilot", "diagnostic");
+    const prime = pilot.observations.find(o => o.arm === "prime")!;
+    prime.outcome = "timeout";
+    prime.timeMs = LIMITS.timeMs + 37;
+    const report = measureThresholds(pilot);
+    expect(report.pilotComplete).toBe(true);
+    expect(report.report.arms.prime).toMatchObject({
+        passes: 11, n: 12, failures: { timeout: 1, overBudget: 0 },
+        meanPenalizedTimeMs: (11 * 12000 + LIMITS.timeMs) / 12,
+        deadlineReceiptLag: { count: 1, maxMs: 37 },
+        p95ElapsedMs: LIMITS.timeMs + 37,
+    });
+    const primary = run("held_out", "primary");
+    const evidence = approved(primary, pilot);
+    expect(preflightHeldOut(primary.manifest, evidence).evidenceBindingsValid).toBe(true);
+    primary.observations[0]!.outcome = "timeout";
+    primary.observations[0]!.timeMs = LIMITS.timeMs + 37;
+    const result = measureThresholds(primary, evidence);
+    expect(result.report.guards.budgetCompliant).toBe(true);
+    expect(result.report.arms.prime.failures.timeout).toBe(1);
+    expect(result.report.arms.prime.n).toBe(670);
+});
+
+test("late timeout accounting cannot excuse charged child usage or a late pass", () => {
+    const pilot = run("pilot", "diagnostic");
+    const first = pilot.observations[0]!;
+    first.timeMs = LIMITS.timeMs + 37;
+    expect(measureThresholds(pilot).pilotComplete).toBe(false);
+    first.outcome = "timeout";
+    first.costMicros = LIMITS.costMicros + 1;
+    first.relay.calls[0]!.costMicros = first.costMicros;
+    const result = measureThresholds(pilot);
+    expect(result.pilotComplete).toBe(false);
+    expect(result.report.arms.prime.exceededLimits.costMicros).toBe(1);
+    expect(result.report.arms.prime.observedOutcomes.timeout).toBe(1);
+    expect(result.report.arms.prime.deadlineReceiptLag.maxMs).toBe(37);
+});
+
 test("the complete balanced pilot is diagnostic and never eligible for the numerical claim", () => {
     const data = run("pilot", "diagnostic");
     const result = measureThresholds(data);

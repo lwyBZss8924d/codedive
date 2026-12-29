@@ -44,6 +44,10 @@ matched measurements. Preserve all raw attempts, failures and prior decisions.
 
 ## Cost and outcomes
 
+Protocol v2 revision 2 clarifies deadline accounting before pilot admission.
+Keep the preceding proposal and raw results. The schema, weights and caps
+stay unchanged.
+
 Each attempt has a 600-second wall-clock limit, a cumulative billed-token
 limit of **524,288**, and a provider-relay-enforced cost limit of **USD 0.50**.
 The elapsed limit includes child work within the attempt's wall time. Reserve
@@ -65,12 +69,30 @@ and USD 2,680 for its primary and independent replay together. Compute,
 storage and network require separate accounting. None of these ceilings
 allocates a budget.
 
+**Open before the pilot.** Verify worst-case reservation headroom for the
+first and subsequent requests at the actual tariff. A planned context and
+maximum response can exceed the entire per-attempt allowance before dispatch.
+Use separate baseline evidence to size a common per-call output ceiling.
+Do not silently shorten one arm, authorize an overrun or assume a cheaper
+cache tier. Keep the live pilot on hold until this is resolved.
+
 Every assigned task, seed and arm stays in the denominator. Only a verified
 pass within all limits counts as success. Timeouts, bad answers, crashes,
 invalid outputs, lost children, environment failures and budget failures
 score zero and take the full time cap. Keep failure classes and every raw
 attempt. Run no attempt retries. Reject missing, extra or duplicate attempts,
 unknown outcomes, environment drift and cross-stage evidence reuse.
+
+Use `timeout` only when the supervisor has enforced the cutoff across the
+whole tree. Preserve the cutoff signal, task shutdown and final relay receipts.
+The raw `timeMs` includes cleanup through the final receipt. For example, a
+600,037 ms receipt after a 600,000 ms timeout yields a failed attempt charged
+600,000 ms and 37 ms of reported lag. `deadlineReceiptLag` gives the count
+and maximum excess per arm. Keep the raw time in the elapsed percentiles.
+Every billed token and charge still counts. Continued useful work past the
+deadline invalidates the run. Record that case as an error with its actual
+time and withhold acceptance if the controller evidence is absent. The
+scorer cannot independently establish when a process stopped.
 
 ## Score and quality guard
 
