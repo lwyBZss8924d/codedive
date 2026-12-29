@@ -18,3 +18,19 @@ In recursive mode, reserve child budgets from the parent before dispatch. Return
 * The Linux file and process interfaces, libc linkage, proof settings and trusted assumptions must be stated for each runtime probe. Keep foreign experiments separate from verified targets. Do not distribute a hidden service or a copy of the reference agent.
 * [Prime Agent v0.10.10](https://github.com/PrimeIntellect-ai/prime-agent/tree/f607828c5d60fb5d49470f638a214855f30857ff) supplies comparison behavior. Its offline PTY benchmark excludes provider calls. Run the model path independently.
 * Public builds may require declared upstream tools and their licenses. Team scheduling software, private infrastructure, task ledgers and credentials are never runtime dependencies. Preserve applicable notices when redistributing dependencies.
+
+## Toolchain layout
+
+Use a case-sensitive Linux x86-64 filesystem with AVX2, GCC, Bash 4.4+, GNU utilities, Rustup and Bazelisk installed as `bazel`. Allow 32 GiB of RAM for compiler bootstrap plus disk space for sources and build caches. From the project root, the following steps prepare the public compiler if no matching checkout exists. Use a fresh sibling location.
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+git -C ../rattle checkout --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
+(cd ../rattle/antt && rustup target add x86_64-unknown-linux-musl)
+(cd ../rattle/rattle && ./bootstrap.sh)
+export USE_BAZEL_VERSION=9.3.1
+(cd ../rattle/rattle && printf 'codedive-smoke\n' | bazel run //tests/programs/cat)
+(cd ../rattle/rattle && bazel test //tests/runner/stack:stack_test)
+```
+
+Check the copied bytes against the input and the stack test result before use. The Bazel module points at the sibling source tree. To reuse another checkout at the same revision, supply `--override_module=rattle="$RATTLE_ROOT/rattle"` on each Bazel command, where `RATTLE_ROOT` is its absolute checkout root. No private registry is required.
