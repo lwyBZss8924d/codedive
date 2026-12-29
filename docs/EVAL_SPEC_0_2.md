@@ -44,7 +44,8 @@ matched measurements. Preserve all raw attempts, failures and prior decisions.
 
 ## Cost and outcomes
 
-Protocol v2 revision 2 clarifies deadline accounting before pilot admission.
+Protocol v2 revision 2 clarified deadline accounting before pilot admission.
+Revision 3 fixes the timing unit and the inclusive threshold comparison.
 Keep the preceding proposal and raw results. The schema, weights and caps
 stay unchanged.
 
@@ -109,6 +110,22 @@ Use no smoothing. Fewer than 30 Prime passes across the 670 held-out attempts
 leaves that run's primary comparison inconclusive. The primary ratio and its
 one-sided 95% lower bound must each reach 1.30. ON must preserve the observed
 pass rates of Prime and OFF. OFF must preserve the observed Prime pass rate.
+
+The controller rounds elapsed time up once to whole milliseconds. Supply
+`timeMs` as a nonnegative safe integer. The scorer rejects fractional inputs.
+For a defined primary ratio, the sample counts cancel. Sum penalized times
+in integer milliseconds and check the following inequality exactly for the
+point estimate and each draw.
+
+```text
+100 × ON_passes × Prime_penalized_total ≥ 169 × Prime_passes × ON_penalized_total
+```
+
+The displayed square roots are approximate. Use `point.primaryMeetsTarget`
+and `bootstrap.primaryLowerMeetsTarget` for the two numerical decisions.
+The lower comparison requires all 10,000 draws to be defined and fewer
+than 500 strictly below the target. The report retains this count in
+`bootstrap.primaryBelowTargetDraws`.
 
 Resample paired task clusters within each stratum. Keep all seeds and arms
 for each draw of a task. Use 10,000 replicates, Mulberry32 seed 12345 and the

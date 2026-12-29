@@ -243,7 +243,7 @@ function readMatrix(input: unknown) {
         const outcome = enumAt(raw.outcome, OUTCOMES, `${path}.outcome`);
         const observation = {
             stage, runId, taskId, stratum, seed, arm, environmentId, tokens, costMicros, outcome,
-            timeMs: numberAt(raw.timeMs, `${path}.timeMs`, false),
+            timeMs: numberAt(raw.timeMs, `${path}.timeMs`, true),
             relay: readRelay(raw.relay, `${path}.relay`, relayPolicySha256, usedCallIds, tokens, costMicros, outcome),
         };
         // A controller timeout means the deadline fired. Its last receipt
@@ -336,26 +336,37 @@ const DIFFERENCE_NAMES = ["onMinusPrime", "onMinusOff", "offMinusPrime"] as cons
 type RatioName = typeof RATIO_NAMES[number];
 type DifferenceName = typeof DIFFERENCE_NAMES[number];
 
-function ratio(candidate: Totals, comparator: Totals): number | null {
-    if (comparator.passes === 0 || comparator.penalizedMs === 0 || candidate.penalizedMs === 0) {
-        return null;
-    }
-    const relativeQuality = (candidate.passes / candidate.n) / (comparator.passes / comparator.n);
-    const candidateMean = candidate.penalizedMs / candidate.n;
-    const comparatorMean = comparator.penalizedMs / comparator.n;
-    if (candidateMean === 0 || comparatorMean === 0) return null;
-    // Take the square roots before division to avoid overflowing the speed ratio.
-    return Math.sqrt(relativeQuality) * Math.sqrt(comparatorMean) / Math.sqrt(candidateMean);
+// The two sample counts cancel between the pass-rate and mean-time ratios.
+// Keep the squared ratio as an integer fraction until the display step.
+function squared(candidate: Totals, comparator: Totals) {
+    if (comparator.passes === 0 || comparator.penalizedMs === 0 || candidate.penalizedMs === 0) return null;
+    return {
+        numerator: BigInt(candidate.passes) * BigInt(comparator.penalizedMs),
+        denominator: BigInt(comparator.passes) * BigInt(candidate.penalizedMs),
+    };
+}
+
+function displayRatio(fraction: ReturnType<typeof squared>): number | null {
+    return fraction === null ? null : Math.sqrt(Number(fraction.numerator) / Number(fraction.denominator));
 }
 
 function estimate(scores: ArmMap<Totals>) {
+    // Nonnegative integer additions are exact within this range. The
+    // frozen cohort reaches at most 670 * 600000 ms per arm per draw.
+    for (const arm of ARMS) {
+        if (!Number.isSafeInteger(scores[arm].penalizedMs) || !Number.isSafeInteger(scores[arm].passes)) {
+            throw new Error("unsafe aggregate timing or pass count");
+        }
+    }
     const rate = (arm: Arm) => scores[arm].passes / scores[arm].n;
+    const primary = squared(scores.on, scores.prime);
     return {
+        primaryMeetsTarget: primary === null ? null : 100n * primary.numerator >= 169n * primary.denominator,
         ratios: {
-            onVsPrime: ratio(scores.on, scores.prime),
-            onVsOff: ratio(scores.on, scores.off),
-            onVsPrimeHigh: ratio(scores.on, scores.prime_high),
-            offVsPrime: ratio(scores.off, scores.prime),
+            onVsPrime: displayRatio(primary),
+            onVsOff: displayRatio(squared(scores.on, scores.off)),
+            onVsPrimeHigh: displayRatio(squared(scores.on, scores.prime_high)),
+            offVsPrime: displayRatio(squared(scores.off, scores.prime)),
         },
         passRateDifferences: {
             onMinusPrime: rate("on") - rate("prime"),
@@ -377,6 +388,7 @@ function mulberry32(seed: number): () => number {
 
 function bootstrap(strata: Record<Stratum, ArmMap<Totals>[]>) {
     const random = mulberry32(BOOTSTRAP.seed);
+    let primaryBelowTargetDraws = 0;
     const ratios: Record<RatioName, number[]> = {
         onVsPrime: [], onVsOff: [], onVsPrimeHigh: [], offVsPrime: [],
     };
@@ -397,6 +409,7 @@ function bootstrap(strata: Record<Stratum, ArmMap<Totals>[]>) {
             }
         }
         const point = estimate(sample);
+        if (point.primaryMeetsTarget === false) primaryBelowTargetDraws++;
         for (const name of RATIO_NAMES) {
             const value = point.ratios[name];
             if (value !== null) ratios[name].push(value);
@@ -413,8 +426,12 @@ function bootstrap(strata: Record<Stratum, ArmMap<Totals>[]>) {
             undefinedDraws,
         };
     };
+    const rank = Math.ceil(BOOTSTRAP.draws * BOOTSTRAP.lowerPercentile);
     return {
         ...BOOTSTRAP,
+        primaryBelowTargetDraws,
+        primaryLowerMeetsTarget: ratios.onVsPrime.length === BOOTSTRAP.draws
+            ? primaryBelowTargetDraws < rank : null,
         prng: "Mulberry32",
         method: "paired task clusters within strata; nearest-rank lower percentile",
         ratios: {
@@ -432,6 +449,9 @@ function bootstrap(strata: Record<Stratum, ArmMap<Totals>[]>) {
 }
 
 export function scoreEvaluation(input: unknown) {
+    if (protocol.requirements.point_min !== 1.30 || protocol.requirements.one_sided_lower_min !== 1.30) {
+        throw new Error("protocol thresholds do not match the exact 13/10 comparison");
+    }
     const matrix = readMatrix(input);
     const perStratum = (stratum: Stratum) => {
         const tasks = matrix.strata[stratum];

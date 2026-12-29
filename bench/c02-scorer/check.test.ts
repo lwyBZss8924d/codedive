@@ -126,6 +126,48 @@ test("full held-out primary and replay reach only numerical conditions with pinn
     }
 });
 
+function timedPrimary(primeMs: number, onMs: number) {
+    const primary = run("held_out", "primary");
+    for (const row of primary.observations) row.timeMs = row.arm === "on" ? onMs : primeMs;
+    return primary;
+}
+
+test("equal pass rates at 338/200 and 1352/800 meet both inclusive 1.30 gates", () => {
+    for (const [primeMs, onMs] of [[338, 200], [1352, 800]]) {
+        const primary = timedPrimary(primeMs, onMs);
+        const result = measureThresholds(primary, approved(primary));
+        expect(result.failures).toEqual([]);
+        expect(result.numericConditionsMet).toBe(true);
+        expect(result.independentAcceptance).toBe("UNVERIFIED");
+    }
+});
+
+test("a one-unit shortfall in the paired totals fails both 1.30 gates", () => {
+    const primary = timedPrimary(304_200, 180_000);
+    primary.observations.find(row => row.stratum === "prime_envs" && row.arm === "prime")!.timeMs += 49;
+    primary.observations.find(row => row.stratum === "prime_envs" && row.arm === "on")!.timeMs += 29;
+    const total = (arm: string) => primary.observations.filter(row => row.arm === arm)
+        .reduce((sum, row) => sum + BigInt(row.timeMs), 0n);
+    expect(100n * total("prime") - 169n * total("on")).toBe(-1n);
+    const result = measureThresholds(primary, approved(primary));
+    expect(result.numericConditionsMet).toBe(false);
+    expect(result.failures).toEqual([
+        "primary point estimate absent or below target",
+        "primary confidence bound absent or below target",
+    ]);
+    // This seed belongs to the first sorted Prime Envs task. Exactly
+    // 6,431 of the 10,000 seeded draws include that cluster at least once.
+    expect(result.report.bootstrap.primaryBelowTargetDraws).toBe(6431);
+});
+
+test("the sub-millisecond rounding counterexample cannot enter the numerical gate", () => {
+    const primary = timedPrimary(304_200, 180_000);
+    primary.observations.find(row => row.stratum === "prime_envs" && row.arm === "prime")!.timeMs += 0.000049;
+    primary.observations.find(row => row.stratum === "prime_envs" && row.arm === "on")!.timeMs += 0.000029;
+    const evidence = approved(primary);
+    expect(() => measureThresholds(primary, evidence)).toThrow(/timeMs.*safe integer/);
+});
+
 test("held-out preflight checks bindings before observations exist and grants no run authority", () => {
     const primary = run("held_out", "primary");
     const evidence = approved(primary);

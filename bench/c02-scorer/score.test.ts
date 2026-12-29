@@ -46,6 +46,38 @@ function setUsage(row: Observation, tokens: number, costMicros: number) {
 }
 
 describe("Codedive 0.2 diagnostic scorer", () => {
+    test("the 1.30 boundary is invariant under integer time scaling", () => {
+        for (const [primeMs, onMs] of [[338, 200], [1352, 800]]) {
+            const input = example();
+            for (const row of input.observations) row.timeMs = row.arm === "on" ? onMs : primeMs;
+            const { point, bootstrap } = scoreEvaluation(input);
+            expect(point.ratios.onVsPrime).toBe(1.3);
+            expect(bootstrap.ratios.onVsPrime.lowerBound).toBe(1.3);
+            expect(point.primaryMeetsTarget).toBe(true);
+            expect(bootstrap.primaryBelowTargetDraws).toBe(0);
+            expect(bootstrap.primaryLowerMeetsTarget).toBe(true);
+        }
+    });
+
+    test("one unit below the squared threshold fails point and resampling tests", () => {
+        const input = example();
+        for (const row of input.observations) row.timeMs = row.arm === "on" ? 180_000 : 304_200;
+        // The first seed has 100 * 49 - 169 * 29 = -1. Each stratum
+        // contains one task, so all draws retain this exact difference.
+        input.observations.find(row => row.arm === "prime")!.timeMs += 49;
+        input.observations.find(row => row.arm === "on")!.timeMs += 29;
+        const { point, bootstrap } = scoreEvaluation(input);
+        expect(point.primaryMeetsTarget).toBe(false);
+        expect(bootstrap.primaryBelowTargetDraws).toBe(10_000);
+        expect(bootstrap.primaryLowerMeetsTarget).toBe(false);
+    });
+
+    test("fractional milliseconds are never silently rounded to timing ticks", () => {
+        const input = example();
+        input.observations[0]!.timeMs = 304_200.000049;
+        expect(() => scoreEvaluation(input)).toThrow(/timeMs.*safe integer/);
+    });
+
     test("uses the matched four arms and charges every nonpass the full elapsed cap", () => {
         const input = example();
         const prime = input.observations.filter(row => row.arm === "prime");
@@ -129,6 +161,8 @@ describe("Codedive 0.2 diagnostic scorer", () => {
         expect(report.point.ratios.onVsPrimeHigh).toBeNull();
         expect(report.point.ratios.onVsOff).toBe(0);
         expect(report.bootstrap.ratios.onVsPrime).toEqual({ lowerBound: null, undefinedDraws: 10_000 });
+        expect(report.point.primaryMeetsTarget).toBeNull();
+        expect(report.bootstrap.primaryLowerMeetsTarget).toBeNull();
         expect(report.bootstrap.ratios.onVsOff).toEqual({ lowerBound: 0, undefinedDraws: 0 });
     });
 
@@ -151,6 +185,7 @@ describe("Codedive 0.2 diagnostic scorer", () => {
         expect(report.bootstrap.ratios.onVsPrime.undefinedDraws).toBeGreaterThan(0);
         expect(report.bootstrap.ratios.onVsPrime.undefinedDraws).toBeLessThan(10_000);
         expect(report.bootstrap.ratios.onVsPrime.lowerBound).toBeNull();
+        expect(report.bootstrap.primaryLowerMeetsTarget).toBeNull();
         expect(report.bootstrap.passRateDifferenceLowerBounds.onMinusPrime).toBeCloseTo(1 / 7, 12);
         expect(report.bootstrap.passRateDifferenceLowerBounds.onMinusOff).toBeCloseTo(1 / 7, 12);
         expect(report.bootstrap.passRateDifferenceLowerBounds.offMinusPrime).toBe(0);

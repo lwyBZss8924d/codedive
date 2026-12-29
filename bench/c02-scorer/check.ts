@@ -180,12 +180,10 @@ export function measureThresholds(input: unknown, evidence?: HeldOutEvidence) {
         }
         if (report.arms.prime.passes < rules.minimum_prime_passes) failures.push("insufficient Prime passes");
 
-        const ratio = point.ratios.onVsPrime;
-        const lower = bootstrap.ratios.onVsPrime.lowerBound;
-        if (ratio === null || !Number.isFinite(ratio) || ratio < rules.point_min) {
+        if (point.primaryMeetsTarget !== true) {
             failures.push("primary point estimate absent or below target");
         }
-        if (lower === null || !Number.isFinite(lower) || lower < rules.one_sided_lower_min) {
+        if (bootstrap.primaryLowerMeetsTarget !== true) {
             failures.push("primary confidence bound absent or below target");
         }
         for (const [name, delta] of Object.entries(point.passRateDifferences)) {
