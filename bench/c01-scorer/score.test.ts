@@ -1,0 +1,330 @@
+import { expect, test } from "bun:test";
+import protocol from "./protocol.json";
+import { inputSchema, primeReference, scenarios, score } from "./score";
+
+type Arm = "prime" | "codedive";
+
+test("the trial protocol pins the public cached catalog for this release", () => {
+  expect(protocol.reference.cached_catalog_required).toBe(true);
+  expect(protocol.reference.catalog).toMatchObject({
+    layout: "cached-catalog", scope: "public", bundled_bytes: 718759, max_age_ms_exclusive: 3600000,
+    bundled_sha256: "7849be3a586fad0b5671de5b674da2e914745528f8520e9240f87a180befb11d",
+  });
+});
+type Scenario = (typeof scenarios)[number];
+type Duration = (measuredBlock: number, arm: Arm, scenario: Scenario) => number;
+
+function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
+  const environment = "synthetic-linux";
+  const fixtureDigest = "1".repeat(64);
+  const age = { prime: 0, codedive: 0 };
+  let start = 0;
+  return {
+    schema: inputSchema,
+    manifest: {
+      catalog: { ...protocol.reference.catalog },
+      environment_id: environment,
+      fixture_sha256: fixtureDigest,
+      prime_source_sha: primeReference.sourceSha as string,
+      prime_release_sha256: primeReference.releaseSha256 as string,
+      codedive_source_sha: "2".repeat(40),
+      codedive_build_sha256: "3".repeat(64),
+      functional_parity_passed: true,
+      profile: "medium",
+      pty: [120, 36],
+    },
+    blocks: Array.from({ length: 33 }, (_, index) => {
+      const measuredBlock = index - 2;
+      const order: Arm[] = (index + 1) % 2 === 0
+        ? ["prime", "codedive"]
+        : ["codedive", "prime"];
+      return {
+        block: index + 1,
+        phase: measuredBlock <= 0 ? "warmup" : "measured",
+        arms: order.map((arm) => ({
+          arm,
+          environment_id: environment,
+          fixture_sha256: fixtureDigest,
+          trials: scenarios.map((scenario) => {
+            const elapsed = measuredBlock <= 0 ? arm === "prime" ? 1 : 10_000 : duration(measuredBlock, arm, scenario);
+            const trial = {
+              scenario,
+              catalog_sha256: protocol.reference.catalog.bundled_sha256,
+              catalog_cache_hit: true,
+              catalog_refresh_or_fallback: false,
+              catalog_age_ms_at_start: age[arm],
+              catalog_age_ms_at_end: ++age[arm],
+              bundled_catalog_present: arm === "prime",
+              status: "pass",
+              started_ns: start,
+              elapsed_ns: elapsed,
+              cpu_ns: 10,
+              peak_rss_bytes: 4096,
+              ...(scenario === "reconnect" ? { session_integrity_passed: true } : {}),
+              ...(scenario === "throughput" ? {
+                verified_completions_per_client: [25, 25, 25, 25],
+                wrong_session_checks_passed: true,
+              } : {}),
+            };
+            start += elapsed + 1;
+            return trial;
+          }),
+        })),
+      };
+    }),
+  };
+}
+
+function scoredFixture(input: ReturnType<typeof fixture>) {
+  const report = score(input);
+  if (report.status !== "scored") throw new Error(report.reason);
+  return report;
+}
+
+test("retains warmup and measured rows, separates the directions, and reports raw summaries", () => {
+  const input = fixture();
+  const report = scoredFixture(input);
+  expect(report.raw_input).toEqual(input);
+  expect(report.warmup_blocks).toBe(3);
+  expect(report.measured_blocks).toBe(30);
+  expect(report.point_estimate).toBeCloseTo(12, 12);
+  expect(report.meets_point_target).toBe(true);
+  expect(report.independent_acceptance).toBe("UNVERIFIED");
+  expect(report.real_model_e2e_included).toBe(false);
+  expect(report.interval95.lower).toBeCloseTo(12, 12);
+  expect(report.interval95.upper).toBeCloseTo(12, 12);
+  expect(report.interval95.iterations).toBe(10_000);
+  expect(report.interval95.seed).toBe(12_345);
+  expect(report.scenarios[0].prime).toEqual({
+    n: 30,
+    p50: 120,
+    p95: 120,
+    peak_rss_bytes: 4096,
+    cpu_ns: { p50: 10, p95: 10 },
+  });
+  expect(report.scenarios.at(-1)).toMatchObject({
+    unit: "verified completions/s",
+    paired_ratio_p50: 12,
+    codedive: { p50: 10_000_000_000 },
+  });
+});
+
+test("takes lower nearest-rank medians and resamples the same blocks across scenarios", () => {
+  const input = fixture((block, arm, scenario) => {
+    if (arm === "codedive") return 1;
+    if (scenario === "cold") return block <= 15 ? 1 : 16;
+    if (scenario === "tui") return block <= 15 ? 16 : 1;
+    return 1;
+  });
+  const report = scoredFixture(input);
+  const reversed = scoredFixture({ ...input, blocks: [...input.blocks].reverse() });
+  expect(report.point_estimate).toBe(1);
+  expect(report.meets_point_target).toBe(false);
+  expect(report.interval95.lower).toBe(1);
+  // The high cold and high TUI ratios occur in disjoint blocks. Independent
+  // scenario resampling could put both medians at 16 in the same draw.
+  expect(report.interval95.upper).toBeCloseTo(16 ** 0.2, 12);
+  expect(report.interval95).toEqual(reversed.interval95);
+  expect(report.scenarios[0].prime.p95).toBe(16);
+});
+
+test("matches the frozen bootstrap percentiles on heterogeneous blocks", () => {
+  const stride = [1, 7, 11, 13, 17];
+  const offset = [0, 5, 13, 17, 19];
+  const report = scoredFixture(fixture((block, arm, scenario) => {
+    if (arm === "codedive") return 1;
+    const index = scenarios.indexOf(scenario);
+    return ((block - 1) * stride[index] + offset[index]) % 30 + 1;
+  }));
+  // Reference values from explicitly drawing 30 indices per estimate and
+  // sorting their ratios, instead of counting block frequencies.
+  expect(report.interval95.lower).toBeCloseTo(12.331205531917208, 12);
+  expect(report.interval95.upper).toBeCloseTo(17.12748531266213, 12);
+});
+
+test("compares the 10x boundary without granting a rounded score", () => {
+  const exact = scoredFixture(fixture((_, arm) => arm === "prime" ? 10 : 1));
+  expect(exact.meets_point_target).toBe(true);
+  const below = scoredFixture(fixture((_, arm, scenario) => {
+    if (scenario === "cold" || scenario === "tui") {
+      return arm === "codedive" ? 10_000_000_000 : 100_000_000_000 + (scenario === "cold" ? 1 : -1);
+    }
+    return arm === "prime" ? 10 : 1;
+  }));
+  expect(below.point_estimate).toBeCloseTo(10, 12);
+  expect(below.meets_point_target).toBe(false);
+  const slowTui = scoredFixture(fixture((_, arm, scenario) => {
+    if (scenario === "tui") return arm === "prime" ? 25 : 50;
+    return arm === "prime" ? 100 : 10;
+  }));
+  expect(slowTui.scenarios[1]).toMatchObject({ regression: true, paired_ratio_p50: 0.5 });
+  expect(slowTui.scenarios[0].regression).toBe(false);
+});
+
+test("accepts a successful observation at the frozen deadline", () => {
+  const report = scoredFixture(fixture((_, arm) => arm === "prime" ? 120_000_000_000 : 1));
+  expect(report.scenarios[0].prime.p95).toBe(120_000_000_000);
+  expect(report.scenarios[4].paired_ratio_p50).toBe(120_000_000_000);
+  expect(Number.isFinite(report.interval95.upper)).toBe(true);
+});
+
+test("simultaneous Prime trials cannot create a 12x result", () => {
+  const input = fixture((_, arm) => arm === "prime" ? 1200 : 100);
+  for (const block of input.blocks) {
+    const prime = block.arms.find(arm => arm.arm === "prime")!;
+    for (const row of prime.trials) row.started_ns = prime.trials[0].started_ns;
+  }
+  const report = score(input);
+  expect(report.status).toBe("invalid");
+  expect(report).not.toHaveProperty("meets_point_target");
+});
+
+test("touching intervals are valid even when supplied out of order", () => {
+  const input = fixture();
+  const rows = input.blocks[3].arms[0].trials;
+  rows[1].started_ns = rows[0].started_ns + rows[0].elapsed_ns;
+  rows.reverse();
+  expect(scoredFixture(input).meets_point_target).toBe(true);
+});
+
+test("tracks independent frozen snapshots across all 33 alternating blocks", () => {
+  const input = fixture();
+  for (const block of input.blocks) {
+    expect(block.arms[0].arm).toBe(block.block % 2 === 0 ? "prime" : "codedive");
+    for (const arm of block.arms) {
+      if (arm.arm === "codedive") {
+        for (const trial of arm.trials) {
+          trial.catalog_age_ms_at_start += 5000;
+          trial.catalog_age_ms_at_end += 5000;
+        }
+      }
+      arm.trials.reverse();
+    }
+  }
+  input.blocks.reverse();
+  expect(scoredFixture(input).meets_point_target).toBe(true);
+});
+
+test("throughput exposes the slow p5 separately from the fast p95", () => {
+  const input = fixture((block, _, scenario) => scenario === "throughput" ? block * 1e9 : 100);
+  expect(scoredFixture(input).scenarios[4].prime).toMatchObject({ p5: 100 / 29, p95: 50 });
+});
+
+const invalidCases: Array<[string, (input: ReturnType<typeof fixture>) => void, RegExp]> = [
+  ["catalog age rollback at adjacent final trials in reverse storage order", input => {
+    const rows = input.blocks[32].arms[1].trials;
+    rows[3].catalog_age_ms_at_end = 3_599_999;
+    rows[4].started_ns = rows[3].started_ns + rows[3].elapsed_ns;
+    rows[4].catalog_age_ms_at_start = 0;
+    rows[4].catalog_age_ms_at_end = 12;
+    rows.reverse();
+  }, /block 33.*prime.*catalog age/],
+  ["catalog age rollback between warmup trials", input => {
+    input.blocks[0].arms[0].trials[1].catalog_age_ms_at_start = 0;
+  }, /block 1.*codedive.*catalog age/],
+  ["catalog age rollback across the warmup boundary", input => {
+    input.blocks[3].arms[1].trials[0].catalog_age_ms_at_start = 0;
+    input.blocks.reverse();
+  }, /block 4.*codedive.*catalog age/],
+  ["catalog age rollback across measured blocks", input => {
+    input.blocks[4].arms[1].trials[0].catalog_age_ms_at_start = 19;
+  }, /block 5.*prime.*catalog age/],
+  ["non-alternating warmup with valid interval order", input => {
+    // Change client identities, keeping the actual intervals and ages valid.
+    for (const arm of input.blocks[1].arms) {
+      arm.arm = arm.arm === "prime" ? "codedive" : "prime";
+      for (const row of arm.trials) row.bundled_catalog_present = arm.arm === "prime";
+    }
+  }, /block 2.*arm order/],
+  ["one nanosecond of warmup overlap", i => {
+    const rows = i.blocks[0].arms[1].trials;
+    rows[2].started_ns = rows[1].started_ns + rows[1].elapsed_ns - 1;
+  }, /overlap/],
+  ["nested candidate trial", i => {
+    const rows = i.blocks[3].arms[1].trials;
+    rows[2].started_ns = rows[0].started_ns + 1;
+    rows[2].elapsed_ns = 1;
+  }, /overlap/],
+  ["observations v1 lack cache controls", i => { i.schema = "codedive.c01-observations.v1"; }, /schema/],
+  ["first start", i => { i.manifest.catalog.layout = "offline-first-start"; }, /cached public/],
+  ["stripped package", i => { i.manifest.catalog.layout = "no-catalog"; }, /cached public/],
+  ["private scope", i => { i.manifest.catalog.scope = "other"; }, /cached public/],
+  ["source URL drift", i => { i.manifest.catalog.url += "x"; }, /cached public/],
+  ["same size, wrong catalog", i => { i.manifest.catalog.bundled_sha256 = "0".repeat(64); }, /packaged catalog/],
+  ["Prime lost bundle", i => { i.blocks[4].arms[1].trials[0].bundled_catalog_present = false; }, /missing the bundled/],
+  ["Codedive drift", i => { i.blocks[3].arms[1].trials[2].catalog_sha256 = "a".repeat(64); }, /catalog payload/],
+  ["warmup miss", i => { i.blocks[0].arms[0].trials[0].catalog_cache_hit = false; }, /cache hit/],
+  ["refresh on last block", i => { i.blocks[32].arms[1].trials[4].catalog_refresh_or_fallback = true; }, /refresh/],
+  ["expired on boundary", i => { i.blocks[3].arms[0].trials[3].catalog_age_ms_at_end = 3600000; }, /catalog_age/],
+  ["future snapshot", i => { i.blocks[3].arms[1].trials[3].catalog_age_ms_at_end = -1; }, /catalog_age/],
+  ["future snapshot becomes current during trial", i => { i.blocks[3].arms[0].trials[0].catalog_age_ms_at_start = -1; }, /catalog_age/],
+  ["clock reversed during trial", i => {
+    const sample = i.blocks[3].arms[1].trials[0];
+    sample.catalog_age_ms_at_start = 123;
+    sample.catalog_age_ms_at_end = 122;
+  }, /catalog_age/],
+  ["missing cache proof", i => { Reflect.deleteProperty(i.blocks[3].arms[1].trials[0], "catalog_cache_hit"); }, /cache hit/],
+  ["missing block", (input) => { input.blocks.pop(); }, /exactly 33/],
+  ["duplicate block", (input) => { input.blocks[1].block = 1; }, /duplicate block/],
+  ["warmup relabel", (input) => { input.blocks[2].phase = "measured"; }, /phase/],
+  ["wrong arm order", (input) => { input.blocks[3].arms.reverse(); }, /arm order/],
+  ["duplicate arm", (input) => { input.blocks[3].arms[1].arm = "prime"; }, /duplicate prime/],
+  ["overlapping arm", (input) => { input.blocks[3].arms[1].trials[0].started_ns = 0; }, /overlaps/],
+  ["drifted environment", (input) => { input.blocks[3].arms[1].environment_id = "different"; }, /environment drift/],
+  ["drifted fixture", (input) => { input.blocks[3].arms[1].fixture_sha256 = "5".repeat(64); }, /fixture drift/],
+  ["different Prime build", (input) => { input.manifest.prime_release_sha256 = "0".repeat(64); }, /Prime Agent release/],
+  ["failed functional parity", (input) => { input.manifest.functional_parity_passed = false; }, /functional parity/],
+  ["unpaired scenario", (input) => { input.blocks[3].arms[1].trials.pop(); }, /exactly 5/],
+  ["duplicate scenario", (input) => { input.blocks[3].arms[1].trials[1].scenario = "cold"; }, /duplicate cold/],
+  ["warmup timeout", (input) => { input.blocks[0].arms[0].trials[0].status = "timeout"; }, /block 1.*status pass/],
+  ["measured functional failure", (input) => { input.blocks[3].arms[0].trials[0].status = "fail"; }, /block 4.*status pass/],
+  ["over-budget status", (input) => { input.blocks[3].arms[0].trials[0].status = "over_budget"; }, /status pass/],
+  ["late success", (input) => { input.blocks[3].arms[0].trials[0].elapsed_ns = 120_000_000_001; }, /elapsed_ns/],
+  ["zero", (input) => { input.blocks[3].arms[0].trials[0].elapsed_ns = 0; }, /elapsed_ns/],
+  ["fractional ns", (input) => { input.blocks[3].arms[0].trials[0].elapsed_ns = 1.5; }, /elapsed_ns/],
+  ["non-finite ns", (input) => { input.blocks[3].arms[0].trials[0].elapsed_ns = Infinity; }, /elapsed_ns/],
+  ["unsafe end", (input) => { input.blocks[3].arms[0].trials[0].started_ns = Number.MAX_SAFE_INTEGER; }, /end_ns/],
+  ["negative CPU", (input) => { input.blocks[3].arms[0].trials[0].cpu_ns = -1; }, /cpu_ns/],
+  ["invalid RSS", (input) => { input.blocks[3].arms[0].trials[0].peak_rss_bytes = 0; }, /peak_rss_bytes/],
+  ["lost reconnect", (input) => { input.blocks[3].arms[0].trials[3].session_integrity_passed = false; }, /session integrity/],
+  ["unbalanced completions", (input) => { input.blocks[3].arms[0].trials[4].verified_completions_per_client = [24, 26, 25, 25]; }, /25 verified/],
+  ["wrong session", (input) => { input.blocks[3].arms[0].trials[4].wrong_session_checks_passed = false; }, /wrong-session/],
+];
+
+for (const [name, mutate, diagnostic] of invalidCases) {
+  test("withholds a score for " + name, () => {
+    const input = fixture();
+    mutate(input);
+    const result = score(input);
+    expect(result.status).toBe("invalid");
+    if (result.status !== "invalid") throw new Error("invalid fixture was scored");
+    expect(result.reason).toMatch(diagnostic);
+    expect(result.raw_input).toBe(input);
+    expect(result.independent_acceptance).toBe("UNVERIFIED");
+    expect(result).not.toHaveProperty("point_estimate");
+  });
+}
+
+test("the CLI reports JSON on stdin and assigns separate invalid and usage statuses", () => {
+  const entry = import.meta.dir + "/cli.ts";
+  const execute = (args: string[], stdin?: string) =>
+    Bun.spawnSync([process.execPath, entry, ...args], { stdin: stdin === undefined ? undefined : Buffer.from(stdin) });
+  const help = execute(["--help"]);
+  expect(help.exitCode).toBe(0);
+  expect(help.stdout.toString()).toContain(inputSchema);
+
+  const input = fixture();
+  const result = execute(["-"], JSON.stringify(input));
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout.toString())).toMatchObject({
+    status: "scored",
+    independent_acceptance: "UNVERIFIED",
+  });
+
+  input.blocks[0].arms[0].trials[0].status = "timeout";
+  const invalid = execute(["-"], JSON.stringify(input));
+  expect(invalid.exitCode).toBe(1);
+  expect(JSON.parse(invalid.stdout.toString())).toMatchObject({ status: "invalid", raw_input: input });
+  expect(execute(["-"], "{").exitCode).toBe(2);
+  expect(execute([]).exitCode).toBe(2);
+});
