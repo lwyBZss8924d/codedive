@@ -44,6 +44,14 @@ export function verifyTrajectory(bytes: Uint8Array | string, window: Window) {
         for (const [index, step] of turns.entries()) {
             if (step.step_id !== index + 1 || !["agent", "user", "system"].includes(step.source) ||
                 typeof step.message !== "string") throw new Error("invalid ATIF step");
+            if (step.llm_call_count != null && (step.source !== "agent" ||
+                !Number.isSafeInteger(step.llm_call_count) || step.llm_call_count < 0)) {
+                throw new Error("invalid ATIF call count");
+            }
+            if (step.llm_call_count === 0 && (!step.tool_calls?.length ||
+                step.metrics != null || step.reasoning_content != null)) {
+                throw new Error("contradictory deterministic ATIF dispatch");
+            }
             const time = Date.parse(step.timestamp);
             if (!Number.isSafeInteger(time) || new Date(time).toISOString() !==
                 step.timestamp.replace(/(\d\d:\d\d:\d\d)Z$/, "$1.000Z") || time < previous) {
@@ -60,6 +68,11 @@ export function verifyTrajectory(bytes: Uint8Array | string, window: Window) {
                 tools.add(call.tool_call_id);
             }
             for (const result of step.observation == null ? [] : list(step.observation.results)) {
+                if (!result || typeof result !== "object" || Array.isArray(result) ||
+                    (result.content !== undefined && typeof result.content !== "string") ||
+                    (result.content === undefined && !result.subagent_trajectory_ref?.length)) {
+                    throw new Error("invalid text ATIF observation result");
+                }
                 if (result.source_call_id != null && !tools.has(result.source_call_id)) {
                     throw new Error("unknown ATIF tool call");
                 }

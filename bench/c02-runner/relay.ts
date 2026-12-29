@@ -49,6 +49,11 @@ function receipt(usage: any, chat: boolean, tariff: Tariff) {
     const outputTokens = integer(chat ? usage.completion_tokens : usage.output_tokens);
     const details = chat ? usage.prompt_tokens_details : usage.input_tokens_details;
     const cachedInputTokens = integer(details?.cached_tokens === undefined ? 0 : details.cached_tokens);
+    const output = chat ? usage.completion_tokens_details : usage.output_tokens_details;
+    if (output !== undefined && (!output || typeof output !== "object" || Array.isArray(output) ||
+        (output.reasoning_tokens !== undefined && integer(output.reasoning_tokens) > outputTokens))) {
+        throw new Error("invalid reasoning subset");
+    }
     const tokens = integer(inputTokens + outputTokens);
     if (cachedInputTokens > inputTokens || (usage.total_tokens !== undefined && usage.total_tokens !== tokens)) {
         throw new Error("inconsistent provider usage");
@@ -57,10 +62,13 @@ function receipt(usage: any, chat: boolean, tariff: Tariff) {
         costMicros: price(tariff, inputTokens, cachedInputTokens, outputTokens) };
 }
 
+const terminal = ["completed", "incomplete", "failed", "cancelled"];
+
 // Parse event boundaries independently of network chunks, including split UTF-8 and CRLF.
-function eventReader(chat: boolean, accept: (value: any) => void) {
+function eventReader(chat: boolean, accept: (value: any, eventType?: string) => void) {
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "";
+    let ended = false;
     return (chunk?: Uint8Array) => {
         buffer += decoder.decode(chunk, { stream: chunk !== undefined });
         const events = buffer.split(/\r?\n\r?\n/);
@@ -69,13 +77,21 @@ function eventReader(chat: boolean, accept: (value: any) => void) {
             const lines = event.split(/\r?\n/);
             const data = lines.filter(line => line.startsWith("data:"))
                 .map(line => line.slice(5).trimStart()).join("\n");
-            if (!data || data === "[DONE]") continue;
+            if (!data) continue;
+            if (data === "[DONE]") {
+                ended = true;
+                continue;
+            }
+            if (ended) throw new Error("data after terminal event");
             const value = JSON.parse(data);
-            const type = value.type ?? lines.find(line => line.startsWith("event:"))?.slice(6).trim();
+            const name = lines.find(line => line.startsWith("event:"))?.slice(6).trim();
+            if (!chat && name && value.type !== undefined && name !== value.type) throw new Error("conflicting SSE event");
+            const type = value.type ?? name;
             // Interim counters are not a final bill and cannot release headroom.
-            if (chat ? !value.choices?.length :
-                ["response.completed", "response.incomplete", "response.failed", "response.cancelled"].includes(type)) {
-                accept(value);
+            if (chat && !value.choices?.length) accept(value);
+            if (!chat && terminal.some(status => type === "response." + status)) {
+                accept(value.response, type);
+                ended = true;
             }
         }
     };
@@ -98,7 +114,13 @@ export function startRelay({ upstream, keyVariable, tariff: supplied }: RelayCon
     const attempts = new Map<string, ReturnType<typeof ledger>>();
     const violations = new Set<string>();
     function ledger(deadline: number) {
-        return { deadline, closed: false, refused: false, tokens: 0, costMicros: 0,
+        const issues = new Set<string>();
+        const violate = (reason: string) => {
+            issues.add(reason);
+            violations.add(reason);
+        };
+        return { deadline, closed: false, refused: false, tokens: 0, costMicros: 0, dispatched: 0, stopped: 0,
+            issues, violate, timer: undefined as ReturnType<typeof setTimeout> | undefined,
             calls: [] as RelayCall[], pending: new Map<Promise<void>, AbortController>() };
     }
 
@@ -118,7 +140,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied }: RelayCon
             }
             const cutoff = () => entry.closed || performance.now() >= entry.deadline;
             const deny = (late: boolean) => {
-                if (late) violations.add("post-cutoff relay call");
+                if (late) entry.violate("post-cutoff relay call");
                 entry.refused = true;
                 return new Response(null, { status: late ? 410 : 429 });
             };
@@ -153,22 +175,33 @@ export function startRelay({ upstream, keyVariable, tariff: supplied }: RelayCon
             const abort = new AbortController();
             const done = Promise.withResolvers<void>();
             entry.pending.set(done.promise, abort);
+            entry.dispatched++;
             let bill: RelayCall | undefined;
-            const accept = (event: any) => {
-                const usage = chat ? event.usage : (event.response ?? event).usage;
+            const accept = (event: any, eventType?: string) => {
+                if (!chat && (!terminal.includes(event.status) ||
+                    (eventType && eventType !== "response." + event.status))) {
+                    throw new Error("unsettled provider response");
+                }
+                const usage = event.usage;
                 if (usage == null) return;
                 if (bill) throw new Error("ambiguous usage");
                 bill = { scope, callId, ...receipt(usage, chat, tariff) };
             };
-            const finish = () => {
+            const finish = (complete = false) => {
                 if (!entry.pending.delete(done.promise)) return;
+                const late = performance.now() > entry.deadline;
+                if (late) entry.violate("provider active at cutoff");
                 if (bill) {
                     entry.calls.push(bill);
-                    entry.tokens += bill.inputTokens + bill.outputTokens - tokens;
-                    entry.costMicros += bill.costMicros - cost;
-                    if (bill.inputTokens > input || bill.outputTokens > output) violations.add("reservation exceeded");
+                    // Preserve known charges but never release an unsettled reservation.
+                    if (complete && !late && !abort.signal.aborted) {
+                        entry.stopped++;
+                        entry.tokens += bill.inputTokens + bill.outputTokens - tokens;
+                        entry.costMicros += bill.costMicros - cost;
+                    }
+                    if (bill.inputTokens > input || bill.outputTokens > output) entry.violate("reservation exceeded");
                 } else {
-                    violations.add("missing provider usage");
+                    entry.violate("missing provider usage");
                 }
                 done.resolve();
             };
@@ -179,7 +212,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied }: RelayCon
                 if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
                     const bytes = await response.bytes();
                     accept(JSON.parse(new TextDecoder().decode(bytes)));
-                    finish();
+                    finish(true);
                     if (!response.ok || !bill || cutoff()) return new Response(null, { status: 502 });
                     return new Response(bytes, { headers: { "content-type": "application/json" } });
                 }
@@ -198,20 +231,21 @@ export function startRelay({ upstream, keyVariable, tariff: supplied }: RelayCon
                                 if (!canceled && !cutoff() && response.ok) controller.enqueue(value);
                             }
                             read();
-                            if (!canceled) controller.close();
+                            finish(true);
                         } catch {
-                            violations.add("incomplete provider stream");
+                            entry.violate("incomplete provider stream");
                             abort.abort();
-                            if (!canceled) controller.error(new Error("invalid stream"));
                         } finally {
                             finish();
+                            // Stream errors escape Bun.serve's handler. Fail the run via the ledger.
+                            if (!canceled) controller.close();
                         }
                     },
                 });
                 return new Response(stream, { status: response.ok ? 200 : 502,
                     headers: { "content-type": "text/event-stream" } });
             } catch {
-                violations.add("unverified provider response");
+                entry.violate("unverified provider response");
                 finish();
                 return new Response(null, { status: 502 });
             }
@@ -224,26 +258,35 @@ export function startRelay({ upstream, keyVariable, tariff: supplied }: RelayCon
         const id = crypto.randomUUID();
         const entry = ledger(deadline);
         attempts.set(id, entry);
+        function cutoff() {
+            entry.closed = true;
+            if (entry.pending.size) {
+                entry.violate("provider active at cutoff");
+                for (const abort of entry.pending.values()) abort.abort();
+            }
+        }
+        entry.timer = setTimeout(cutoff, Math.max(0, Math.ceil(deadline - performance.now())));
         return {
             id, rootUrl: `${url}/attempt/${id}/root/v1`, childUrl: `${url}/attempt/${id}/child/v1`,
-            cutoff() { entry.closed = true; },
+            cutoff,
             async finish() {
                 entry.closed = true;
                 if (entry.pending.size) {
-                    const timer = setTimeout(() => {
-                        for (const abort of entry.pending.values()) abort.abort();
-                    }, 2_000);
+                    const drain = setTimeout(cutoff, 2_000);
                     await Promise.all(entry.pending.keys());
-                    clearTimeout(timer);
+                    clearTimeout(drain);
                 }
+                clearTimeout(entry.timer);
                 const relay = { policySha256: policy, enforcedCostCapMicros: LIMITS.costMicros, calls: entry.calls };
-                return { relay, refused: entry.refused, violations: [...violations] };
+                return { relay, refused: entry.refused, violations: [...entry.issues],
+                    providerStoppedByCutoff: entry.stopped === entry.dispatched };
             },
         };
     }
     return { url, policySha256: policy, openAttempt, violations, async stop() {
         for (const entry of attempts.values()) {
             entry.closed = true;
+            clearTimeout(entry.timer);
             for (const abort of entry.pending.values()) abort.abort();
         }
         await server.stop(true);

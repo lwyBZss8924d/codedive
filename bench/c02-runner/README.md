@@ -1,14 +1,19 @@
 # Codedive 0.2 evaluation runner
 
-Run the offline integration suite from the repository root with Bun on a POSIX host.
+Run the offline integration suite from the repository root with Bun on a POSIX
+host. Tests compile `mock-adapter.c` once with `cc` in a temporary directory.
+The fixture uses CommonCrypto on macOS or OpenSSL development headers and
+libcrypto on Linux. The runner itself uses Bun and the local scorer.
 
 ```sh
-bun test bench/c02-runner/runner.test.ts bench/c02-scorer/score.test.ts bench/c02-scorer/check.test.ts
+bun test bench/c02-runner
 ```
 
 The suite starts real loopback servers and fresh mock adapter processes. It runs
 48 pilot attempts, then 2,680 primary attempts and 2,680 replay attempts in
-sequence. Allow several minutes.
+sequence. Each attempt has its own process group, workspace and real HTTP
+traffic. The native fixture checks group leadership and consumes JSON or SSE
+responses, including two concurrent child requests for ON.
 The synthetic Prime adapter deliberately fails one held-out seed per task. The
 result exercises the numerical gate and provides no product performance evidence.
 
@@ -20,7 +25,7 @@ files and logs private. The runner never issues approvals.
 
 ## Inputs and commands
 
-A run config has three fields.
+A run config has three required fields.
 
 * `manifest` is the frozen [RunManifest](../c02-scorer/score.ts). Use a diagnostic
   pilot with six tasks per stratum and one seed per task. Use 67 tasks per
@@ -38,6 +43,11 @@ A run config has three fields.
   the pinned client and runs the external verifier. Use the same Codedive build
   with the swarm switch off or on, and the same Prime release with default
   settings or high subagent effort. Disable client retries.
+
+The optional `mockConcurrency` defaults to 1. Values from 2 through 32 are
+limited to keyless HTTP fixtures on IPv4 loopback. The test suite uses this
+mode to overlap isolated attempts within a stage. Its timings are synthetic.
+Keep real evaluations serial.
 
 Example synthetic tariff in integer microdollars per million tokens
 
@@ -78,8 +88,10 @@ lower bounds to be at least −5 percentage points.
 It rotates arm order from the cohort digest, runs each slot once and sends
 exactly `{ manifest, observations }` to stdout. Stderr carries per-attempt audit
 records and the final `measureThresholds` report. Exit 0 indicates a complete
-pilot or numerical eligibility, 1 indicates an unmet gate, and 2 indicates
-refusal or incomplete evidence. Independent acceptance remains unverified.
+pilot or numerical eligibility. Exit 1 accompanies a scored run that missed a
+gate. Exit 2 indicates refusal or incomplete evidence. A relay violation
+such as a duplicate SSE bill produces exit 2 and no score on stdout.
+Independent acceptance remains unverified.
 
 ## Adapter interface
 
@@ -106,6 +118,9 @@ Exit zero after exporting the verifier result. Standard streams are discarded.
   by trajectory ID in the spawning tool's observation result via
   `subagent_trajectory_ref` and matching `source_call_id`. A child may start
   at or after its dispatch step. Every step must fall in the controller window.
+  Each observation result must be an object with text content or child
+  references. A deterministic dispatch (`llm_call_count: 0`) requires tool
+  calls and excludes LLM metrics and reasoning content.
 * `result.json` contains `outcome` (`pass`, `fail` or `error`) and
   `trajectorySha256`, the lowercase SHA-256 of the exact trajectory file bytes,
   including all embedded content. Only a billed root call can support a pass.
@@ -120,7 +135,10 @@ The relay binds `127.0.0.1:0`. Clients POST JSON to
 `/attempt/<id>/<scope>/v1/responses`. Plain `/v1` routes accept
 `x-codedive-attempt-id` and `x-codedive-call-scope` (`root` or `child`).
 Only the relay supplies upstream authorization. It requests final chat SSE
-usage and meters terminal Responses events even after client cancellation.
+usage. Responses JSON must report `completed`, `incomplete`, `failed` or
+`cancelled`. A terminal Responses SSE event must match the embedded status.
+Interim counters cannot release reservations. Any reported reasoning count
+must be a nonnegative integer no larger than total output.
 
 All calls share 524,288 billed tokens and 500,000 microdollars. Reserve the
 provider-enforced maximum input at the higher input rate and the requested
@@ -134,14 +152,21 @@ using integer arithmetic. Missing or ambiguous bills block score output.
 
 At 600,000 ms the controller closes admission and sends SIGTERM to the group,
 then SIGKILL to survivors after 100 ms. Only cleanup and settlement of existing
-requests are allowed. The relay drains pending receipts for up to two seconds
-after group shutdown. The audit records elapsed milliseconds through confirmed
+requests are allowed. The relay aborts any provider request still active at
+cutoff and invalidates the run. A downstream disconnect alone does not
+cancel metering. The audit records elapsed milliseconds through confirmed
 group shutdown (`workStoppedMs`) and settlement (`finalReceiptMs`). A late
 `fail` or `error` retains its outcome and full penalty with `postCutoffWork: false`
-only when shutdown was timely, the ATIF export verified and the relay reported
-no violation. Missing proof invalidates a late failure. Controller timeouts
+only when shutdown was timely, the ATIF export verified and the relay confirmed
+every dispatched call had a terminal bill and ended before cutoff
+(`providerStoppedByCutoff`). Only receipt processing may lag. Missing proof
+invalidates a late failure. Controller timeouts
 keep their full penalty. The audit reports eligible `cleanupLagMs`, count and
 maximum. A late pass always breaches the deadline. Post-cutoff calls or ATIF
 steps set `postCutoffWork: true` and block score output. An adapter crash or
 absent export earns no credit. External verification of provider cancellation,
 trajectory authenticity, actual isolation and replay independence is still required.
+
+If a process group remains visible after shutdown, the controller checks
+its members with `ps`. Only a group consisting entirely of unreaped zombies
+counts as stopped. A remaining live process or unverifiable group blocks the run.

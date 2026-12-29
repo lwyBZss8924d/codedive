@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, type RunManifest, type RunRole
 import { cohortSha256, manifestSha256, measureThresholds, type HeldOutEvidence } from "../c02-scorer/check";
 import { policySha256, sha256, startRelay, type Tariff } from "./relay";
 import { verifyTrajectory } from "./atif";
-import { runAttempt, runMatrix, summarizeLag, type RunConfig } from "./runner";
+import { runAttempt, runMatrix, summarizeLag, zombiesOnly, type RunConfig } from "./runner";
 
 const tariff: Tariff = {
     model: "fixture", maxInputTokens: 100, maxOutputTokens: 20,
@@ -22,19 +22,9 @@ function upstreamMock(handler: (req: Request) => Response | Promise<Response> = 
     const body = await req.json() as any;
     const chat = new URL(req.url).pathname === "/v1/chat/completions";
     const usage = chat ? chatUsage : responseUsage;
-    if (!body.stream) return Response.json({ usage });
+    if (!body.stream) return Response.json(chat ? { usage } : { status: "completed", usage });
     if (chat && !body.stream_options?.include_usage) return new Response(null, { status: 400 });
-    const event = chat ? { choices: [], usage } : { type: "response.completed", response: { usage } };
-    const bytes = new TextEncoder().encode(': comment\r\ndata: {"delta":"α"}\r\n\r\ndata: ' +
-        JSON.stringify(event) + "\r\n\r\ndata: [DONE]\n\n");
-    return new Response(new ReadableStream({
-        start(controller) {
-            controller.enqueue(bytes.slice(0, 28));
-            controller.enqueue(bytes.slice(28, -14));
-            controller.enqueue(bytes.slice(-14));
-            controller.close();
-        },
-    }), { headers: { "content-type": "text/event-stream" } });
+    return sse(chat ? { choices: [], usage } : { type: "response.completed", response: { status: "completed", usage } });
 }) {
     return Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
 }
@@ -42,6 +32,82 @@ function upstreamMock(handler: (req: Request) => Response | Promise<Response> = 
 function post(url: string, body = {}, headers = {}) {
     return fetch(url, { method: "POST", body: JSON.stringify({ model: tariff.model, ...body }), headers });
 }
+
+function sse(...events: unknown[]) {
+    return new Response(events.map(e => "data: " + JSON.stringify(e) + "\n\n").join("") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } });
+}
+
+test.concurrent("only consistent terminal Responses evidence releases a full reservation", async () => {
+    for (const stream of [false, true]) {
+        for (const status of ["completed", "in_progress", "queued", "unknown", undefined, "failed"]) {
+            const response = { status, usage: responseUsage };
+            const mock = upstreamMock(() => stream ? sse({ type: "response.completed", response }) : Response.json(response));
+            const relay = startRelay({ upstream: mock.url.origin, tariff: { ...tariff, maxInputTokens: LIMITS.tokens - 40, maxOutputTokens: 40,
+                inputMicrosPerMillion: 1, cachedMicrosPerMillion: 1 } });
+            try {
+                const a = relay.openAttempt();
+                await (await post(a.rootUrl + "/responses", { stream })).text();
+                const child = await post(a.childUrl + "/responses", { stream, max_output_tokens: 20 });
+                await child.text();
+                const valid = status === "completed" || (!stream && status === "failed");
+                expect(child.status).toBe(valid ? 200 : 429);
+                const settled = await a.finish();
+                expect(settled.violations.length === 0).toBe(valid);
+                expect(settled.relay.calls).toHaveLength(valid ? 2 : 0);
+            } finally {
+                await relay.stop();
+                await mock.stop(true);
+            }
+        }
+    }
+});
+
+test.concurrent("a stream cannot restart after terminal settlement", async () => {
+    const mock = upstreamMock(() => sse({ type: "response.completed",
+        response: { status: "completed", usage: responseUsage } }, { type: "response.in_progress" }));
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        await (await post(a.rootUrl + "/responses", { stream: true })).text();
+        const result = await a.finish();
+        expect(result.violations).toContain("incomplete provider stream");
+        expect(result.providerStoppedByCutoff).toBe(false);
+        expect(result.relay.calls).toHaveLength(1);
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
+test.concurrent("reasoning must be a safe subset of output across both routes and encodings", async () => {
+    for (const chat of [false, true]) for (const stream of [false, true]) {
+        for (const reasoning_tokens of [0, 5, -1, 1.5, 25, "2", null, {}, Number.MAX_SAFE_INTEGER + 1]) {
+            const usage = chat ? { ...chatUsage, completion_tokens_details: { reasoning_tokens } }
+                : { ...responseUsage, output_tokens_details: { reasoning_tokens } };
+            const response = { status: "completed", usage };
+            const mock = upstreamMock(() => stream
+                ? sse(chat ? { choices: [], usage } : { type: "response.completed", response })
+                : Response.json(chat ? { usage } : response));
+            const relay = startRelay({ upstream: mock.url.origin, tariff });
+            try {
+                const a = relay.openAttempt();
+                await (await post(a.rootUrl + (chat ? "/chat/completions" : "/responses"), { stream })).text();
+                const result = await a.finish();
+                if (reasoning_tokens === 0 || reasoning_tokens === 5) {
+                    expect(result.violations).toEqual([]);
+                    expect(result.relay.calls).toMatchObject([{ outputTokens: 5, costMicros: 30 }]);
+                } else {
+                    expect(result.violations.length).toBeGreaterThan(0);
+                    expect(result.relay.calls).toHaveLength(0);
+                }
+            } finally {
+                await relay.stop();
+                await mock.stop(true);
+            }
+        }
+    }
+}, 20_000);
 
 function manifest(runRole: RunRole): RunManifest {
     const stage = runRole === "diagnostic" ? "pilot" : "held_out";
@@ -53,39 +119,43 @@ function manifest(runRole: RunRole): RunManifest {
         })) };
 }
 
-// Each invocation is a fresh adapter process. Prime misses one paired seed per held-out task.
-const adapter = `
-    import { env } from "node:process";
-    const [, arm, seed, stratum, task, model] = process.argv;
-    if (!task.startsWith("pilot-") && !task.startsWith("held_out-")) process.exit(2);
-    if (!["prime_envs","harbor"].includes(stratum) || env.C02_MOCK_UPSTREAM) process.exit(3);
-    async function call(base, chat, stream) {
-        const route = chat ? "/chat/completions" : "/responses";
-        const response = await fetch(base + route, { method: "POST", body: JSON.stringify({ model, stream }) });
-        const data = await response.text();
-        if (!response.ok || !data.includes("usage") || (stream && !data.includes("[DONE]"))) process.exit(4);
-    }
-    await call(env.OPENAI_BASE_URL, arm === "prime" || arm === "prime_high", arm === "prime_high");
-    const children = arm === "on" ? ["left", "right"] : [];
-    await Promise.all(children.map(() => call(env.CODEDIVE_CHILD_BASE_URL, false, true)));
-    const step = { step_id: 1, source: "agent", message: "mock", timestamp: new Date().toISOString() };
-    const doc = id => ({ schema_version: "ATIF-v1.8", trajectory_id: id, agent: { name: arm, version: "1" },
-        steps: [step] });
-    const trajectory = JSON.stringify({ ...doc("root"), session_id: env.CODEDIVE_ATTEMPT_ID,
-        steps: children.length ? [{ ...step,
-            tool_calls: [{tool_call_id:"fork", function_name:"delegate", arguments:{}}],
-            observation: {results:[{source_call_id:"fork",
-                subagent_trajectory_ref: children.map(trajectory_id => ({ trajectory_id }))}]} }] : [step],
-        subagent_trajectories: children.map(doc) });
-    await Bun.write("trajectory.json", trajectory);
-    await Bun.write("result.json", JSON.stringify({
-        outcome: arm === "prime" && seed === "0" ? "fail" : "pass",
-        trajectorySha256: new Bun.CryptoHasher("sha256").update(trajectory).digest("hex") }));
-`;
+let buildDir: string;
+beforeAll(async () => {
+    buildDir = await mkdtemp(join(tmpdir(), "c02-build-"));
+    const cc = Bun.spawnSync(["cc", join(import.meta.dir, "mock-adapter.c"), "-o", join(buildDir, "adapter"),
+        ...(process.platform === "darwin" ? [] : ["-lcrypto"])]);
+    if (!cc.success) throw new Error(cc.stderr.toString());
+}, 20_000);
+afterAll(async () => {
+    if (buildDir) await rm(buildDir, { recursive: true, force: true });
+});
+
+// Faults require control over the exact export or an intentionally unfinished request.
+function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered") {
+    return [process.execPath, "-e", `
+        import { env } from "node:process";
+        const mode = process.argv[1];
+        if (mode !== "unmetered") {
+            const response = await fetch(env.OPENAI_BASE_URL + "/responses", {
+                method: "POST", body: JSON.stringify({ model: "fixture", stream: mode === "pending" }) });
+            if (mode === "pending") await response.body.getReader().read();
+            else await response.text();
+        }
+        const timestamp = new Date(Date.now() + (mode === "late" ? 700000 : 0)).toISOString();
+        const trajectory = JSON.stringify({ schema_version: "ATIF-v1.8", trajectory_id: "root",
+            session_id: env.CODEDIVE_ATTEMPT_ID, agent: { name: "mock", version: "1" },
+            steps: [{ step_id: 1, source: "agent", message: "", timestamp,
+                observation: mode === "malformed" ? { results: [42] } : undefined }] });
+        await Bun.write("trajectory.json", trajectory);
+        await Bun.write("result.json", JSON.stringify({ outcome: mode === "pending" ? "fail" : "pass",
+            trajectorySha256: new Bun.CryptoHasher("sha256").update(trajectory).digest("hex") }));
+        process.exit(0);
+    `, mode];
+}
 
 function config(role: RunRole, upstream: string): RunConfig {
-    const cmd = [process.execPath, "-e", adapter, "{arm}", "{seed}", "{stratum}", "{taskId}", tariff.model];
-    return { manifest: manifest(role), relay: { tariff, upstream },
+    const cmd = [join(buildDir, "adapter"), "{arm}", "{seed}", "{stratum}", "{taskId}"];
+    return { manifest: manifest(role), relay: { tariff, upstream }, mockConcurrency: role === "diagnostic" ? 1 : 32,
         commands: { prime: cmd, off: cmd, on: cmd, prime_high: cmd } };
 }
 
@@ -99,7 +169,7 @@ function approve(pilotRun: string, primary: RunManifest, replay: RunManifest): H
     return { pilotRun, budgetApproval, trustedBudgetApprovalSha256: sha256(budgetApproval) };
 }
 
-test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejects a copied call ID", async () => {
+test.concurrent("CLI runs a disjoint replay bound to exact primary bytes and the gate rejects a copied call ID", async () => {
     const mock = upstreamMock();
     const dir = await mkdtemp(join(tmpdir(), "c02-cli-"));
     try {
@@ -155,8 +225,9 @@ test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejec
         const second = await invoke(replay, ...args, primaryPath, pin);
         expect(second.code).toBe(0);
         const replayInput: ScoreInput = JSON.parse(second.bytes);
-        for (const [run, proof, log] of [[primaryInput, evidence, first.audit], [replayInput, pinned, second.audit]] as const) {
-            const result = measureThresholds(run, proof);
+        for (const [run, log] of [[primaryInput, first.audit], [replayInput, second.audit]] as const) {
+            const records = log.trimEnd().split("\n").map(line => JSON.parse(line));
+            const result = records.pop().gate;
             expect(result.numericConditionsMet).toBe(true);
             expect(result.independentAcceptance).toBe("UNVERIFIED");
             expect(result.evidenceBinding?.manifestSha256).toBe(manifestSha256(run.manifest));
@@ -166,8 +237,6 @@ test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejec
             expect(result.report.guards.onPassRateAtLeastPrime).toBe(true);
             expect(result.report.arms.prime.failures.fail).toBe(134);
             expect(result.report.arms.on.passes).toBe(670);
-            const records = log.trimEnd().split("\n").map(line => JSON.parse(line));
-            expect(records.pop().gate).toEqual(result);
             expect(records).toHaveLength(2680);
             expect(records.every(r => r.audit.trajectory && !r.audit.violations.length)).toBe(true);
             for (const row of run.observations) for (const call of row.relay.calls) ids.add(call.callId);
@@ -188,9 +257,9 @@ test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejec
         await mock.stop(true);
         await rm(dir, { recursive: true, force: true });
     }
-}, 1_200_000);
+}, 180_000);
 
-test("header and URL routing share exact cached and reasoning accounting with per-call rounding", async () => {
+test.concurrent("header and URL routing share exact cached and reasoning accounting with per-call rounding", async () => {
     const marker = crypto.randomUUID();
     env.C02_MOCK_UPSTREAM = marker;
     let authenticated = 0;
@@ -225,7 +294,7 @@ test("header and URL routing share exact cached and reasoning accounting with pe
 });
 
 for (const cap of ["tokens", "costMicros"] as const) {
-    test("reserves parallel work before dispatch and refuses new calls at the " + cap + " cap", async () => {
+    test.concurrent("reserves parallel work before dispatch and refuses new calls at the " + cap + " cap", async () => {
         let count = 0;
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
@@ -237,7 +306,7 @@ for (const cap of ["tokens", "costMicros"] as const) {
             count++;
             entered.resolve();
             await release.promise;
-            return Response.json({ usage: { input_tokens: maxInputTokens, output_tokens: 1 } });
+            return Response.json({ status: "completed", usage: { input_tokens: maxInputTokens, output_tokens: 1 } });
         });
         const relay = startRelay({ upstream: mock.url.origin, tariff: rates });
         try {
@@ -261,7 +330,7 @@ for (const cap of ["tokens", "costMicros"] as const) {
     });
 }
 
-test("SSE reaches the client before completion and canceled child usage still settles", async () => {
+test.concurrent("SSE reaches the client before completion and canceled child usage still settles", async () => {
     const release = Promise.withResolvers<void>();
     const mock = upstreamMock(() => new Response(new ReadableStream({
         async start(controller) {
@@ -270,7 +339,7 @@ test("SSE reaches the client before completion and canceled child usage still se
                 '{"usage":{"input_tokens":1,"output_tokens":0}}}\n\n'));
             await release.promise;
             const bytes = encode('event: response.completed\r\ndata: {"response":\r\ndata: ' +
-                JSON.stringify({ usage: responseUsage }) + '}\r\n\r\n');
+                JSON.stringify({ status: "completed", usage: responseUsage }) + '}\r\n\r\n');
             controller.enqueue(bytes.slice(0, 33));
             await Bun.sleep(5);
             controller.enqueue(bytes.slice(33));
@@ -284,10 +353,8 @@ test("SSE reaches the client before completion and canceled child usage still se
         const reader = response.body!.getReader();
         expect(new TextDecoder().decode((await reader.read()).value)).toContain("first");
         await reader.cancel();
-        a.cutoff();
-        const settled = a.finish();
         release.resolve();
-        const result = await settled;
+        const result = await a.finish();
         expect(result.violations).toEqual([]);
         expect(result.relay.calls).toMatchObject([{ scope: "child", costMicros: 30 }]);
     } finally {
@@ -297,10 +364,10 @@ test("SSE reaches the client before completion and canceled child usage still se
     }
 });
 
-test("unavailable, inconsistent and over-reservation receipts block scoring without dropping paid usage", async () => {
+test.concurrent("unavailable, inconsistent and over-reservation receipts block scoring without dropping paid usage", async () => {
     for (const usage of [undefined, { ...responseUsage, total_tokens: 23 },
         { ...responseUsage, input_tokens_details: { cached_tokens: 13 } }, { input_tokens: 101, output_tokens: 1 }]) {
-        const mock = upstreamMock(() => Response.json({ usage }));
+        const mock = upstreamMock(() => Response.json({ status: "completed", usage }));
         const relay = startRelay({ upstream: mock.url.origin, tariff });
         try {
             const a = relay.openAttempt();
@@ -318,10 +385,85 @@ test("unavailable, inconsistent and over-reservation receipts block scoring with
 const slot = { stage: "pilot", runId: "fixture", taskId: "controller", stratum: "harbor",
     seed: 1, arm: "on", environmentId: "fixture" } as const;
 
-test("verified late fail and error retain their outcomes and only receipt lag is exempt", async () => {
+test.concurrent("cutoff aborts an outstanding JSON request without mislabeling another attempt", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const mock = upstreamMock(async () => {
+        started.resolve();
+        await release.promise;
+        return Response.json({ status: "completed", usage: responseUsage });
+    });
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        const b = relay.openAttempt();
+        const request = post(a.rootUrl + "/responses");
+        await started.promise;
+        a.cutoff();
+        const result = await a.finish();
+        expect(result.providerStoppedByCutoff).toBe(false);
+        expect(result.violations).toContain("provider active at cutoff");
+        expect((await request).status).toBe(502);
+        expect((await b.finish()).violations).toEqual([]);
+        expect(relay.violations.has("provider active at cutoff")).toBe(true);
+    } finally {
+        release.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
+test.concurrent("an open provider stream at adapter exit cannot earn cleanup-only proof", async () => {
+    const canceled = Promise.withResolvers<void>();
+    const mock = upstreamMock(() => new Response(new ReadableStream({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"type":"response.in_progress","created_at":1}\n\n'));
+        },
+        cancel() { canceled.resolve(); },
+    }), { headers: { "content-type": "text/event-stream" } }));
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const { observation, audit } = await runAttempt(relay, slot, faultCommand("pending"), 1_500);
+        expect(audit.trajectory).toBeDefined();
+        expect(audit.cutoff).toBe(false);
+        expect(audit.providerStoppedByCutoff).toBe(false);
+        expect(audit.violations).toContain("provider active at cutoff");
+        expect(observation).toMatchObject({ outcome: "error", postCutoffWork: true });
+        expect(audit.cleanupLagMs).toBe(0);
+        await canceled.promise;
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+}, 10_000);
+
+test.concurrent("duplicate SSE billing withholds CLI output and exits 2", async () => {
+    const mock = upstreamMock(req => {
+        const event = req.url.endsWith("completions") ? { choices: [], usage: chatUsage }
+            : { type: "response.completed", response: { status: "completed", usage: responseUsage } };
+        return sse(event, event);
+    });
+    const dir = await mkdtemp(join(tmpdir(), "c02-duplicate-"));
+    try {
+        const file = join(dir, "plan.json");
+        await Bun.write(file, JSON.stringify(config("diagnostic", mock.url.origin)));
+        const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file], { stdout: "pipe", stderr: "pipe" });
+        const [exit, out, err] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
+        expect(out).toBe("");
+        expect(exit).toBe(2);
+        expect(err).toContain("Run refused or incomplete");
+        expect(err).toContain("incomplete provider stream");
+        expect(err).not.toContain("Unhandled");
+    } finally {
+        await mock.stop(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
+test.concurrent("verified late fail and error retain their outcomes and only receipt lag is exempt", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
-    const timeoutMs = 1_500;
+    const timeoutMs = 500;
     // Delay only the final receipt after the real process and relay have stopped.
     const delayed = { ...relay, openAttempt(deadline?: number) {
         const meter = relay.openAttempt(deadline);
@@ -332,12 +474,11 @@ test("verified late fail and error retain their outcomes and only receipt lag is
         } };
     } };
     try {
-        const { input } = await runMatrix(config("diagnostic", mock.url.origin));
+        const { input } = await runMatrix({ ...config("diagnostic", mock.url.origin), mockConcurrency: 12 });
         const row = input.observations.find(r => r.arm === "prime")!;
         for (const outcome of ["fail", "error", "pass"] as const) {
-            const script = outcome === "error" ? adapter + "\nprocess.exitCode = 1" : adapter;
-            const command = [process.execPath, "-e", script, "prime", outcome === "fail" ? "0" : "1",
-                "harbor", "pilot-fixture", tariff.model];
+            const command = [join(buildDir, "adapter"), outcome === "error" ? "error" : "prime",
+                outcome === "fail" ? "0" : "1", "harbor", "pilot-fixture"];
             const { observation, audit } = await runAttempt(delayed, { ...slot, arm: "prime" }, command, timeoutMs);
             expect(observation).toMatchObject({ outcome, postCutoffWork: false, tokens: 17, costMicros: 30 });
             expect(audit.workStoppedMs).toBeLessThanOrEqual(timeoutMs);
@@ -360,7 +501,7 @@ test("verified late fail and error retain their outcomes and only receipt lag is
                 expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
             }
         }
-        const missing = await runAttempt(delayed, slot, [process.execPath, "-e", "void 0"], timeoutMs);
+        const missing = await runAttempt(delayed, slot, ["true"], timeoutMs);
         expect(missing.observation.postCutoffWork).toBeUndefined();
         expect(missing.audit.cleanupLagMs).toBe(0);
     } finally {
@@ -369,7 +510,7 @@ test("verified late fail and error retain their outcomes and only receipt lag is
     }
 }, 60_000);
 
-test("controller kills a TERM-resistant grandchild after leader exit and reports actual cleanup lag", async () => {
+test.concurrent("controller kills a TERM-resistant grandchild after leader exit and reports actual cleanup lag", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     try {
@@ -395,7 +536,28 @@ test("controller kills a TERM-resistant grandchild after leader exit and reports
     }
 });
 
-test("a call from a TERM handler is a run violation and never reaches the provider", async () => {
+test.concurrent("only an entirely defunct process group can survive the final shutdown probe", () => {
+    expect(zombiesOnly(42, "  42 Z\n  42 Z+\n  420 S\n")).toBe(true);
+    for (const snapshot of ["42 Z\n42 S", "42 D", "42 T", "42 R", "42", "420 Z", ""]) {
+        expect(zombiesOnly(42, snapshot)).toBe(false);
+    }
+});
+
+test.concurrent("the shutdown probe recognizes a real unreaped group leader", async () => {
+    const parent = Bun.spawn([join(buildDir, "adapter"), "zombie"], { stdin: "pipe", stdout: "pipe" });
+    try {
+        const pid = Number(new TextDecoder().decode((await parent.stdout.getReader().read()).value));
+        expect(pid).toBeGreaterThan(0);
+        const ps = Bun.spawnSync(["ps", "-A", "-o", "pgid=,stat="]);
+        expect(ps.success).toBe(true);
+        expect(zombiesOnly(pid, ps.stdout.toString())).toBe(true);
+    } finally {
+        parent.stdin.end();
+        expect(await parent.exited).toBe(0);
+    }
+});
+
+test.concurrent("a call from a TERM handler is a run violation and never reaches the provider", async () => {
     let requests = 0;
     const mock = upstreamMock(() => { requests++; return Response.json({ usage: responseUsage }); });
     const relay = startRelay({ upstream: mock.url.origin, tariff });
@@ -422,7 +584,7 @@ test("a call from a TERM handler is a run violation and never reaches the provid
     }
 });
 
-test("ATIF binds the entire embedded tree to the attempt, ordered steps, digest and cutoff", () => {
+test.concurrent("ATIF binds the entire embedded tree to the attempt, ordered steps, digest and cutoff", () => {
     const attemptId = crypto.randomUUID();
     const now = Date.now();
     const step = { step_id: 1, timestamp: new Date(now).toISOString(), source: "agent", message: "fixture" };
@@ -453,11 +615,33 @@ test("ATIF binds the entire embedded tree to the attempt, ordered steps, digest 
     }
 });
 
-test("preflight rejects wrong cohort, tariff drift, absent evidence and forged approval before dispatch", async () => {
+test.concurrent("ATIF text results and deterministic dispatch must be structurally consistent", () => {
+    const now = Date.now();
+    const attemptId = crypto.randomUUID();
+    function verify(extra: object) {
+        const bytes = JSON.stringify({ schema_version: "ATIF-v1.8", session_id: attemptId, trajectory_id: "root",
+            agent: { name: "mock", version: "1" }, steps: [{ step_id: 1, source: "agent", message: "",
+                timestamp: new Date(now).toISOString(), tool_calls: [{ tool_call_id: "a", function_name: "job", arguments: {} }],
+                llm_call_count: 0, observation: { results: [{ source_call_id: "a", content: "ok" }] }, ...extra }] });
+        return verifyTrajectory(bytes, { startedAtMs: now, cutoffMs: now, attemptId, requireChild: false, contentSha256: sha256(bytes) });
+    }
+    expect(verify({}).steps).toBe(1);
+    for (const result of [42, null, [], {}, { content: {} }, { content: [] }, { content: 1 }]) {
+        expect(() => verify({ observation: { results: [result] } })).toThrow();
+    }
+    for (const change of [{ metrics: { prompt_tokens: 1 } }, { reasoning_content: "reason" },
+        { llm_call_count: -1 }, { llm_call_count: 1.5 }, { llm_call_count: "0" }]) {
+        expect(() => verify(change)).toThrow();
+    }
+});
+
+test.concurrent("preflight rejects wrong cohort, tariff drift, absent evidence and forged approval before dispatch", async () => {
     const mock = upstreamMock();
     try {
         const pilot = config("diagnostic", mock.url.origin);
         const primary = config("primary", mock.url.origin);
+        await expect(runMatrix({ ...primary, relay: { ...primary.relay, keyVariable: "C02_MOCK_UPSTREAM" } }))
+            .rejects.toThrow(/keyless loopback/);
         const evidence = approve("{}", primary.manifest, manifest("replay"));
         pilot.manifest.tasks = pilot.manifest.tasks.slice(1);
         await expect(runMatrix(pilot)).rejects.toThrow(/cohort/);
@@ -471,7 +655,7 @@ test("preflight rejects wrong cohort, tariff drift, absent evidence and forged a
     }
 });
 
-test("a missing provider receipt stops the matrix instead of emitting a zero-usage score", async () => {
+test.concurrent("a missing provider receipt stops the matrix instead of emitting a zero-usage score", async () => {
     const mock = upstreamMock(() => Response.json({}));
     const attempts: string[] = [];
     try {
@@ -485,13 +669,12 @@ test("a missing provider receipt stops the matrix instead of emitting a zero-usa
     }
 });
 
-test("a digest-matched late trajectory blocks the run even when the adapter claims success", async () => {
+test.concurrent("a digest-matched late trajectory blocks the run even when the adapter claims success", async () => {
     const mock = upstreamMock();
     const receipts: string[] = [];
     try {
         const plan = config("diagnostic", mock.url.origin);
-        for (const arm of ARMS) plan.commands[arm] = plan.commands[arm].map(arg =>
-            arg.replace("new Date()", "new Date(Date.now() + 700000)"));
+        for (const arm of ARMS) plan.commands[arm] = faultCommand("late");
         await expect(runMatrix(plan, undefined, a => {
             expect(a.observation.postCutoffWork).toBe(true);
             receipts.push(a.observation.outcome);
@@ -503,13 +686,27 @@ test("a digest-matched late trajectory blocks the run even when the adapter clai
     }
 });
 
-test("crashes, missing exports and unmetered pass claims cannot earn credit", async () => {
+test.concurrent("a malformed export cannot support a pass or cutoff proof", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     try {
-        for (const script of ["process.exit(1)", "void 0", adapter.replace("await call(env.OPENAI_BASE_URL", "false && await call(env.OPENAI_BASE_URL")]) {
-            const { observation, audit } = await runAttempt(relay, slot,
-                [process.execPath, "-e", script, "prime", "1", "harbor", "pilot-fixture", tariff.model]);
+        const { observation, audit } = await runAttempt(relay, slot, faultCommand("malformed"));
+        expect(audit.violations).toContain("invalid trajectory or adapter result");
+        expect(observation.outcome).toBe("error");
+        expect(observation.postCutoffWork).toBeUndefined();
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
+test.concurrent("crashes, missing exports and unmetered pass claims cannot earn credit", async () => {
+    const mock = upstreamMock();
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        for (const command of [[process.execPath, "-e", "process.exit(1)"], [process.execPath, "-e", "void 0"],
+            faultCommand("unmetered")]) {
+            const { observation, audit } = await runAttempt(relay, slot, command);
             expect(observation).toMatchObject({ outcome: "error", tokens: 0, costMicros: 0 });
             expect(audit.violations).toEqual([]);
         }

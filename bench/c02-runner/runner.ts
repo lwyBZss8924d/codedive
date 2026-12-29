@@ -15,6 +15,7 @@ export interface RunConfig {
     manifest: RunManifest;
     relay: RelayConfig;
     commands: Record<Arm, string[]>;
+    mockConcurrency?: number;
 }
 
 function signalGroup(pid: number, signal: 0 | "SIGTERM" | "SIGKILL") {
@@ -27,12 +28,31 @@ function signalGroup(pid: number, signal: 0 | "SIGTERM" | "SIGKILL") {
     }
 }
 
+// PID 1 may leave dead grandchildren in the group until it reaps them.
+export function zombiesOnly(pgid: number, snapshot: string) {
+    let found = false;
+    for (const line of snapshot.trim().split("\n")) {
+        const [group, state] = line.trim().split(/\s+/);
+        if (Number(group) !== pgid) continue;
+        if (!state?.startsWith("Z")) return false;
+        found = true;
+    }
+    return found;
+}
+
 async function supervise(cmd: string[], cwd: string, meter: ReturnType<Relay["openAttempt"]>, deadline: number) {
-    const child = Bun.spawn(cmd, {
-        cwd, detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore",
-        env: { PATH: env.PATH, HOME: cwd, TMPDIR: cwd, OPENAI_BASE_URL: meter.rootUrl,
-            CODEDIVE_CHILD_BASE_URL: meter.childUrl, CODEDIVE_ATTEMPT_ID: meter.id },
-    });
+    let child;
+    try {
+        child = Bun.spawn(cmd, {
+            cwd, detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+            env: { PATH: env.PATH, HOME: cwd, TMPDIR: cwd, OPENAI_BASE_URL: meter.rootUrl,
+                CODEDIVE_CHILD_BASE_URL: meter.childUrl, CODEDIVE_ATTEMPT_ID: meter.id },
+        });
+    } catch (error: any) {
+        if (error.code !== "ENOENT" && error.code !== "EACCES") throw error;
+        meter.cutoff();
+        return { timeout: false, code: -1, signals: [], cutoffAt: Date.now() };
+    }
     let timer: ReturnType<typeof setTimeout>;
     const timeout = new Promise<null>(done => {
         timer = setTimeout(() => done(null), Math.max(0, Math.ceil(deadline - performance.now())));
@@ -47,11 +67,15 @@ async function supervise(cmd: string[], cwd: string, meter: ReturnType<Relay["op
         signals.push("SIGTERM");
         await Bun.sleep(100);
         if (signalGroup(child.pid, "SIGKILL")) signals.push("SIGKILL");
+        for (let i = 0; i < 50 && signalGroup(child.pid, 0); i++) await Bun.sleep(10);
+        if (signalGroup(child.pid, 0)) {
+            const ps = Bun.spawnSync(["ps", "-A", "-o", "pgid=,stat="], { timeout: 1_000 });
+            if ((!ps.success || !zombiesOnly(child.pid, ps.stdout.toString())) && signalGroup(child.pid, 0)) {
+                throw new Error("attempt process group still alive");
+            }
+        }
     }
-    const code = await child.exited;
-    for (let i = 0; i < 50 && signalGroup(child.pid, 0); i++) await Bun.sleep(10);
-    if (signalGroup(child.pid, 0)) throw new Error("attempt process group still alive");
-    return { timeout: exit === null, code, signals, cutoffAt };
+    return { timeout: exit === null, code: await child.exited, signals, cutoffAt };
 }
 
 export function summarizeLag(receipts: readonly { cleanupLagMs: number }[]) {
@@ -86,12 +110,9 @@ export async function runAttempt(relay: Relay, slot: Slot, command: string[], ti
         const cmd = command.map(arg => arg.replace(/^\{(\w+)\}$/, (token, key) =>
             Object.hasOwn(args, key) ? args[key]! : token));
         if (cmd[0]!.startsWith(".")) cmd[0] = resolve(cmd[0]!);
-        const control = await supervise(cmd, cwd, meter, deadline).catch(error => {
-            if (error.code !== "ENOENT" && error.code !== "EACCES") throw error;
-            return { timeout: false, code: -1, signals: [], cutoffAt: Date.now() };
-        });
+        const control = await supervise(cmd, cwd, meter, deadline);
         const workStoppedMs = Math.ceil(performance.now() - start);
-        const { relay: receipt, violations, refused } = await meter.finish();
+        const { relay: receipt, violations, refused, providerStoppedByCutoff } = await meter.finish();
         const timeMs = Math.ceil(performance.now() - start);
         const calls = receipt.calls;
         const tokens = calls.reduce((sum, c) => sum + c.inputTokens + c.outputTokens, 0);
@@ -99,8 +120,9 @@ export async function runAttempt(relay: Relay, slot: Slot, command: string[], ti
         let outcome: Observation["outcome"] = control.timeout ? "timeout" : "error";
         let trajectory;
         try {
-            const result = await readExport(join(cwd, "result.json"));
-            const bytes = await readExport(join(cwd, "trajectory.json"));
+            const [result, bytes] = await Promise.all([
+                readExport(join(cwd, "result.json")), readExport(join(cwd, "trajectory.json")),
+            ]);
             if (result || bytes) {
                 const declared = JSON.parse(result?.toString() ?? "null");
                 if (!bytes || !declared) throw new Error("incomplete adapter export");
@@ -121,16 +143,17 @@ export async function runAttempt(relay: Relay, slot: Slot, command: string[], ti
         }
         if (violations.length) outcome = "error";
         const observation: Observation = { ...slot, outcome, timeMs, tokens, costMicros, relay: receipt };
-        if (violations.includes("post-cutoff relay call") || violations.includes("post-cutoff ATIF step")) {
+        if (violations.includes("post-cutoff relay call") || violations.includes("post-cutoff ATIF step") ||
+            violations.includes("provider active at cutoff")) {
             observation.postCutoffWork = true;
-        } else if (!violations.length && trajectory && !control.timeout && workStoppedMs <= timeoutMs) {
+        } else if (providerStoppedByCutoff && !violations.length && trajectory && !control.timeout && workStoppedMs <= timeoutMs) {
             observation.postCutoffWork = false;
         }
         // A late pass must remain a time breach even if the only delay was settlement.
         const cleanupOnly = outcome === "timeout" || (outcome !== "pass" && observation.postCutoffWork === false);
         const cleanupLagMs = cleanupOnly ? Math.max(0, timeMs - timeoutMs) : 0;
         const audit = { workStoppedMs, finalReceiptMs: timeMs, cleanupLagMs, signals: control.signals, exitCode: control.code,
-            cutoff: control.timeout, refused, trajectory, violations };
+            cutoff: control.timeout, providerStoppedByCutoff, refused, trajectory, violations };
         return { observation, audit };
     } finally {
         await rm(cwd, { recursive: true, force: true });
@@ -139,8 +162,13 @@ export async function runAttempt(relay: Relay, slot: Slot, command: string[], ti
 
 export async function runMatrix(config: RunConfig, evidence?: HeldOutEvidence,
     record?: (attempt: Awaited<ReturnType<typeof runAttempt>>) => void) {
-    const { manifest, commands, relay: settings } = structuredClone(config);
+    const { manifest, commands, relay: settings, mockConcurrency = 1 } = structuredClone(config);
     validateRunManifest(manifest);
+    if (!Number.isSafeInteger(mockConcurrency) || mockConcurrency < 1 || mockConcurrency > 32 ||
+        (mockConcurrency > 1 && (settings.keyVariable !== undefined ||
+            !/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(settings.upstream)))) {
+        throw new Error("parallel attempts require a keyless loopback mock");
+    }
     if (manifest.relayPolicySha256 !== policySha256(settings.tariff)) throw new Error("relay policy mismatch");
     for (const arm of ARMS) {
         const cmd = commands[arm];
@@ -160,26 +188,40 @@ export async function runMatrix(config: RunConfig, evidence?: HeldOutEvidence,
             tasks.some(t => t.seeds.length !== shape.seeds_per_task)) throw new Error("invalid pilot cohort or evidence");
     }
 
+    const slots: Slot[] = [];
+    // Cohort-seeded rotation balances each arm's position without sharing workspaces.
+    let rotation = parseInt(cohortSha256(manifest).slice(0, 8), 16);
+    for (const { taskId, stratum, seeds } of tasks) {
+        for (const seed of seeds) {
+            for (let i = 0; i < ARMS.length; i++) {
+                const arm = ARMS[(rotation + i) % ARMS.length]!;
+                slots.push({ stage, runId, environmentId, taskId, stratum, seed, arm });
+            }
+            rotation++;
+        }
+    }
     const observations: Observation[] = [];
-    const receipts = [];
+    const receipts: Awaited<ReturnType<typeof runAttempt>>["audit"][] = [];
     const relay = startRelay(settings);
+    let next = 0;
     try {
-        // Cohort-seeded rotation balances each arm's position without sharing workspaces.
-        let rotation = parseInt(cohortSha256(manifest).slice(0, 8), 16);
-        for (const { taskId, stratum, seeds } of tasks) {
-            for (const seed of seeds) {
-                for (let i = 0; i < ARMS.length; i++) {
-                    const arm = ARMS[(rotation + i) % ARMS.length]!;
-                    const slot = { stage, runId, environmentId, taskId, stratum, seed, arm };
-                    const attempt = await runAttempt(relay, slot, commands[arm]);
+        const workers = await Promise.allSettled(Array.from({ length: mockConcurrency }, async () => {
+            try {
+                while (next < slots.length) {
+                    const index = next++;
+                    const slot = slots[index]!;
+                    const attempt = await runAttempt(relay, slot, commands[slot.arm]);
                     record?.(structuredClone(attempt));
                     if (attempt.audit.violations.length) throw new Error(attempt.audit.violations.join(", "));
-                    observations.push(attempt.observation);
-                    receipts.push(attempt.audit);
+                    observations[index] = attempt.observation;
+                    receipts[index] = attempt.audit;
                 }
-                rotation++;
+            } catch (error) {
+                next = slots.length;
+                throw error;
             }
-        }
+        }));
+        for (const worker of workers) if (worker.status === "rejected") throw worker.reason;
     } finally {
         await relay.stop();
     }

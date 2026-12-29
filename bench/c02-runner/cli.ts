@@ -29,7 +29,8 @@ if (args[0] === "--policy" ? args.length !== 2 : ![1, 4, 6].includes(args.length
             console.error(JSON.stringify({ deadlineReceiptLag, gate }));
             const bytes = new TextEncoder().encode(JSON.stringify(input) + "\n");
             if (await Bun.write(Bun.stdout, bytes) !== bytes.length) throw new Error("incomplete score output");
-            if (!gate.pilotComplete && !gate.numericConditionsMet) process.exitCode = 1;
+            // Only a complete score document can return an unmet gate.
+            process.exitCode = gate.pilotComplete || gate.numericConditionsMet ? 0 : 1;
         }
     } catch {
         // Never echo potentially sensitive configuration, provider errors or command lines.
