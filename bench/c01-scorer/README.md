@@ -40,7 +40,7 @@ Each arm contains `arm`, `environment_id`, `fixture_sha256`, and a `trials` arra
 | `peak_rss_bytes` | Positive integer peak RSS in bytes including descendants |
 | `catalog_sha256` | Digest of the source catalog used to seed the verified logical payload in either client |
 | `catalog_cache_hit`, `catalog_refresh_or_fallback` | Respectively `true` and `false`, including warmup trials |
-| `catalog_age_ms_at_end` | Age of the snapshot in integer milliseconds, 0 through 3,599,999 |
+| `catalog_age_ms_at_start`, `catalog_age_ms_at_end` | Subtract the frozen snapshot timestamp from wall time just before and after the trial. Both values must be integer milliseconds from 0 through 3,599,999. Reject a future timestamp even if it becomes current during the trial. Reject decreasing age. |
 | `bundled_catalog_present` | Prime must report `true` after verifying the bundled file remains present |
 | `session_integrity_passed` | `true` on `reconnect` after verifying the tail, ready input, event uniqueness and job continuity |
 | `verified_completions_per_client` | `[25, 25, 25, 25]` on `throughput`, measured from the shared start to the last verified result |

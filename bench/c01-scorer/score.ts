@@ -75,7 +75,9 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
   requireObservation(row.catalog_sha256 === catalog.bundled_sha256, at + " catalog payload drift");
   requireObservation(row.catalog_cache_hit === true && row.catalog_refresh_or_fallback === false,
     at + " needs a verified cache hit without refresh or fallback");
-  integer(row.catalog_age_ms_at_end, at + ".catalog_age_ms_at_end", 0, catalog.max_age_ms_exclusive - 1);
+  const lastFresh = catalog.max_age_ms_exclusive - 1;
+  const initialAge = integer(row.catalog_age_ms_at_start, at + ".catalog_age_ms_at_start", 0, lastFresh);
+  integer(row.catalog_age_ms_at_end, at + ".catalog_age_ms_at_end", initialAge, lastFresh);
   const start = integer(row.started_ns, at + ".started_ns", 0);
   const elapsed = integer(row.elapsed_ns, at + ".elapsed_ns", 1, deadlineNs);
   const end = integer(start + elapsed, at + ".end_ns", 1);

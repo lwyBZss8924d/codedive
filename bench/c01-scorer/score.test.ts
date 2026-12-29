@@ -51,6 +51,7 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
               catalog_sha256: protocol.reference.catalog.bundled_sha256,
               catalog_cache_hit: true,
               catalog_refresh_or_fallback: false,
+              catalog_age_ms_at_start: 0,
               catalog_age_ms_at_end: 3599999,
               bundled_catalog_present: arm === "prime",
               status: "pass",
@@ -179,6 +180,12 @@ const invalidCases: Array<[string, (input: ReturnType<typeof fixture>) => void, 
   ["refresh on last block", i => { i.blocks[32].arms[1].trials[4].catalog_refresh_or_fallback = true; }, /refresh/],
   ["expired on boundary", i => { i.blocks[3].arms[0].trials[3].catalog_age_ms_at_end = 3600000; }, /catalog_age/],
   ["future snapshot", i => { i.blocks[3].arms[1].trials[3].catalog_age_ms_at_end = -1; }, /catalog_age/],
+  ["future snapshot becomes current during trial", i => { i.blocks[3].arms[0].trials[0].catalog_age_ms_at_start = -1; }, /catalog_age/],
+  ["clock reversed during trial", i => {
+    const sample = i.blocks[3].arms[1].trials[0];
+    sample.catalog_age_ms_at_start = 123;
+    sample.catalog_age_ms_at_end = 122;
+  }, /catalog_age/],
   ["missing cache proof", i => { Reflect.deleteProperty(i.blocks[3].arms[1].trials[0], "catalog_cache_hit"); }, /cache hit/],
   ["missing block", (input) => { input.blocks.pop(); }, /exactly 33/],
   ["duplicate block", (input) => { input.blocks[1].block = 1; }, /duplicate block/],
