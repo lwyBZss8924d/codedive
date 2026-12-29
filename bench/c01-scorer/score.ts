@@ -28,6 +28,8 @@ type JsonObject = Record<string, unknown>;
 type Trial = Readonly<{
   start: number;
   end: number;
+  initialAge: number;
+  finalAge: number;
   elapsed: number;
   cpu: number;
   rss: number;
@@ -77,7 +79,7 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
     at + " needs a verified cache hit without refresh or fallback");
   const lastFresh = catalog.max_age_ms_exclusive - 1;
   const initialAge = integer(row.catalog_age_ms_at_start, at + ".catalog_age_ms_at_start", 0, lastFresh);
-  integer(row.catalog_age_ms_at_end, at + ".catalog_age_ms_at_end", initialAge, lastFresh);
+  const finalAge = integer(row.catalog_age_ms_at_end, at + ".catalog_age_ms_at_end", initialAge, lastFresh);
   const start = integer(row.started_ns, at + ".started_ns", 0);
   const elapsed = integer(row.elapsed_ns, at + ".elapsed_ns", 1, deadlineNs);
   const end = integer(start + elapsed, at + ".end_ns", 1);
@@ -91,7 +93,7 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
     requireObservation(successful.every((count) => count === 25), at + " requires 25 verified completions per client");
     requireObservation(row.wrong_session_checks_passed === true, at + " must pass wrong-session checks");
   }
-  return { start, end, elapsed, cpu, rss };
+  return { start, end, initialAge, finalAge, elapsed, cpu, rss };
 }
 
 function validate(input: unknown): Block[] {
@@ -124,6 +126,7 @@ function validate(input: unknown): Block[] {
   }
 
   const measured: Block[] = [];
+  const lastAge: Record<Arm, number> = { prime: 0, codedive: 0 };
   let lastEnd = 0;
   for (let number = 1; number <= totalBlocks; number++) {
     const at = "block " + number;
@@ -138,8 +141,8 @@ function validate(input: unknown): Block[] {
       const name = arm.arm;
       requireObservation(name === "prime" || name === "codedive", at + " has an unrecognized arm");
       requireObservation(!byArm[name], at + " has a duplicate " + name + " arm");
-      const expectedArm = arms[(number - warmupBlocks - 1 + position) % arms.length];
-      requireObservation(warmup || name === expectedArm, at + " has the wrong arm order");
+      const expectedArm = arms[(number + position) % arms.length];
+      requireObservation(name === expectedArm, at + " has the wrong arm order");
       requireObservation(arm.environment_id === manifest.environment_id, at + "." + name + " environment drift");
       requireObservation(arm.fixture_sha256 === fixture, at + "." + name + " fixture drift");
       const samples: Partial<Samples> = {};
@@ -156,6 +159,8 @@ function validate(input: unknown): Block[] {
       const boundaries = Object.values(samples).sort((a, b) => a.start - b.start);
       for (const row of boundaries) {
         requireObservation(row.start >= lastEnd, at + "." + name + " overlaps a previous trial, arm or block");
+        requireObservation(row.initialAge >= lastAge[name], at + "." + name + " catalog age decreased between trials");
+        lastAge[name] = row.finalAge;
         lastEnd = row.end;
       }
       byArm[name] = samples as Samples;

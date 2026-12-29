@@ -20,7 +20,9 @@ Prepare equivalent logical data from Prime's medium corpus and a 120 by 36 termi
 | Daemon reconnect | 20% | Attach a fresh client to the same live daemon, recover the intended session, show a verified tail and accept input. Reject duplicate events and lost jobs. |
 | Throughput | 20% | Four attached clients each verify 25 specified session tails. Divide 100 successful completions by seconds from the common start to the last correct result. |
 
-Use 3 recorded warm-up blocks followed by 30 measured paired blocks. Prime goes first in measured block 1. Alternate order thereafter. The two arms never run simultaneously. Save raw observations and failure details. Each scenario has 120 seconds. A timeout, failure, duplicate, missing measurement, nonpositive value, fixture mismatch, budget breach or unpaired result invalidates the performance claim. No retries or data-dependent removals.
+Use 3 recorded warm-up blocks followed by 30 measured paired blocks. Alternate the first client across all 33 blocks. Codedive goes first in odd blocks and Prime in even blocks, including block 4, the first measured block. The two arms never run simultaneously. Save raw observations and failure details. Each scenario has 120 seconds. A timeout, failure, duplicate, missing measurement, nonpositive value, fixture mismatch, budget breach or unpaired result invalidates the performance claim. No retries or data-dependent removals.
+
+The revision 2 validation correction applies the same checks from the first warm-up through the last measurement. Keep one frozen snapshot timestamp per client. In execution order, a trial's start age must equal or exceed that client's previous end age, even across blocks. Preserve earlier reports under their original scorer revision. This correction leaves the measured arm sequence, weights, estimator and acceptance threshold unchanged.
 
 ## Calculation
 

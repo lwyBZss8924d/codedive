@@ -17,6 +17,7 @@ type Duration = (measuredBlock: number, arm: Arm, scenario: Scenario) => number;
 function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
   const environment = "synthetic-linux";
   const fixtureDigest = "1".repeat(64);
+  const age = { prime: 0, codedive: 0 };
   let start = 0;
   return {
     schema: inputSchema,
@@ -34,7 +35,7 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
     },
     blocks: Array.from({ length: 33 }, (_, index) => {
       const measuredBlock = index - 2;
-      const order: Arm[] = measuredBlock <= 0 || measuredBlock % 2 === 1
+      const order: Arm[] = (index + 1) % 2 === 0
         ? ["prime", "codedive"]
         : ["codedive", "prime"];
       return {
@@ -51,8 +52,8 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
               catalog_sha256: protocol.reference.catalog.bundled_sha256,
               catalog_cache_hit: true,
               catalog_refresh_or_fallback: false,
-              catalog_age_ms_at_start: 0,
-              catalog_age_ms_at_end: 3599999,
+              catalog_age_ms_at_start: age[arm],
+              catalog_age_ms_at_end: ++age[arm],
               bundled_catalog_present: arm === "prime",
               status: "pass",
               started_ns: start,
@@ -186,12 +187,55 @@ test("touching intervals are valid even when supplied out of order", () => {
   expect(scoredFixture(input).meets_point_target).toBe(true);
 });
 
+test("tracks independent frozen snapshots across all 33 alternating blocks", () => {
+  const input = fixture();
+  for (const block of input.blocks) {
+    expect(block.arms[0].arm).toBe(block.block % 2 === 0 ? "prime" : "codedive");
+    for (const arm of block.arms) {
+      if (arm.arm === "codedive") {
+        for (const trial of arm.trials) {
+          trial.catalog_age_ms_at_start += 5000;
+          trial.catalog_age_ms_at_end += 5000;
+        }
+      }
+      arm.trials.reverse();
+    }
+  }
+  input.blocks.reverse();
+  expect(scoredFixture(input).meets_point_target).toBe(true);
+});
+
 test("throughput exposes the slow p5 separately from the fast p95", () => {
   const input = fixture((block, _, scenario) => scenario === "throughput" ? block * 1e9 : 100);
   expect(scoredFixture(input).scenarios[4].prime).toMatchObject({ p5: 100 / 29, p95: 50 });
 });
 
 const invalidCases: Array<[string, (input: ReturnType<typeof fixture>) => void, RegExp]> = [
+  ["catalog age rollback at adjacent final trials in reverse storage order", input => {
+    const rows = input.blocks[32].arms[1].trials;
+    rows[3].catalog_age_ms_at_end = 3_599_999;
+    rows[4].started_ns = rows[3].started_ns + rows[3].elapsed_ns;
+    rows[4].catalog_age_ms_at_start = 0;
+    rows[4].catalog_age_ms_at_end = 12;
+    rows.reverse();
+  }, /block 33.*prime.*catalog age/],
+  ["catalog age rollback between warmup trials", input => {
+    input.blocks[0].arms[0].trials[1].catalog_age_ms_at_start = 0;
+  }, /block 1.*codedive.*catalog age/],
+  ["catalog age rollback across the warmup boundary", input => {
+    input.blocks[3].arms[1].trials[0].catalog_age_ms_at_start = 0;
+    input.blocks.reverse();
+  }, /block 4.*codedive.*catalog age/],
+  ["catalog age rollback across measured blocks", input => {
+    input.blocks[4].arms[1].trials[0].catalog_age_ms_at_start = 19;
+  }, /block 5.*prime.*catalog age/],
+  ["non-alternating warmup with valid interval order", input => {
+    // Change client identities, keeping the actual intervals and ages valid.
+    for (const arm of input.blocks[1].arms) {
+      arm.arm = arm.arm === "prime" ? "codedive" : "prime";
+      for (const row of arm.trials) row.bundled_catalog_present = arm.arm === "prime";
+    }
+  }, /block 2.*arm order/],
   ["one nanosecond of warmup overlap", i => {
     const rows = i.blocks[0].arms[1].trials;
     rows[2].started_ns = rows[1].started_ns + rows[1].elapsed_ns - 1;
