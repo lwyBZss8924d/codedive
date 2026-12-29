@@ -99,19 +99,25 @@ function approve(pilotRun: string, primary: RunManifest, replay: RunManifest): H
     return { pilotRun, budgetApproval, trustedBudgetApprovalSha256: sha256(budgetApproval) };
 }
 
-test("full CLI pilot, pinned synthetic approval, disjoint primary and replay through the frozen gate", async () => {
+test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejects a copied call ID", async () => {
     const mock = upstreamMock();
     const dir = await mkdtemp(join(tmpdir(), "c02-cli-"));
     try {
         const file = join(dir, "config.json");
+        const marker = crypto.randomUUID();
+        async function invoke(plan: RunConfig, ...args: string[]) {
+            await Bun.write(file, JSON.stringify(plan));
+            const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file, ...args], {
+                env: { PATH: env.PATH, C02_MOCK_UPSTREAM: marker }, stdout: "pipe", stderr: "pipe",
+            });
+            const [code, bytes, audit] = await Promise.all([
+                cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text(),
+            ]);
+            return { code, bytes, audit };
+        }
         const pilot = config("diagnostic", mock.url.origin);
         pilot.relay.keyVariable = "C02_MOCK_UPSTREAM";
-        await Bun.write(file, JSON.stringify(pilot));
-        const marker = crypto.randomUUID();
-        const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file], {
-            env: { PATH: env.PATH, C02_MOCK_UPSTREAM: marker }, stdout: "pipe", stderr: "pipe",
-        });
-        const [code, bytes, audit] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
+        const { code, bytes, audit } = await invoke(pilot);
         expect(code).toBe(0);
         expect(bytes.includes(marker) || audit.includes(marker)).toBe(false);
         const input: ScoreInput = JSON.parse(bytes);
@@ -129,27 +135,59 @@ test("full CLI pilot, pinned synthetic approval, disjoint primary and replay thr
         const replay = config("replay", mock.url.origin);
         const evidence = approve(bytes, primary.manifest, replay.manifest);
         const ids = new Set(input.observations.flatMap(r => r.relay.calls.map(c => c.callId)));
-        const runs = await Promise.all([primary, replay].map(plan => runMatrix(plan, evidence)));
-        for (const run of runs) {
-            const result = measureThresholds(JSON.parse(JSON.stringify(run.input)), evidence);
+        const args = [join(dir, "pilot.json"), join(dir, "approval.json"), evidence.trustedBudgetApprovalSha256];
+        await Bun.write(args[0]!, bytes);
+        await Bun.write(args[1]!, evidence.budgetApproval);
+        const first = await invoke(primary, ...args);
+        expect(first.code).toBe(0);
+        const primaryPath = join(dir, "primary.json");
+        const pin = sha256(first.bytes);
+        await Bun.write(primaryPath, first.bytes);
+        const pinned = { ...evidence, primaryRun: first.bytes, trustedPrimaryRunSha256: pin };
+        expect(await invoke(replay, ...args, primaryPath)).toMatchObject({ code: 2, bytes: "" });
+        expect(await invoke(replay, ...args, primaryPath, sha256(first.bytes.trimEnd())))
+            .toMatchObject({ code: 2, bytes: "" });
+        await expect(runMatrix(replay, evidence)).rejects.toThrow(/independently pinned/);
+        await expect(runMatrix(replay, { ...pinned, primaryRun: first.bytes.trimEnd() }))
+            .rejects.toThrow(/primary run bytes differ/);
+        const second = await invoke(replay, ...args, primaryPath, pin);
+        expect(second.code).toBe(0);
+        const primaryInput: ScoreInput = JSON.parse(first.bytes);
+        const replayInput: ScoreInput = JSON.parse(second.bytes);
+        for (const [run, proof, log] of [[primaryInput, evidence, first.audit], [replayInput, pinned, second.audit]] as const) {
+            const result = measureThresholds(run, proof);
             expect(result.numericConditionsMet).toBe(true);
             expect(result.independentAcceptance).toBe("UNVERIFIED");
-            expect(result.evidenceBinding?.manifestSha256).toBe(manifestSha256(run.input.manifest));
+            expect(result.evidenceBinding?.manifestSha256).toBe(manifestSha256(run.manifest));
             expect(result.report.attempts).toBe(2680);
-            expect(result.report.point.ratios.onVsPrime!).toBeGreaterThanOrEqual(1.30);
-            expect(result.report.bootstrap.ratios.onVsPrime.lowerBound!).toBeGreaterThanOrEqual(1.30);
+            expect(result.report.point.primaryMeetsTarget).toBe(true);
+            expect(result.report.bootstrap.primaryLowerMeetsTarget).toBe(true);
             expect(result.report.guards.onPassRateAtLeastPrime).toBe(true);
             expect(result.report.arms.prime.failures.fail).toBe(134);
             expect(result.report.arms.on.passes).toBe(670);
-            expect(run.receipts.every(r => r.trajectory && !r.violations.length)).toBe(true);
-            for (const row of run.input.observations) for (const call of row.relay.calls) ids.add(call.callId);
+            const records = log.trimEnd().split("\n").map(line => JSON.parse(line));
+            expect(records.pop().gate).toEqual(result);
+            expect(records).toHaveLength(2680);
+            expect(records.every(r => r.audit.trajectory && !r.audit.violations.length)).toBe(true);
+            for (const row of run.observations) for (const call of row.relay.calls) ids.add(call.callId);
+            if (run.manifest.runRole === "replay") {
+                expect(result.evidenceBinding?.primaryRunSha256).toBe(pin);
+                expect(result.pinnedPrimaryFailures).toEqual([]);
+                expect(result.pooledPassRateDifferenceLowerBounds).toEqual({
+                    onMinusPrime: 0.2, onMinusOff: 0, offMinusPrime: 0.2,
+                });
+            }
         }
         expect(ids.size).toBe((12 + 670 * 2) * 6);
+        replayInput.observations.at(-1)!.relay.calls[0]!.callId = primaryInput.observations[0]!.relay.calls[0]!.callId;
+        expect(measureThresholds(replayInput, pinned)).toMatchObject({
+            numericConditionsMet: false, evidenceBinding: null, failures: ["primary and replay cannot reuse relay call IDs"],
+        });
     } finally {
         await mock.stop(true);
         await rm(dir, { recursive: true, force: true });
     }
-}, 300_000);
+}, 1_200_000);
 
 test("header and URL routing share exact cached and reasoning accounting with per-call rounding", async () => {
     const marker = crypto.randomUUID();
@@ -279,6 +317,57 @@ test("unavailable, inconsistent and over-reservation receipts block scoring with
 const slot = { stage: "pilot", runId: "fixture", taskId: "controller", stratum: "harbor",
     seed: 1, arm: "on", environmentId: "fixture" } as const;
 
+test("verified late fail and error retain their outcomes and only receipt lag is exempt", async () => {
+    const mock = upstreamMock();
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    const timeoutMs = 1_500;
+    // Delay only the final receipt after the real process and relay have stopped.
+    const delayed = { ...relay, openAttempt(deadline?: number) {
+        const meter = relay.openAttempt(deadline);
+        return { ...meter, async finish() {
+            const result = await meter.finish();
+            await Bun.sleep(Math.max(0, deadline! - performance.now()) + 40);
+            return result;
+        } };
+    } };
+    try {
+        const { input } = await runMatrix(config("diagnostic", mock.url.origin));
+        const row = input.observations.find(r => r.arm === "prime")!;
+        for (const outcome of ["fail", "error", "pass"] as const) {
+            const script = outcome === "error" ? adapter + "\nprocess.exitCode = 1" : adapter;
+            const command = [process.execPath, "-e", script, "prime", outcome === "fail" ? "0" : "1",
+                "harbor", "pilot-fixture", tariff.model];
+            const { observation, audit } = await runAttempt(delayed, { ...slot, arm: "prime" }, command, timeoutMs);
+            expect(observation).toMatchObject({ outcome, postCutoffWork: false, tokens: 17, costMicros: 30 });
+            expect(audit.workStoppedMs).toBeLessThanOrEqual(timeoutMs);
+            expect(audit.finalReceiptMs).toBe(observation.timeMs);
+            const lag = observation.timeMs - timeoutMs;
+            expect(lag).toBeGreaterThan(0);
+            expect(audit.cleanupLagMs).toBe(outcome === "pass" ? 0 : lag);
+            // Project the short controller deadline onto the frozen scoring limit.
+            row.timeMs = LIMITS.timeMs + lag;
+            row.outcome = observation.outcome;
+            row.postCutoffWork = observation.postCutoffWork;
+            const report = scoreEvaluation(input);
+            expect(report.guards.budgetCompliant).toBe(outcome !== "pass");
+            if (outcome !== "pass") {
+                expect(report.arms.prime.failures[outcome]).toBe(1);
+                expect(report.arms.prime.deadlineReceiptLag).toEqual({ count: 1, maxMs: lag });
+                row.postCutoffWork = true;
+                expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
+                delete row.postCutoffWork;
+                expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
+            }
+        }
+        const missing = await runAttempt(delayed, slot, [process.execPath, "-e", "void 0"], timeoutMs);
+        expect(missing.observation.postCutoffWork).toBeUndefined();
+        expect(missing.audit.cleanupLagMs).toBe(0);
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+}, 60_000);
+
 test("controller kills a TERM-resistant grandchild after leader exit and reports actual cleanup lag", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
@@ -290,10 +379,12 @@ test("controller kills a TERM-resistant grandchild after leader exit and reports
             await fetch(env.OPENAI_BASE_URL + "/responses", {method:"POST", body:'{"model":"fixture"}'});
             setInterval(() => {}, 1000);
         `;
-        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], 400);
+        const timeoutMs = 1_500;
+        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], timeoutMs);
         expect(observation).toMatchObject({ outcome: "timeout", tokens: 17, costMicros: 30 });
+        expect(observation.postCutoffWork).toBeUndefined();
         expect(audit).toMatchObject({ cutoff: true, signals: ["SIGTERM", "SIGKILL"], exitCode: 0, violations: [] });
-        expect(audit.cleanupLagMs).toBe(observation.timeMs - 400);
+        expect(audit.cleanupLagMs).toBe(observation.timeMs - timeoutMs);
         expect(audit.cleanupLagMs).toBeGreaterThanOrEqual(90);
         expect(summarizeLag([audit, { cleanupLagMs: 0 }, { cleanupLagMs: 1 }]))
             .toEqual({ count: 2, maxMs: audit.cleanupLagMs });
@@ -316,8 +407,9 @@ test("a call from a TERM handler is a run violation and never reaches the provid
             });
             setInterval(() => {}, 1000);
         `;
-        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], 300);
+        const { observation, audit } = await runAttempt(relay, slot, [process.execPath, "-e", script], 1_500);
         expect(observation.outcome).toBe("error");
+        expect(observation.postCutoffWork).toBe(true);
         expect(audit.exitCode).toBe(0);
         expect(audit.violations).toContain("post-cutoff relay call");
         const expired = relay.openAttempt(performance.now() - 1);
@@ -399,7 +491,10 @@ test("a digest-matched late trajectory blocks the run even when the adapter clai
         const plan = config("diagnostic", mock.url.origin);
         for (const arm of ARMS) plan.commands[arm] = plan.commands[arm].map(arg =>
             arg.replace("new Date()", "new Date(Date.now() + 700000)"));
-        await expect(runMatrix(plan, undefined, a => receipts.push(a.observation.outcome)))
+        await expect(runMatrix(plan, undefined, a => {
+            expect(a.observation.postCutoffWork).toBe(true);
+            receipts.push(a.observation.outcome);
+        }))
             .rejects.toThrow(/post-cutoff ATIF step/);
         expect(receipts).toEqual(["error"]);
     } finally {

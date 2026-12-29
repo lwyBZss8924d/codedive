@@ -40,7 +40,7 @@ async function supervise(cmd: string[], cwd: string, meter: ReturnType<Relay["op
     const exit = await Promise.race([child.exited, timeout]);
     clearTimeout(timer!);
     meter.cutoff();
-    const stoppedAt = Date.now();
+    const cutoffAt = Date.now();
     const signals: string[] = [];
     // The leader may exit before a grandchild that ignores TERM.
     if (signalGroup(child.pid, "SIGTERM")) {
@@ -51,7 +51,7 @@ async function supervise(cmd: string[], cwd: string, meter: ReturnType<Relay["op
     const code = await child.exited;
     for (let i = 0; i < 50 && signalGroup(child.pid, 0); i++) await Bun.sleep(10);
     if (signalGroup(child.pid, 0)) throw new Error("attempt process group still alive");
-    return { timeout: exit === null, code, signals, stoppedAt };
+    return { timeout: exit === null, code, signals, cutoffAt };
 }
 
 export function summarizeLag(receipts: readonly { cleanupLagMs: number }[]) {
@@ -88,11 +88,11 @@ export async function runAttempt(relay: Relay, slot: Slot, command: string[], ti
         if (cmd[0]!.startsWith(".")) cmd[0] = resolve(cmd[0]!);
         const control = await supervise(cmd, cwd, meter, deadline).catch(error => {
             if (error.code !== "ENOENT" && error.code !== "EACCES") throw error;
-            return { timeout: false, code: -1, signals: [], stoppedAt: Date.now() };
+            return { timeout: false, code: -1, signals: [], cutoffAt: Date.now() };
         });
+        const workStoppedMs = Math.ceil(performance.now() - start);
         const { relay: receipt, violations, refused } = await meter.finish();
         const timeMs = Math.ceil(performance.now() - start);
-        const cleanupLagMs = control.timeout ? Math.max(0, timeMs - timeoutMs) : 0;
         const calls = receipt.calls;
         const tokens = calls.reduce((sum, c) => sum + c.inputTokens + c.outputTokens, 0);
         const costMicros = calls.reduce((sum, c) => sum + c.costMicros, 0);
@@ -106,7 +106,7 @@ export async function runAttempt(relay: Relay, slot: Slot, command: string[], ti
                 if (!bytes || !declared) throw new Error("incomplete adapter export");
                 trajectory = verifyTrajectory(bytes, {
                     contentSha256: declared.trajectorySha256,
-                    attemptId: meter.id, startedAtMs, cutoffMs: Math.min(startedAtMs + timeoutMs, control.stoppedAt),
+                    attemptId: meter.id, startedAtMs, cutoffMs: Math.min(startedAtMs + timeoutMs, control.cutoffAt),
                     requireChild: calls.some(c => c.scope === "child"),
                 });
                 if (!control.timeout && control.code === 0 && !control.signals.length && !refused) {
@@ -119,9 +119,17 @@ export async function runAttempt(relay: Relay, slot: Slot, command: string[], ti
             violations.push(error instanceof Error && error.message === "post-cutoff ATIF step"
                 ? error.message : "invalid trajectory or adapter result");
         }
-        if (violations.length || (!control.timeout && timeMs > timeoutMs)) outcome = "error";
+        if (violations.length) outcome = "error";
         const observation: Observation = { ...slot, outcome, timeMs, tokens, costMicros, relay: receipt };
-        const audit = { cleanupLagMs, signals: control.signals, exitCode: control.code,
+        if (violations.includes("post-cutoff relay call") || violations.includes("post-cutoff ATIF step")) {
+            observation.postCutoffWork = true;
+        } else if (!violations.length && trajectory && !control.timeout && workStoppedMs <= timeoutMs) {
+            observation.postCutoffWork = false;
+        }
+        // A late pass must remain a time breach even if the only delay was settlement.
+        const cleanupOnly = outcome === "timeout" || (outcome !== "pass" && observation.postCutoffWork === false);
+        const cleanupLagMs = cleanupOnly ? Math.max(0, timeMs - timeoutMs) : 0;
+        const audit = { workStoppedMs, finalReceiptMs: timeMs, cleanupLagMs, signals: control.signals, exitCode: control.code,
             cutoff: control.timeout, refused, trajectory, violations };
         return { observation, audit };
     } finally {

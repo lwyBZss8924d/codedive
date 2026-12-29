@@ -7,7 +7,8 @@ bun test bench/c02-runner/runner.test.ts bench/c02-scorer/score.test.ts bench/c0
 ```
 
 The suite starts real loopback servers and fresh mock adapter processes. It runs
-48 pilot attempts and two sets of 2,680 held-out attempts. Allow several minutes.
+48 pilot attempts, then 2,680 primary attempts and 2,680 replay attempts in
+sequence. Allow several minutes.
 The synthetic Prime adapter deliberately fails one held-out seed per task. The
 result exercises the numerical gate and provides no product performance evidence.
 
@@ -53,19 +54,27 @@ Example synthetic tariff in integer microdollars per million tokens
 
 Set `manifest.relayPolicySha256` to the output of the first command before
 freezing manifests. Run each authorized stage separately. Preserve the exact
-pilot bytes including the trailing newline. Supply the trusted digest separately
-from the approval document.
+pilot and primary stdout bytes, including the trailing newline. Obtain both
+trusted SHA-256 digests from independent authenticated records. Replay requires
+the primary file and its lowercase 64-hex digest as the final two arguments.
 
 ```sh
 bun bench/c02-runner/cli.ts --policy tariff.json
 bun bench/c02-runner/cli.ts pilot-config.json > pilot.json 2> pilot.jsonl
 bun bench/c02-runner/cli.ts primary-config.json pilot.json approval.json "$TRUSTED_DIGEST" > primary.json 2> primary.jsonl
-bun bench/c02-runner/cli.ts replay-config.json pilot.json approval.json "$TRUSTED_DIGEST" > replay.json 2> replay.jsonl
+bun bench/c02-runner/cli.ts replay-config.json pilot.json approval.json "$TRUSTED_DIGEST" primary.json "$TRUSTED_PRIMARY_SHA256" > replay.json 2> replay.jsonl
 bun bench/c02-scorer/score.ts primary.json
 bun bench/c02-scorer/check.ts primary.json pilot.json approval.json "$TRUSTED_DIGEST"
+bun bench/c02-scorer/check.ts replay.json pilot.json approval.json "$TRUSTED_DIGEST" primary.json "$TRUSTED_PRIMARY_SHA256"
 ```
 
 The runner checks held-out bindings with `preflightHeldOut` before dispatch.
+For programmatic replay, pass `primaryRun` and `trustedPrimaryRunSha256` in
+`HeldOutEvidence`. Replay must have a distinct run ID. After execution the
+gate rejects any reused relay call ID, checks each run's composite target and
+ON versus Prime pass count, and requires all three paired, pooled pass-rate
+lower bounds to be at least −5 percentage points.
+
 It rotates arm order from the cohort digest, runs each slot once and sends
 exactly `{ manifest, observations }` to stdout. Stderr carries per-attempt audit
 records and the final `measureThresholds` report. Exit 0 indicates a complete
@@ -126,8 +135,13 @@ using integer arithmetic. Missing or ambiguous bills block score output.
 At 600,000 ms the controller closes admission and sends SIGTERM to the group,
 then SIGKILL to survivors after 100 ms. Only cleanup and settlement of existing
 requests are allowed. The relay drains pending receipts for up to two seconds
-after group shutdown. Raw elapsed time includes settlement. A timeout stays
-a full-penalty failure and the audit reports `cleanupLagMs`, count and maximum.
-Post-cutoff calls or execution steps invalidate the run. An adapter crash or
+after group shutdown. The audit records elapsed milliseconds through confirmed
+group shutdown (`workStoppedMs`) and settlement (`finalReceiptMs`). A late
+`fail` or `error` retains its outcome and full penalty with `postCutoffWork: false`
+only when shutdown was timely, the ATIF export verified and the relay reported
+no violation. Missing proof invalidates a late failure. Controller timeouts
+keep their full penalty. The audit reports eligible `cleanupLagMs`, count and
+maximum. A late pass always breaches the deadline. Post-cutoff calls or ATIF
+steps set `postCutoffWork: true` and block score output. An adapter crash or
 absent export earns no credit. External verification of provider cancellation,
 trajectory authenticity, actual isolation and replay independence is still required.
