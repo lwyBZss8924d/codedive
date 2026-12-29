@@ -1,7 +1,7 @@
 // Check staged evidence bindings and numerical conditions offline. The caller
 // supplies the trusted approval digest from a separately authenticated decision.
 import {
-    ARMS, LIMITS, scoreEvaluation, validateRunManifest,
+    ARMS, LIMITS, pooledPassRateBounds, scoreEvaluation, validateRunManifest,
     type Observation, type RunManifest, type ScoreInput,
 } from "./score";
 import protocol from "./protocol.json";
@@ -13,6 +13,8 @@ export interface HeldOutEvidence {
     pilotRun: EvidenceBytes;
     budgetApproval: EvidenceBytes;
     trustedBudgetApprovalSha256: string;
+    primaryRun?: EvidenceBytes;
+    trustedPrimaryRunSha256?: string;
 }
 
 function sha256(bytes: EvidenceBytes): string {
@@ -135,10 +137,42 @@ function verifyHeldOutEvidence(
     if (observations.some(row => row.relay.calls.some(call => pilotCalls.has(call.callId)))) {
         throw new Error("pilot and held-out runs cannot reuse relay call IDs");
     }
-    return {
-        approvalSha256, pilotSha256, manifestSha256: currentManifestSha256, heldOutCohortSha256,
+    let primaryRunSha256: string | null = null;
+    let pinned: { run: ScoreInput; report: ReturnType<typeof scoreEvaluation> } | null = null;
+    if (manifest.runRole === "replay") {
+        if (evidence.primaryRun === undefined || evidence.trustedPrimaryRunSha256 === undefined) {
+            throw new Error("replay requires the primary run and an independently pinned digest");
+        }
+        primaryRunSha256 = sha256(evidence.primaryRun);
+        if (primaryRunSha256 !== digest(evidence.trustedPrimaryRunSha256, "trusted primary digest")) {
+            throw new Error("primary run bytes differ from the trusted digest");
+        }
+        const raw = readEvidence(evidence.primaryRun, "primary run");
+        const prior = validateRunManifest(object(raw, "primary run").manifest);
+        if (prior.runRole !== "primary" || prior.stage !== "held_out" || !hasStageShape(prior) ||
+            manifestSha256(prior) !== primary || cohortSha256(prior) !== heldOutCohortSha256 ||
+            prior.relayPolicySha256 !== manifest.relayPolicySha256) {
+            throw new Error("pinned primary does not match the approved primary manifest and cohort");
+        }
+        if (prior.runId === manifest.runId) throw new Error("primary and replay run IDs must differ");
+        if (prior.runId === pilot.runId) throw new Error("pilot and primary run IDs must differ");
+        const checked = scoreEvaluation(raw);
+        if (!checked.guards.budgetCompliant) throw new Error("pinned primary exceeded its budget");
+        const primaryCalls = new Set((raw as ScoreInput).observations.flatMap(row =>
+            row.relay.calls.map(call => call.callId)));
+        for (const id of primaryCalls) {
+            if (pilotCalls.has(id)) throw new Error("pilot and primary cannot reuse relay call IDs");
+        }
+        if (observations.some(row => row.relay.calls.some(call => primaryCalls.has(call.callId)))) {
+            throw new Error("primary and replay cannot reuse relay call IDs");
+        }
+        pinned = { run: raw as ScoreInput, report: checked };
+    }
+    const binding = {
+        approvalSha256, pilotSha256, primaryRunSha256, manifestSha256: currentManifestSha256, heldOutCohortSha256,
         requiredBudgetMicros, approvedMaxCostMicros: approval.approvedMaxCostMicros,
     };
+    return { binding, pinned };
 }
 
 export function preflightHeldOut(input: unknown, evidence: HeldOutEvidence) {
@@ -150,22 +184,36 @@ export function preflightHeldOut(input: unknown, evidence: HeldOutEvidence) {
         stage: manifest.stage,
         runRole: manifest.runRole,
         evidenceBindingsValid: true,
-        evidenceBinding: verifyHeldOutEvidence(manifest, evidence),
+        evidenceBinding: verifyHeldOutEvidence(manifest, evidence).binding,
         runAuthority: false,
         independentAcceptance: "UNVERIFIED",
     };
 }
 
+function individualFailures(report: ReturnType<typeof scoreEvaluation>) {
+    const failures: string[] = [];
+    const rules = protocol.requirements;
+    if (report.arms.prime.passes < rules.minimum_prime_passes) failures.push("insufficient Prime passes");
+    if (report.point.primaryMeetsTarget !== true) failures.push("primary point estimate absent or below target");
+    if (report.bootstrap.primaryLowerMeetsTarget !== true) failures.push("primary confidence bound absent or below target");
+    if (report.point.passRateDifferences.onMinusPrime < rules.on_minus_prime_observed_minimum) {
+        failures.push("onMinusPrime observed decline");
+    }
+    return failures;
+}
+
 export function measureThresholds(input: unknown, evidence?: HeldOutEvidence) {
     const report = scoreEvaluation(input);
     const run = input as ScoreInput; // The scorer validates the run before the gate uses it.
-    const { guards, point, bootstrap } = report;
+    const { guards, bootstrap } = report;
     const rules = protocol.requirements;
     const failures: string[] = [];
     if (!hasStageShape(run.manifest)) failures.push("cohort size or seed count mismatch for stage");
     if (!guards.budgetCompliant) failures.push("budget exceeded");
 
-    let evidenceBinding: ReturnType<typeof verifyHeldOutEvidence> | null = null;
+    let evidenceBinding: ReturnType<typeof verifyHeldOutEvidence>["binding"] | null = null;
+    let pooled: ReturnType<typeof pooledPassRateBounds> | null = null;
+    let primaryChecks: ReturnType<typeof individualFailures> | null = null;
     if (report.stage === "pilot") {
         if (evidence !== undefined) failures.push("held-out approval evidence cannot be used for a pilot");
     } else {
@@ -173,30 +221,29 @@ export function measureThresholds(input: unknown, evidence?: HeldOutEvidence) {
             failures.push("held-out run requires a completed pilot and externally pinned budget approval");
         } else {
             try {
-                evidenceBinding = verifyHeldOutEvidence(run.manifest, evidence, run.observations);
+                const { binding, pinned } = verifyHeldOutEvidence(run.manifest, evidence, run.observations);
+                if (pinned) {
+                    primaryChecks = individualFailures(pinned.report);
+                    pooled = pooledPassRateBounds(pinned.run, run);
+                }
+                evidenceBinding = binding;
             } catch (error) {
                 failures.push(error instanceof Error ? error.message : "unusable held-out evidence");
             }
         }
-        if (report.arms.prime.passes < rules.minimum_prime_passes) failures.push("insufficient Prime passes");
-
-        if (point.primaryMeetsTarget !== true) {
-            failures.push("primary point estimate absent or below target");
-        }
-        if (bootstrap.primaryLowerMeetsTarget !== true) {
-            failures.push("primary confidence bound absent or below target");
-        }
-        for (const [name, delta] of Object.entries(point.passRateDifferences)) {
-            if (delta < rules.observed_minimum) failures.push(name + " observed decline");
-        }
-        for (const [name, delta] of Object.entries(bootstrap.passRateDifferenceLowerBounds)) {
-            if (!(delta > rules.lower_bound_strictly_greater_than)) failures.push(name + " confidence margin");
+        failures.push(...individualFailures(report));
+        for (const failure of primaryChecks ?? []) failures.push("pinned primary " + failure);
+        const bounds = pooled ?? bootstrap.passRateDifferenceLowerBounds;
+        for (const [name, delta] of Object.entries(bounds)) {
+            if (!(delta >= rules.lower_bound_minimum)) failures.push(name + " confidence margin");
         }
     }
     return {
         stage: report.stage,
         pilotComplete: report.stage === "pilot" && failures.length === 0,
         numericConditionsMet: report.stage === "held_out" && failures.length === 0,
+        pooledPassRateDifferenceLowerBounds: pooled,
+        pinnedPrimaryFailures: primaryChecks,
         evidenceBinding,
         failures,
         independentAcceptance: "UNVERIFIED",
@@ -206,30 +253,35 @@ export function measureThresholds(input: unknown, evidence?: HeldOutEvidence) {
 
 async function evidenceFiles(
     pilotPath: string, approvalPath: string, trustedBudgetApprovalSha256: string,
+    primaryPath?: string, trustedPrimaryRunSha256?: string,
 ): Promise<HeldOutEvidence> {
     return {
         pilotRun: new Uint8Array(await Bun.file(pilotPath).arrayBuffer()),
         budgetApproval: new Uint8Array(await Bun.file(approvalPath).arrayBuffer()),
         trustedBudgetApprovalSha256,
+        ...(primaryPath ? { primaryRun: await Bun.file(primaryPath).bytes(), trustedPrimaryRunSha256 } : {}),
     };
 }
 
 if (import.meta.main) {
-    const usage = "Usage: bun bench/c02-scorer/check.ts run.json [pilot.json approved-budget.json trusted-approval-sha256]\n" +
-        "       bun bench/c02-scorer/check.ts --preflight manifest.json pilot.json approved-budget.json trusted-approval-sha256";
+    const usage = "Usage: bun bench/c02-scorer/check.ts run.json [pilot.json approval.json approval-sha256 [primary.json primary-sha256]]\n" +
+        "       bun bench/c02-scorer/check.ts --preflight manifest.json pilot.json approval.json approval-sha256 [primary.json primary-sha256]";
     try {
         const args = process.argv.slice(2);
         if (args[0] === "--preflight") {
-            const [, manifestPath, pilotPath, approvalPath, trustedDigest] = args;
-            if (args.length !== 5 || !manifestPath || !pilotPath || !approvalPath || !trustedDigest) throw new Error(usage);
-            const evidence = await evidenceFiles(pilotPath, approvalPath, trustedDigest);
+            const [, manifestPath, pilotPath, approvalPath, trustedDigest, primaryPath, primaryDigest] = args;
+            if (![5, 7].includes(args.length) || !manifestPath || !pilotPath || !approvalPath || !trustedDigest ||
+                (args.length === 7 && (!primaryPath || !primaryDigest))) throw new Error(usage);
+            const evidence = await evidenceFiles(pilotPath, approvalPath, trustedDigest, primaryPath, primaryDigest);
             const result = preflightHeldOut(await Bun.file(manifestPath).json(), evidence);
             console.log(JSON.stringify(result, null, 2));
         } else {
-            const [runPath, pilotPath, approvalPath, trustedDigest] = args;
+            const [runPath, pilotPath, approvalPath, trustedDigest, primaryPath, primaryDigest] = args;
+            if (!runPath || ![1, 4, 6].includes(args.length) ||
+                (args.length === 6 && (!primaryPath || !primaryDigest))) throw new Error(usage);
             const evidence = pilotPath && approvalPath && trustedDigest ?
-                await evidenceFiles(pilotPath, approvalPath, trustedDigest) : undefined;
-            if (!runPath || (args.length !== 1 && (args.length !== 4 || evidence === undefined))) throw new Error(usage);
+                await evidenceFiles(pilotPath, approvalPath, trustedDigest, primaryPath, primaryDigest) : undefined;
+            if (args.length !== 1 && evidence === undefined) throw new Error(usage);
             const result = measureThresholds(await Bun.file(runPath).json(), evidence);
             console.log(JSON.stringify(result, null, 2));
             if (!result.numericConditionsMet) process.exitCode = 1;

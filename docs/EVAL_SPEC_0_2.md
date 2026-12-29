@@ -45,9 +45,13 @@ matched measurements. Preserve all raw attempts, failures and prior decisions.
 ## Cost and outcomes
 
 Protocol v2 revision 2 clarified deadline accounting before pilot admission.
-Revision 3 fixes the timing unit and the inclusive threshold comparison.
-Keep the preceding proposal and raw results. The schema, weights and caps
-stay unchanged.
+Revision 3 fixed the timing unit and the inclusive threshold comparison.
+Revision 4 binds the primary artifact to replay, separates cleanup from
+continued work and pairs the two runs for the quality margins. Earlier
+revisions required a nonnegative observed difference for all three pairs
+and a separate lower bound strictly above minus five points in each run.
+Keep those proposals and any original results. Weights, sample counts,
+the speed and quality composite, and spending caps stay unchanged.
 
 Each attempt has a 600-second wall-clock limit, a cumulative billed-token
 limit of **524,288**, and a provider-relay-enforced cost limit of **USD 0.50**.
@@ -95,6 +99,13 @@ deadline invalidates the run. Record that case as an error with its actual
 time and withhold acceptance if the controller evidence is absent. The
 scorer cannot independently establish when a process stopped.
 
+For a late `fail` or `error`, require the controller to record
+`postCutoffWork: false` after verifying that all work ended on time.
+Retain the outcome, full time penalty, cleanup lag and every charge.
+Preserve both the time when work stopped and the final receipt time outside
+the scoring report. A missing declaration on a late failure, any late pass,
+any `postCutoffWork: true` or any token or cost breach invalidates the run.
+
 ## Score and quality guard
 
 Let P be passes divided by all assigned attempts. Let T be mean charged
@@ -108,8 +119,11 @@ With a zero comparator rate or zero elapsed denominator, the ratio is
 undefined. A zero ON pass rate against a valid comparator scores zero.
 Use no smoothing. Fewer than 30 Prime passes across the 670 held-out attempts
 leaves that run's primary comparison inconclusive. The primary ratio and its
-one-sided 95% lower bound must each reach 1.30. ON must preserve the observed
-pass rates of Prime and OFF. OFF must preserve the observed Prime pass rate.
+one-sided 95% lower bound must each reach 1.30 in **each** run. ON must
+match or exceed the observed Prime pass count in each run. Even one fewer
+pass blocks acceptance. With equal underlying accuracy, independent runs,
+exchangeable outcomes and few ties, a speed-only improvement clears this
+observed-count rule in roughly 25% of two-run evaluations.
 
 The controller rounds elapsed time up once to whole milliseconds. Supply
 `timeMs` as a nonnegative safe integer. The scorer rejects fractional inputs.
@@ -130,10 +144,17 @@ than 500 strictly below the target. The report retains this count in
 Resample paired task clusters within each stratum. Keep all seeds and arms
 for each draw of a task. Use 10,000 replicates, Mulberry32 seed 12345 and the
 nearest-rank fifth percentile. Report undefined ratio draws explicitly. An
-undefined draw leaves the corresponding lower bound undefined. The lower
-bounds of ON minus Prime, ON minus OFF and OFF minus Prime must each exceed
-minus five percentage points. Apply every rule independently to the primary
-and replay runs.
+undefined draw leaves the corresponding lower bound undefined.
+
+Report all three observed pass-rate differences separately for each run.
+The primary-only check screens their per-run one-sided 95% lower bounds.
+The replay check applies the quality margins to the **pooled** lower bounds
+of ON minus Prime, ON minus OFF and OFF minus Prime. Each must be at least
+minus five percentage points. Draw a matched task once within its stratum
+and carry its five seeds, four arms and both runs together. Each arm then
+has 1,340 attempts per replicate. The two measurements of one task share a
+cluster. Use `pooledPassRateDifferenceLowerBounds` for this decision. Keep
+the per-run composite thresholds and observed ON versus Prime rule above.
 
 Report denominators and outcomes by stratum and arm, pooled uncertainty,
 ON/OFF and ON/Prime-high gains, p50 and p95 raw latency, penalized duration,
@@ -153,6 +174,8 @@ bun bench/c02-scorer/score.ts pilot.json
 bun bench/c02-scorer/check.ts pilot.json
 bun bench/c02-scorer/check.ts --preflight held-manifest.json pilot.json approved-budget.json trusted-approval-sha256
 bun bench/c02-scorer/check.ts held-run.json pilot.json approved-budget.json trusted-approval-sha256
+bun bench/c02-scorer/check.ts --preflight replay-manifest.json pilot.json approved-budget.json trusted-approval-sha256 primary.json trusted-primary-sha256
+bun bench/c02-scorer/check.ts replay.json pilot.json approved-budget.json trusted-approval-sha256 primary.json trusted-primary-sha256
 ```
 
 - A run document has `manifest` and `observations`. Its manifest has `protocol`
@@ -189,6 +212,13 @@ bun bench/c02-scorer/check.ts held-run.json pilot.json approved-budget.json trus
   to both independent manifest digests. The pilot digest and trusted approval
   digest cover the exact artifact bytes. The checker rejects overlapping
   pilot and held-out task IDs, reused run IDs and reused relay call IDs.
+- For replay, pass the exact primary file as `primaryRun` and its digest
+  from an authenticated, independent record as `trustedPrimaryRunSha256`.
+  The checker verifies the primary's budget, complete matrix, approved
+  manifest, cohort and relay policy. The run IDs must differ. After replay
+  the checker compares all root and child call IDs across every observation.
+  Preflight checks only the records that already exist. Separate credentials
+  or renamed files alone cannot establish independent execution.
 
 A passing `--preflight` reports coherent evidence bindings for the frozen
 held-out manifest before observations exist. It explicitly records

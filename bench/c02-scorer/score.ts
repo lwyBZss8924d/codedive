@@ -46,6 +46,7 @@ export interface Observation {
     environmentId: string;
     outcome: Outcome;
     timeMs: number;
+    postCutoffWork?: boolean;
     tokens: number;
     costMicros: number;
     relay: {
@@ -241,15 +242,22 @@ function readMatrix(input: unknown) {
         const tokens = numberAt(raw.tokens, `${path}.tokens`, true);
         const costMicros = numberAt(raw.costMicros, `${path}.costMicros`, true);
         const outcome = enumAt(raw.outcome, OUTCOMES, `${path}.outcome`);
+        const postCutoffWork = raw.postCutoffWork;
+        if (postCutoffWork !== undefined && typeof postCutoffWork !== "boolean") {
+            throw new Error(`${path}.postCutoffWork must be a boolean`);
+        }
         const observation = {
             stage, runId, taskId, stratum, seed, arm, environmentId, tokens, costMicros, outcome,
+            postCutoffWork,
             timeMs: numberAt(raw.timeMs, `${path}.timeMs`, true),
             relay: readRelay(raw.relay, `${path}.relay`, relayPolicySha256, usedCallIds, tokens, costMicros, outcome),
         };
-        // A controller timeout means the deadline fired. Its last receipt
-        // can arrive after teardown. Never grant credit for that interval.
-        const breaches = BUDGET_FIELDS.filter(field =>
-            !(field === "timeMs" && observation.outcome === "timeout") && observation[field] > LIMITS[field]);
+        // A controller timeout carries a cutoff. Other failures need an
+        // explicit controller observation to distinguish lag from more work.
+        const cleanupOnly = outcome === "timeout" || (outcome !== "pass" && postCutoffWork === false);
+        const breaches = BUDGET_FIELDS.filter(field => field === "timeMs"
+            ? postCutoffWork === true || (!cleanupOnly && observation.timeMs > LIMITS.timeMs)
+            : observation[field] > LIMITS[field]);
         const effective = breaches.length > 0 ? "overBudget" : observation.outcome;
         slot.set(arm, {
             ...observation,
@@ -310,7 +318,7 @@ function armSummary(rows: readonly ScoredObservation[]) {
     const deadlineReceiptLag = { count: 0, maxMs: 0 };
     for (const row of rows) {
         observedOutcomes[row.outcome]++;
-        if (row.outcome === "timeout" && row.timeMs > LIMITS.timeMs) {
+        if (row.outcome !== "pass" && !row.breaches.includes("timeMs") && row.timeMs > LIMITS.timeMs) {
             deadlineReceiptLag.count++;
             deadlineReceiptLag.maxMs = Math.max(deadlineReceiptLag.maxMs, row.timeMs - LIMITS.timeMs);
         }
@@ -358,7 +366,9 @@ function estimate(scores: ArmMap<Totals>) {
             throw new Error("unsafe aggregate timing or pass count");
         }
     }
-    const rate = (arm: Arm) => scores[arm].passes / scores[arm].n;
+    // Every paired sample has the same denominator across arms. Subtract
+    // the counts first so an exact five-point difference stays on the boundary.
+    const delta = (left: Arm, right: Arm) => (scores[left].passes - scores[right].passes) / scores[left].n;
     const primary = squared(scores.on, scores.prime);
     return {
         primaryMeetsTarget: primary === null ? null : 100n * primary.numerator >= 169n * primary.denominator,
@@ -369,9 +379,9 @@ function estimate(scores: ArmMap<Totals>) {
             offVsPrime: displayRatio(squared(scores.off, scores.prime)),
         },
         passRateDifferences: {
-            onMinusPrime: rate("on") - rate("prime"),
-            onMinusOff: rate("on") - rate("off"),
-            offMinusPrime: rate("off") - rate("prime"),
+            onMinusPrime: delta("on", "prime"),
+            onMinusOff: delta("on", "off"),
+            offMinusPrime: delta("off", "prime"),
         },
     };
 }
@@ -446,6 +456,28 @@ function bootstrap(strata: Record<Stratum, ArmMap<Totals>[]>) {
             offMinusPrime: nearestRank(differences.offMinusPrime, BOOTSTRAP.lowerPercentile),
         },
     };
+}
+
+// Both runs use the same task and seed cohort. Resample each task only
+// once per selection, carrying both runs and all arms along together.
+export function pooledPassRateBounds(primary: ScoreInput, replay: ScoreInput) {
+    const first = readMatrix(primary);
+    const second = readMatrix(replay);
+    const paired = (stratum: Stratum) => {
+        const tasks = first.strata[stratum];
+        const other = second.strata[stratum];
+        if (tasks.length !== other.length) throw new Error("unpaired replay stratum");
+        return tasks.map((task, index) => byArm(arm => {
+            const left = task[arm], right = other[index]![arm];
+            if (left.length !== right.length || left.some((row, i) =>
+                row.taskId !== right[i]!.taskId || row.seed !== right[i]!.seed)) {
+                throw new Error("unpaired replay task or seed");
+            }
+            return totals([...left, ...right]);
+        }));
+    };
+    return bootstrap({ prime_envs: paired("prime_envs"), harbor: paired("harbor") })
+        .passRateDifferenceLowerBounds;
 }
 
 export function scoreEvaluation(input: unknown) {

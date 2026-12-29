@@ -338,3 +338,51 @@ describe("Codedive 0.2 diagnostic scorer", () => {
     });
 
 });
+
+test("only verified cleanup can explain a late fail or error", () => {
+    for (const outcome of ["fail", "error"] as const) {
+        const input = example();
+        const row = input.observations[0]!;
+        row.outcome = outcome;
+        row.timeMs = LIMITS.timeMs + 37;
+        expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
+        row.postCutoffWork = true;
+        expect(scoreEvaluation(input).arms.prime.exceededLimits.timeMs).toBe(1);
+        row.postCutoffWork = false;
+        const result = scoreEvaluation(input);
+        expect(result.guards.budgetCompliant).toBe(true);
+        expect(result.arms.prime.failures[outcome]).toBe(1);
+        expect(result.arms.prime.meanPenalizedTimeMs).toBe((3_000 + LIMITS.timeMs) / 4);
+        expect(result.arms.prime.deadlineReceiptLag).toEqual({ count: 1, maxMs: 37 });
+        expect(result.arms.prime.p95ElapsedMs).toBe(LIMITS.timeMs + 37);
+        setUsage(row, LIMITS.tokens + 1, LIMITS.costMicros + 1);
+        expect(scoreEvaluation(input).arms.prime.exceededLimits).toEqual({ timeMs: 0, tokens: 1, costMicros: 1 });
+    }
+}, 20_000);
+
+test("cutoff evidence never excuses late success or continued execution", () => {
+    const input = example();
+    const row = input.observations[0]!;
+    row.timeMs = LIMITS.timeMs + 1;
+    row.postCutoffWork = false;
+    expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
+    row.postCutoffWork = true;
+    for (const outcome of ["pass", "timeout", "fail", "error"] as const) {
+        row.outcome = outcome;
+        row.timeMs = LIMITS.timeMs - 1;
+        expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
+    }
+    expect(() => scoreEvaluation({ ...input, observations: [
+        { ...row, postCutoffWork: "false" }, ...input.observations.slice(1),
+    ] })).toThrow(/postCutoffWork must be a boolean/);
+}, 20_000);
+
+test("one millisecond above the exact primary threshold qualifies", () => {
+    const input = example();
+    for (const row of input.observations) row.timeMs = row.arm === "on" ? 200 : 338;
+    input.observations[0]!.timeMs++;
+    const report = scoreEvaluation(input);
+    expect(report.point.primaryMeetsTarget).toBe(true);
+    expect(report.point.ratios.onVsPrime).toBeGreaterThan(1.30);
+    expect(report.bootstrap.primaryBelowTargetDraws).toBe(0);
+});

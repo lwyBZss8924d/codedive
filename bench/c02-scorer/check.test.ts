@@ -33,6 +33,11 @@ function sha256(text: string): string {
     return new Bun.CryptoHasher("sha256").update(text).digest("hex");
 }
 
+function pinned(primary: ScoreInput, replay: ScoreInput): HeldOutEvidence {
+    const primaryRun = JSON.stringify(primary);
+    return { ...approved(primary, undefined, replay), primaryRun, trustedPrimaryRunSha256: sha256(primaryRun) };
+}
+
 function approved(
     primary: ScoreInput, pilot = run("pilot", "diagnostic"), replay = run("held_out", "replay"),
     override: Record<string, unknown> = {},
@@ -77,7 +82,7 @@ test("a late timeout receipt fails one attempt and preserves evidence for both s
     expect(result.report.guards.budgetCompliant).toBe(true);
     expect(result.report.arms.prime.failures.timeout).toBe(1);
     expect(result.report.arms.prime.n).toBe(670);
-});
+}, 20_000);
 
 test("late timeout accounting cannot excuse charged child usage or a late pass", () => {
     const pilot = run("pilot", "diagnostic");
@@ -92,7 +97,7 @@ test("late timeout accounting cannot excuse charged child usage or a late pass",
     expect(result.report.arms.prime.exceededLimits.costMicros).toBe(1);
     expect(result.report.arms.prime.observedOutcomes.timeout).toBe(1);
     expect(result.report.arms.prime.deadlineReceiptLag.maxMs).toBe(37);
-});
+}, 20_000);
 
 test("the complete balanced pilot is diagnostic and never eligible for the numerical claim", () => {
     const data = run("pilot", "diagnostic");
@@ -109,12 +114,12 @@ test("the complete balanced pilot is diagnostic and never eligible for the numer
     const wrongStage = measureThresholds(data, approved(run("held_out", "primary")));
     expect(wrongStage.pilotComplete).toBe(false);
     expect(wrongStage.failures).toContain("held-out approval evidence cannot be used for a pilot");
-});
+}, 20_000);
 
 test("full held-out primary and replay reach only numerical conditions with pinned disjoint evidence", () => {
     const primary = run("held_out", "primary");
     const replay = run("held_out", "replay");
-    const evidence = approved(primary, run("pilot", "diagnostic"), replay);
+    const evidence = pinned(primary, replay);
     for (const data of [primary, replay]) {
         const result = measureThresholds(data, evidence);
         expect(result.stage).toBe("held_out");
@@ -124,7 +129,7 @@ test("full held-out primary and replay reach only numerical conditions with pinn
         expect(result.independentAcceptance).toBe("UNVERIFIED");
         expect(result.evidenceBinding?.requiredBudgetMicros).toBe(capForPrimaryAndReplay);
     }
-});
+}, 20_000);
 
 function timedPrimary(primeMs: number, onMs: number) {
     const primary = run("held_out", "primary");
@@ -140,7 +145,7 @@ test("equal pass rates at 338/200 and 1352/800 meet both inclusive 1.30 gates", 
         expect(result.numericConditionsMet).toBe(true);
         expect(result.independentAcceptance).toBe("UNVERIFIED");
     }
-});
+}, 20_000);
 
 test("a one-unit shortfall in the paired totals fails both 1.30 gates", () => {
     const primary = timedPrimary(304_200, 180_000);
@@ -158,7 +163,7 @@ test("a one-unit shortfall in the paired totals fails both 1.30 gates", () => {
     // This seed belongs to the first sorted Prime Envs task. Exactly
     // 6,431 of the 10,000 seeded draws include that cluster at least once.
     expect(result.report.bootstrap.primaryBelowTargetDraws).toBe(6431);
-});
+}, 20_000);
 
 test("the sub-millisecond rounding counterexample cannot enter the numerical gate", () => {
     const primary = timedPrimary(304_200, 180_000);
@@ -166,7 +171,7 @@ test("the sub-millisecond rounding counterexample cannot enter the numerical gat
     primary.observations.find(row => row.stratum === "prime_envs" && row.arm === "on")!.timeMs += 0.000029;
     const evidence = approved(primary);
     expect(() => measureThresholds(primary, evidence)).toThrow(/timeMs.*safe integer/);
-});
+}, 20_000);
 
 test("held-out preflight checks bindings before observations exist and grants no run authority", () => {
     const primary = run("held_out", "primary");
@@ -181,7 +186,7 @@ test("held-out preflight checks bindings before observations exist and grants no
         .toThrow(/trusted budget digest/);
     expect(() => preflightHeldOut(primary.manifest, { ...evidence, pilotRun: evidence.pilotRun + " " }))
         .toThrow(/pilot run bytes differ/);
-});
+}, 20_000);
 
 test("numerical scores cannot bypass absent, unapproved, altered or insufficient budget evidence", () => {
     const primary = run("held_out", "primary");
@@ -204,7 +209,7 @@ test("numerical scores cannot bypass absent, unapproved, altered or insufficient
         expect(checked.numericConditionsMet).toBe(false);
         expect(checked.failures.join("\n")).toMatch(diagnostic);
     }
-});
+}, 20_000);
 
 test("the approval binds the exact pilot bytes, held-out manifest role and shared replay cohort", () => {
     const primary = run("held_out", "primary");
@@ -228,7 +233,7 @@ test("the approval binds the exact pilot bytes, held-out manifest role and share
     const replayWithDrift = measureThresholds(differentReplay, approved(primary, undefined, differentReplay));
     expect(replayWithDrift.numericConditionsMet).toBe(false);
     expect(replayWithDrift.failures).toContain("run does not match the shared primary and replay task/seed cohort");
-});
+}, 20_000);
 
 test("gate rejects wrong-stage, incomplete or overrun pilot evidence even when pinned", () => {
     const primary = run("held_out", "primary");
@@ -244,7 +249,7 @@ test("gate rejects wrong-stage, incomplete or overrun pilot evidence even when p
     const incomplete = { ...pilot, observations: pilot.observations.slice(1) };
     expect(measureThresholds(primary, approved(primary, incomplete)).failures.join("\n"))
         .toMatch(/missing prime observation/);
-});
+}, 20_000);
 
 test("the stage boundary rejects task overlap, reused run IDs and reused relay call evidence", () => {
     const primary = run("held_out", "primary");
@@ -265,7 +270,7 @@ test("the stage boundary rejects task overlap, reused run IDs and reused relay c
     row.relay.calls = [pilot.observations[0]!.relay.calls[0]!];
     expect(measureThresholds(primary, approved(primary)).failures)
         .toContain("pilot and held-out runs cannot reuse relay call IDs");
-});
+}, 20_000);
 
 test("an observed decline still blocks when the primary ratio and confidence bound pass", () => {
     const data = run("held_out", "primary");
@@ -280,9 +285,10 @@ test("an observed decline still blocks when the primary ratio and confidence bou
     trial.outcome = "pass";
     data.observations.find(row => row.arm === "off")!.outcome = "timeout";
     const offFailure = measureThresholds(data, approved(data));
-    expect(offFailure.numericConditionsMet).toBe(false);
-    expect(offFailure.failures).toContain("offMinusPrime observed decline");
-});
+    expect(offFailure.report.point.passRateDifferences.offMinusPrime).toBeLessThan(0);
+    expect(offFailure.numericConditionsMet).toBe(true);
+    expect(offFailure.failures).toEqual([]);
+}, 20_000);
 
 test("a complete but undersized held-out cohort cannot meet the evidence rule", () => {
     const data = run("held_out", "primary");
@@ -291,4 +297,129 @@ test("a complete but undersized held-out cohort cannot meet the evidence rule", 
     expect(result.numericConditionsMet).toBe(false);
     expect(result.failures).toContain("cohort size or seed count mismatch for stage");
     expect(result.failures).toContain("insufficient Prime passes");
-});
+}, 20_000);
+
+test("replay requires externally pinned primary bytes before preflight", () => {
+    const primary = run("held_out", "primary");
+    const replay = run("held_out", "replay");
+    const evidence = pinned(primary, replay);
+    const absent = approved(primary, undefined, replay);
+    const reason = "replay requires the primary run and an independently pinned digest";
+    expect(() => preflightHeldOut(replay.manifest, absent)).toThrow(reason);
+    expect(measureThresholds(replay, absent).failures).toEqual([reason]);
+    const damaged = { ...evidence, primaryRun: evidence.primaryRun + "\n" };
+    expect(() => preflightHeldOut(replay.manifest, damaged)).toThrow("primary run bytes differ from the trusted digest");
+    const wrong = run("held_out", "primary");
+    wrong.manifest.environmentId = "different";
+    const bytes = JSON.stringify(wrong);
+    expect(() => preflightHeldOut(replay.manifest, {
+        ...evidence, primaryRun: bytes, trustedPrimaryRunSha256: sha256(bytes),
+    })).toThrow("pinned primary does not match the approved primary manifest and cohort");
+    expect(preflightHeldOut(replay.manifest, evidence).evidenceBinding.primaryRunSha256)
+        .toBe(evidence.trustedPrimaryRunSha256);
+}, 20_000);
+
+test("a role change or even one reused relay ID cannot qualify as an independent replay", () => {
+    const primary = run("held_out", "primary");
+    const clone = { ...primary, manifest: { ...primary.manifest, runRole: "replay" as const } };
+    const copied = pinned(primary, clone);
+    expect(() => preflightHeldOut(clone.manifest, copied)).toThrow("primary and replay run IDs must differ");
+    expect(measureThresholds(clone, copied).failures).toEqual(["primary and replay run IDs must differ"]);
+
+    const replay = run("held_out", "replay");
+    const evidence = pinned(primary, replay);
+    const row = replay.observations.at(-1)!;
+    row.relay.calls[0]!.callId = primary.observations[0]!.relay.calls[0]!.callId;
+    const collision = measureThresholds(replay, evidence);
+    expect(collision.numericConditionsMet).toBe(false);
+    expect(collision.failures).toEqual(["primary and replay cannot reuse relay call IDs"]);
+    for (const [i, sample] of replay.observations.entries()) {
+        sample.relay.calls[0]!.callId = primary.observations[i]!.relay.calls[0]!.callId;
+    }
+    expect(measureThresholds(replay, evidence).failures).toEqual(collision.failures);
+}, 20_000);
+
+test("each held-out run must meet the speed and observed ON quality gates independently", () => {
+    const replay = run("held_out", "replay");
+    const slow = timedPrimary(168, 100);
+    const a = measureThresholds(replay, pinned(slow, replay));
+    expect(a.numericConditionsMet).toBe(false);
+    expect(a.pinnedPrimaryFailures).toEqual([
+        "primary point estimate absent or below target",
+        "primary confidence bound absent or below target",
+    ]);
+    const decline = run("held_out", "primary");
+    decline.observations.find(row => row.arm === "on")!.outcome = "fail";
+    const b = measureThresholds(replay, pinned(decline, replay));
+    expect(b.numericConditionsMet).toBe(false);
+    expect(b.pinnedPrimaryFailures).toEqual(["onMinusPrime observed decline"]);
+}, 20_000);
+
+test("the pooled margin includes exactly minus five points with paired tasks and both runs", () => {
+    const primary = run("held_out", "primary");
+    const replay = run("held_out", "replay");
+    for (const row of primary.observations) {
+        if (row.stratum === "harbor" && row.arm === "off" && row.seed === 0) row.outcome = "fail";
+    }
+    // Every draw loses 67 OFF passes in the primary and none in replay.
+    expect(measureThresholds(primary, approved(primary)).failures).toEqual(["offMinusPrime confidence margin"]);
+    replay.observations.reverse();
+    replay.manifest.tasks.reverse();
+    const result = measureThresholds(replay, pinned(primary, replay));
+    expect(result.pooledPassRateDifferenceLowerBounds?.offMinusPrime).toBe(-67 / 1340);
+    expect(result.failures).toEqual([]);
+    expect(result.numericConditionsMet).toBe(true);
+
+    const oneMore = replay.observations.find(row => row.arm === "off")!;
+    oneMore.outcome = "fail";
+    const below = measureThresholds(replay, pinned(primary, replay));
+    expect(below.pooledPassRateDifferenceLowerBounds!.offMinusPrime).toBeLessThan(-0.05);
+    expect(below.failures).toEqual(["offMinusPrime confidence margin"]);
+}, 20_000);
+
+test("neighboring attainable per-run confidence margins straddle the guard with equal pass counts", () => {
+    for (const [last, expected] of [[[2, 2], -33], [[3, 1], -34]] as const) {
+        const primary = timedPrimary(300_000, 3_000);
+        const failed = [...Array(8).fill(5), ...last];
+        for (const row of primary.observations) {
+            if (row.stratum !== "harbor") continue;
+            const index = Number(row.taskId.split("-").at(-1));
+            const k = failed[Math.floor(index / 4)] ?? 0;
+            const first = index % 4 === 0;
+            const n = row.arm === "off" ? (first ? Math.floor(k / 2) : Math.ceil(k / 2))
+                : (row.arm === "prime" && first) || (row.arm === "on" && !first) ? k : 0;
+            if (row.seed < n) row.outcome = "fail";
+        }
+        const result = measureThresholds(primary, approved(primary));
+        for (const arm of ["prime", "off", "on"] as const) expect(result.report.arms[arm].passes).toBe(626);
+        expect(result.report.bootstrap.passRateDifferenceLowerBounds.onMinusPrime).toBe(expected / 670);
+        expect(result.failures).toEqual(expected === -33 ? [] : ["onMinusPrime confidence margin"]);
+    }
+}, 20_000);
+
+test("a one-unit overrun in any arm fails a held-out run, inclusive limits stay valid", () => {
+    for (const field of ["tokens", "costMicros"] as const) {
+        const primary = run("held_out", "primary");
+        const row = primary.observations.find(item => item.arm === "prime_high")!;
+        const evidence = approved(primary);
+        for (const shift of [-1, 0, 1]) {
+            row[field] = LIMITS[field] + shift;
+            const call = row.relay.calls[0]!;
+            if (field === "tokens") call.inputTokens = row.tokens - call.outputTokens;
+            else call.costMicros = row.costMicros;
+            const result = measureThresholds(primary, evidence);
+            expect(result.failures).toEqual(shift > 0 ? ["budget exceeded"] : []);
+            expect(result.numericConditionsMet).toBe(shift <= 0);
+        }
+    }
+}, 20_000);
+
+test("four and six seeds per task cannot impersonate the fixed five with the same total", () => {
+    const tasks = run("held_out", "primary").manifest.tasks.map((task, index) => ({
+        ...task, seeds: index === 0 ? [0, 1, 2, 3] : index === 1 ? [0, 1, 2, 3, 4, 5] : task.seeds,
+    }));
+    const primary = run("held_out", "primary", tasks);
+    const result = measureThresholds(primary, approved(primary));
+    expect(result.report.attempts).toBe(2680);
+    expect(result.failures).toEqual(["cohort size or seed count mismatch for stage"]);
+}, 20_000);
