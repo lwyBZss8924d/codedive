@@ -65,7 +65,7 @@ function taskInfo(pid: number): Task | undefined {
     const f = stat.slice(end + 2).split(" ");
     if (f[0] === "Z" || f[0] === "X") return;
     return { pid, name: stat.slice(stat.indexOf("(") + 1, end), parent: +f[1], group: +f[2], birth: f[19],
-      rss: +f[21] * 4096, cpu: (+f[11] + +f[12] + +f[13] + +f[14]) * 10_000_000 };
+      rss: +f[21] * 4096, cpu: (+f[11] + +f[12]) * 10_000_000 };
   } catch (error) {
     // The entry can disappear between listing, opening and reading its stat file.
     const code = (error as NodeJS.ErrnoException).code;
@@ -79,16 +79,67 @@ function macPids(selector: number, pid: number) {
   return ids.slice(0, bytes / 4);
 }
 
+const paths = Buffer.alloc(2352); // Darwin PROC_PIDVNODEPATHINFO, pvi_cdir.vip_path
 function inTrial(pid: number, root: string) {
   let cwd;
   if (mac) {
-    const paths = Buffer.alloc(2352); // PROC_PIDVNODEPATHINFO, pvi_cdir.vip_path
     if (mac.proc_pidinfo(pid, 9, 0, paths, paths.length) !== paths.length) return false;
-    cwd = paths.toString("utf8", 152, 1176).split("\0")[0];
+    cwd = paths.toString("utf8", 152, paths.indexOf(0, 152));
   } else {
     try { cwd = readlinkSync("/proc/" + pid + "/cwd"); } catch { return false; }
   }
   return cwd === root || cwd.startsWith(root + "/");
+}
+
+const linux = process.platform === "linux" ? dlopen("libc.so.6", {
+  socket: { args: ["i32", "i32", "i32"], returns: "i32" },
+  sendto: { args: ["i32", "ptr", "usize", "i32", "ptr", "u32"], returns: "i32" },
+  poll: { args: ["ptr", "usize", "i32"], returns: "i32" },
+  recvfrom: { args: ["i32", "ptr", "usize", "i32", "ptr", "ptr"], returns: "i32" },
+  close: { args: ["i32"], returns: "i32" },
+}).symbols : undefined;
+
+function socketInodes(pid: number) {
+  const dir = "/proc/" + pid + "/fd";
+  const inodes = new Set<number>();
+  let fds;
+  try { fds = readdirSync(dir); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return inodes;
+    throw error;
+  }
+  for (const fd of fds) {
+    try {
+      const match = /^socket:\[(\d+)\]$/.exec(readlinkSync(join(dir, fd)));
+      if (match) inodes.add(Number(match[1]));
+    } catch { /* closed between listing and readlink */ }
+  }
+  return inodes;
+}
+
+// /proc/net/unix omits the peer. Ask NETLINK_SOCK_DIAG about one owned inode, without a dump.
+function unixPeer(fd: number, inode: number) {
+  const kernel = new Uint32Array([16, 0, 0]); // sockaddr_nl, AF_NETLINK
+  // SOCK_DIAG_BY_FAMILY | NLM_F_REQUEST, unix_diag_req with UDIAG_SHOW_NAME | UDIAG_SHOW_PEER.
+  const req = new Uint32Array([40, 20 | (1 << 16), inode, 0, 1, 0xffffffff, inode, 5, 0xffffffff, 0xffffffff]);
+  if (linux!.sendto(fd, req, req.byteLength, 0, kernel, kernel.byteLength) !== req.byteLength ||
+      linux!.poll(new Int32Array([fd, 1]), 1, 100) !== 1) throw new TrialError("socket diagnostic unavailable");
+  const buf = Buffer.alloc(4096);
+  const n = linux!.recvfrom(fd, buf, buf.length, 64, kernel, new Uint32Array([kernel.byteLength]));
+  const end = buf.readUInt32LE(0);
+  if (kernel[1] || end > n || end < 32 || buf.readUInt16LE(4) !== 20 || buf.readUInt32LE(8) !== inode ||
+      buf[16] !== 1 || buf[17] !== 1 || buf[18] !== 1 || buf.readUInt32LE(20) !== inode) return;
+  let path, peer;
+  for (let pos = 32; pos < end;) {
+    const size = buf.readUInt16LE(pos);
+    if (size < 4 || pos + size > end) return;
+    const type = buf.readUInt16LE(pos + 2);
+    if (type === 0) path = buf.toString("utf8", pos + 4, pos + size).split("\0")[0];
+    if (type === 2 && size === 8) peer = buf.readUInt32LE(pos + 4);
+    pos += (size + 3) & ~3;
+  }
+  if (peer) return { peer, path };
 }
 
 // Check the existing attachment without connecting a second client to the measured daemon.
@@ -96,39 +147,41 @@ function connectedDaemon(socket: string, client: number, workers: Task[]) {
   if (mac) {
     const fds = new Int32Array(8192);
     const info = Buffer.alloc(792); // PROC_PIDFDSOCKETINFO, socket_fdinfo
-    const peers = new Set<bigint>();
+    const peers = new Map<bigint, bigint>();
     for (const pid of [client, ...workers.map(p => p.pid)]) {
       const bytes = mac.proc_pidinfo(pid, 1, 0, fds, fds.byteLength);
       for (let i = 0; i < bytes / 4; i += 2) {
         if (fds[i + 1] !== 2 || mac.proc_pidfdinfo(pid, fds[i], 3, info, info.length) !== info.length) continue;
         if (info.readInt32LE(184) !== 1 || !(info.readUInt16LE(192) & 2)) continue;
+        const handle = info.readBigUInt64LE(160), peer = info.readBigUInt64LE(264);
+        if (!handle || !peer) continue;
         if (pid === client) {
-          if (info.toString("utf8", 537, 641).split("\0")[0] === socket) peers.add(info.readBigUInt64LE(264));
-        } else if (peers.has(info.readBigUInt64LE(160))) return pid;
+          if (info.toString("utf8", 537, 641).split("\0")[0] === socket) peers.set(peer, handle);
+        } else if (peers.get(handle) === peer) return pid;
       }
     }
     return;
   }
-  const connected = new Map<string, string>();
-  for (const line of readFileSync("/proc/net/unix", "utf8").split("\n")) {
-    const fields = line.trim().split(/\s+/);
-    if (fields[4] === "0001" && fields[5] === "03") connected.set("socket:[" + fields[6] + "]", fields.slice(7).join(" "));
+  const fd = linux!.socket(16, 3 | 0x80000, 4); // AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG
+  if (fd < 0) throw new TrialError("socket diagnostic unavailable");
+  try {
+    for (const inode of socketInodes(client)) {
+      const remote = unixPeer(fd, inode)?.peer;
+      if (!remote) continue;
+      const server = unixPeer(fd, remote);
+      if (server?.path === socket && server.peer === inode)
+        return workers.find(p => socketInodes(p.pid).has(remote))?.pid;
+    }
+  } finally {
+    linux!.close(fd);
   }
-  const attached = (pid: number, path: string) => {
-    const dir = "/proc/" + pid + "/fd";
-    try {
-      return readdirSync(dir).some(fd => {
-        try { return connected.get(readlinkSync(join(dir, fd))) === path; } catch { return false; }
-      });
-    } catch { return false; }
-  };
-  if (attached(client, "")) return workers.find(p => attached(p.pid, socket))?.pid;
 }
 
 class Processes {
   children: Bun.Subprocess[] = [];
   private owned = new Map<number, Task>();
   private groups = new Set<number>();
+  private sampledCpu = 0;
   private peak = 0;
   private samples = 0;
   private incomplete = false;
@@ -139,6 +192,8 @@ class Processes {
     const roots = new Set(this.children.map(p => p.pid));
     const adopt = (p?: Task) => {
       if (!p) return;
+      const previous = this.owned.get(p.pid);
+      this.sampledCpu += p.cpu - (previous?.birth === p.birth ? previous.cpu : 0);
       live.set(p.pid, p);
       this.owned.set(p.pid, p);
       if (p.pid === p.group) this.groups.add(p.group);
@@ -188,9 +243,9 @@ class Processes {
     try { this.sample(); } catch { this.incomplete = true; }
   }
 
-  async stop(failed: boolean) {
+  async stop() {
     let live: Task[];
-    try { live = this.sample(failed); }
+    try { live = this.sample(true); }
     catch {
       this.incomplete = true;
       live = [...this.owned.values()];
@@ -201,16 +256,19 @@ class Processes {
       if (child.exitCode === null && !child.signalCode) signal(child.pid);
       child.terminal?.close();
     }
-    const killWorkers = () => {
-      for (const p of live) if (taskInfo(p.pid)?.birth === p.birth) signal(p.pid);
-    };
-    killWorkers();
     await Promise.all(this.children.map(p => p.exited));
-    while ((live = this.sample(failed)).length) {
+    // Only workers that outlive the roots are provably absent from their inclusive wait4 usage.
+    const survivors = new Map<string, number>();
+    do {
+      for (const p of live) {
+        const current = taskInfo(p.pid);
+        if (current?.birth !== p.birth) continue;
+        survivors.set(p.pid + ":" + p.birth, current.cpu);
+        signal(p.pid);
+      }
       if (now() > end) throw new TrialError("process cleanup failed");
-      killWorkers();
-      await Bun.sleep(2);
-    }
+      if (live.length) await Bun.sleep(2);
+    } while ((live = this.sample(true)).length);
     let cpu = 0;
     for (const child of this.children) {
       this.owned.delete(child.pid);
@@ -219,7 +277,9 @@ class Processes {
       cpu += Number(usage.cpuTime.total) * 1000;
       this.peak = Math.max(this.peak, usage.maxRSS * (process.platform === "linux" ? 1024 : 1));
     }
-    for (const worker of this.owned.values()) cpu += worker.cpu;
+    for (const time of survivors.values()) cpu += time;
+    // Each self-time delta is disjoint. Never add this estimate to inclusive CPU.
+    cpu = Math.max(cpu, this.sampledCpu);
     if (this.incomplete || !Number.isSafeInteger(cpu) || cpu < 0 || !Number.isSafeInteger(this.peak) || this.peak <= 0)
       throw new TrialError("invalid resource usage");
     return { cpu_ns: cpu, peak_rss_bytes: this.peak, tree_samples: this.samples, live_descendants: count,
@@ -326,6 +386,8 @@ class Grid {
   }
 }
 
+const tailMarker = /\[(?:session|tail):/;
+
 // One decoder and grid per PTY. Neither a read nor a synchronized paint resets the screen.
 export class TerminalScreen {
   private decoder = new TextDecoder();
@@ -336,12 +398,13 @@ export class TerminalScreen {
   private sync = false;
   private autowrap = true;
   private dirty = false;
+  private printed = "";
   private skip = false;
   private answered = false;
   private pending = 0;
   private idle?: ReturnType<typeof setTimeout>;
 
-  constructor(private emit: (frame: string) => void) {}
+  constructor(private emit: (frame: string, printed: string) => void) {}
 
   text() {
     return this.grid.lines.map(line => line?.join("").trim()).join("\n");
@@ -350,14 +413,22 @@ export class TerminalScreen {
   input() {
     clearTimeout(this.idle);
     this.dirty = false;
+    this.printed = "";
     // A paint already in progress belongs to the previous action.
     this.skip = this.sync || this.state === "csi" || this.state === "escape";
   }
 
-  flush() {
+  flush(checkPending = false) {
     clearTimeout(this.idle);
-    if (this.sync || this.state !== "text") return;
-    if (this.dirty && !this.skip) this.emit(this.text());
+    if (this.sync || this.state !== "text") {
+      if (checkPending && tailMarker.test(this.printed)) throw new TrialError("unexpected extra tail");
+      return;
+    }
+    if (this.dirty && !this.skip) {
+      const markers = this.printed.match(/\[(?:session|tail):[^\s[\]]+\]/g);
+      this.emit(this.text(), markers?.join("") ?? "");
+    }
+    this.printed = "";
     this.dirty = this.skip = false;
     this.pending = 0;
   }
@@ -384,6 +455,8 @@ export class TerminalScreen {
         else throw new TrialError("oversize CSI");
       } else {
         this.grid.put(ch, this.autowrap);
+        // Keep marker writes separate from text inherited from earlier frames.
+        if (ch === "[" || this.printed) this.printed += ch;
         if (ch >= " " || ch === "\n") this.dirty = true;
       }
     }
@@ -391,6 +464,7 @@ export class TerminalScreen {
   }
 
   private csi(final: string, reply?: (answer: string) => void) {
+    if (this.printed && final !== "m") this.printed += "\n";
     if (this.params === "?" && final === "u" && !this.answered) {
       this.answered = true;
       reply?.("\x1b[?7u\x1b[?62;c");
@@ -445,13 +519,25 @@ export class TerminalScreen {
   }
 }
 
+type Frame = { text: string; printed: string };
+
+function hasTail(text: string, key: string) {
+  return text.includes("[session:" + key + "]") && text.includes("[tail:" + key + "]");
+}
+
+function extraMarker(text: string, key: string) {
+  // Remove at most one of each. A second copy or a foreign key remains visible.
+  return tailMarker.test(text.replace("[session:" + key + "]", "").replace("[tail:" + key + "]", ""));
+}
+
 class Screen {
-  private frames: string[] = [];
+  private shown?: string;
+  private frames: Frame[] = [];
   private wake?: () => void;
   private failure?: Error;
-  private terminal = new TerminalScreen(frame => {
+  private terminal = new TerminalScreen((text, printed) => {
     if (this.frames.length >= 512) this.failure = new TrialError("too many PTY frames");
-    else this.frames.push(frame);
+    else this.frames.push({ text, printed });
     this.wake?.();
   });
   readonly child: Bun.Subprocess;
@@ -490,28 +576,40 @@ class Screen {
     return this.terminal.text();
   }
 
+  private validate({ text, printed }: Frame, expected?: string) {
+    if (!printed && !tailMarker.test(text)) return;
+    if (!printed && this.shown && !extraMarker(text, this.shown)) return;
+    if (!expected || this.shown === expected) throw new TrialError("unexpected extra tail");
+    if (extraMarker(text, expected) || extraMarker(printed, expected)) throw new TrialError("wrong session or tail");
+    if (hasTail(text, expected)) this.shown = expected;
+  }
+
   checkPending() {
-    this.terminal.flush();
+    this.terminal.flush(true);
     if (this.failure) throw this.failure;
-    if (this.frames.some(frame => /\[(session|tail):/.test(frame))) throw new TrialError("unexpected extra tail");
+    for (const frame of this.frames) this.validate(frame);
+    this.frames.length = 0;
   }
 
   send(keys: string) {
     this.abort.throwIfAborted();
     this.checkPending();
-    this.frames.length = 0;
     this.terminal.input();
     this.child.terminal!.write(keys);
   }
 
-  async wait(match: string | ((frame: string) => boolean), picking = false) {
+  async wait(match: string | ((frame: string) => boolean), expected?: string) {
     for (;;) {
       this.abort.throwIfAborted();
       if (this.failure) throw this.failure;
       const frame = this.frames.shift();
       if (frame !== undefined) {
-        if (picking && /\[tail:/.test(frame)) throw new TrialError("unexpected extra tail");
-        if (typeof match === "string" ? frame.includes(match) : match(frame)) return frame;
+        this.validate(frame, expected);
+        if (expected && this.shown !== expected) continue;
+        if (typeof match === "string" ? frame.text.includes(match) : match(frame.text)) {
+          if (expected && !hasTail(frame.text, expected)) throw new TrialError("wrong session or tail");
+          return frame.text;
+        }
       } else {
         if (this.child.exitCode !== null || this.child.signalCode) throw new TrialError("early PTY exit");
         await new Promise<void>(resolve => { this.wake = resolve; });
@@ -524,18 +622,11 @@ function single(frame: string, marker: string) {
   if (frame.split(marker).length !== 2) throw new TrialError("missing or duplicate marker");
 }
 
-function verifyTail(frame: string, key: string) {
-  if (frame.match(/\[(?:session|tail):/g)?.length !== 2 ||
-      !frame.includes("[session:" + key + "]") || !frame.includes("[tail:" + key + "]"))
-    throw new TrialError("wrong session or tail");
-}
-
 function continuity(frame: string, launched: boolean) {
   const events = [...frame.matchAll(/\[event:([^\]]+)\]/g)].map(m => m[1]);
   const jobs = [...frame.matchAll(/\[job:([^\]]+):running\]/g)];
   if (!events.length || new Set(events).size !== events.length || jobs.length > 1 || (!launched && jobs.length !== 1))
     throw new TrialError("lost job or duplicate event");
-  verifyTail(frame, "reconnect");
   return { job: jobs[0]?.[1], events };
 }
 
@@ -543,11 +634,6 @@ function descendants(tasks: Task[], daemon: number) {
   const family = new Set([daemon]);
   for (const pid of family) for (const p of tasks) if (p.parent === pid) family.add(p.pid);
   return tasks.filter(p => family.has(p.pid));
-}
-
-function completions(frame: string) {
-  return frame.split("\n").filter(row => /^[>›]\s*src\/$/.test(row) ||
-    (row === "src/" && /^›\s+\S/m.test(frame)));
 }
 
 export async function drive(
@@ -578,9 +664,9 @@ export async function drive(
   const ready = client.ready ?? "0 (0%)";
   const pick = async (screen: Screen, query: string, row: string) => {
     screen.send("\x1b[D");
-    await screen.wait(client.roster ?? "Inactive (", true);
+    await screen.wait(client.roster ?? "Inactive (");
     screen.send((client.clear ?? "") + query);
-    single(await screen.wait(row, true), row);
+    single(await screen.wait(row), row);
   };
   let started = now();
   const details: Record<string, unknown> = {};
@@ -610,23 +696,25 @@ export async function drive(
       const clients = counts.map((_, i) => attach(i));
       await Promise.all(clients.map(screen => screen.wait(ready)));
       started = now();
-      await Promise.all(clients.map(async (screen, i) => {
+      const exits = clients.map(screen => screen.child.exited.then(() => { throw new TrialError("early PTY exit"); }));
+      const work = clients.map(async (screen, i) => {
         for (let j = 0; j < 25; j++) {
           const key = "c01-" + String(i * 25 + j).padStart(3, "0");
           await pick(screen, key, "session " + key);
           screen.send("\r");
-          await screen.wait(frame => {
-            if (!/\[(session|tail):/.test(frame)) return false;
-            verifyTail(frame, key);
-            return true;
-          });
+          await screen.wait("[tail:" + key + "]", key);
           counts[i]++;
         }
-      }));
+      });
+      await Promise.race([Promise.all(work), ...exits]);
       elapsed = now() - started;
       // Drain PTY callbacks already queued at the last client's endpoint.
       await Bun.sleep(1);
-      for (const screen of clients) screen.checkPending();
+      for (const screen of clients) {
+        screen.checkPending();
+        if (screen.child.exitCode !== null || screen.child.signalCode || !taskInfo(screen.child.pid))
+          throw new TrialError("early PTY exit");
+      }
       details.wrong_session_checks_passed = true;
     } else {
       if (scenario === "cold") started = now();
@@ -638,16 +726,19 @@ export async function drive(
         });
         elapsed = now() - started;
         if (!details.first_paint_ns) throw new TrialError("missing first paint");
-        const peer = connectedDaemon(socket, screen.child.pid, processes.sample());
+        const peer = connectedDaemon(socket, screen.child.pid, processes.sample(true));
         if (!peer || !taskInfo(peer) || screen.child.exitCode !== null || screen.child.signalCode)
           throw new TrialError("missing live daemon attachment");
         details.daemon_attached = true;
       } else if (scenario === "tui") {
         await screen.wait(ready);
-        const existing = new Set(completions(screen.text()));
+        const selected = /^[>›][ \t]*src\/$/m, bare = /^src\/$/m;
+        const before = screen.text();
+        const alreadySelected = selected.test(before), alreadyListed = bare.test(before);
         started = now();
         screen.send("@");
-        await screen.wait(frame => completions(frame).some(row => !existing.has(row)));
+        await screen.wait(frame => !alreadySelected && (selected.test(frame) ||
+          (!alreadyListed && bare.test(frame) && /^›[ \t]+(?!@)\S/m.test(frame))));
       } else if (scenario === "switch") {
         const marker = "corpus switch marker ";
         const tail = (letter: string) => new RegExp(marker + letter + " " + seed.toString(16) + "\\b");
@@ -663,8 +754,8 @@ export async function drive(
         });
       } else {
         details.session_integrity_passed = false;
-        const snapshot = async (s: Screen) => continuity(await s.wait(frame =>
-          frame.includes("[tail:") && frame.includes(client.prompt ?? "ready>")), !!client.jobCommand);
+        const snapshot = async (s: Screen) =>
+          continuity(await s.wait(client.prompt ?? "ready>", "reconnect"), !!client.jobCommand);
         const before = await snapshot(screen);
         const workers = () => descendants(processes.sample(), daemon!.pid);
         const initial = workers();
@@ -689,10 +780,14 @@ export async function drive(
           cancel.signal.throwIfAborted();
           await Bun.sleep(1);
         }
+        screen.checkPending();
         if (screen.child.exitCode !== 0 || live()?.ino !== inode || !sameJob()) throw new TrialError("detach failed");
         started = now();
-        const after = await snapshot(attach(1));
+        const reattached = attach(1);
+        const after = await snapshot(reattached);
         elapsed = now() - started;
+        await Bun.sleep(1);
+        reattached.checkPending();
         if (!sameJob() || before.job !== after.job || !before.events.every((event, i) => event === after.events[i]))
           throw new TrialError("reconnect discontinuity");
         details.session_integrity_passed = true;
@@ -711,7 +806,7 @@ export async function drive(
     clearTimeout(timer);
     cancel.abort();
     try {
-      const usage = await processes.stop(issues.length > 0);
+      const usage = await processes.stop();
       Object.assign(details, usage);
       if (!usage.tree_samples) issues.push("missing process tree sample");
     } catch (error) {

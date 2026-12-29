@@ -33,6 +33,7 @@ const source = String.raw`#include <assert.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
@@ -56,6 +57,45 @@ static void frame(const char *text) {
 
 static void expect_keys(const char *keys) {
     while (*keys) assert(getchar() == *keys++);
+}
+
+static void cpu_worker(int detached) {
+    int done[2];
+    assert(pipe(done) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        if (detached) assert(setsid() >= 0);
+        clock_t start = clock();
+        while (clock() - start < CLOCKS_PER_SEC / 2) {}
+        if (detached) {
+            assert(write(done[1], "!", 1) == 1);
+            pause();
+        }
+        _exit(0);
+    }
+    close(done[1]);
+    char byte;
+    if (detached) assert(read(done[0], &byte, 1) == 1);
+    else assert(waitpid(pid, NULL, 0) == pid);
+    close(done[0]);
+}
+
+static void orphan(const char *sentinel) {
+    pid_t launcher = fork();
+    assert(launcher >= 0);
+    if (!launcher) {
+        pid_t worker = fork();
+        assert(worker >= 0);
+        if (worker) _exit(0);
+        assert(setsid() >= 0);
+        usleep(750000);
+        FILE *marker = fopen(sentinel, "w");
+        assert(marker);
+        fclose(marker);
+        _exit(0);
+    }
+    assert(waitpid(launcher, NULL, 0) == launcher);
 }
 
 static int start_job(int listener) {
@@ -99,6 +139,15 @@ static void daemon_loop(const char *sentinel) {
     }
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     assert(bind(listener, (void *)&addr, sizeof addr) == 0 && listen(listener, 8) == 0);
+    if (FAULT("unrelated")) {
+        int self = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(connect(self, (void *)&addr, sizeof addr) == 0);
+        assert(accept(listener, NULL, NULL) >= 0);
+        FILE *ready = fopen("self-connected", "w");
+        assert(ready);
+        fclose(ready);
+        pause();
+    }
     int job = getpid();
     if (IS("reconnect") && !FAULT("static") && !FAULT("command")) job = start_job(listener);
     for (int i = 0; ; i++) {
@@ -152,6 +201,14 @@ int main(int argc, char **argv) {
         frame("▗▄▄█▀");
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0), job;
+    if (FAULT("unrelated")) {
+        int pair[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        assert(chdir(getenv("C01_STATE")) == 0);
+        while (access("self-connected", F_OK) != 0) usleep(200);
+        frame("0 (0%)");
+        pause();
+    }
     while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
     assert(read(fd, &job, sizeof job) == sizeof job);
     if (FAULT("dead")) {
@@ -167,23 +224,41 @@ int main(int argc, char **argv) {
         if (client && delay) usleep(delay);
         snprintf(text, sizeof text, "%s[session:reconnect][event:1]%s[job:%d:running][tail:reconnect]ready>",
             FAULT("extra") ? "[session:other]" : "", FAULT("duplicate") ? "[event:1]" : "", job);
-        if (FAULT("static") || FAULT("command"))
-            frame("[session:reconnect][event:1][job:build:running][tail:reconnect]ready>");
-        else frame(text);
+        if (client && FAULT("vanished")) {
+            frame("[session:reconnect][tail:reconnect]");
+            snprintf(text, sizeof text, "[event:1][job:%d:running]ready>", job);
+        }
+        if (FAULT("static") || FAULT("command")) {
+            frame("[session:reconnect][event:1][job:build:running][tail:reconnect]");
+            fputs(BEGIN "\033[34;1Hready>" END, stdout);
+        } else frame(text);
+        if (client && FAULT("repeat")) frame(text);
         if (!client && FAULT("command")) {
             expect_keys("!sleep 777\r");
+            fputs(BEGIN "\033[35;1H!sleep 777" END BEGIN "\033[36;1Hrunning" END, stdout);
             assert(write(fd, "!", 1) == 1);
         }
+        if (FAULT("appended")) fputs(BEGIN "\033[2;1H[tail:reconnect]" END, stdout);
+        if (FAULT("foreign")) fputs(BEGIN "\033[2;1H[session:other]" END, stdout);
         if (!client) { expect_keys("\004"); return 0; }
     } else if (IS("cold")) {
         if (delay) usleep(delay);
         frame("0 (0%)");
     } else if (IS("tui")) {
-        frame(FAULT("stale") ? "0 (0%)\033[2;1H> src/" : "0 (0%)");
+        if (FAULT("bare") || FAULT("unrelated-highlight") || FAULT("highlight"))
+            frame("0 (0%)\033[2;1Hsrc/");
+        else frame(FAULT("stale") || FAULT("deselect") ? "0 (0%)\033[2;1H> src/" : "0 (0%)");
         expect_keys("@");
+        if (FAULT("orphan")) orphan(argv[3]);
+        if (FAULT("reaped") || FAULT("detached")) cpu_worker(FAULT("detached"));
         if (FAULT("allocation")) assert(rename(argv[3], argv[4]) == 0);
         if (!FAULT("plain")) fputs(BEGIN, stdout);
         if (FAULT("stale")) fputs("\033[36;1Hclock", stdout);
+        else if (FAULT("bare")) fputs("\033[36;1H› @", stdout);
+        else if (FAULT("unrelated-highlight")) fputs("\033[3;1H› docs/", stdout);
+        else if (FAULT("deselect")) fputs(CLEAR "› docs/\r\nsrc/", stdout);
+        else if (FAULT("menu")) fputs(CLEAR "› README.md\r\nsrc/", stdout);
+        else if (FAULT("highlight")) fputs("\033[2;1H› src/", stdout);
         else fputs(CLEAR "\033[2;1H> src/\033[36;1HEnter", stdout);
         if (FAULT("erased")) fputs("\033[2;3H\033[4X", stdout);
         if (FAULT("timeout")) pause();
@@ -193,7 +268,8 @@ int main(int argc, char **argv) {
         frame(IS("switch") ? "corpus switch marker a 2a" : "0 (0%)");
         for (int i = 0; i < 25; i++) {
             expect_keys("\033[D");
-            frame(FAULT("sticky") ? "navigate" : "Inactive (102)");
+            if (FAULT("sticky") && i) fputs(BEGIN "\033[36;1Hnavigate" END, stdout);
+            else frame(FAULT("sticky") ? "navigate" : "Inactive (102)");
             if (FAULT("sticky")) expect_keys("\025");
             if (IS("switch")) {
                 expect_keys("target zqmark");
@@ -206,22 +282,31 @@ int main(int argc, char **argv) {
             int id = 25 * client + i;
             snprintf(text, sizeof text, "session c01-%03d", id);
             expect_keys(text + 8);
-            frame(text);
+            if (FAULT("sticky") && i) printf(BEGIN "\033[35;1H%s" END, text);
+            else frame(text);
             expect_keys("\r");
+            if (FAULT("sticky") && i) fputs(BEGIN "\033[36;1Hloading" END, stdout);
             if (delay) usleep(delay / 25);
-            if (i == 24 && client == 3 && FAULT("late")) {
+            int exiting = FAULT("exit25") || FAULT("exit0");
+            if (i == 24 && client == 3 && (FAULT("late") || exiting)) {
                 while (access("released", F_OK) != 0) usleep(1000);
+                if (exiting) usleep(160000);
             }
             snprintf(text, sizeof text, "[session:c01-%03d][tail:c01-%03d]", FAULT("wrong") && id == 27 ? 0 : id, id);
             frame(text);
+            if (FAULT("sticky")) fputs(BEGIN "\033[36;1Hclock" END, stdout);
+            if (FAULT("exit24") && i == 23 && !client) return 9;
             if (i == 24 && !client) {
-                if (FAULT("late")) usleep(20000);
+                if (FAULT("appended")) fputs(BEGIN "\033[2;1H[tail:c01-024]" END, stdout);
+                if (FAULT("unfinished")) fputs(BEGIN "\033[2;1H[tail:other]", stdout);
+                if (FAULT("late") || exiting) usleep(20000);
                 if (FAULT("double")) frame(text);
                 if (FAULT("late") || FAULT("final")) frame("[session:wrong][tail:wrong]");
-                if (FAULT("late")) {
+                if (FAULT("late") || exiting) {
                     FILE *release = fopen("released", "w");
                     assert(release);
                     fclose(release);
+                    if (exiting) return FAULT("exit25") ? 9 : 0;
                 }
             }
         }
@@ -382,9 +467,16 @@ test("wall-clock checks reject future, expired and reversed ages even with a fre
 
 for (const [scenario, fault, reason] of [
   ["tui", "stale", "timeout"], ["tui", "erased", "timeout"],
+  ["tui", "bare", "timeout"], ["tui", "unrelated-highlight", "timeout"], ["tui", "deselect", "timeout"],
+  ["throughput", "exit24", "early PTY exit"], ["throughput", "exit25", "early PTY exit"],
+  ["throughput", "exit0", "early PTY exit"],
+  ["throughput", "appended", "unexpected extra tail"], ["throughput", "unfinished", "unexpected extra tail"],
   ["throughput", "final", "unexpected extra tail"], ["throughput", "double", "unexpected extra tail"],
   ["throughput", "late", "unexpected extra tail"],
   ["cold", "dead", "missing live daemon attachment"], ["cold", "disconnected", "missing live daemon attachment"],
+  ["cold", "unrelated", "missing live daemon attachment"],
+  ["reconnect", "appended", "unexpected extra tail"], ["reconnect", "foreign", "unexpected extra tail"],
+  ["reconnect", "repeat", "unexpected extra tail"], ["reconnect", "vanished", "wrong session or tail"],
   ["reconnect", "static", "no live job under daemon"], ["reconnect", "replace", "reconnect discontinuity"],
 ] as const) {
   test.concurrent("rejects " + scenario + " / " + fault, async () => {
@@ -395,7 +487,14 @@ for (const [scenario, fault, reason] of [
   }, 10_000);
 }
 
-test.concurrent("Prime-style sticky search clears before every query even without the inactive heading", async () => {
+test.concurrent("a new menu or highlighting the existing bare candidate makes it actionable", async () => {
+  for (const mode of ["menu", "highlight"]) {
+    const row = await runTrial(config(true), "prime", client(0, mode), "tui", Bun.nanoseconds(), 3000);
+    expect(row).toMatchObject({ status: "pass", issues: [] });
+  }
+});
+
+test.concurrent("Prime-style sticky search and footer redraws preserve just the current tail", async () => {
   const adapter = { ...client(0, "sticky"), clear: "\x15", roster: "navigate" };
   for (const scenario of ["throughput", "switch"] as const) {
     const row = await runTrial(config(true), "prime", adapter, scenario, Bun.nanoseconds(), 5000);
@@ -403,13 +502,35 @@ test.concurrent("Prime-style sticky search clears before every query even withou
   }
 }, 12_000);
 
-test.concurrent("a new job launched through the client survives both reconnect boundaries", async () => {
+test.concurrent("a new job survives command echo, footer redraws and both reconnect boundaries", async () => {
   const adapter = { ...client(0, "command"), path: host.PATH, jobCommand: "!sleep 777", jobProcess: "sleep" };
   const row = await runTrial(config(true), "prime", adapter, "reconnect", Bun.nanoseconds(), 3000);
   expect(row).toMatchObject({ status: "pass", session_integrity_passed: true, surviving_processes: 0 });
   expect(row).toHaveProperty("job_pid");
   expect(row).toHaveProperty("job_start");
 });
+
+test.concurrent("successful teardown discovers an unsampled detached worker before the next trial", async () => {
+  const sentinel = join(root, "orphan-survivor");
+  const adapter = client(0, "orphan");
+  adapter.command.push(sentinel);
+  const row = await runTrial(config(true), "prime", adapter, "tui", Bun.nanoseconds(), 5000);
+  expect((await runTrial(config(true), "prime", client(0), "tui", Bun.nanoseconds(), 3000)).status).toBe("pass");
+  await Bun.sleep(900);
+  expect(existsSync(sentinel)).toBe(false);
+  expect(row).toMatchObject({ status: "pass", surviving_processes: 0 });
+  expect(Number(Reflect.get(row, "tracked_descendants"))).toBeGreaterThanOrEqual(1);
+}, 12_000);
+
+for (const mode of ["reaped", "detached"]) {
+  test.concurrent("counts a 500 ms CPU worker once when " + mode, async () => {
+    const row = await runTrial(config(true), "prime", client(0, mode), "tui", Bun.nanoseconds(), 20_000);
+    expect(row).toMatchObject({ status: "pass", tracked_descendants: 1, surviving_processes: 0 });
+    const cpu = Number(Reflect.get(row, "cpu_ns"));
+    expect(cpu).toBeGreaterThan(400_000_000);
+    expect(cpu).toBeLessThan(750_000_000);
+  }, 25_000);
+}
 
 test.concurrent("cleanup retains a detached daemon after an immediate or delayed cold launcher crash", async () => {
   const sentinel = join(root, "survivor");
