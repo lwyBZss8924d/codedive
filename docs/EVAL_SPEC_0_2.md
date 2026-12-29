@@ -1,49 +1,161 @@
-# Swarm evaluation protocol
+# Swarm evaluation protocol v2
 
-Pre-trial proposal for Codedive 0.2. This protocol grants no access to tasks or providers and authorizes no expenditure. Keep the experiment off by default and test fallback. Freeze this version and the actual run manifest before collecting candidate results. Require the client parity and speed gate first.
+This is a pre-trial proposal for Codedive 0.2. Task access, provider access,
+expenditure, launch and acceptance retain their own approvals. Keep the mode
+off by default and test fallback. Freeze this protocol and the actual run
+manifests before collecting candidate results. Require the client parity and
+speed gate first.
 
-## Comparison
+## Comparison and stages
 
-Compare the default Prime Agent v0.10.10 release, Codedive OFF and Codedive ON. Include a fourth diagnostic reference, the same Prime release with `--subagent-effort high` and its native swarm tools. Keep the root model and reasoning fixed. Label this child-effort difference explicitly. Only ON against default Prime counts toward the primary target. OFF and ON must be the same binary, differing only by the experiment switch.
+Compare default Prime Agent v0.10.10, Codedive OFF and Codedive ON. Include the
+same Prime release with `--subagent-effort high` and its native swarm tools as
+a fourth diagnostic arm. Keep the root model and reasoning fixed and label the
+child-effort difference. The primary comparison is ON against default Prime.
+OFF and ON must use the same binary and differ only by the experiment switch.
 
-Use 134 distinct held-out tasks, 67 per stratum, from independently retained Prime environments and Harbor task manifests. Use five predetermined seeds per task. Freeze the eligible, deduplicated sampling frame and licenses without exposing held-out prompts or answers to builders. Reject overlap with development tasks. A custodian must verify the versioned evaluator and dataset before admission. Use one fresh workspace per attempt. Use balanced, seeded arm ordering and no sharing of adaptive state across tasks, seeds or arms. The same 2,680 attempts are required for an independent replay with separately provisioned isolation. The estimate is a proposed sample count, not proof of statistical power.
+1. **Diagnostic pilot.** Reserve 12 tasks with IDs disjoint from the held-out
+   cohort. The proposed balance is six Prime environment tasks, six Harbor
+   tasks and one paired seed per task across the four arms. The balance and
+   seed count require independent review before a live pilot. This design
+   produces 48 attempts. Use it to check execution, usage receipts, relay
+   caps and failure capture. A complete and budget-compliant pilot is an input
+   to the held-out budget decision. Pilot scores have no eligibility for the
+   performance claim. No score floor applies to this diagnostic stage.
+2. **Held-out cohort.** Use 134 distinct held-out tasks, 67 per stratum, from
+   independently retained Prime environment and Harbor task manifests. Use
+   five predetermined seeds per task and all four arms. The primary run and
+   its independent replay each contain 2,680 attempts. Freeze both manifests,
+   use the same task and seed cohort, and provision replay isolation separately.
+   The proposed sample count does not establish statistical power. A separate
+   authenticated budget decision must bind the completed pilot, both held-out
+   manifests, the shared cohort and the relay policy. The held-out run requires
+   that decision before launch.
 
-Pin model release, provider endpoint, sampling parameters, reasoning effort, runner and verifier versions, prices, image digests, hardware, renderer, tool permissions, network policy, timeouts and seeds. Hardware, versions or task changes require a new manifest and new measurements for all arms. All raw attempts, failures and prior decisions survive revisions.
+Freeze the eligible deduplicated sampling frames and licenses without exposing
+held-out prompts or answers to builders. Reject overlap with development tasks.
+The task custodian verifies evaluator and dataset versions before admission.
+Use a fresh workspace for every attempt, balanced seeded arm ordering and no
+sharing of adaptive state across tasks, seeds, arms or stages. Pin the model
+release, provider endpoint, sampling parameters, reasoning effort, runner,
+verifier, prices, images, hardware, renderer, tool permissions, network policy,
+timeouts and seeds. Changes to these controls require new frozen manifests and
+matched measurements. Preserve all raw attempts, failures and prior decisions.
 
 ## Cost and outcomes
 
-Per task, seed and arm, cap wall time at 600 seconds, aggregate tokens at 65,536 and cost at USD 0.50. These are ceilings, not spending authority. Respect any tighter task deadline and exclude incompatible configurations before freezing. No paired trial may start unless the entire cohort has separate budget approval. At these maxima the model-only upper bound is USD 1,340 for one run, USD 2,680 with its replay. Compute, storage and network require separate accounting.
+Each attempt has a 600-second wall-clock limit, a cumulative billed-token
+limit of **524,288**, and a provider-relay-enforced cost limit of **USD 0.50**.
+The elapsed limit includes child work within the attempt's wall time. Reserve
+worst-case call usage before launch and reconcile each reservation from
+authoritative receipts. Count repeated prompt input on every billed request.
+Cached input is a subset of that call's input and counts once. Include billed
+output and reasoning without double counting a reported subset. Include root,
+child, parallel and canceled calls in one attempt ledger. Distinct billed
+provider requests must have distinct relay call IDs even when their inputs
+match. Retain detailed usage and pricing evidence outside the scoring report.
 
-Use a single per-attempt ledger for all children, retries inside a task, parallel branches, canceled work and root calls. Reserve the worst-case additional call before launch. Count the actual usage of each unique provider request exactly once, including reported input, reasoning and output usage without double counting. Reconcile reservations to authoritative receipts. Bound concurrent branches by the remaining total. Stop work before crossing a cap. Record an overrun as a failure and invalidate the run for acceptance. Preserve component and total cost. Keep unverified cost as unknown.
+Cap concurrent work against the remaining attempt budgets. Stop before any
+cap would be exceeded. An overrun fails the attempt and invalidates the run's
+numerical eligibility. Retain paid usage from overruns, canceled work and
+other failures. Usage with unavailable evidence must remain unknown outside
+the scorer and cannot be scored as zero. Under the proposed limits, the
+model-only worst case is USD 24 for the pilot, USD 1,340 for one held-out run
+and USD 2,680 for its primary and independent replay together. Compute,
+storage and network require separate accounting. None of these ceilings
+allocates a budget.
 
-Every assigned task and seed remains in the denominator. Only a passing verifier within all limits counts as success. Timeouts, bad answers, crashes, invalid or missing tool results, lost children, environment failures and budget failures score zero and take the full time cap. Keep failure classes. Never use an upstream mean that omits invalid trials. No retries. Reject a missing, extra or duplicate attempt, unknown outcome or environment drift. Keep the attempted run available for diagnosis.
+Every assigned task, seed and arm stays in the denominator. Only a verified
+pass within all limits counts as success. Timeouts, bad answers, crashes,
+invalid outputs, lost children, environment failures and budget failures
+score zero and take the full time cap. Keep failure classes and every raw
+attempt. Run no attempt retries. Reject missing, extra or duplicate attempts,
+unknown outcomes, environment drift and cross-stage evidence reuse.
 
 ## Score and quality guard
 
-Let P be passes divided by all assigned attempts. Let T be mean charged milliseconds, using actual time for passes and the full cap for failures. Compare ON with each baseline B using
+Let P be passes divided by all assigned attempts. Let T be mean charged
+milliseconds, using actual time for passes and the full cap for failures.
 
 ```text
 ratio(ON, B) = sqrt((P_ON / P_B) * (T_B / T_ON))
 ```
 
-A zero comparator rate gives an undefined ratio. Never add a smoothing constant. A zero ON rate against a positive comparator scores zero. Fewer than 30 Prime passes across the 670 attempts leaves the primary comparison inconclusive. Compute pooled results from the balanced design. Report each stratum separately. A credible gain requires a primary ratio of at least 1.30, a one-sided 95% lower bound of at least 1.30, and no observed ON pass-rate decline against either Prime or OFF. To preserve normal mode, also require OFF's observed rate to match or exceed Prime's.
+With a zero comparator rate or zero elapsed denominator, the ratio is
+undefined. A zero ON pass rate against a valid comparator scores zero.
+Use no smoothing. Fewer than 30 Prime passes across the 670 held-out attempts
+leaves that run's primary comparison inconclusive. The primary ratio and its
+one-sided 95% lower bound must each reach 1.30. ON must preserve the observed
+pass rates of Prime and OFF. OFF must preserve the observed Prime pass rate.
 
-Resample task clusters within each stratum, retaining all five seeds and all arms together. Use 10,000 replicates, Mulberry32 with seed 12345, and the nearest-rank fifth percentile for a one-sided lower bound. Report undefined replicates and withhold the primary claim if its interval is undefined. Require the lower bounds of ON minus Prime, ON minus OFF and OFF minus Prime to exceed minus five percentage points. These bounds guard uncertainty in addition to the observed-quality floor. Apply every rule independently to the primary and replay runs.
+Resample paired task clusters within each stratum. Keep all seeds and arms
+for each draw of a task. Use 10,000 replicates, Mulberry32 seed 12345 and the
+nearest-rank fifth percentile. Report undefined ratio draws explicitly. An
+undefined draw leaves the corresponding lower bound undefined. The lower
+bounds of ON minus Prime, ON minus OFF and OFF minus Prime must each exceed
+minus five percentage points. Apply every rule independently to the primary
+and replay runs.
 
-Report all denominators, quality and uncertainty by stratum and arm, ON/OFF and ON/Prime-high gains, p50 and p95 raw latency, penalized duration, budget consumption, canceled work, failure classes and evidence digests. A scorer can calculate these statistics. It cannot certify isolation, parity, the release build or independent acceptance.
+Report denominators and outcomes by stratum and arm, pooled uncertainty,
+ON/OFF and ON/Prime-high gains, p50 and p95 raw latency, penalized duration,
+budget usage, canceled work, failure classes and evidence digests. Keep
+source provenance, isolation, fallback, parity and independent acceptance
+separate from the score.
 
-## External scorer
+## External scorer and evidence gate
 
-The [machine-readable proposal](../bench/c02-scorer/protocol.json) fixes the comparison inputs. Run the separate scorer with Bun outside the product. No authentication is required for local fixtures.
+The [machine-readable proposal](../bench/c02-scorer/protocol.json) defines the
+stages and limits. The Bun scorer runs offline. It has no launch or spend
+capability.
 
 ```sh
 bun test ./bench/c02-scorer
-bun bench/c02-scorer/score.ts run.json
-bun bench/c02-scorer/check.ts run.json
+bun bench/c02-scorer/score.ts pilot.json
+bun bench/c02-scorer/check.ts pilot.json
+bun bench/c02-scorer/check.ts --preflight held-manifest.json pilot.json approved-budget.json trusted-approval-sha256
+bun bench/c02-scorer/check.ts held-run.json pilot.json approved-budget.json trusted-approval-sha256
 ```
 
-Provide one JSON document. Its `manifest` contains a nonempty `environmentId` and a `tasks` array. Each task has a globally unique `taskId`, a `stratum` of `prime_envs` or `harbor`, and a `seeds` array of distinct nonnegative integers. Each row in `observations` identifies one `taskId`, `stratum`, `seed`, `arm` and `environmentId`. Arm names are `prime`, `off`, `on` and `prime_high`. Supply the `outcome` as `pass`, `fail`, `timeout` or `error`. Record elapsed `timeMs`, aggregate `tokens` and `costMicros` (millionths of a US dollar) across all descendants. Preserve more detailed failure receipts separately.
+- A run document has `manifest` and `observations`. Its manifest has `protocol`
+  set to `codedive.harness-metric.v2`, `stage` as `pilot` or `held_out`, and
+  `runRole` as `diagnostic` for the pilot or `primary` or `replay` for held-out.
+  It also contains `runId`, `environmentId`, `relayPolicySha256` and `tasks`.
+  Each task has a globally unique `taskId`, its `stratum` (`prime_envs` or
+  `harbor`) and a list of unique nonnegative integer `seeds`.
+- Each observation repeats the manifest `stage`, `runId` and `environmentId`.
+  It supplies `taskId`, `stratum`, `seed`, `arm` (`prime`, `off`, `on` or
+  `prime_high`), `outcome` (`pass`, `fail`, `timeout` or `error`), `timeMs`,
+  `tokens` and `costMicros`. The `relay` object specifies `policySha256`,
+  `enforcedCostCapMicros` and `calls`. Each call supplies a relay-qualified
+  `callId`, `scope` (`root` or `child`), `inputTokens`, `cachedInputTokens`,
+  `outputTokens` and `costMicros`. Input and output totals already include
+  their reported cached and reasoning subsets, respectively. The scorer
+  verifies ledger sums against the observation totals and checks receipt
+  consistency. A pass requires a root call with billed tokens. A recorded
+  failure may have zero calls when its root and descendants made no calls. The operator verifies that the logs are complete and the
+  pinned relay actually enforced its stated cap.
+- The held-out checker requires the exact pilot JSON bytes and an approval
+  record with `schema` set to `codedive.harness-budget-approval.v2`, `stage`
+  set to `held_out` and `status` set to `approved`. The record contains
+  `approvedMaxCostMicros` covering the primary and replay model-cost ceilings,
+  `relayPolicySha256`, `pilotRunSha256`, `heldOutCohortSha256` and
+  `heldOutManifestSha256` with distinct `primary` and `replay` digests.
+  Take `trusted-approval-sha256` out of band from the authenticated decision.
+  Pinning an approval file cannot authenticate its issuer. The checker never
+  makes an approval or accepts a digest declared inside the run itself.
+- `manifestSha256` hashes UTF-8 JSON with object keys sorted recursively and
+  array order preserved. `cohortSha256` hashes the ordered task ID, stratum
+  and seed roster with tasks sorted by ID and seeds sorted numerically. Both
+  helpers are exported by `check.ts`. The budget record binds the same roster
+  to both independent manifest digests. The pilot digest and trusted approval
+  digest cover the exact artifact bytes. The checker rejects overlapping
+  pilot and held-out task IDs, reused run IDs and reused relay call IDs.
 
-A small synthetic matrix can test the scoring code. Only a complete locked cohort plus its independent replay can support a performance claim.
-
-The `check.ts` command adds the numerical cohort, score and quality guards for one run. Exit 0 means the numerical conditions were met, 1 means at least one failed, and 2 means the input was unusable. It does not verify the manifest signature, task identity against a custodian, raw provider usage or independent replay. The same checks must be applied to the independent run.
+A passing `--preflight` reports coherent evidence bindings for the frozen
+held-out manifest before observations exist. It explicitly records
+`runAuthority: false`. An ordinary pilot check can report `pilotComplete`
+while keeping `numericConditionsMet` false. The scoring check exits 0 only
+for held-out numerical eligibility, 1 for unmet conditions or a diagnostic
+pilot, and 2 for unusable input. Independent acceptance remains unverified.
+The custodian and reviewers still verify manifest signatures, actual relay
+enforcement, provider usage, separate environments and independent replay.

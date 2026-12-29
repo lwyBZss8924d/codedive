@@ -1,11 +1,20 @@
 // Offline scoring only. The manifest and observations are supplied by the caller.
+import protocol from "./protocol.json";
+
+export const PROTOCOL = "codedive.harness-metric.v2";
+export const STAGES = ["pilot", "held_out"] as const;
+const RUN_ROLES = ["diagnostic", "primary", "replay"] as const;
+const CALL_SCOPES = ["root", "child"] as const;
 export const ARMS = ["prime", "off", "on", "prime_high"] as const;
 export const STRATA = ["prime_envs", "harbor"] as const;
 const OUTCOMES = ["pass", "fail", "timeout", "error"] as const;
-export const LIMITS = Object.freeze({ timeMs: 600_000, tokens: 65_536, costMicros: 500_000 });
+const caps = protocol.caps_per_attempt_including_all_descendants;
+export const LIMITS = Object.freeze({ timeMs: caps.timeMs, tokens: caps.tokens, costMicros: caps.costMicros });
 const BOOTSTRAP = { draws: 10_000, seed: 12_345, lowerPercentile: 0.05 } as const;
 
 type Arm = typeof ARMS[number];
+export type Stage = typeof STAGES[number];
+export type RunRole = typeof RUN_ROLES[number];
 type Stratum = typeof STRATA[number];
 type Outcome = typeof OUTCOMES[number];
 type ArmMap<T> = Record<Arm, T>;
@@ -16,7 +25,20 @@ export interface ManifestTask {
     seeds: readonly number[];
 }
 
+export interface RelayCall {
+    callId: string;
+    scope: typeof CALL_SCOPES[number];
+    /** Includes the cached subset. Count this field once, even for a repeated prompt. */
+    inputTokens: number;
+    cachedInputTokens: number;
+    /** Includes any billed reasoning subset. */
+    outputTokens: number;
+    costMicros: number;
+}
+
 export interface Observation {
+    stage: Stage;
+    runId: string;
     taskId: string;
     stratum: Stratum;
     seed: number;
@@ -26,10 +48,25 @@ export interface Observation {
     timeMs: number;
     tokens: number;
     costMicros: number;
+    relay: {
+        policySha256: string;
+        enforcedCostCapMicros: number;
+        calls: readonly RelayCall[];
+    };
+}
+
+export interface RunManifest {
+    protocol: typeof PROTOCOL;
+    stage: Stage;
+    runRole: RunRole;
+    runId: string;
+    environmentId: string;
+    relayPolicySha256: string;
+    tasks: readonly ManifestTask[];
 }
 
 export interface ScoreInput {
-    manifest: { environmentId: string; tasks: readonly ManifestTask[] };
+    manifest: RunManifest;
     observations: readonly Observation[];
 }
 
@@ -66,6 +103,13 @@ function idAt(value: unknown, path: string): string {
     return value;
 }
 
+function digestAt(value: unknown, path: string): string {
+    if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
+        throw new Error(`${path} must be a lowercase SHA-256 digest`);
+    }
+    return value;
+}
+
 function enumAt<T extends string>(value: unknown, choices: readonly T[], path: string): T {
     const match = choices.find(choice => choice === value);
     if (match === undefined) throw new Error(`${path} must be one of ${choices.join(", ")}`);
@@ -80,10 +124,62 @@ function numberAt(value: unknown, path: string, integer: boolean): number {
     return value;
 }
 
-function readMatrix(input: unknown) {
-    const frame = objectAt(input, "input");
-    const manifest = objectAt(frame.manifest, "manifest");
-    const environmentId = idAt(manifest.environmentId, "manifest.environmentId");
+function readRelay(
+    value: unknown, path: string, policySha256: string, usedCallIds: Set<string>,
+    expectedTokens: number, expectedCostMicros: number, outcome: Outcome,
+): Observation["relay"] {
+    const relay = objectAt(value, path);
+    if (digestAt(relay.policySha256, `${path}.policySha256`) !== policySha256) {
+        throw new Error(`${path} policy digest differs from the manifest`);
+    }
+    if (relay.enforcedCostCapMicros !== LIMITS.costMicros) {
+        throw new Error(`${path} must attest the exact provider-relay USD cap`);
+    }
+    let billedTokens = 0n;
+    let costMicros = 0n;
+    const calls = arrayAt(relay.calls, `${path}.calls`).map((entry, index): RelayCall => {
+        const callPath = `${path}.calls[${index}]`;
+        const raw = objectAt(entry, callPath);
+        const callId = idAt(raw.callId, `${callPath}.callId`);
+        if (usedCallIds.has(callId)) throw new Error(`${callPath} repeats a relay call ID`);
+        usedCallIds.add(callId);
+        const call = {
+            callId,
+            scope: enumAt(raw.scope, CALL_SCOPES, `${callPath}.scope`),
+            inputTokens: numberAt(raw.inputTokens, `${callPath}.inputTokens`, true),
+            cachedInputTokens: numberAt(raw.cachedInputTokens, `${callPath}.cachedInputTokens`, true),
+            outputTokens: numberAt(raw.outputTokens, `${callPath}.outputTokens`, true),
+            costMicros: numberAt(raw.costMicros, `${callPath}.costMicros`, true),
+        };
+        if (call.cachedInputTokens > call.inputTokens) {
+            throw new Error(`${callPath} cached input exceeds its included input tokens`);
+        }
+        billedTokens += BigInt(call.inputTokens) + BigInt(call.outputTokens);
+        costMicros += BigInt(call.costMicros);
+        return call;
+    });
+    if (outcome === "pass" && !calls.some(call =>
+        call.scope === "root" && (call.inputTokens > 0 || call.outputTokens > 0),
+    )) {
+        throw new Error(`${path} passing attempt requires a root relay call with billed tokens`);
+    }
+    if (billedTokens !== BigInt(expectedTokens) || costMicros !== BigInt(expectedCostMicros)) {
+        throw new Error(`${path} totals differ from the observation usage`);
+    }
+    return { policySha256, enforcedCostCapMicros: LIMITS.costMicros, calls };
+}
+
+function readManifest(input: unknown) {
+    const manifest = objectAt(input, "manifest");
+    if (manifest.protocol !== PROTOCOL) throw new Error("manifest.protocol must be the v2 protocol");
+    const stage = enumAt(manifest.stage, STAGES, "manifest.stage");
+    const runRole = enumAt(manifest.runRole, RUN_ROLES, "manifest.runRole");
+    if ((stage === "pilot") !== (runRole === "diagnostic")) {
+        throw new Error("manifest.runRole does not match its stage");
+    }
+    idAt(manifest.runId, "manifest.runId");
+    idAt(manifest.environmentId, "manifest.environmentId");
+    digestAt(manifest.relayPolicySha256, "manifest.relayPolicySha256");
     const tasks = new Map<string, TaskMatrix>();
 
     for (const [index, value] of arrayAt(manifest.tasks, "manifest.tasks").entries()) {
@@ -109,9 +205,25 @@ function readMatrix(input: unknown) {
         byStratum[stratum].sort((a, b) => a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0);
     }
 
+    return { manifest: input as RunManifest, tasks, byStratum };
+}
+
+export function validateRunManifest(input: unknown): RunManifest {
+    return readManifest(input).manifest;
+}
+
+function readMatrix(input: unknown) {
+    const frame = objectAt(input, "input");
+    const { manifest, tasks, byStratum } = readManifest(frame.manifest);
+    const { stage, runRole, runId, environmentId, relayPolicySha256 } = manifest;
+    const usedCallIds = new Set<string>();
+
     for (const [index, value] of arrayAt(frame.observations, "observations").entries()) {
         const path = `observations[${index}]`;
         const raw = objectAt(value, path);
+        if (raw.stage !== stage || raw.runId !== runId) {
+            throw new Error(`${path} stage or run ID differs from the manifest`);
+        }
         const taskId = idAt(raw.taskId, `${path}.taskId`);
         const stratum = enumAt(raw.stratum, STRATA, `${path}.stratum`);
         const seed = numberAt(raw.seed, `${path}.seed`, true);
@@ -126,12 +238,13 @@ function readMatrix(input: unknown) {
         if (slot === undefined) throw new Error(`${path} seed is outside the manifest for its task`);
         if (slot.has(arm)) throw new Error(`${path} duplicates a task/seed/arm observation`);
 
+        const tokens = numberAt(raw.tokens, `${path}.tokens`, true);
+        const costMicros = numberAt(raw.costMicros, `${path}.costMicros`, true);
+        const outcome = enumAt(raw.outcome, OUTCOMES, `${path}.outcome`);
         const observation = {
-            taskId, stratum, seed, arm, environmentId,
-            outcome: enumAt(raw.outcome, OUTCOMES, `${path}.outcome`),
+            stage, runId, taskId, stratum, seed, arm, environmentId, tokens, costMicros, outcome,
             timeMs: numberAt(raw.timeMs, `${path}.timeMs`, false),
-            tokens: numberAt(raw.tokens, `${path}.tokens`, true),
-            costMicros: numberAt(raw.costMicros, `${path}.costMicros`, true),
+            relay: readRelay(raw.relay, `${path}.relay`, relayPolicySha256, usedCallIds, tokens, costMicros, outcome),
         };
         const breaches = BUDGET_FIELDS.filter(field => observation[field] > LIMITS[field]);
         const effective = breaches.length > 0 ? "overBudget" : observation.outcome;
@@ -158,7 +271,8 @@ function readMatrix(input: unknown) {
         }
         return rows;
     });
-    return { environmentId, strata: { prime_envs: clusters("prime_envs"), harbor: clusters("harbor") } };
+    return { stage, runRole, runId, environmentId, relayPolicySha256,
+        strata: { prime_envs: clusters("prime_envs"), harbor: clusters("harbor") } };
 }
 
 function byArm<T>(make: (arm: Arm) => T): ArmMap<T> {
@@ -322,8 +436,13 @@ export function scoreEvaluation(input: unknown) {
     const overBudgetObservations = ARMS.reduce((sum, arm) => sum + arms[arm].failures.overBudget, 0);
 
     return {
-        schema: "codedive.harness-score.v1",
+        schema: "codedive.harness-score.v2",
+        protocol: PROTOCOL,
+        stage: matrix.stage,
+        runRole: matrix.runRole,
+        runId: matrix.runId,
         environmentId: matrix.environmentId,
+        relayPolicySha256: matrix.relayPolicySha256,
         limits: LIMITS,
         tasks: tasks.length,
         attempts: arms.prime.n * ARMS.length,

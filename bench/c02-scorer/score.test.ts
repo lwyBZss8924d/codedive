@@ -1,25 +1,48 @@
 import { describe, expect, test } from "bun:test";
-import { ARMS, LIMITS, scoreEvaluation, type ManifestTask, type Observation } from "./score";
+import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, type ManifestTask, type Observation, type ScoreInput } from "./score";
 
 const environmentId = "synthetic-environment";
+const relayPolicySha256 = "a".repeat(64);
+const stage = "pilot";
+const runId = "diagnostic-fixture";
 const defaultTasks: ManifestTask[] = [
     { taskId: "synthetic-p", stratum: "prime_envs", seeds: [5, 8] },
     { taskId: "synthetic-h", stratum: "harbor", seeds: [3, 7] },
 ];
 
-function example(tasks: ManifestTask[] = defaultTasks) {
+function usage(callId: string, tokens: number, costMicros: number): Observation["relay"] {
+    return {
+        policySha256: relayPolicySha256,
+        enforcedCostCapMicros: LIMITS.costMicros,
+        calls: [{ callId, scope: "root", inputTokens: tokens, cachedInputTokens: 0, outputTokens: 0, costMicros }],
+    };
+}
+
+function example(tasks: ManifestTask[] = defaultTasks): ScoreInput {
     const observations = tasks.flatMap(task => task.seeds.flatMap(seed => ARMS.map(arm => ({
         taskId: task.taskId,
         stratum: task.stratum,
         seed,
         arm,
+        stage,
+        runId,
         environmentId,
         outcome: "pass",
         timeMs: 1000,
         tokens: 100,
         costMicros: 25,
+        relay: usage(`${task.taskId}/${seed}/${arm}`, 100, 25),
     } satisfies Observation))));
-    return { manifest: { environmentId, tasks }, observations: observations as Observation[] };
+    return {
+        manifest: { protocol: PROTOCOL, stage, runRole: "diagnostic", runId, relayPolicySha256, environmentId, tasks },
+        observations,
+    };
+}
+
+function setUsage(row: Observation, tokens: number, costMicros: number) {
+    row.tokens = tokens;
+    row.costMicros = costMicros;
+    row.relay = usage(row.relay.calls[0]!.callId, tokens, costMicros);
 }
 
 describe("Codedive 0.2 diagnostic scorer", () => {
@@ -63,8 +86,10 @@ describe("Codedive 0.2 diagnostic scorer", () => {
     test("counts an overrun as a failed attempt, preserves its usage and checks observed quality", () => {
         const input = example();
         const on = input.observations.filter(row => row.arm === "on");
-        Object.assign(on[0]!, LIMITS);
-        Object.assign(on[1]!, { timeMs: 600_001, tokens: 65_537, costMicros: 500_001 });
+        on[0]!.timeMs = LIMITS.timeMs;
+        setUsage(on[0]!, LIMITS.tokens, LIMITS.costMicros);
+        on[1]!.timeMs = LIMITS.timeMs + 1;
+        setUsage(on[1]!, LIMITS.tokens + 1, LIMITS.costMicros + 1);
 
         const report = scoreEvaluation(input);
         expect(report.arms.on.n).toBe(4);
@@ -75,7 +100,7 @@ describe("Codedive 0.2 diagnostic scorer", () => {
         expect(report.arms.on.meanPenalizedTimeMs).toBe(300_500);
         expect(report.arms.on.p95ElapsedMs).toBe(600_001);
         expect(report.arms.on.totalCostMicros).toBe("1000051");
-        expect(report.arms.on.totalTokens).toBe("131273");
+        expect(report.arms.on.totalTokens).toBe("1048777");
         expect(report.guards.budgetCompliant).toBe(false);
         expect(report.guards.overBudgetObservations).toBe(1);
         expect(report.guards.onPassRateAtLeastPrime).toBe(false);
@@ -85,8 +110,8 @@ describe("Codedive 0.2 diagnostic scorer", () => {
     test("keeps exact counter totals even for large overrun receipts", () => {
         const input = example();
         const prime = input.observations.filter(row => row.arm === "prime");
-        prime[0]!.costMicros = Number.MAX_SAFE_INTEGER;
-        prime[1]!.costMicros = Number.MAX_SAFE_INTEGER;
+        setUsage(prime[0]!, prime[0]!.tokens, Number.MAX_SAFE_INTEGER);
+        setUsage(prime[1]!, prime[1]!.tokens, Number.MAX_SAFE_INTEGER);
         const report = scoreEvaluation(input);
         expect(report.arms.prime.totalCostMicros).toBe("18014398509482032");
         expect(report.arms.prime.failures.overBudget).toBe(2);
@@ -192,4 +217,89 @@ describe("Codedive 0.2 diagnostic scorer", () => {
             })).toThrow(diagnostic);
         }
     });
+    test("counts cached and repeated billed input once per call, including child output", () => {
+        const input = example();
+        const row = input.observations[0]!;
+        row.tokens = 524_288;
+        row.costMicros = 200;
+        row.relay.calls = [
+            { callId: "root-ledger", scope: "root", inputTokens: 262_140, cachedInputTokens: 20, outputTokens: 4, costMicros: 120 },
+            { callId: "child-ledger", scope: "child", inputTokens: 262_140, cachedInputTokens: 262_140, outputTokens: 4, costMicros: 80 },
+        ];
+        expect(scoreEvaluation(input).guards.budgetCompliant).toBe(true);
+        row.tokens++;
+        row.relay.calls = row.relay.calls.map(call => call.scope === "child" ?
+            { ...call, outputTokens: call.outputTokens + 1 } : call);
+        const report = scoreEvaluation(input);
+        expect(report.guards.overBudgetObservations).toBe(1);
+        expect(report.arms[row.arm].exceededLimits).toEqual({ timeMs: 0, tokens: 1, costMicros: 0 });
+        expect(report.arms[row.arm].failures.overBudget).toBe(1);
+    });
+
+    test("rejects absent or mismatched relay receipts, reused IDs and double-counted cached input", () => {
+        const input = example();
+        const row = input.observations[0]!;
+        const call = row.relay.calls[0]!;
+        const cases = [
+            [{ ...row, relay: undefined }, /relay must be an object/],
+            [{ ...row, relay: { ...row.relay, policySha256: "b".repeat(64) } }, /policy digest differs/],
+            [{ ...row, relay: { ...row.relay, enforcedCostCapMicros: 500_001 } }, /exact provider-relay USD cap/],
+            [{ ...row, relay: { ...row.relay, calls: [call, call] } }, /repeats a relay call ID/],
+            [{ ...row, relay: { ...row.relay, calls: [{ ...call, cachedInputTokens: 101 }] } }, /cached input exceeds/],
+            [{ ...row, relay: { ...row.relay, calls: [{ ...call, cachedInputTokens: 50 }] }, tokens: 150 }, /totals differ/],
+            [{ ...row, relay: { ...row.relay, calls: [] } }, /requires a root relay call/],
+            [{ ...row, costMicros: row.costMicros + 1 }, /totals differ/],
+        ] as const;
+        for (const [candidate, diagnostic] of cases) {
+            expect(() => scoreEvaluation({ ...input, observations: [candidate, ...input.observations.slice(1)] })).toThrow(diagnostic);
+        }
+        const other = input.observations[1]!;
+        other.relay.calls = [call];
+        expect(() => scoreEvaluation(input)).toThrow(/repeats a relay call ID/);
+    });
+
+    test("requires a billed root receipt for a pass and allows zero-call recorded failures", () => {
+        const input = example();
+        const [row, ...rest] = input.observations;
+        const valid = row!;
+        const call = valid.relay.calls[0]!;
+        for (const observation of [
+            { ...valid, tokens: 0, costMicros: 0, relay: { ...valid.relay, calls: [] } },
+            { ...valid, relay: { ...valid.relay, calls: [{ ...call, scope: "child" }] } },
+            { ...valid, tokens: 0, costMicros: 0, relay: { ...valid.relay, calls: [
+                { ...call, inputTokens: 0, outputTokens: 0, costMicros: 0 },
+            ] } },
+        ]) {
+            expect(() => scoreEvaluation({ ...input, observations: [observation, ...rest] }))
+                .toThrow(/passing attempt requires a root relay call/);
+        }
+        for (const outcome of ["fail", "error", "timeout"] as const) {
+            const observed = {
+                ...valid, outcome, tokens: 0, costMicros: 0,
+                relay: { ...valid.relay, calls: [] },
+            };
+            const report = scoreEvaluation({ ...input, observations: [observed, ...rest] });
+            const arm = report.arms[valid.arm];
+            expect(arm.n).toBe(4);
+            expect(arm.passes).toBe(3);
+            expect(arm.failures[outcome]).toBe(1);
+        }
+    });
+
+    test("rejects prior protocol, ambiguous run roles and mixed stage or run rows", () => {
+        const input = example();
+        expect(() => scoreEvaluation({
+            ...input, manifest: { ...input.manifest, protocol: "codedive.harness-metric.v1" },
+        })).toThrow(/v2 protocol/);
+        expect(() => scoreEvaluation({
+            ...input, manifest: { ...input.manifest, runRole: "replay" },
+        })).toThrow(/runRole does not match/);
+        const [first, ...rest] = input.observations;
+        for (const update of [{ stage: "held_out" }, { runId: "another-pilot" }]) {
+            expect(() => scoreEvaluation({
+                ...input, observations: [{ ...first, ...update }, ...rest],
+            })).toThrow(/stage or run ID differs/);
+        }
+    });
+
 });
