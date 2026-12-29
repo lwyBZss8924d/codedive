@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -557,10 +557,16 @@ test.concurrent("the shutdown probe recognizes a real unreaped group leader", as
     }
 });
 
-test.concurrent("a call from a TERM handler is a run violation and never reaches the provider", async () => {
+test("a call from a TERM handler stays a violation across a denied shutdown probe", async () => {
     let requests = 0;
     const mock = upstreamMock(() => { requests++; return Response.json({ usage: responseUsage }); });
     const relay = startRelay({ upstream: mock.url.origin, tariff });
+    const kill = process.kill.bind(process);
+    let probes = 0;
+    const probe = spyOn(process, "kill").mockImplementation((pid, signal) => {
+        if (pid < 0 && signal === 0 && ++probes === 1) throw Object.assign(new Error("probe"), { code: "EPERM" });
+        return kill(pid, signal);
+    });
     try {
         const script = `
             import { env } from "node:process";
@@ -575,10 +581,12 @@ test.concurrent("a call from a TERM handler is a run violation and never reaches
         expect(observation.postCutoffWork).toBe(true);
         expect(audit.exitCode).toBe(0);
         expect(audit.violations).toContain("post-cutoff relay call");
+        expect(probes).toBeGreaterThan(1);
         const expired = relay.openAttempt(performance.now() - 1);
         expect((await post(expired.rootUrl + "/responses")).status).toBe(410);
         expect(requests).toBe(0);
     } finally {
+        probe.mockRestore();
         await relay.stop();
         await mock.stop(true);
     }

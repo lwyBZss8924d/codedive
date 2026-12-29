@@ -24,6 +24,8 @@ function signalGroup(pid: number, signal: 0 | "SIGTERM" | "SIGKILL") {
         return true;
     } catch (error: any) {
         if (error.code === "ESRCH") return false;
+        // A denied existence probe cannot establish that the group is gone.
+        if (signal === 0 && error.code === "EPERM") return true;
         throw error;
     }
 }
