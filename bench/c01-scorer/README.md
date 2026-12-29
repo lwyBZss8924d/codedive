@@ -12,7 +12,7 @@ Exit `0` means a complete run was scored, including a run that missed the point 
 
 ## Input
 
-The root object uses `schema` equal to `codedive.c01-observations.v1`, plus `manifest` and `blocks`. The standalone scorer keeps the parsed input, including any additional evidence fields, under `raw_input`.
+The root object uses `schema` equal to `codedive.c01-observations.v2`, plus `manifest` and `blocks`. The standalone scorer keeps the parsed input, including any additional evidence fields, under `raw_input`. Version 1 has no catalog controls. Preserve its records separately.
 
 | Manifest field | Required value |
 | --- | --- |
@@ -24,6 +24,7 @@ The root object uses `schema` equal to `codedive.c01-observations.v1`, plus `man
 | `codedive_build_sha256` | 64 lowercase hex digits for the tested Codedive build |
 | `profile`, `pty` | `"medium"` and `[120, 36]` |
 | `functional_parity_passed` | `true` as recorded by the benchmark runner |
+| `catalog` | Match `reference.catalog` in [protocol.json](protocol.json) on `layout`, `scope`, `url`, `bundled_sha256` and `bundled_bytes` |
 
 Provide exactly 33 `blocks`. Each object has `block` numbered from 1 through 33, `phase`, and an `arms` array in actual execution order. Blocks 1–3 have phase `warmup`. Blocks 4–33 have phase `measured`. The first measured block runs `prime` then `codedive`, and subsequent measured blocks alternate. Arms and blocks execute without overlap.
 
@@ -37,6 +38,10 @@ Each arm contains `arm`, `environment_id`, `fixture_sha256`, and a `trials` arra
 | `elapsed_ns` | Positive integer time to the verified observable result. The deadline is 120,000,000,000 ns. |
 | `cpu_ns` | Nonnegative integer CPU time including descendants |
 | `peak_rss_bytes` | Positive integer peak RSS in bytes including descendants |
+| `catalog_sha256` | Digest of the source catalog used to seed the verified logical payload in either client |
+| `catalog_cache_hit`, `catalog_refresh_or_fallback` | Respectively `true` and `false`, including warmup trials |
+| `catalog_age_ms_at_end` | Age of the snapshot in integer milliseconds, 0 through 3,599,999 |
+| `bundled_catalog_present` | Prime must report `true` after verifying the bundled file remains present |
 | `session_integrity_passed` | `true` on `reconnect` after verifying the tail, ready input, event uniqueness and job continuity |
 | `verified_completions_per_client` | `[25, 25, 25, 25]` on `throughput`, measured from the shared start to the last verified result |
 | `wrong_session_checks_passed` | `true` on `throughput` after checking for responses from the wrong session |

@@ -1,6 +1,9 @@
-export const inputSchema = "codedive.c01-observations.v1";
-export const reportSchema = "codedive.c01-report.v1";
-export const metricSchema = "codedive.client-metric.v1";
+import protocol from "./protocol.json";
+
+export const inputSchema = "codedive.c01-observations.v2";
+export const reportSchema = "codedive.c01-report.v2";
+export const metricSchema = "codedive.client-metric.v2";
+const catalog = protocol.reference.catalog;
 
 export const primeReference = {
   tag: "v0.10.10",
@@ -69,6 +72,10 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
   const at = arm + "." + scenario;
   const row = object(value, at);
   requireObservation(row.status === "pass", at + " requires status pass");
+  requireObservation(row.catalog_sha256 === catalog.bundled_sha256, at + " catalog payload drift");
+  requireObservation(row.catalog_cache_hit === true && row.catalog_refresh_or_fallback === false,
+    at + " needs a verified cache hit without refresh or fallback");
+  integer(row.catalog_age_ms_at_end, at + ".catalog_age_ms_at_end", 0, catalog.max_age_ms_exclusive - 1);
   const start = integer(row.started_ns, at + ".started_ns", 0);
   const elapsed = integer(row.elapsed_ns, at + ".elapsed_ns", 1, deadlineNs);
   const end = integer(start + elapsed, at + ".end_ns", 1);
@@ -94,6 +101,11 @@ function validate(input: unknown): Block[] {
   const fixture = digest(manifest.fixture_sha256, 64, "manifest.fixture_sha256");
   requireObservation(manifest.prime_source_sha === primeReference.sourceSha, "unexpected Prime Agent source SHA");
   requireObservation(manifest.prime_release_sha256 === primeReference.releaseSha256, "unexpected Prime Agent release digest");
+  const state = object(manifest.catalog, "manifest.catalog");
+  requireObservation(state.layout === catalog.layout && state.scope === catalog.scope && state.url === catalog.url,
+    "expected the cached public Prime catalog from the pinned source URL");
+  requireObservation(state.bundled_sha256 === catalog.bundled_sha256 && state.bundled_bytes === catalog.bundled_bytes,
+    "packaged catalog drift");
   digest(manifest.codedive_source_sha, 40, "manifest.codedive_source_sha");
   digest(manifest.codedive_build_sha256, 64, "manifest.codedive_build_sha256");
   requireObservation(manifest.profile === "medium", "manifest requires the medium profile");
@@ -134,6 +146,9 @@ function validate(input: unknown): Block[] {
         const scenario = scenarios.find((scenario) => scenario === row.scenario);
         requireObservation(scenario, at + "." + name + " has an unrecognized scenario");
         requireObservation(!samples[scenario], at + "." + name + " has a duplicate " + scenario + " scenario");
+        if (name === "prime") {
+          requireObservation(row.bundled_catalog_present === true, at + " Prime package is missing the bundled catalog");
+        }
         samples[scenario] = trial(row, at + "." + name, scenario);
       }
       const boundaries = Object.values(samples);

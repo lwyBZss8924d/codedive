@@ -1,7 +1,16 @@
 import { expect, test } from "bun:test";
+import protocol from "./protocol.json";
 import { inputSchema, primeReference, scenarios, score } from "./score";
 
 type Arm = "prime" | "codedive";
+
+test("the trial protocol pins the public cached catalog for this release", () => {
+  expect(protocol.reference.cached_catalog_required).toBe(true);
+  expect(protocol.reference.catalog).toMatchObject({
+    layout: "cached-catalog", scope: "public", bundled_bytes: 718759, max_age_ms_exclusive: 3600000,
+    bundled_sha256: "7849be3a586fad0b5671de5b674da2e914745528f8520e9240f87a180befb11d",
+  });
+});
 type Scenario = (typeof scenarios)[number];
 type Duration = (measuredBlock: number, arm: Arm, scenario: Scenario) => number;
 
@@ -12,6 +21,7 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
   return {
     schema: inputSchema,
     manifest: {
+      catalog: { ...protocol.reference.catalog },
       environment_id: environment,
       fixture_sha256: fixtureDigest,
       prime_source_sha: primeReference.sourceSha as string,
@@ -38,6 +48,11 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
             const elapsed = measuredBlock <= 0 ? arm === "prime" ? 1 : 10_000 : duration(measuredBlock, arm, scenario);
             const trial = {
               scenario,
+              catalog_sha256: protocol.reference.catalog.bundled_sha256,
+              catalog_cache_hit: true,
+              catalog_refresh_or_fallback: false,
+              catalog_age_ms_at_end: 3599999,
+              bundled_catalog_present: arm === "prime",
               status: "pass",
               started_ns: start,
               elapsed_ns: elapsed,
@@ -152,6 +167,19 @@ test("accepts a successful observation at the frozen deadline", () => {
 });
 
 const invalidCases: Array<[string, (input: ReturnType<typeof fixture>) => void, RegExp]> = [
+  ["observations v1 lack cache controls", i => { i.schema = "codedive.c01-observations.v1"; }, /schema/],
+  ["first start", i => { i.manifest.catalog.layout = "offline-first-start"; }, /cached public/],
+  ["stripped package", i => { i.manifest.catalog.layout = "no-catalog"; }, /cached public/],
+  ["private scope", i => { i.manifest.catalog.scope = "other"; }, /cached public/],
+  ["source URL drift", i => { i.manifest.catalog.url += "x"; }, /cached public/],
+  ["same size, wrong catalog", i => { i.manifest.catalog.bundled_sha256 = "0".repeat(64); }, /packaged catalog/],
+  ["Prime lost bundle", i => { i.blocks[4].arms[1].trials[0].bundled_catalog_present = false; }, /missing the bundled/],
+  ["Codedive drift", i => { i.blocks[3].arms[1].trials[2].catalog_sha256 = "a".repeat(64); }, /catalog payload/],
+  ["warmup miss", i => { i.blocks[0].arms[0].trials[0].catalog_cache_hit = false; }, /cache hit/],
+  ["refresh on last block", i => { i.blocks[32].arms[1].trials[4].catalog_refresh_or_fallback = true; }, /refresh/],
+  ["expired on boundary", i => { i.blocks[3].arms[0].trials[3].catalog_age_ms_at_end = 3600000; }, /catalog_age/],
+  ["future snapshot", i => { i.blocks[3].arms[1].trials[3].catalog_age_ms_at_end = -1; }, /catalog_age/],
+  ["missing cache proof", i => { Reflect.deleteProperty(i.blocks[3].arms[1].trials[0], "catalog_cache_hit"); }, /cache hit/],
   ["missing block", (input) => { input.blocks.pop(); }, /exactly 33/],
   ["duplicate block", (input) => { input.blocks[1].block = 1; }, /duplicate block/],
   ["warmup relabel", (input) => { input.blocks[2].phase = "measured"; }, /phase/],
