@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brotliDecompressSync } from "node:zlib";
 import { primeReference, scenarios, score as scoreObservations } from "../c01-scorer/score";
+import { TerminalScreen } from "./pty";
 import { fresh, runBenchmark, runTrial, type Config } from "./runner";
 
 const root = mkdtempSync(join(tmpdir(), "c01-test-"));
@@ -52,7 +53,9 @@ if (process.argv.includes("daemon")) {
   if (!process.stdin.isTTY || process.stdout.columns !== 120 || process.stdout.rows !== 36) process.exit(4);
   process.stdin.setRawMode(true);
   const write = text => process.stdout.write(text);
-  const frame = text => write("\x1b[?2026h" + text + "\x1b[?2026l");
+  const begin = fault === "plain" ? "" : "\x1b[?2026h";
+  const end = fault === "plain" ? "" : "\x1b[?2026l";
+  const frame = text => write(begin + "\x1b[2J\x1b[H" + text + end);
   if (scenario === "cold") {
     if (existsSync(socket)) process.exit(6);
     const daemon = Bun.spawn([process.execPath, ...process.argv.slice(1), "daemon"], {
@@ -74,15 +77,15 @@ if (process.argv.includes("daemon")) {
     const input = data.toString();
     if (input === "\x04") process.exit(0);
     if (input === "@") {
-      write("\x1b[?2026h> src/");
+      write(begin + "\x1b[2J\x1b[2;1H> src/\x1b[36;1HEnter");
       if (fault === "timeout") return;
       await pause(75);
-      write("\x1b[?2026l");
+      if (end) write(end);
     } else if (input === "\x1b[D") frame("Inactive (102)");
     else if (input === "\r") {
       if (scenario === "switch") {
         await pause(75);
-        frame("corpus switch marker b " + (fault === "switch" ? "2aa" : "2a"));
+        frame("\x1b[10;1Hcorpus switch marker b " + (fault === "switch" ? "2aa" : "2a") + "\x1b[36;1HLeft");
       } else {
         await pause(4);
         const wrong = fault === "wrong" && query === "c01-027";
@@ -117,6 +120,117 @@ function config(fastCandidate: boolean): Config {
     functional_parity_passed: true,
     prime: client(fastCandidate ? "slow" : "fast"), codedive: client(fastCandidate ? "fast" : "slow"),
   };
+}
+
+function observer() {
+  const frames: string[] = [], replies: string[] = [];
+  const screen = new TerminalScreen(text => frames.push(text));
+  const write = (text: string) => screen.write(Buffer.from(text), answer => replies.push(answer));
+  function paint(text: string) {
+    const count = frames.length;
+    write("\x1b[?2026h" + text + "\x1b[?2026l");
+    expect(frames.length).toBe(count + 1);
+    return frames[count].split("\n");
+  }
+  return { frames, replies, screen, write, paint };
+}
+
+test("screen preserves exactly 36 rows across byte-split cursor positions and incremental frames", () => {
+  const { frames, screen, paint } = observer();
+  const bytes = Buffer.from("\x1b[?2026h\x1b[2;1H> src/\x1b[36;1HEnter\x1b[?2026l");
+  for (const byte of bytes) screen.write(Uint8Array.of(byte));
+  expect(frames).toHaveLength(1);
+  const lines = frames[0].split("\n");
+  expect(lines).toHaveLength(36);
+  expect(lines[1]).toBe("> src/");
+  expect(lines[35]).toBe("Enter");
+  expect(frames[0]).not.toContain("src/Enter");
+
+  const next = paint("\x1b[10;1fcorpus switch marker b 2a\x1b[36;1HLeft\x1b[K");
+  expect(next[1]).toBe("> src/");
+  expect(next[9]).toBe("corpus switch marker b 2a");
+  expect(next[35]).toBe("Left");
+  expect(frames[1]).not.toContain("2aLeft");
+  expect(paint("\x1b[10;25Hf")[9]).toBe("corpus switch marker b 2f");
+});
+
+test("screen clamps cursor addresses and applies relative moves with one-based defaults", () => {
+  const { paint } = observer();
+  const lines = paint("\x1b[Habc\x1b[DZ\x1b[2C!\x1b[2BX\x1b[AY\x1b[G2\x1b[3d3\x1b[1G1\x1b[2E5\x1b[F4");
+  expect(lines.slice(0, 5)).toEqual(["abZ  !", "2      Y", "13    X", "4", "5"]);
+  expect(paint("\x1b[99;999H!\x1b[36;1H|")[35]).toBe("|" + " ".repeat(118) + "!");
+  expect(paint("\x1b[999A\x1b[999D0\x1b[;3fX")[0]).toBe("0bX  !");
+  expect(paint("\x1b[0;0H#")[0]).toBe("#bX  !");
+});
+
+test("screen decodes split UTF-8 cells, controls, wrapping and scrolling", () => {
+  const { screen, frames, paint } = observer();
+  for (const byte of Buffer.from("\x1b[?2026h>界e\u0301\t!\b?\rX\nY\x1b[2;1H|\x1b[?2026l"))
+    screen.write(Uint8Array.of(byte));
+  expect(frames[0].split("\n").slice(0, 2)).toEqual(["X界e\u0301    ?", "|Y"]);
+  expect(paint("\x1b[1;3H!")[0]).toBe("X !e\u0301    ?");
+  const wrapped = paint("\x1b[36;120Hab");
+  expect(wrapped[34]).toBe("a");
+  expect(wrapped[35]).toBe("b");
+  expect(paint("\x1b[120Gx\x1b[?7lyz")[35]).toBe("b" + " ".repeat(118) + "z");
+});
+
+test("screen erases line and display ranges inclusively and restores the primary grid", () => {
+  const { paint } = observer();
+  expect(paint("ABCDE\x1b[3G\x1b[0K")[0]).toBe("AB");
+  expect(paint("\rABCDE\x1b[3G\x1b[1K")[0]).toBe("DE");
+  expect(paint("\x1b[2K")[0]).toBe("");
+  const rows = "\x1b[Hone\x1b[2;1Htwo\x1b[3;1Hthree\x1b[2;2H";
+  expect(paint(rows + "\x1b[J").slice(0, 3)).toEqual(["one", "t", ""]);
+  expect(paint(rows + "\x1b[1J").slice(0, 3)).toEqual(["", "o", "three"]);
+  expect(paint("\x1b[2Jmain").filter(Boolean)).toEqual(["main"]);
+  expect(paint("\x1b[?1049halt").filter(Boolean)).toEqual(["alt"]);
+  expect(paint("\x1b[?1049l!\x1b[3J")[1]).toBe("main!");
+  expect(paint("\x1b[?1049h").every(line => !line)).toBe(true);
+});
+
+test("screen ignores OSC, style and visibility changes, answering the real Kitty probe once", () => {
+  const { write, frames, replies } = observer();
+  write("\x1b[?2026h\x1b]0;hidden\x1b[?2026l\x1b[?u\x07\x1b[?25l\x1b[31mvisible");
+  write("\x1b]8;;hidden\x1b");
+  write("\\\x1b[0m\x1b[?25h\x1b[?");
+  expect(frames).toHaveLength(0);
+  expect(replies).toHaveLength(0);
+  write("u\x1b[?u!\x1b[?2026l");
+  expect(replies).toEqual(["\x1b[?7u\x1b[?62;c"]);
+  expect(frames[0].trim()).toBe("visible!");
+});
+
+test("screen waits for plain output to settle and never publishes an unfinished or pre-input paint", async () => {
+  const { write, frames, screen } = observer();
+  write("old");
+  write("\rnew\x1b[");
+  await Bun.sleep(10);
+  expect(frames).toHaveLength(0);
+  write("K");
+  await Bun.sleep(10);
+  expect(frames.map(frame => frame.trim())).toEqual(["new"]);
+  write("\x1b[?2026h\x1b[Hbad");
+  await Bun.sleep(10);
+  expect(frames).toHaveLength(1);
+  screen.input();
+  write("\x1b[?2026l\x1b[?2026h\x1b[Hyes\x1b[?2026l");
+  expect(frames.map(frame => frame.trim())).toEqual(["new", "yes"]);
+  write("\x1b[?20");
+  screen.input();
+  write("26h\x1b[Hold\x1b[?2026l\x1b[?2");
+  screen.input();
+  write("5h\x1b[?2026h\x1b[Hnow\x1b[?2026l");
+  expect(frames.map(frame => frame.trim())).toEqual(["new", "yes", "now"]);
+});
+
+for (const scenario of ["tui", "switch"] as const) {
+  test("cursor-addressed " + scenario + " rows on a real PTY", async () => {
+    for (const mode of ["synchronized", "plain"]) {
+      const row = await runTrial(config(true), "codedive", client("fast", mode), scenario, Bun.nanoseconds(), 3000);
+      expect(row).toMatchObject({ status: "pass", issues: [] });
+    }
+  }, 10_000);
 }
 
 const failures = [

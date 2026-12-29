@@ -47,7 +47,7 @@ The unmodified Prime CLI does not emit all the benchmark evidence. A product-spe
 
 The observer must write `catalog-use.json` in the isolated state directory before the final frame. Record `snapshot_sha256` for the exact snapshot consumed, boolean `cache_hit` and boolean `refresh_or_fallback` covering the whole trial. Verify the actual cache decision. A file's presence alone cannot establish a hit. Never substitute a hardcoded success.
 
-The 120×36 terminal answers the Kitty probe and matches UTF-8 markers inside completed synchronized frames (`ESC[?2026h` through `ESC[?2026l`). CSI styling is stripped. A marker must be visible within one update. If a renderer spreads a marker over incremental updates, the observer must reconstruct it. Optional per-arm `paint`, `ready`, `prompt` and `roster` strings identify equivalent UI states.
+Each 120×36 PTY has its own persistent screen. The runner applies cursor movement, erasure and incremental UTF-8 updates, answers the Kitty probe and matches markers against 36 trimmed rows separated by newlines. It checks synchronized output when `ESC[?2026l` closes the paint begun by `ESC[?2026h`. For plain output it waits for 2 ms of quiet. Switching to the alternate screen saves the primary grid and cursor, then restores them on return. Optional per-arm `paint`, `ready`, `prompt` and `roster` strings identify equivalent UI states.
 
 | Scenario | Trigger and verification |
 | --- | --- |

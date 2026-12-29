@@ -15,8 +15,6 @@ export type Client = {
 };
 
 const [cols, rows] = protocol.reference.pty;
-const begin = "\x1b[?2026h", end = "\x1b[?2026l";
-const kitty = "\x1b[?u";
 const now = () => Bun.nanoseconds();
 class TrialError extends Error {}
 
@@ -107,16 +105,199 @@ class Processes {
   }
 }
 
-// Preserve read boundaries only for decoding. A match inside an unfinished
-// synchronized update, or in echoed input outside one, cannot complete a wait.
-class Screen {
+const blankRow = () => Array<string>(cols).fill(" ");
+
+class Grid {
+  lines = Array.from({ length: rows }, blankRow);
+  x = 0;
+  y = 0;
+  wrap = false;
+
+  move(x: number, y: number) {
+    this.x = Math.min(cols - 1, Math.max(0, x));
+    this.y = Math.min(rows - 1, Math.max(0, y));
+    this.wrap = false;
+  }
+
+  private down() {
+    if (this.y === rows - 1) {
+      this.lines.shift();
+      this.lines.push(blankRow());
+    } else this.y++;
+    this.wrap = false;
+  }
+
+  private clear(from: number, to: number) {
+    const line = this.lines[this.y];
+    // A wide glyph owns both its leading cell and its empty continuation.
+    line.fill(" ", line[from] === "" ? from - 1 : from, line[to] === "" ? to + 1 : to);
+  }
+
+  erase(display: boolean, mode: number) {
+    if (mode > 2) return; // ED 3 erases scrollback, which is outside the visible grid.
+    this.clear(mode === 0 ? this.x : 0, mode === 1 ? this.x + 1 : cols);
+    if (display) {
+      if (mode !== 0) for (let y = 0; y < this.y; y++) this.lines[y].fill(" ");
+      if (mode !== 1) for (let y = this.y + 1; y < rows; y++) this.lines[y].fill(" ");
+    }
+  }
+
+  put(ch: string, autowrap: boolean) {
+    if (ch === "\r") return this.move(0, this.y);
+    if (ch === "\n") return this.down();
+    if (ch === "\b") return this.move(this.x - 1, this.y);
+    if (ch === "\t") return this.move(this.x + 8 - this.x % 8, this.y);
+    if (ch < " " || ch === "\x7f") return;
+
+    let width = 1;
+    if (ch > "\x7f") {
+      width = Bun.stringWidth(ch);
+      const line = this.lines[this.y];
+      let prev = this.wrap ? this.x : this.x - 1;
+      if (line[prev] === "") prev--;
+      if (prev >= 0 && (!width || line[prev].endsWith("\u200d") || /\p{Emoji_Modifier}/u.test(ch))) {
+        const combined = line[prev] + ch;
+        const cells = Bun.stringWidth(combined);
+        if (cells <= 2) {
+          ch = combined;
+          width = cells;
+          this.move(prev, this.y);
+        }
+      }
+      if (!width) return;
+    }
+    if (this.wrap || this.x + width > cols) {
+      if (!autowrap) return;
+      this.x = 0;
+      this.down();
+    }
+    this.clear(this.x, this.x + width);
+    const line = this.lines[this.y];
+    line[this.x] = ch;
+    if (width === 2) line[this.x + 1] = "";
+    this.wrap = autowrap && this.x + width === cols;
+    this.x = Math.min(this.x + width, cols - 1);
+  }
+}
+
+// One decoder and grid per PTY. Neither a read nor a synchronized paint resets the screen.
+export class TerminalScreen {
   private decoder = new TextDecoder();
-  private buffer = "";
+  private grid = new Grid();
+  private main?: Grid;
+  private state: "text" | "escape" | "csi" | "osc" | "oscEscape" = "text";
+  private params = "";
+  private sync = false;
+  private autowrap = true;
+  private dirty = false;
+  private skip = false;
+  private answered = false;
+  private pending = 0;
+  private idle?: ReturnType<typeof setTimeout>;
+
+  constructor(private emit: (frame: string) => void) {}
+
+  input() {
+    clearTimeout(this.idle);
+    this.dirty = false;
+    // A paint already in progress belongs to the previous action.
+    this.skip = this.sync || this.state === "csi" || this.state === "escape";
+  }
+
+  flush() {
+    clearTimeout(this.idle);
+    if (this.sync || this.state !== "text") return;
+    if (this.dirty && !this.skip) this.emit(this.grid.lines.map(line => line.join("").trim()).join("\n"));
+    this.dirty = this.skip = false;
+    this.pending = 0;
+  }
+
+  write(chunk: Uint8Array, reply?: (answer: string) => void) {
+    clearTimeout(this.idle);
+    for (const ch of this.decoder.decode(chunk, { stream: true })) {
+      if (++this.pending > 2 ** 20) throw new TrialError("oversize PTY frame");
+      if (this.state === "osc" || this.state === "oscEscape") {
+        if (ch === "\x07" || (this.state === "oscEscape" && ch === "\\")) this.state = "text";
+        else this.state = ch === "\x1b" ? "oscEscape" : "osc";
+      } else if (ch === "\x1b") {
+        if (!this.sync) this.skip = false;
+        this.state = "escape";
+      } else if (this.state === "escape") {
+        this.state = ch === "[" ? "csi" : ch === "]" ? "osc" : "text";
+        this.params = "";
+      } else if (this.state === "csi") {
+        if (ch >= "@" && ch <= "~") {
+          this.state = "text";
+          this.csi(ch, reply);
+          if (!this.sync) this.skip = false;
+        } else if (this.params.length < 256) this.params += ch;
+        else throw new TrialError("oversize CSI");
+      } else {
+        this.grid.put(ch, this.autowrap);
+        if (ch >= " " || ch === "\n") this.dirty = true;
+      }
+    }
+    if (!this.sync && this.state === "text" && this.dirty) this.idle = setTimeout(() => this.flush(), 2);
+  }
+
+  private csi(final: string, reply?: (answer: string) => void) {
+    if (this.params === "?" && final === "u" && !this.answered) {
+      this.answered = true;
+      reply?.("\x1b[?7u\x1b[?62;c");
+    }
+    if (this.params.startsWith("?") && (final === "h" || final === "l")) {
+      const on = final === "h";
+      for (const mode of this.params.slice(1).split(";")) {
+        if (mode === "2026" && on !== this.sync) {
+          this.sync = on;
+          if (!on) this.flush();
+        } else if (mode === "1049" && on !== !!this.main) {
+          if (on) {
+            this.main = this.grid;
+            this.grid = new Grid();
+          } else {
+            this.grid = this.main!;
+            this.main = undefined;
+          }
+          this.dirty = true;
+        } else if (mode === "7") {
+          this.autowrap = on;
+          this.grid.wrap = false;
+        }
+      }
+      return;
+    }
+    if (!/^[\d;]*$/.test(this.params) || final === "m") return;
+    const [a, b] = this.params.split(";").map(Number);
+    const n = a || 1;
+    const g = this.grid;
+    switch (final) {
+      case "H": case "f": g.move((b || 1) - 1, n - 1); break;
+      case "G": g.move(n - 1, g.y); break;
+      case "d": g.move(g.x, n - 1); break;
+      case "A": g.move(g.x, g.y - n); break;
+      case "B": g.move(g.x, g.y + n); break;
+      case "C": g.move(g.x + n, g.y); break;
+      case "D": g.move(g.x - n, g.y); break;
+      case "E": g.move(0, g.y + n); break;
+      case "F": g.move(0, g.y - n); break;
+      case "J": case "K":
+        g.erase(final === "J", a);
+        if (a <= 2) this.dirty = true;
+        break;
+    }
+  }
+}
+
+class Screen {
   private frames: string[] = [];
-  private boundary = 0;
   private wake?: () => void;
   private failure?: Error;
-  private answered = false;
+  private terminal = new TerminalScreen(frame => {
+    if (this.frames.length >= 512) this.failure = new TrialError("too many PTY frames");
+    else this.frames.push(frame);
+    this.wake?.();
+  });
   readonly child: Bun.Subprocess;
 
   constructor(command: string[], cwd: string, env: Record<string, string>, private abort: AbortSignal) {
@@ -125,38 +306,31 @@ class Screen {
       terminal: {
         cols, rows,
         data: (term, chunk) => {
-          this.buffer += this.decoder.decode(chunk, { stream: true });
-          if (!this.answered && this.buffer.includes(kitty)) {
-            this.answered = true;
-            term.write("\x1b[?7u\x1b[?62;c");
+          if (abort.aborted || this.failure) return;
+          try {
+            this.terminal.write(chunk, answer => term.write(answer));
+          } catch (error) {
+            this.failure = error instanceof TrialError ? error : new TrialError("invalid PTY output");
+            this.wake?.();
           }
-          let stop;
-          while ((stop = this.buffer.indexOf(end)) >= 0) {
-            const start = this.buffer.indexOf(begin);
-            if (start < 0 || start > stop || this.buffer.lastIndexOf(begin, stop) !== start || this.frames.length >= 512) {
-              this.failure = new TrialError("invalid PTY framing");
-              break;
-            }
-            const frame = this.buffer.slice(start + begin.length, stop);
-            if (start >= this.boundary)
-              this.frames.push(frame.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replaceAll("\r", ""));
-            this.buffer = this.buffer.slice(stop + end.length);
-            this.boundary = 0;
-          }
-          if (this.buffer.length > 2 ** 20) this.failure = new TrialError("oversize PTY frame");
-          if (this.frames.length || this.failure) this.wake?.();
         },
       },
     });
-    this.child.exited.then(() => this.wake?.());
-    abort.addEventListener("abort", () => this.wake?.(), { once: true });
+    this.child.exited.then(() => {
+      this.terminal.flush();
+      this.wake?.();
+    });
+    abort.addEventListener("abort", () => {
+      this.terminal.input();
+      this.wake?.();
+    }, { once: true });
   }
 
   send(keys: string) {
     this.abort.throwIfAborted();
     if (this.frames.some(frame => frame.includes("[tail:"))) throw new TrialError("unexpected extra tail");
     this.frames.length = 0;
-    this.boundary = this.buffer.length;
+    this.terminal.input();
     this.child.terminal!.write(keys);
   }
 
