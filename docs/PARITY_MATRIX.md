@@ -17,3 +17,17 @@ Every row is open until the corresponding executable check has passed with a pin
 | Client speed | Compare cold start, TUI, switch, reconnect and throughput with matched hardware | Unmeasured |
 | Swarm mode | Replay ON and OFF, enforce aggregate caps and verify fallback | Open |
 | Harness quality | Run matched Prime and Harbor tasks with all failures included | Unmeasured |
+
+## Offline checks available on assembled sources
+
+The table above tracks full parity. Use the smaller checks below to locate failures while each capability remains open.
+
+* Session commands exercise the journal, deterministic child operations, completion and restart.
+* The terminal controls cover line input, damaged rows, file selection, detach and a fresh attachment. They use a fixed ASCII viewport.
+* A private socket fixture forces a lost response and service restart. Supervisor tests separately verify child termination and reaping.
+* A loopback HTTPS peer exercises certificate policy and bounded event streaming. The offline client accepts a complete framed response as text.
+* An optional recursive workload checks budget reservations, immutable context, trajectory export and ordinary fallback.
+
+## Assembled CLI controls
+
+Run `bash crates/codedive-cli/test.sh`, `bash crates/codedive-cli/session.sh` and `bash crates/codedive-cli/daemon.sh` with the absolute path to the unified executable as the only argument. Keep the compiled binary digest, exit codes, fixture outputs and cleanup results. The daemon suite uses an isolated local socket and kills only its own test process. Independent native execution and a real provider task are still required.
