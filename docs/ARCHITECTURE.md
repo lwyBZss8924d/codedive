@@ -1,0 +1,20 @@
+# Execution and recovery
+
+## First task
+
+The CLI validates the command and task identifier before acquiring a new task directory. Only the owner of a newly created directory may write its contents. It creates a deterministic output under `workspace/`, writes a sequence of events under `events.jsonl`, flushes data, and publishes `checkpoint.json` in a single same-directory rename. The checkpoint records the task, event count, chain tip, artifact digest and result. An interrupted directory without a valid checkpoint is incomplete. Recovery is read-only.
+
+The chain detects accidental corruption. It is not an authentication mechanism. Use a private local directory without untrusted writers. Do not claim power-loss durability from a clean restart.
+
+## Planned session service
+
+Keep one authority for session IDs, event order and resource accounting. Clients submit idempotent commands over a local authenticated transport and reattach by durable session ID. A worker owns its process group, deadlines and bounded output. Persist a completion before notification. Replay the result of a committed operation when the client disconnects before receiving the response. An uncertain external effect requires reconciliation.
+
+In recursive mode, reserve child budgets from the parent before dispatch. Return typed results with source references. Cancel descendants on a parent deadline and include canceled work in usage. Keep speculative calls limited to immutable inputs and side-effect-free tools. Preserve ordinary mode and test fallback after an interrupted map or reduce step.
+
+## Build and trust boundaries
+
+* The source target is [Rattle 3237c149](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle). AnTT, the x86 model, Rust bootstrap toolchain, GCC and Bazelisk are build inputs. Follow the pinned upstream README.
+* The Linux file and process interfaces, libc linkage, proof settings and trusted assumptions must be stated for each runtime probe. Keep foreign experiments separate from verified targets. Do not distribute a hidden service or a copy of the reference agent.
+* [Prime Agent v0.10.10](https://github.com/PrimeIntellect-ai/prime-agent/tree/f607828c5d60fb5d49470f638a214855f30857ff) supplies comparison behavior. Its offline PTY benchmark excludes provider calls. Run the model path independently.
+* Public builds may require declared upstream tools and their licenses. Team scheduling software, private infrastructure, task ledgers and credentials are never runtime dependencies. Preserve applicable notices when redistributing dependencies.
