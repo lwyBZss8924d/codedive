@@ -61,9 +61,20 @@ function verifiedBundle(path: string) {
   return null;
 }
 
+function freezeCatalog(path: string) {
+  const fetchedAt = Date.now();
+  const bundle = verifiedBundle(path);
+  if (!bundle) return null;
+  const payload = JSON.parse(bundle.toString());
+  const bytes = Buffer.from(JSON.stringify({ url: catalog.url, scope: catalog.scope, fetchedAt, payload }));
+  return { fetchedAt, bytes, expected: sha(bytes) };
+}
+
 export async function runTrial(
   config: Config, arm: Arm, client: Client, scenario: Scenario, origin: number, timeout: number,
+  snapshot = freezeCatalog(config.bundle),
 ) {
+  const ageMs = () => Math.floor((Bun.nanoseconds() - origin) / 1e6);
   const root = mkdtempSync(join(tmpdir(), "c01-"));
   const state = join(root, "agent");
   const cache = join(state, "models", "provider-model-catalog.v1.json");
@@ -77,19 +88,16 @@ export async function runTrial(
     const bundle = verifiedBundle(config.bundle);
     if (arm === "prime") row.bundled_catalog_present = !!bundle;
     row.catalog_sha256 = bundle ? catalog.bundled_sha256 : readDigest(config.bundle);
-    if (!bundle) {
+    if (!bundle || !snapshot) {
       issues.push("missing or changed bundle");
     } else {
-      const payload = JSON.parse(bundle.toString());
+      const { fetchedAt, bytes, expected } = snapshot;
       mkdirSync(join(state, "models"), { recursive: true });
-      const fetchedAt = Date.now();
-      const snapshot = JSON.stringify({ url: catalog.url, scope: catalog.scope, fetchedAt, payload });
-      writeFileSync(cache, snapshot, { flag: "wx" });
-      const expected = sha(snapshot);
+      writeFileSync(cache, bytes, { flag: "wx" });
       const before = lstatSync(cache, { bigint: true });
       row.snapshot_sha256 = readDigest(cache);
       row.catalog_fetched_at_ms = fetchedAt;
-      row.catalog_age_ms_at_start = Date.now() - fetchedAt;
+      row.catalog_age_ms_at_start = ageMs();
       if (row.snapshot_sha256 !== expected || !fresh(row.catalog_age_ms_at_start)) {
         issues.push("invalid initial cache");
       } else {
@@ -97,7 +105,7 @@ export async function runTrial(
         Object.assign(row, metrics);
         issues.push(...failures);
       }
-      const age = Date.now() - fetchedAt;
+      const age = ageMs();
       row.catalog_age_ms_at_end = age;
       if (!fresh(age) || age < Number(row.catalog_age_ms_at_start)) issues.push("invalid cache age");
       const after = lstatSync(cache, { bigint: true, throwIfNoEntry: false });
@@ -153,16 +161,16 @@ export async function runBenchmark(config: Config) {
     platform: process.platform, architecture: process.arch, model_access: "offline",
   };
   const origin = Bun.nanoseconds();
+  const snapshot = freezeCatalog(config.bundle);
   const results = [];
   for (let block = 1; block <= warmup_blocks + blocks; block++) {
     const warmup = block <= warmup_blocks;
-    const order: Arm[] = ["prime", "codedive"];
-    if (!warmup && (block - warmup_blocks) % 2 === 0) order.reverse();
+    const order: Arm[] = block % 2 === 0 ? ["prime", "codedive"] : ["codedive", "prime"];
     const arms = [];
     for (const arm of order) {
       const trials = [];
       for (const scenario of scenarios) {
-        trials.push(await runTrial(config, arm, clients[arm], scenario, origin, deadline));
+        trials.push(await runTrial(config, arm, clients[arm], scenario, origin, deadline, snapshot));
       }
       arms.push({ arm, environment_id, fixture_sha256, trials });
     }

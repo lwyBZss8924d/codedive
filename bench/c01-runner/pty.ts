@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { dlopen } from "bun:ffi";
 import protocol from "../c01-scorer/protocol.json";
 import type { scenarios } from "../c01-scorer/score";
 
@@ -24,6 +25,40 @@ function signal(pid: number) {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
   }
+}
+
+// macOS ps scans every process even when the trial only owns two.
+function macSampler() {
+  const { symbols } = dlopen("libSystem.B.dylib", {
+    proc_listpids: { args: ["u32", "u32", "ptr", "i32"], returns: "i32" },
+    proc_pidinfo: { args: ["i32", "i32", "u64", "ptr", "i32"], returns: "i32" },
+    mach_timebase_info: { args: ["ptr"], returns: "i32" },
+  });
+  const scale = new Uint32Array(2);
+  if (symbols.mach_timebase_info(scale) !== 0 || !scale[1]) return;
+  const ids = new Uint32Array(1024);
+  const task = new BigUint64Array(12); // PROC_PIDTASKINFO, struct proc_taskinfo
+  return (roots: Set<number>) => {
+    const live = [];
+    const tree = new Set(roots);
+    for (const pid of tree) {
+      // PROC_PGRP_ONLY for each isolated group, PROC_PPID_ONLY for descendants in other sessions.
+      for (const selector of roots.has(pid) ? [2, 6] : [6]) {
+        const bytes = symbols.proc_listpids(selector, pid, ids, ids.byteLength);
+        if (bytes < 0 || bytes >= ids.byteLength) return;
+        for (const id of ids.subarray(0, bytes / 4)) if (id > 1) tree.add(id);
+      }
+      if (symbols.proc_pidinfo(pid, 4, 0, task, task.byteLength) !== task.byteLength) return;
+      const cpu = Math.round(Number(task[2] + task[3]) * scale[0] / scale[1]);
+      live.push({ pid, rss: Number(task[1]), cpu });
+    }
+    return live;
+  };
+}
+
+let sampleMac: ReturnType<typeof macSampler>;
+if (process.platform === "darwin") {
+  try { sampleMac = macSampler(); } catch { /* Fall back to ps without libproc access. */ }
 }
 
 function processTable() {
@@ -62,20 +97,23 @@ class Processes {
   sample() {
     const roots = new Set(this.children.filter(p => p.exitCode === null && !p.signalCode).map(p => p.pid));
     if (!roots.size) return [];
-    let table;
+    let live;
     try {
-      table = processTable();
+      live = sampleMac?.(roots);
+      if (!live) {
+        const table = processTable();
+        const tree = new Set(roots);
+        let size;
+        do {
+          size = tree.size;
+          for (const p of table) if (tree.has(p.parent) || roots.has(p.group)) tree.add(p.pid);
+        } while (tree.size > size);
+        live = table.filter(p => tree.has(p.pid));
+      }
     } catch {
       // Preserve direct child accounting and cleanup if the platform probe fails.
       return [];
     }
-    const tree = new Set(roots);
-    let size;
-    do {
-      size = tree.size;
-      for (const p of table) if (tree.has(p.parent) || roots.has(p.group)) tree.add(p.pid);
-    } while (tree.size > size);
-    const live = table.filter(p => tree.has(p.pid));
     this.peak = Math.max(this.peak, live.reduce((rss, p) => rss + p.rss, 0));
     if (live.length) this.samples++;
     return live.filter(p => !roots.has(p.pid));
@@ -301,21 +339,25 @@ class Screen {
   readonly child: Bun.Subprocess;
 
   constructor(command: string[], cwd: string, env: Record<string, string>, private abort: AbortSignal) {
-    this.child = Bun.spawn(command, {
-      cwd, env, detached: true,
-      terminal: {
-        cols, rows,
-        data: (term, chunk) => {
-          if (abort.aborted || this.failure) return;
-          try {
-            this.terminal.write(chunk, answer => term.write(answer));
-          } catch (error) {
-            this.failure = error instanceof TrialError ? error : new TrialError("invalid PTY output");
-            this.wake?.();
-          }
-        },
+    // A fresh explicit PTY avoids Bun's expensive inline terminal setup under load.
+    const terminal = new Bun.Terminal({
+      cols, rows,
+      data: (term, chunk) => {
+        if (abort.aborted || this.failure) return;
+        try {
+          this.terminal.write(chunk, answer => term.write(answer));
+        } catch (error) {
+          this.failure = error instanceof TrialError ? error : new TrialError("invalid PTY output");
+          this.wake?.();
+        }
       },
     });
+    try {
+      this.child = Bun.spawn(command, { cwd, env, detached: true, terminal });
+    } catch (error) {
+      terminal.close();
+      throw error;
+    }
     this.child.exited.then(() => {
       this.terminal.flush();
       this.wake?.();

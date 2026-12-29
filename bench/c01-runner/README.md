@@ -2,6 +2,8 @@
 
 Run the [frozen protocol](../c01-scorer/protocol.json) with Bun 1.3.14 and native PTYs. The harness uses only Bun and operating system facilities. Use Linux x86-64 for matched measurements. macOS is useful for development and replay.
 
+The tests compile a small mock client once in a temporary directory with `cc`. They use CommonCrypto on macOS and OpenSSL development headers and `libcrypto` on Linux. The two independent synthetic runs can execute concurrently. Each still measures all 33 blocks with real PTYs and fresh processes.
+
 ```sh
 bun test bench/c01-runner/runner.test.ts bench/c01-scorer/score.test.ts
 bun bench/c01-runner/cli.ts --config manifest.json --out observations.json --score report.json
@@ -39,7 +41,7 @@ Paths are relative to the invoking directory. Commands are trusted argument arra
 * Prepare `project/` with a visible `src/` match and `prime/` and `codedive/` with equivalent client state under the fixture root. Use regular files and directories only. Include onboarding settings, switch transcripts, the durable reconnect job and the 100 indexed sessions. Omit generated cache and proof files. Each trial gets a fresh copy of the project and its own arm's state.
 * By default the runner appends `--daemon-socket {socket}` to the client command. A scenario entry in `client_args` replaces those arguments. Outside cold start, the runner launches the same command with `daemon_args` defaulting to `["--mode","daemon","--daemon-socket","{socket}"]` and waits for its Unix socket. Both argument lists expand `{socket}` and `{state}`.
 * Launchers receive `C01_SOCKET`, `C01_STATE`, `C01_SCENARIO` and, for clients, zero-based `C01_CLIENT`. The runner sets an isolated home and temporary directory, `PRIME_AGENT_CODING_AGENT_DIR`, `PI_OFFLINE=1`, `DO_NOT_TRACK=1`, a UTF-8 locale and Ghostty terminal settings. Run only offline fixtures. Arrange host allocation, network isolation and resource limits externally.
-* Use the intact Prime Agent v0.10.10 package and point `bundle` at its shipped file. The runner verifies its byte count and digest before and after each trial. It seeds both arms' `models/provider-model-catalog.v1.json` from the decoded payload with the frozen public URL, scope and fresh `fetchedAt` in milliseconds. It checks the raw snapshot digest, file identity, change time and age at both boundaries.
+* Use the intact Prime Agent v0.10.10 package and point `bundle` at its shipped file. The runner verifies its byte count and digest before and after each trial. It freezes one public snapshot with a single `fetchedAt` timestamp at run start and copies those bytes into each isolated `models/provider-model-catalog.v1.json`. It checks the snapshot digest, file identity and change time. Both arms use elapsed monotonic milliseconds from the same origin for cache age, including across the warmup boundary.
 
 ## Required observations
 
@@ -59,9 +61,9 @@ Each 120×36 PTY has its own persistent screen. The runner applies cursor moveme
 
 ## Interpretation
 
-The runner keeps all 330 rows across three warmups and 30 measured pairs, alternating from Prime first in block 4. A single monotonic origin covers the run. Only throughput overlaps clients. Each attempt has a 120-second watchdog including setup of the live processes. Failed trials retain diagnostics and partial counts without retries. A preflight failure has no fabricated timing.
+The runner keeps all 330 rows across three warmups and 30 measured pairs. Codedive starts every odd block and Prime starts every even block, including block 4, the first measured pair. A single monotonic origin covers the run. Only throughput overlaps clients within a run. Each attempt has a 120-second watchdog including setup of the live processes. Failed trials retain diagnostics and partial counts without retries. A preflight failure has no fabricated timing.
 
-Resource figures cover the full process lifetime including setup. The runner combines reaped child usage with live descendants at teardown. It samples aggregate RSS every 250 ms and at teardown using Linux process statistics or macOS `ps`, retaining individual high-water marks too. Short-lived peaks between samples and workers that leave the process tree can escape observation. Keep workers owned until teardown.
+Resource figures cover the full process lifetime including setup. The runner combines reaped child usage with live descendants at teardown. It samples aggregate RSS every 250 ms and at teardown using Linux process statistics or macOS process groups and child IDs with a `ps` fallback, retaining individual high-water marks too. Short-lived peaks between samples and workers that leave the process tree can escape observation. Keep workers owned until teardown.
 
 The manifest records hashes of the command executables, harness and fixtures. With a launcher, retain the underlying product hashes separately. The pinned Prime release digest, source identities, allocation and parity are operator declarations. A score cannot establish their provenance or independent acceptance. The offline tests exercise both directions of the threshold and failure handling. Their timings describe mock clients only.
 

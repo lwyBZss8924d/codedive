@@ -11,7 +11,7 @@ const root = mkdtempSync(join(tmpdir(), "c01-test-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const bundle = join(root, "models.bundled.json");
 const fixtures = join(root, "medium");
-const mock = join(root, "mock.ts");
+const mock = join(root, "mock");
 const output = join(root, "observations.json");
 const report = join(root, "report.json");
 const configPath = join(root, "manifest.json");
@@ -20,97 +20,161 @@ const scorer = join(import.meta.dir, "../c01-scorer/cli.ts");
 for (const dir of ["prime", "codedive", "project/src"]) mkdirSync(join(fixtures, dir), { recursive: true });
 writeFileSync(join(fixtures, "project/src/path.txt"), "fixture");
 writeFileSync(bundle, brotliDecompressSync(Buffer.from(catalogFixture(), "base64")));
-writeFileSync(mock, String.raw`import { env } from "node:process";
-import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
 
-const [speed, fault] = process.argv.slice(2);
-const state = env.C01_STATE, socket = env.C01_SOCKET, scenario = env.C01_SCENARIO;
-const pause = async ms => { if (speed === "slow") await Bun.sleep(ms); };
-const cache = join(state, "models", "provider-model-catalog.v1.json");
+// Compile once so the 1,848 real launches measure a small client without interpreter startup.
+const source = String.raw`#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <termios.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#define SHA256 CC_SHA256
+#else
+#include <openssl/sha.h>
+#endif
 
-if (process.argv.includes("daemon")) {
-  const bytes = readFileSync(cache);
-  const { scope, fetchedAt, payload } = JSON.parse(bytes);
-  if (scope !== "public" || !payload.models.length || fetchedAt > Date.now()) process.exit(3);
-  if (fault === "refresh") writeFileSync(cache, bytes);
-  if (fault === "drift") writeFileSync(cache, "{}");
-  if (fault === "missing") unlinkSync(cache);
-  if (fault !== "unproved") writeFileSync(join(state, "catalog-use.json"), JSON.stringify({
-    cache_hit: true, refresh_or_fallback: fault === "fallback",
-    snapshot_sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
-  }));
-  const job = crypto.randomUUID();
-  let attaches = 0;
-  Bun.listen({ unix: socket, socket: {
-    data() {},
-    open(peer) {
-      if (scenario === "reconnect" && ++attaches === 2 && fault === "lost") peer.write("lost");
-      else peer.write(job);
-    },
-  }});
-} else {
-  if (!process.stdin.isTTY || process.stdout.columns !== 120 || process.stdout.rows !== 36) process.exit(4);
-  process.stdin.setRawMode(true);
-  const write = text => process.stdout.write(text);
-  const begin = fault === "plain" ? "" : "\x1b[?2026h";
-  const end = fault === "plain" ? "" : "\x1b[?2026l";
-  const frame = text => write(begin + "\x1b[2J\x1b[H" + text + end);
-  if (scenario === "cold") {
-    if (existsSync(socket)) process.exit(6);
-    const daemon = Bun.spawn([process.execPath, ...process.argv.slice(1), "daemon"], {
-      detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore",
-    });
-    while (!existsSync(socket)) {
-      if (daemon.exitCode !== null) process.exit(7);
-      await Bun.sleep(1);
-    }
-  }
-  const job = await new Promise(resolve => {
-    Bun.connect({ unix: socket, socket: {
-      data(peer, data) { resolve(data.toString()); peer.end(); },
-    }});
-  });
-  if (!readFileSync("src/path.txt").length) process.exit(5);
-  let query = "";
-  process.stdin.on("data", async data => {
-    const input = data.toString();
-    if (input === "\x04") process.exit(0);
-    if (input === "@") {
-      write(begin + "\x1b[2J\x1b[2;1H> src/\x1b[36;1HEnter");
-      if (fault === "timeout") return;
-      await pause(75);
-      if (end) write(end);
-    } else if (input === "\x1b[D") frame("Inactive (102)");
-    else if (input === "\r") {
-      if (scenario === "switch") {
-        await pause(75);
-        frame("\x1b[10;1Hcorpus switch marker b " + (fault === "switch" ? "2aa" : "2a") + "\x1b[36;1HLeft");
-      } else {
-        await pause(4);
-        const wrong = fault === "wrong" && query === "c01-027";
-        frame("[session:" + (wrong ? "c01-000" : query) + "][tail:" + query + "]");
-      }
-    } else {
-      query = input;
-      frame(query === "target zqmark" ? "switch target zqmark" : "session " + query);
-    }
-  });
-  if (scenario === "cold") {
-    frame("▗▄▄█▀");
-    await pause(95);
-    frame("0 (0%)");
-  } else if (scenario === "switch") frame("corpus switch marker a 2a");
-  else if (scenario === "reconnect") {
-    if (env.C01_CLIENT === "1") await pause(95);
-    frame((fault === "extra" ? "[session:other]" : "") + "[session:reconnect][event:1]" + (fault === "duplicate" ? "[event:1]" : "") +
-      "[job:" + job + ":running][tail:reconnect]ready>");
-  } else frame("0 (0%)");
+static const char *fault, *scenario;
+static struct sockaddr_un addr = { .sun_family = AF_UNIX };
+static int delay;
+#define IS(s) (!strcmp(scenario, s))
+#define FAULT(s) (!strcmp(fault, s))
+#define BEGIN "\033[?2026h"
+#define END "\033[?2026l"
+#define CLEAR "\033[2J\033[H"
+
+static void frame(const char *text) {
+    printf("%s" CLEAR "%s%s", FAULT("plain") ? "" : BEGIN, text, FAULT("plain") ? "" : END);
 }
-`);
 
-function client(speed: string, fault = "none") {
-  return { command: [process.execPath, mock, speed, fault] };
+static void expect_keys(const char *keys) {
+    while (*keys) assert(getchar() == *keys++);
+}
+
+static void daemon_loop(void) {
+    assert(chdir(getenv("C01_STATE")) == 0);
+    const char *cache = "models/provider-model-catalog.v1.json";
+    static unsigned char bytes[1000000], digest[32];
+    FILE *input = fopen(cache, "rb");
+    assert(input);
+    size_t n = fread(bytes, 1, sizeof bytes, input);
+    assert(feof(input) && n < sizeof bytes && strstr((char *)bytes, "\"scope\":\"public\""));
+    assert(strstr((char *)bytes, "\"fetchedAt\":") && strstr((char *)bytes, "\"models\":["));
+    fclose(input);
+    assert(SHA256(bytes, n, digest));
+    if (FAULT("refresh") || FAULT("drift")) {
+        FILE *out = fopen(cache, "wb");
+        assert(out);
+        if (FAULT("refresh")) assert(fwrite(bytes, 1, n, out) == n);
+        else fputs("{}", out);
+        assert(fclose(out) == 0);
+    }
+    if (FAULT("missing")) assert(unlink(cache) == 0);
+    if (!FAULT("unproved")) {
+        FILE *out = fopen("catalog-use.json", "w");
+        assert(out);
+        fprintf(out, "{\"cache_hit\":true,\"refresh_or_fallback\":%s,\"snapshot_sha256\":\"",
+                FAULT("fallback") ? "true" : "false");
+        for (int i = 0; i < 32; i++) fprintf(out, "%02x", digest[i]);
+        fputs("\"}", out);
+        assert(fclose(out) == 0);
+    }
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(bind(listener, (void *)&addr, sizeof addr) == 0 && listen(listener, 8) == 0);
+    for (int i = 0; ; i++) {
+        int fd = accept(listener, NULL, NULL);
+        assert(fd >= 0);
+        int job = i && FAULT("lost") ? -1 : getpid();
+        assert(write(fd, &job, sizeof job) == sizeof job);
+        close(fd);
+    }
+}
+
+int main(int argc, char **argv) {
+    delay = atoi(argv[1]);
+    fault = argv[2];
+    scenario = getenv("C01_SCENARIO");
+    assert(strlen(getenv("C01_SOCKET")) < sizeof addr.sun_path);
+    strcpy(addr.sun_path, getenv("C01_SOCKET"));
+    if (!getenv("C01_CLIENT")) daemon_loop();
+    int client = atoi(getenv("C01_CLIENT"));
+    struct winsize size;
+    struct termios tty;
+    assert(ioctl(1, TIOCGWINSZ, &size) == 0 && size.ws_col == 120 && size.ws_row == 36);
+    assert(tcgetattr(0, &tty) == 0);
+    cfmakeraw(&tty);
+    assert(tcsetattr(0, TCSANOW, &tty) == 0);
+    setbuf(stdout, NULL);
+    if (IS("cold")) {
+        assert(access(addr.sun_path, F_OK) != 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            assert(setsid() >= 0);
+            daemon_loop();
+        }
+        frame("▗▄▄█▀");
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0), job;
+    while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
+    assert(read(fd, &job, sizeof job) == sizeof job);
+    close(fd);
+    assert(access("src/path.txt", R_OK) == 0);
+    char text[200];
+    if (IS("reconnect")) {
+        if (client && delay) usleep(delay);
+        snprintf(text, sizeof text, "%s[session:reconnect][event:1]%s[job:%d:running][tail:reconnect]ready>",
+            FAULT("extra") ? "[session:other]" : "", FAULT("duplicate") ? "[event:1]" : "", job);
+        frame(text);
+        if (!client) { expect_keys("\004"); return 0; }
+    } else if (IS("cold")) {
+        if (delay) usleep(delay);
+        frame("0 (0%)");
+    } else if (IS("tui")) {
+        frame("0 (0%)");
+        expect_keys("@");
+        if (!FAULT("plain")) fputs(BEGIN, stdout);
+        fputs(CLEAR "\033[2;1H> src/\033[36;1HEnter", stdout);
+        if (FAULT("timeout")) pause();
+        if (delay) usleep(delay);
+        if (!FAULT("plain")) fputs(END, stdout);
+    } else {
+        frame(IS("switch") ? "corpus switch marker a 2a" : "0 (0%)");
+        for (int i = 0; i < 25; i++) {
+            expect_keys("\033[D");
+            frame("Inactive (102)");
+            if (IS("switch")) {
+                expect_keys("target zqmark");
+                frame("switch target zqmark");
+                expect_keys("\r");
+                if (delay) usleep(delay);
+                frame(FAULT("switch") ? "corpus switch marker b 2aa" : "\033[10;1Hcorpus switch marker b 2a\033[36;1HLeft");
+                break;
+            }
+            int id = 25 * client + i;
+            snprintf(text, sizeof text, "session c01-%03d", id);
+            expect_keys(text + 8);
+            frame(text);
+            expect_keys("\r");
+            if (delay) usleep(delay / 25);
+            snprintf(text, sizeof text, "[session:c01-%03d][tail:c01-%03d]", FAULT("wrong") && id == 27 ? 0 : id, id);
+            frame(text);
+        }
+    }
+    pause();
+    return 0;
+}
+`;
+const compile = Bun.spawnSync(["cc", "-x", "c", "-", "-o", mock, ...(process.platform === "linux" ? ["-lcrypto"] : [])],
+  { stdin: Buffer.from(source), stderr: "inherit" });
+if (compile.exitCode !== 0) throw Error("could not build the PTY test client");
+
+function client(delayUs: number, fault = "none") {
+  return { command: [mock, String(delayUs), fault] };
 }
 
 function config(fastCandidate: boolean): Config {
@@ -118,7 +182,7 @@ function config(fastCandidate: boolean): Config {
     environment_id: "mock-pty", seed: 42, fixtures, bundle,
     codedive_source_sha: "2".repeat(40), prime_release_sha256: primeReference.releaseSha256,
     functional_parity_passed: true,
-    prime: client(fastCandidate ? "slow" : "fast"), codedive: client(fastCandidate ? "fast" : "slow"),
+    prime: client(fastCandidate ? 65_000 : 0), codedive: client(fastCandidate ? 0 : 4000),
   };
 }
 
@@ -227,7 +291,7 @@ test("screen waits for plain output to settle and never publishes an unfinished 
 for (const scenario of ["tui", "switch"] as const) {
   test("cursor-addressed " + scenario + " rows on a real PTY", async () => {
     for (const mode of ["synchronized", "plain"]) {
-      const row = await runTrial(config(true), "codedive", client("fast", mode), scenario, Bun.nanoseconds(), 3000);
+      const row = await runTrial(config(true), "codedive", client(0, mode), scenario, Bun.nanoseconds(), 3000);
       expect(row).toMatchObject({ status: "pass", issues: [] });
     }
   }, 10_000);
@@ -259,11 +323,13 @@ function fastRun() {
   })();
 }
 
+// Only independent synthetic series overlap. Each runner still executes every arm serially.
 for (const fast of [true, false]) {
-  test("33 paired blocks, " + (fast ? "faster" : "slower") + " mock Codedive", async () => {
+  test.concurrent("33 paired blocks, " + (fast ? "faster" : "slower") + " mock Codedive", async () => {
     const observations = fast ? await fastRun() : await runBenchmark(config(false));
     const result = scoreObservations(observations);
     if (result.status !== "scored") throw new Error(result.reason);
+    console.log("Mock paired ratio", result.point_estimate.toFixed(2), result.scenarios.map(s => s.paired_ratio_p50.toFixed(2)));
     expect(result.meets_point_target).toBe(fast);
     expect(result.measured_blocks).toBe(30);
     expect(result.warmup_blocks).toBe(3);
@@ -276,8 +342,11 @@ for (const fast of [true, false]) {
     expect(JSON.parse(cli.stdout.toString())).toEqual(result);
 
     let end = 0;
+    let age = 0;
+    const first = observations.blocks[0].arms[0].trials[0];
     for (const { block, arms } of observations.blocks) {
-      expect(arms[0].arm).toBe(block <= 3 || block % 2 === 0 ? "prime" : "codedive");
+      expect(arms.map((a: { arm: string }) => a.arm)).toEqual(
+        block % 2 === 0 ? ["prime", "codedive"] : ["codedive", "prime"]);
       for (const { trials } of arms) {
         expect(trials.map((t: { scenario: string }) => t.scenario)).toEqual([...scenarios]);
         expect(trials[0].first_paint_ns).toBeGreaterThan(0);
@@ -288,6 +357,12 @@ for (const fast of [true, false]) {
         for (const row of trials) {
           expect(row.started_ns).toBeGreaterThan(end);
           end = row.started_ns + row.elapsed_ns;
+          expect(row.catalog_fetched_at_ms).toBe(first.catalog_fetched_at_ms);
+          expect(row.snapshot_sha256).toBe(first.snapshot_sha256);
+          expect(row.catalog_age_ms_at_start).toBeGreaterThanOrEqual(age);
+          expect(row.catalog_age_ms_at_start).toBeLessThanOrEqual(Math.floor(row.started_ns / 1e6));
+          age = row.catalog_age_ms_at_end;
+          expect(age).toBeGreaterThanOrEqual(Math.floor(end / 1e6));
           expect(row.snapshot_end_sha256).toBe(row.snapshot_sha256);
           expect(row.tree_samples).toBeGreaterThan(0);
         }
@@ -299,12 +374,12 @@ for (const fast of [true, false]) {
 for (const [scenario, fault, expected] of failures) {
   test("withholds score for " + scenario + " / " + fault, async () => {
     const bad = structuredClone(await fastRun());
-    const row = await runTrial(config(true), "prime", client("fast", fault), scenario,
-      Bun.nanoseconds(), fault === "timeout" ? 3000 : 10_000);
+    const row = await runTrial(config(true), "prime", client(0, fault), scenario,
+      Bun.nanoseconds(), fault === "timeout" ? 500 : 10_000);
     expect(row).toMatchObject({ status: "fail", ...expected });
     if (fault === "wrong") expect(row).toHaveProperty("verified_completions_per_client.1", 2);
     if (fault === "timeout") expect(row).toMatchObject({ issues: ["timeout"], catalog_cache_hit: true });
-    bad.blocks[0].arms[0].trials[scenarios.indexOf(scenario)] = row;
+    bad.blocks[0].arms[1].trials[scenarios.indexOf(scenario)] = row;
     const result = scoreObservations(bad);
     expect(result).toMatchObject({ status: "invalid", reason: "block 1.prime." + scenario + " requires status pass" });
     expect(result).not.toHaveProperty("meets_point_target");
@@ -320,7 +395,7 @@ test("missing bundle preserves every unattempted row and an invalid CLI report",
   const invalid = await Bun.file(report + ".bad").json();
   expect(invalid.status).toBe("invalid");
   expect(invalid.raw_input.blocks).toHaveLength(33);
-  expect(invalid.raw_input.blocks[0].arms[0].trials[0]).toMatchObject({
+  expect(invalid.raw_input.blocks[0].arms[1].trials[0]).toMatchObject({
     status: "fail", catalog_sha256: null, bundled_catalog_present: false,
   });
 }, 30_000);
