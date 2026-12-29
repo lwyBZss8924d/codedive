@@ -107,17 +107,18 @@ test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejec
         const marker = crypto.randomUUID();
         async function invoke(plan: RunConfig, ...args: string[]) {
             await Bun.write(file, JSON.stringify(plan));
+            const prefix = join(dir, crypto.randomUUID());
+            const path = prefix + ".json";
+            const audit = prefix + ".jsonl";
             const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file, ...args], {
-                env: { PATH: env.PATH, C02_MOCK_UPSTREAM: marker }, stdout: "pipe", stderr: "pipe",
+                env: { PATH: env.PATH, C02_MOCK_UPSTREAM: marker }, stdout: Bun.file(path), stderr: Bun.file(audit),
             });
-            const [code, bytes, audit] = await Promise.all([
-                cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text(),
-            ]);
-            return { code, bytes, audit };
+            const code = await cli.exited;
+            return { code, path, bytes: await Bun.file(path).text(), audit: await Bun.file(audit).text() };
         }
         const pilot = config("diagnostic", mock.url.origin);
         pilot.relay.keyVariable = "C02_MOCK_UPSTREAM";
-        const { code, bytes, audit } = await invoke(pilot);
+        const { code, bytes, audit, path: pilotPath } = await invoke(pilot);
         expect(code).toBe(0);
         expect(bytes.includes(marker) || audit.includes(marker)).toBe(false);
         const input: ScoreInput = JSON.parse(bytes);
@@ -135,14 +136,15 @@ test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejec
         const replay = config("replay", mock.url.origin);
         const evidence = approve(bytes, primary.manifest, replay.manifest);
         const ids = new Set(input.observations.flatMap(r => r.relay.calls.map(c => c.callId)));
-        const args = [join(dir, "pilot.json"), join(dir, "approval.json"), evidence.trustedBudgetApprovalSha256];
-        await Bun.write(args[0]!, bytes);
+        const args = [pilotPath, join(dir, "approval.json"), evidence.trustedBudgetApprovalSha256];
         await Bun.write(args[1]!, evidence.budgetApproval);
         const first = await invoke(primary, ...args);
         expect(first.code).toBe(0);
-        const primaryPath = join(dir, "primary.json");
+        expect(first.bytes.endsWith("\n")).toBe(true);
+        const primaryInput: ScoreInput = JSON.parse(first.bytes);
+        expect(primaryInput.observations).toHaveLength(2680);
+        const primaryPath = first.path;
         const pin = sha256(first.bytes);
-        await Bun.write(primaryPath, first.bytes);
         const pinned = { ...evidence, primaryRun: first.bytes, trustedPrimaryRunSha256: pin };
         expect(await invoke(replay, ...args, primaryPath)).toMatchObject({ code: 2, bytes: "" });
         expect(await invoke(replay, ...args, primaryPath, sha256(first.bytes.trimEnd())))
@@ -152,7 +154,6 @@ test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejec
             .rejects.toThrow(/primary run bytes differ/);
         const second = await invoke(replay, ...args, primaryPath, pin);
         expect(second.code).toBe(0);
-        const primaryInput: ScoreInput = JSON.parse(first.bytes);
         const replayInput: ScoreInput = JSON.parse(second.bytes);
         for (const [run, proof, log] of [[primaryInput, evidence, first.audit], [replayInput, pinned, second.audit]] as const) {
             const result = measureThresholds(run, proof);

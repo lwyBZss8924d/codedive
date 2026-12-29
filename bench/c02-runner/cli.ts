@@ -27,7 +27,8 @@ if (args[0] === "--policy" ? args.length !== 2 : ![1, 4, 6].includes(args.length
             const { input, gate, deadlineReceiptLag } = await runMatrix(config, evidence,
                 attempt => console.error(JSON.stringify(attempt)));
             console.error(JSON.stringify({ deadlineReceiptLag, gate }));
-            console.log(JSON.stringify(input));
+            const bytes = new TextEncoder().encode(JSON.stringify(input) + "\n");
+            if (await Bun.write(Bun.stdout, bytes) !== bytes.length) throw new Error("incomplete score output");
             if (!gate.pilotComplete && !gate.numericConditionsMet) process.exitCode = 1;
         }
     } catch {
