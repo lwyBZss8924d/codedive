@@ -34,3 +34,12 @@ export USE_BAZEL_VERSION=9.3.1
 ```
 
 Check the copied bytes against the input and the stack test result before use. The Bazel module points at the sibling source tree. To reuse another checkout at the same revision, supply `--override_module=rattle="$RATTLE_ROOT/rattle"` on each Bazel command, where `RATTLE_ROOT` is its absolute checkout root. No private registry is required.
+
+Before a measured build, use the Git revision check in the bundled helper. The helper checks the commit and tracked changes. Record the compiler binary digest independently. A raw Bazel local path override alone cannot establish which source produced an existing compiler.
+
+```sh
+workspace/harness-tooling/repo-harness-cli verify-rattle ../rattle
+workspace/harness-tooling/repo-harness-cli bazel build //:codedive
+```
+
+Set `RATTLE_ROOT` to use another path. This helper uses POSIX shell, Git, sed and Bazelisk for those commands. Only the optional `check` command requires aicatlog.
