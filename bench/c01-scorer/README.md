@@ -26,7 +26,7 @@ The root object uses `schema` equal to `codedive.c01-observations.v2`, plus `man
 | `functional_parity_passed` | `true` as recorded by the benchmark runner |
 | `catalog` | Match `reference.catalog` in [protocol.json](protocol.json) on `layout`, `scope`, `url`, `bundled_sha256` and `bundled_bytes` |
 
-Provide exactly 33 `blocks`. Each object has `block` numbered from 1 through 33, `phase`, and an `arms` array in actual execution order. Blocks 1–3 have phase `warmup`. Blocks 4–33 have phase `measured`. The first measured block runs `prime` then `codedive`, and subsequent measured blocks alternate. Arms and blocks execute without overlap.
+Provide exactly 33 `blocks`. Each object has `block` numbered from 1 through 33, `phase`, and an `arms` array in actual execution order. Blocks 1–3 have phase `warmup`. Blocks 4–33 have phase `measured`. Alternate the order throughout the series. Odd blocks begin with `codedive` and even blocks begin with `prime`, so the first measured block starts with `prime`. Arms and blocks execute without overlap.
 
 Each arm contains `arm`, `environment_id`, `fixture_sha256`, and a `trials` array with one row per scenario. Its environment and fixture must match the manifest.
 
@@ -42,7 +42,7 @@ Run scenarios serially within each arm, including warmups. Trial intervals use a
 | `peak_rss_bytes` | Positive integer peak RSS in bytes including descendants |
 | `catalog_sha256` | Digest of the source catalog used to seed the verified logical payload in either client |
 | `catalog_cache_hit`, `catalog_refresh_or_fallback` | Respectively `true` and `false`, including warmup trials |
-| `catalog_age_ms_at_start`, `catalog_age_ms_at_end` | Subtract the frozen snapshot timestamp from wall time just before and after the trial. Both values must be integer milliseconds from 0 through 3,599,999. Reject a future timestamp even if it becomes current during the trial. Reject decreasing age. |
+| `catalog_age_ms_at_start`, `catalog_age_ms_at_end` | Subtract the same frozen client snapshot timestamp from wall time just before and after every trial. Both values must be integer milliseconds from 0 through 3,599,999. Reject a future timestamp even if it becomes current during the trial. Age must never decrease within a trial or from one trial's end to the next start for the same client. Check in chronological order across warmups and all measured blocks. |
 | `bundled_catalog_present` | Prime must report `true` after verifying the bundled file remains present |
 | `session_integrity_passed` | `true` on `reconnect` after verifying the tail, ready input, event uniqueness and job continuity |
 | `verified_completions_per_client` | `[25, 25, 25, 25]` on `throughput`, measured from the shared start to the last verified result |
