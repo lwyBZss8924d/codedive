@@ -153,9 +153,11 @@ function validate(input: unknown): Block[] {
         }
         samples[scenario] = trial(row, at + "." + name, scenario);
       }
-      const boundaries = Object.values(samples);
-      requireObservation(Math.min(...boundaries.map((row) => row.start)) >= lastEnd, at + "." + name + " overlaps an earlier arm or block");
-      lastEnd = Math.max(...boundaries.map((row) => row.end));
+      const boundaries = Object.values(samples).sort((a, b) => a.start - b.start);
+      for (const row of boundaries) {
+        requireObservation(row.start >= lastEnd, at + "." + name + " overlaps a previous trial, arm or block");
+        lastEnd = row.end;
+      }
       byArm[name] = samples as Samples;
     }
     if (!warmup) measured.push(byArm as Block);
@@ -231,6 +233,7 @@ function armSummary(samples: readonly Trial[], scenario: Scenario) {
   return {
     n: samples.length,
     ...quantiles(values),
+    ...(scenario === "throughput" ? { p5: nearestRank([...values].sort((a, b) => a - b), 0.05) } : {}),
     peak_rss_bytes: Math.max(...samples.map((row) => row.rss)),
     cpu_ns: quantiles(samples.map((row) => row.cpu)),
   };

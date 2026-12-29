@@ -30,6 +30,8 @@ Provide exactly 33 `blocks`. Each object has `block` numbered from 1 through 33,
 
 Each arm contains `arm`, `environment_id`, `fixture_sha256`, and a `trials` array with one row per scenario. Its environment and fixture must match the manifest.
 
+Run scenarios serially within each arm, including warmups. Trial intervals use an inclusive start and exclusive end. Two adjacent trials may share a boundary. The scorer sorts intervals by start time for validation and rejects any overlap. The four clients in the throughput scenario run concurrently inside a single measured interval.
+
 | Trial field | Required value for scoring |
 | --- | --- |
 | `scenario` | One of `cold`, `tui`, `switch`, `reconnect`, or `throughput` |
@@ -47,6 +49,8 @@ Each arm contains `arm`, `environment_id`, `fixture_sha256`, and a `trials` arra
 | `wrong_session_checks_passed` | `true` on `throughput` after checking for responses from the wrong session |
 
 ## Report
+
+For throughput, the slow tail is p5 and the fast tail is p95. Latencies use p95 for the slow tail. Both tails are diagnostic and leave the paired score unchanged.
 
 The scorer excludes exactly the three warmups from the estimate. It takes the nearest-rank p50 of the 30 paired ratios per scenario, using Prime divided by Codedive latency and Codedive divided by Prime throughput. Throughput uses 100 verified completions and the arm elapsed time. The point estimate is the geometric mean with five weights of 0.20. The threshold is exactly 10×. The gate compares exact ratio products, even when floating-point display cannot distinguish a value just below the threshold.
 

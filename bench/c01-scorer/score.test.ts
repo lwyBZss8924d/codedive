@@ -167,7 +167,40 @@ test("accepts a successful observation at the frozen deadline", () => {
   expect(Number.isFinite(report.interval95.upper)).toBe(true);
 });
 
+test("simultaneous Prime trials cannot create a 12x result", () => {
+  const input = fixture((_, arm) => arm === "prime" ? 1200 : 100);
+  for (const block of input.blocks) {
+    const prime = block.arms.find(arm => arm.arm === "prime")!;
+    for (const row of prime.trials) row.started_ns = prime.trials[0].started_ns;
+  }
+  const report = score(input);
+  expect(report.status).toBe("invalid");
+  expect(report).not.toHaveProperty("meets_point_target");
+});
+
+test("touching intervals are valid even when supplied out of order", () => {
+  const input = fixture();
+  const rows = input.blocks[3].arms[0].trials;
+  rows[1].started_ns = rows[0].started_ns + rows[0].elapsed_ns;
+  rows.reverse();
+  expect(scoredFixture(input).meets_point_target).toBe(true);
+});
+
+test("throughput exposes the slow p5 separately from the fast p95", () => {
+  const input = fixture((block, _, scenario) => scenario === "throughput" ? block * 1e9 : 100);
+  expect(scoredFixture(input).scenarios[4].prime).toMatchObject({ p5: 100 / 29, p95: 50 });
+});
+
 const invalidCases: Array<[string, (input: ReturnType<typeof fixture>) => void, RegExp]> = [
+  ["one nanosecond of warmup overlap", i => {
+    const rows = i.blocks[0].arms[1].trials;
+    rows[2].started_ns = rows[1].started_ns + rows[1].elapsed_ns - 1;
+  }, /overlap/],
+  ["nested candidate trial", i => {
+    const rows = i.blocks[3].arms[1].trials;
+    rows[2].started_ns = rows[0].started_ns + 1;
+    rows[2].elapsed_ns = 1;
+  }, /overlap/],
   ["observations v1 lack cache controls", i => { i.schema = "codedive.c01-observations.v1"; }, /schema/],
   ["first start", i => { i.manifest.catalog.layout = "offline-first-start"; }, /cached public/],
   ["stripped package", i => { i.manifest.catalog.layout = "no-catalog"; }, /cached public/],
