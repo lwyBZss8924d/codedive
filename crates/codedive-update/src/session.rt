@@ -1,0 +1,143 @@
+//! A turn has one writer. Registration and activation share the installation lock.
+use super::{create_directory, directory, discard, invalid, publish, read};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Error, ErrorKind, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use update_policy::cutoff;
+
+const WAIT: Duration = Duration::from_secs(5);
+const MARKER: &[u8] = b"to be continued\n";
+
+pub fn turn_dir(root: &Path, turn: &str) -> io::Result<PathBuf> {
+    if turn.is_empty() || turn.len() > 48 ||
+        !turn.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+        return Err(invalid());
+    }
+    Ok(root.join(format!("turn-{}", turn)))
+}
+
+/// Only active owners must acknowledge. A refusal leaves the old launcher in place.
+pub(super) fn drain(root: &Path) -> io::Result<()> {
+    let start = Instant::now();
+    for entry in fs::read_dir(root)? {
+        let dir = entry?.path();
+        if !dir.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("turn-")) {
+            continue;
+        }
+        let lease = directory(&dir)?;
+        match lease.try_lock() {
+            Ok(()) => continue,
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let remaining = WAIT.checked_sub(start.elapsed()).ok_or_else(|| Error::other("drain timed out"))?;
+        let mut peer = UnixStream::connect(dir.join("control"))?;
+        peer.set_write_timeout(Some(remaining))?;
+        peer.set_read_timeout(Some(remaining))?;
+        peer.write_all(b"drain\n")?;
+        let mut reply = [0; 4];
+        peer.read_exact(&mut reply)?;
+        if &reply != b"ack\n" || lease.try_lock().is_err() {
+            return Err(Error::other("turn failed to stop"));
+        }
+    }
+    Ok(())
+}
+
+pub struct Turn {
+    root: PathBuf,
+    dir: PathBuf,
+    owner: File,
+    control: UnixListener,
+    pending: Option<UnixStream>,
+}
+
+impl Turn {
+    /// Persist the admitted task before serving. A turn ID cannot be reused for different work.
+    pub fn open(root: &Path, id: &str, task: Option<&[u8]>) -> io::Result<Self> {
+        if task.is_some_and(|s| s.len() > 65536) { return Err(invalid()); }
+        let gate = directory(root)?;
+        gate.lock()?;
+        let dir = turn_dir(root, id)?;
+        let owner = create_directory(&dir)?;
+        owner.try_lock().map_err(|_| Error::other("turn already active"))?;
+        let path = dir.join("task");
+        match read(&path, 65536) {
+            Ok(saved) if task.is_none_or(|s| saved == s) => {}
+            Ok(_) => return Err(Error::other("turn already has another task")),
+            Err(e) if e.kind() == ErrorKind::NotFound => publish(&dir, "task", task.ok_or_else(invalid)?, 0o600)?,
+            Err(e) => return Err(e),
+        }
+        let socket = dir.join("control");
+        discard(&socket)?;
+        let control = UnixListener::bind(socket)?;
+        control.set_nonblocking(true)?;
+        Ok(Self { root: root.to_path_buf(), dir, owner, control, pending: None })
+    }
+
+    pub fn task(&self) -> io::Result<Vec<u8>> { read(&self.dir.join("task"), 65536) }
+
+    pub fn continued(&self) -> io::Result<bool> {
+        match read(&self.dir.join("cutoff"), MARKER.len() as u64) {
+            Ok(bytes) if bytes == MARKER => Ok(true),
+            Ok(_) => Err(invalid()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn answer(&self) -> io::Result<Option<Vec<u8>>> {
+        match read(&self.dir.join("answer"), 65536) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn finish(&self, answer: &[u8]) -> io::Result<()> {
+        if answer.len() > 65536 || self.answer()?.is_some() { return Err(invalid()); }
+        publish(&self.dir, "answer", answer, 0o600)
+    }
+
+    /// Poll at a safe suspension point, after any external effects have settled.
+    pub fn requested(&mut self) -> io::Result<bool> {
+        if self.pending.is_some() { return Ok(true); }
+        let mut peer = match self.control.accept() {
+            Ok((peer, _)) => peer,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        // Darwin can report EINVAL when the connecting updater has already exited.
+        if let Err(e) = peer.set_read_timeout(Some(WAIT)) {
+            if std::env::consts::OS == "macos" && e.kind() == ErrorKind::InvalidInput { return Ok(false); }
+            return Err(e);
+        }
+        let mut command = [0; 6];
+        // The updater can disappear between connect and request.
+        if peer.read_exact(&mut command).is_err() || &command != b"drain\n" { return Ok(false); }
+        match directory(&self.root)?.try_lock() {
+            Ok(()) => return Ok(false),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        self.pending = Some(peer);
+        Ok(true)
+    }
+
+    /// Release the turn before acknowledging. Restart through the launcher only
+    /// after the updater commits, abandons, or dies and the kernel drops its lock.
+    pub fn stop(mut self, streaming: bool) -> io::Result<()> {
+        let mut peer = self.pending.take().ok_or_else(invalid)?;
+        if cutoff(true, streaming, self.continued()?).0 {
+            publish(&self.dir, "cutoff", MARKER, 0o600)?;
+        }
+        drop(self.control);
+        drop(self.owner);
+        let gate = directory(&self.root)?;
+        // A lost acknowledgement abandons the update but the worker must still restart.
+        let _ = peer.write_all(b"ack\n");
+        gate.lock()
+    }
+}

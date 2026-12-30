@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+
+//! Single-executable, signed updates in a private, owner-provisioned directory.
+mod ed25519;
+mod hash;
+pub mod session;
+
+use hash::sha256;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Error, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use update_policy::{Target, admit, launcher};
+
+const LIMIT: u64 = 128 * 1024 * 1024;
+const PREFIX: &str = "codedive-update-v1 ";
+
+fn invalid() -> Error { Error::new(ErrorKind::InvalidData, "invalid update data") }
+
+fn directory(dir: &Path) -> io::Result<File> {
+    let m = fs::symlink_metadata(dir)?;
+    if !m.is_dir() || m.mode() & 0o777 != 0o700 {
+        return Err(Error::other("expected a private directory with mode 0700"));
+    }
+    File::open(dir)
+}
+
+fn create_directory(dir: &Path) -> io::Result<File> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => File::open(dir.parent().ok_or_else(invalid)?)?.sync_all()?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    directory(dir)
+}
+
+fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > limit { return Err(invalid()); }
+    // O_NOFOLLOW | O_NONBLOCK on the native target and the Darwin test host.
+    let flags = if std::env::consts::OS == "macos" { 0x100 | 4 } else { 0o400000 | 0o4000 };
+    let f = OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.dev() != meta.dev() || m.ino() != meta.ino() { return Err(invalid()); }
+    let mut bytes = Vec::new();
+    f.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit { return Err(invalid()); }
+    Ok(bytes)
+}
+
+fn discard(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+// The directory's single writer can reclaim a temporary left by an interrupted write.
+fn publish(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let tmp = dir.join(format!(".{}.tmp", name));
+    discard(&tmp)?;
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.set_permissions(fs::Permissions::from_mode(mode))?;
+    f.sync_all()?;
+    fs::rename(&tmp, dir.join(name))?;
+    File::open(dir)?.sync_all()
+}
+
+fn public_key(root: &Path) -> io::Result<[u8; 32]> {
+    read(&root.join("publisher.pub"), 32)?.try_into().map_err(|_| invalid())
+}
+
+fn release_id(manifest: &[u8]) -> String {
+    let mut id = String::from("release-");
+    for byte in sha256(manifest) { id.push_str(&format!("{:02x}", byte)); }
+    id
+}
+
+fn id_text(bytes: &[u8]) -> io::Result<String> {
+    let id = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let hash = id.strip_prefix("release-").ok_or_else(invalid)?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
+    Ok(id.to_string())
+}
+
+fn active(root: &Path) -> io::Result<Option<String>> {
+    let target = match fs::read_link(root.join("codedive")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let text = target.to_str().ok_or_else(invalid)?;
+    let id = text.strip_suffix("/codedive").ok_or_else(invalid)?;
+    Ok(Some(id_text(id.as_bytes())?))
+}
+
+fn previous(root: &Path, current: Option<&str>) -> io::Result<String> {
+    let dir = root.join(current.ok_or_else(invalid)?);
+    directory(&dir)?;
+    id_text(&read(&dir.join("previous"), 72)?)
+}
+
+fn native_program(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 { return false; }
+    if std::env::consts::OS == "macos" {
+        let cpu = if std::env::consts::ARCH == "aarch64" { 12 } else { 7 };
+        return bytes[..8] == [0xcf,0xfa,0xed,0xfe,cpu,0,0,1] && bytes[12..16] == [2,0,0,0];
+    }
+    // Require an x86-64 ELF entry point backed by bytes in an executable segment.
+    if !bytes.starts_with(b"\x7fELF\x02\x01\x01") || !matches!(bytes[16], 2 | 3)
+        || bytes[17..20] != [0,62,0] || bytes[52..56] != [64,0,56,0] {
+        return false;
+    }
+    let word = |s: &[u8]| u64::from_le_bytes(s[..8].try_into().unwrap());
+    let entry = word(&bytes[24..]);
+    let start = word(&bytes[32..]);
+    let size = u64::from(u16::from_le_bytes([bytes[56], bytes[57]])) * 56;
+    if start.saturating_add(size) > bytes.len() as u64 { return false; }
+    let mut mapped = false;
+    for h in bytes[start as usize..(start + size) as usize].chunks_exact(56) {
+        if h[..4] != [1,0,0,0] { continue; }
+        let offset = word(&h[8..]);
+        let address = word(&h[16..]);
+        let length = word(&h[32..]);
+        if length > word(&h[40..]) || offset.saturating_add(length) > bytes.len() as u64 { return false; }
+        if h[4] & 1 != 0 && entry >= address && entry - address < length { mapped = true; }
+    }
+    mapped
+}
+
+struct Release {
+    id: String,
+    version: String,
+    manifest: Vec<u8>,
+    program: Vec<u8>,
+    change: bool,
+}
+
+fn verify(key: &[u8; 32], manifest: Vec<u8>, program: Vec<u8>, check: bool) -> io::Result<Release> {
+    if manifest.len() < 97 || manifest.len() > 192 || !native_program(&program) { return Err(invalid()); }
+    let cut = manifest.len() - 96;
+    let line = std::str::from_utf8(&manifest[..cut]).map_err(|_| invalid())?;
+    let version = line.strip_prefix(PREFIX).and_then(|s| s.strip_suffix('\n')).ok_or_else(invalid)?;
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b)) {
+        return Err(invalid());
+    }
+    let hash_ok = sha256(&program) == manifest[cut..cut+32];
+    let (signed, signature) = manifest.split_at(cut + 32);
+    let sig_ok = ed25519::verify(key, signed, signature.try_into().map_err(|_| invalid())?);
+    let (accepted, change) = admit(hash_ok, sig_ok, check);
+    if !accepted { return Err(Error::other("archive digest or signature mismatch")); }
+    Ok(Release { id: release_id(&manifest), version: version.to_string(), manifest, program, change })
+}
+
+fn archive(key: &[u8; 32], path: &Path, check: bool) -> io::Result<Release> {
+    let mut bytes = read(path, LIMIT + 192)?;
+    let end = bytes.iter().take(96).position(|b| *b == b'\n').ok_or_else(invalid)? + 97;
+    if bytes.len() <= end || (bytes.len() - end) as u64 > LIMIT { return Err(invalid()); }
+    let manifest = bytes[..end].to_vec();
+    bytes.drain(..end);
+    verify(key, manifest, bytes, check)
+}
+
+fn installed(root: &Path, key: &[u8; 32], id: &str, check: bool) -> io::Result<Release> {
+    let dir = root.join(id);
+    directory(&dir)?;
+    let bin = dir.join("codedive");
+    if fs::symlink_metadata(&bin)?.mode() & 0o7777 != 0o500 { return Err(invalid()); }
+    let release = verify(key, read(&dir.join("manifest"), 192)?, read(&bin, LIMIT)?, check)?;
+    if release.id != id { return Err(invalid()); }
+    Ok(release)
+}
+
+fn staged(dir: &Path, next: &Release) -> io::Result<()> {
+    if read(&dir.join("manifest"), 192)? != next.manifest
+        || read(&dir.join("codedive"), LIMIT)? != next.program
+        || fs::symlink_metadata(dir.join("codedive"))?.mode() & 0o7777 != 0o500 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn stage(root: &Path, next: &Release, old: Option<&str>) -> io::Result<PathBuf> {
+    let dir = root.join(&next.id);
+    create_directory(&dir)?;
+    if dir.join("manifest").try_exists()? {
+        staged(&dir, next)?;
+    } else {
+        publish(&dir, "codedive", &next.program, 0o500)?;
+        publish(&dir, "manifest", &next.manifest, 0o400)?;
+    }
+    if let Some(id) = old { publish(&dir, "previous", id.as_bytes(), 0o400)?; }
+    let tmp = root.join(".next");
+    discard(&tmp)?;
+    symlink(Path::new(&next.id).join("codedive"), &tmp)?;
+    File::open(root)?.sync_all()?;
+    Ok(tmp)
+}
+
+pub enum Source<'a> { Archive(&'a Path), Rollback, Current }
+
+/// The caller supplies a trusted installation root. Checks never stop admissions.
+pub fn update(root: &Path, source: Source<'_>, check: bool) -> io::Result<String> {
+    let gate = directory(root)?;
+    if !check && !matches!(source, Source::Current) {
+        gate.try_lock().map_err(|_| Error::other("update or session admission in progress"))?;
+    }
+    let key = public_key(root)?;
+    let current = active(root)?;
+    let rollback = matches!(source, Source::Rollback);
+    let next = match source {
+        Source::Archive(path) => archive(&key, path, check)?,
+        Source::Current => installed(root, &key, current.as_deref().ok_or_else(invalid)?, true)?,
+        Source::Rollback => installed(root, &key, &previous(root, current.as_deref())?, check)?,
+    };
+    if !next.change { return Ok(next.version); }
+    if let Some(ref old) = current {
+        installed(root, &key, old, true)?;
+        if *old == next.id { return Ok(next.version); }
+    }
+    let tmp = stage(root, &next, current.as_deref())?;
+    if let Err(e) = session::drain(root) {
+        discard(&tmp)?;
+        return Err(e);
+    }
+    // The drain may have taken time. Bind the pending link to the verified bytes again.
+    let dir = root.join(&next.id);
+    directory(&dir)?;
+    staged(&dir, &next)?;
+    let prior = if rollback { Some(previous(root, current.as_deref())?) } else { None };
+    if prior.as_ref().is_some_and(|id| *id != next.id)
+        || fs::read_link(&tmp)? != Path::new(&next.id).join("codedive")
+        || current != active(root)? || key != public_key(root)? { return Err(invalid()); }
+    let result = fs::rename(tmp, root.join("codedive"));
+    let expected = match launcher(rollback, result.is_ok()) {
+        Target::Current => current.as_deref(),
+        Target::Candidate => Some(next.id.as_str()),
+        Target::Previous => prior.as_deref(),
+    };
+    if active(root)?.as_deref() != expected { return Err(Error::other("unexpected launcher after rename")); }
+    result?;
+    gate.sync_all()?;
+    Ok(next.version)
+}
+
+/// Read the signed identity of this process, even if the launcher now points elsewhere.
+pub fn running_version() -> io::Result<String> {
+    let exe = fs::canonicalize(std::env::current_exe()?)?;
+    let dir = exe.parent().ok_or_else(invalid)?;
+    let root = dir.parent().ok_or_else(invalid)?;
+    let id = dir.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+    if exe != dir.join("codedive") { return Err(invalid()); }
+    Ok(installed(root, &public_key(root)?, &id_text(id.as_bytes())?, true)?.version)
+}
+
+#[cfg(test)]
+mod tests;

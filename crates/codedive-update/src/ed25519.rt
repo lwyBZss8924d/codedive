@@ -1,0 +1,137 @@
+//! RFC 8032 §5.1. Verification only. All inputs are public.
+use super::hash::sha512;
+
+const L: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct F([u128; 5]);
+
+const MASK: u128 = (1 << 51) - 1;
+const ZERO: F = F([0; 5]);
+const ONE: F = F([1, 0, 0, 0, 0]);
+// -121665/121666 and sqrt(-1) modulo 2^255-19.
+const D: F = F([929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575]);
+const SQRT_I: F = F([1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133]);
+
+impl F {
+    // Fold 2^255 into 19. Products fit in 109 bits per limb before carrying.
+    fn reduce(mut v: [u128; 5]) -> Self {
+        for _ in 0..3 {
+            for i in 0..4 {
+                v[i + 1] += v[i] >> 51;
+                v[i] &= MASK;
+            }
+            v[0] += (v[4] >> 51) * 19;
+            v[4] &= MASK;
+        }
+        if v[0] >= MASK - 18 && v[1..].iter().all(|x| *x == MASK) {
+            return F([v[0] - (MASK - 18), 0, 0, 0, 0]);
+        }
+        F(v)
+    }
+
+    fn add(self, b: F) -> F {
+        let mut v = self.0;
+        for i in 0..5 { v[i] += b.0[i]; }
+        F::reduce(v)
+    }
+
+    fn sub(self, b: F) -> F {
+        let mut v = self.0;
+        for i in 0..5 { v[i] += 2 * MASK - b.0[i]; }
+        v[0] -= 36;
+        F::reduce(v)
+    }
+
+    fn mul(self, b: F) -> F {
+        let mut v = [0; 5];
+        for i in 0..5 {
+            for j in 0..5 {
+                let x = self.0[i] * b.0[j];
+                if i + j < 5 { v[i + j] += x; }
+                else { v[i + j - 5] += 19 * x; }
+            }
+        }
+        F::reduce(v)
+    }
+
+    fn square(self) -> F { self.mul(self) }
+}
+
+#[derive(Clone, Copy)]
+struct Point { x: F, y: F, z: F, t: F }
+
+const IDENTITY: Point = Point { x: ZERO, y: ONE, z: ONE, t: ZERO };
+
+impl Point {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut limbs = [0; 5];
+        for i in 0..255 {
+            let bit = (bytes[i / 8] >> (i % 8)) & 1;
+            limbs[i / 51] |= u128::from(bit) << (i % 51);
+        }
+        let y = F::reduce(limbs);
+        if y.0 != limbs { return None; }
+        let u = y.square().sub(ONE);
+        let v = D.mul(y.square()).add(ONE);
+        let v3 = v.square().mul(v);
+        let base = u.mul(v3).mul(v.square().square());
+        // (p-5)/8 = 2^252-3, with bit 1 clear.
+        let mut power = ONE;
+        for i in (0..252).rev() {
+            power = power.square();
+            if i != 1 { power = power.mul(base); }
+        }
+        let mut x = u.mul(v3).mul(power);
+        if v.mul(x.square()) != u { x = x.mul(SQRT_I); }
+        if v.mul(x.square()) != u { return None; }
+        let sign = u128::from(bytes[31] >> 7);
+        if x == ZERO && sign == 1 { return None; }
+        if x.0[0] & 1 != sign { x = ZERO.sub(x); }
+        Some(Point { x, y, z: ONE, t: x.mul(y) })
+    }
+
+    fn add(self, other: Point) -> Self {
+        let a = self.y.sub(self.x).mul(other.y.sub(other.x));
+        let b = self.y.add(self.x).mul(other.y.add(other.x));
+        let c = self.t.mul(other.t).mul(D.add(D));
+        let zz = self.z.mul(other.z);
+        let d = zz.add(zz);
+        let (e, f, g, h) = (b.sub(a), d.sub(c), d.add(c), b.add(a));
+        Point { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+    }
+
+    fn times(self, scalar: &[u8]) -> Self {
+        let mut acc = IDENTITY;
+        for byte in scalar.iter().rev() {
+            for bit in (0..8).rev() {
+                acc = acc.add(acc);
+                if byte & (1 << bit) != 0 { acc = acc.add(self); }
+            }
+        }
+        acc
+    }
+
+    fn equals(self, other: Self) -> bool {
+        self.x.mul(other.z) == other.x.mul(self.z) && self.y.mul(other.z) == other.y.mul(self.z)
+    }
+}
+
+pub(super) fn verify(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    let (r, s) = signature.split_at(32);
+    if s.iter().rev().cmp(L.iter().rev()) != std::cmp::Ordering::Less { return false; }
+    let Some(a) = Point::decode(key) else { return false; };
+    let Some(nonce) = Point::decode(r) else { return false; };
+    if a.equals(IDENTITY) || !a.times(&L).equals(IDENTITY) || nonce.equals(IDENTITY) { return false; }
+    let mut base = [0x66; 32];
+    base[0] = 0x58;
+    let b = Point::decode(&base).unwrap();
+    let mut challenge = r.to_vec();
+    challenge.extend_from_slice(key);
+    challenge.extend_from_slice(message);
+    // A has prime order, so the full little-endian challenge works directly.
+    b.times(s).equals(nonce.add(a.times(&sha512(&challenge))))
+}
