@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+use crate::{Error, Result, Server, protocol::{self, Framer, Inventory}};
+use codedive_json::{Document, quote};
+use codedive_sys::{Child, State, Stream, terminal};
+use std::io::ErrorKind;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+struct Budget {
+    end: Instant,
+    expired: Error,
+}
+
+impl Budget {
+    fn new(ms: u64, expired: Error) -> Result<Self> {
+        let end = Instant::now().checked_add(Duration::from_millis(ms)).ok_or(Error::Config)?;
+        Ok(Self { end, expired })
+    }
+
+    fn left(self) -> Result<Duration> {
+        let now = Instant::now();
+        if now >= self.end { return Err(self.expired); }
+        Ok(self.end - now)
+    }
+}
+
+pub(super) struct Session {
+    child: Child,
+    wire: Framer,
+    next: u64,
+    tools: Inventory,
+    supports_tools: bool,
+    config: Server,
+    pub raw: String,
+    closed: bool,
+}
+
+impl Session {
+    pub fn start(raw: String, config: Server, cwd: &Path) -> Result<Self> {
+        let budget = Budget::new(config.startup_timeout_ms, Error::StartupTimeout)?;
+        let program = config.program(cwd)?;
+        budget.left()?;
+        let child = Child::start(&program).map_err(|_| Error::Launch)?;
+        let mut session = Self { child, wire: Framer::default(), next: 1, tools: Inventory::default(),
+            config, raw, closed: false, supports_tools: false };
+        let doc = session.rpc("initialize", protocol::INIT, budget)?;
+        session.supports_tools = protocol::initialized(doc.root().get("result").ok_or(Error::Protocol)?)?;
+        session.exchange(None, protocol::READY.as_bytes().to_vec(), budget)?;
+        session.discover(budget)?;
+        Ok(session)
+    }
+
+    pub fn pid(&self) -> i32 { self.child.pid() }
+
+    fn exchange(&mut self, id: Option<u64>, mut bytes: Vec<u8>, budget: Budget) -> Result<Option<Document>> {
+        let mut sent = 0;
+        let request_len = bytes.len();
+        let mut reply = None;
+        loop {
+            budget.left()?;
+            let mut progress = false;
+            if sent < bytes.len() {
+                match self.child.write(&bytes[sent..]) {
+                    Ok(0) => return Err(Error::Exited),
+                    Ok(n) => { sent += n; progress = true; }
+                    Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => (),
+                    Err(_) => return Err(Error::Transport),
+                }
+            }
+            // Drain stdout and stderr even when the peer has stopped reading stdin.
+            let mut status = Ok(());
+            let expected = if sent >= request_len { id } else { None };
+            let wire = &mut self.wire;
+            let state = self.child.poll(|stream, chunk| {
+                progress = true;
+                if stream == Stream::Out && status.is_ok() {
+                    status = budget.left().and_then(|_| wire.push(chunk, expected, &mut reply, &mut bytes));
+                }
+                Ok(())
+            }).map_err(|_| Error::Transport)?;
+            let remaining = budget.left()?;
+            status?;
+            if sent == bytes.len() && reply.is_some() { return Ok(reply); }
+            if !matches!(state, State::Running) { return Err(Error::Exited); }
+            if sent == bytes.len() && id.is_none() && self.wire.between_lines() { return Ok(None); }
+            if !progress {
+                // readers() excludes the input socket. Retry a blocked write promptly.
+                let delay = if sent < bytes.len() { Duration::from_millis(2) } else { remaining };
+                terminal::wait(&self.child.readers(), remaining.min(delay)).map_err(|_| Error::Transport)?;
+            }
+        }
+    }
+
+    fn rpc(&mut self, method: &str, params: &str, budget: Budget) -> Result<Document> {
+        let id = self.next;
+        self.next = id.checked_add(1).ok_or(Error::Limit)?;
+        let bytes = protocol::request(id, method, params)?;
+        self.exchange(Some(id), bytes, budget)?.ok_or(Error::Protocol)
+    }
+
+    fn discover(&mut self, budget: Budget) -> Result<()> {
+        self.wire.changed = false;
+        if !self.supports_tools { return Ok(()); }
+        let mut inventory = Inventory::default();
+        let mut params = "{}".to_string();
+        loop {
+            let doc = self.rpc("tools/list", &params, budget)?;
+            let result = doc.root().get("result").ok_or(Error::Protocol)?;
+            let next = inventory.page(result, &self.config)?;
+            budget.left()?;
+            let Some(cursor) = next else { break; };
+            params = format!(r#"{{"cursor":{}}}"#, quote(&cursor));
+        }
+        self.tools = inventory;
+        Ok(())
+    }
+
+    pub fn list(&mut self, refresh: bool) -> Result<String> {
+        let budget = Budget::new(self.config.call_timeout_ms, Error::CallTimeout)?;
+        if refresh {
+            self.discover(budget)?;
+        }
+        let result = self.tools.json();
+        budget.left()?;
+        Ok(result)
+    }
+
+    pub fn call(&mut self, tool: &str, arguments: &str) -> Result<String> {
+        let budget = Budget::new(self.config.call_timeout_ms, Error::CallTimeout)?;
+        // Process idle list changes before using the cached inventory.
+        self.exchange(None, Vec::new(), budget)?;
+        if self.wire.changed { self.discover(budget)?; }
+        if !self.config.allows(tool) { return Err(Error::Disabled); }
+        if !self.tools.has(tool) { return Err(Error::ToolNotFound); }
+        let params = format!(r#"{{"name":{},"arguments":{arguments}}}"#, quote(tool));
+        let doc = self.rpc("tools/call", &params, budget)?;
+        let value = protocol::output(doc.root().get("result").ok_or(Error::Protocol)?)?;
+        budget.left()?;
+        Ok(value)
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        if self.closed { return Ok(()); }
+        self.child.close_input();
+        self.child.stop().map_err(|_| Error::Cleanup)
+    }
+
+    pub fn reap(&mut self, deadline: Instant) -> Result<()> {
+        while !self.closed {
+            match self.child.poll(|_, _| Ok(())).map_err(|_| Error::Cleanup)? {
+                State::Complete(_) => self.closed = true,
+                _ => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() { return Err(Error::Cleanup); }
+                    terminal::wait(&self.child.readers(), left.min(Duration::from_millis(10)))
+                        .map_err(|_| Error::Cleanup)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.stop();
+            let _ = self.reap(Instant::now() + Duration::from_secs(3));
+        }
+    }
+}

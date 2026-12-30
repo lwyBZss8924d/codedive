@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! User-only stdio MCP. A host executable must call codedive_sys::monitor_entry
+//! before parsing its own arguments.
+mod registry;
+mod protocol;
+mod transport;
+
+use codedive_json::{Document, Kind, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, Duration};
+use transport::Session;
+pub use registry::{Registry, Server, Summary, STARTUP_MS, CALL_MS};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+// Never copy server-controlled diagnostics, arguments or environment values into errors.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Error {
+    Usage, Name, Config, SettingsIo, Busy, NotFound, Exists, Disabled, MissingEnv,
+    Launch, StartupTimeout, CallTimeout, Transport, Exited, Protocol, Unsupported,
+    Limit, ToolNotFound, ToolFailed, Rpc(i64), Cleanup,
+}
+
+fn object(value: Value<'_>) -> Result<()> {
+    if value.kind() != Kind::Object { return Err(Error::Protocol); }
+    let mut seen = BTreeSet::new();
+    for (key, _) in value.members() {
+        if !seen.insert(key) { return Err(Error::Protocol); }
+    }
+    Ok(())
+}
+
+/// One independent connection pool per chat. No process-wide call lock.
+pub struct McpManager {
+    registry: Registry,
+    workspace: PathBuf,
+    sessions: BTreeMap<String, Session>,
+    closed: bool,
+}
+
+impl McpManager {
+    pub fn new(registry: Registry, workspace: &Path) -> Result<Self> {
+        let workspace = workspace.canonicalize().map_err(|_| Error::Config)?;
+        if !workspace.is_dir() { return Err(Error::Config); }
+        Ok(Self { registry, workspace, sessions: BTreeMap::new(), closed: false })
+    }
+
+    pub fn pid(&self, server: &str) -> Option<i32> { self.sessions.get(server).map(Session::pid) }
+
+    fn run(&mut self, server: &str, call: Option<(&str, &str)>) -> Result<String> {
+        if self.closed { return Err(Error::Exited); }
+        // Re-read only the user registry. Removed or changed programs lose their session.
+        let raw = match self.registry.entry(server) {
+            Ok(raw) => raw,
+            Err(error) => { self.sessions.remove(server); return Err(error); }
+        };
+        let reuse = self.sessions.get(server).is_some_and(|s| s.raw == raw);
+        if !reuse {
+            self.sessions.remove(server);
+            let config = Server::parse(&raw)?;
+            if !config.enabled || call.is_some_and(|(tool, _)| !config.allows(tool)) {
+                return Err(Error::Disabled);
+            }
+            let session = Session::start(raw, config, &self.workspace)?;
+            self.sessions.insert(server.to_string(), session);
+        }
+        let session = self.sessions.get_mut(server).ok_or(Error::Exited)?;
+        let result = match call {
+            None => session.list(reuse),
+            Some((name, args)) => session.call(name, args),
+        };
+        if !matches!(&result, Ok(_) | Err(Error::Disabled | Error::ToolNotFound | Error::ToolFailed)) {
+            self.sessions.remove(server);
+        }
+        result
+    }
+
+    /// Result values are JSON. A failed tool call is never replayed.
+    pub fn list_tools(&mut self, server: &str) -> Result<String> { self.run(server, None) }
+
+    pub fn call_tool(&mut self, server: &str, tool: &str, args: &str) -> Result<String> {
+        if args.len() > protocol::FRAME_LIMIT { return Err(Error::Limit); }
+        let doc = Document::parse(args).map_err(|_| Error::Usage)?;
+        self.invoke(server, tool, Some(doc.root()))
+    }
+
+    fn invoke(&mut self, server: &str, tool: &str, args: Option<Value<'_>>) -> Result<String> {
+        if tool.trim().is_empty() { return Err(Error::Usage); }
+        let input = match args {
+            None => "{}",
+            Some(v) if v.kind() == Kind::Null => "{}",
+            Some(v) => { object(v).map_err(|_| Error::Usage)?; v.raw() }
+        };
+        self.run(server, Some((tool, input)))
+    }
+
+    /// A direct tool receives a named object. A cell may alternatively pass positional arguments.
+    pub fn direct(&mut self, function: &str, input: &str) -> Result<String> {
+        self.dispatch(function, input, false)
+    }
+
+    pub fn cell(&mut self, function: &str, input: &str) -> Result<String> {
+        self.dispatch(function, input, true)
+    }
+
+    fn dispatch(&mut self, function: &str, input: &str, positional: bool) -> Result<String> {
+        if input.len() > protocol::FRAME_LIMIT { return Err(Error::Limit); }
+        let doc = Document::parse(input).map_err(|_| Error::Usage)?;
+        let value = doc.root();
+        let list = match function {
+            "mcp.list_tools" => true,
+            "mcp.call_tool" => false,
+            _ => return Err(Error::Usage),
+        };
+        let indexed = positional && value.kind() == Kind::Array;
+        if indexed {
+            if (list && value.len() != 1) || (!list && !(2..=3).contains(&value.len())) { return Err(Error::Usage); }
+        } else { object(value).map_err(|_| Error::Usage)?; }
+        let arg = |key, n| if indexed { value.at(n) } else { value.get(key) };
+        let server = arg("server", 0).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        if list { return self.list_tools(&server); }
+        let name = arg("tool", 1).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        self.invoke(&server, &name, arg("arguments", 2))
+    }
+
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.closed = true;
+        let mut result = Ok(());
+        // Signal all groups before waiting on any of them.
+        for session in self.sessions.values_mut() {
+            if session.stop().is_err() { result = Err(Error::Cleanup); }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for session in self.sessions.values_mut() {
+            if session.reap(deadline).is_err() { result = Err(Error::Cleanup); }
+        }
+        self.sessions.clear();
+        result
+    }
+}
+
+impl Drop for McpManager {
+    fn drop(&mut self) { let _ = self.shutdown(); }
+}
+
+#[cfg(test)]
+mod tests;

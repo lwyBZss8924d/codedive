@@ -1,0 +1,495 @@
+#![dialect(Rust)]
+
+use crate::{Error, Result, object};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_sys::Program;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const STARTUP_MS: u64 = 20_000;
+pub const CALL_MS: u64 = 60_000;
+const SETTINGS_LIMIT: usize = 4 * 1024 * 1024;
+type Map = BTreeMap<String, String>;
+
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn variable(name: &str) -> bool {
+    !name.is_empty() && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn string(v: Value<'_>) -> Result<String> {
+    v.text().filter(|s| !s.contains('\0')).ok_or(Error::Config)
+}
+
+fn strings(value: Value<'_>) -> Result<Vec<String>> {
+    if value.kind() != Kind::Array { return Err(Error::Config); }
+    value.items().map(string).collect()
+}
+
+fn timeout(v: Option<Value<'_>>, default: u64) -> Result<u64> {
+    match v {
+        None => Ok(default),
+        Some(n) => n.unsigned().filter(|ms| *ms > 0).ok_or(Error::Config),
+    }
+}
+
+fn encode(map: &Map) -> String {
+    let mut out = String::from("{");
+    for (i, (key, raw)) in map.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        out.push_str(&quote(key));
+        out.push(':');
+        out.push_str(raw);
+    }
+    out.push('}');
+    out
+}
+
+// Comments occupy whitespace, including between adjacent JSON tokens.
+// Leave quotes, slashes and escapes inside strings untouched.
+fn jsonc(source: &str) -> Result<Document> {
+    let mut bytes = source.as_bytes().to_vec();
+    if source.starts_with('\u{feff}') { bytes[..3].fill(b' '); }
+    let mut i = 0;
+    let mut quoted = false;
+    let mut comma = None;
+    let mut previous = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quoted {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'"' { quoted = false; }
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
+            continue;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 >= bytes.len() { return Err(Error::Config); }
+            i += 2;
+            bytes[start..i].fill(b' ');
+            continue;
+        } else if !c.is_ascii_whitespace() {
+            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err(Error::Config); }
+            if let Some(index) = comma {
+                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
+            }
+            comma = if c == b',' { Some(i) } else { None };
+            previous = c;
+            if c == b'"' { quoted = true; }
+        }
+        i += 1;
+    }
+    let doc = Document::parse_bytes(&bytes).map_err(|_| Error::Config)?;
+    object(doc.root()).map_err(|_| Error::Config)?;
+    if let Some(entries) = servers(&doc) {
+        object(entries).map_err(|_| Error::Config)?;
+        for (name, entry) in entries.members() {
+            object(entry).map_err(|_| Error::Config)?;
+            if !remote(entry) && !name_ok(&name) { return Err(Error::Config); }
+        }
+    }
+    Ok(doc)
+}
+
+fn servers(doc: &Document) -> Option<Value<'_>> {
+    doc.root().get("mcpServers").filter(|v| v.kind() != Kind::Null)
+}
+
+fn remote(entry: Value<'_>) -> bool {
+    entry.get("url").is_some() ||
+        entry.get("type").and_then(|v| v.text()).is_some_and(|s| s != "stdio")
+}
+
+// Offsets in the masked JSON still address the original JSONC, including comments.
+fn member<'a>(parent: Value<'a>, name: &str) -> Option<(usize, usize, Value<'a>)> {
+    let bytes = parent.raw().as_bytes();
+    let mut cursor = 1;
+    for (key, value) in parent.members() {
+        while bytes[cursor] != b'"' { cursor += 1; }
+        let start = cursor;
+        cursor += 1;
+        while bytes[cursor] != b'"' {
+            if bytes[cursor] == b'\\' { cursor += 1; }
+            cursor += 1;
+        }
+        cursor += 1;
+        while bytes[cursor] == b':' || bytes[cursor].is_ascii_whitespace() { cursor += 1; }
+        if key == name { return Some((start, cursor, value)); }
+        cursor += value.raw().len();
+    }
+    None
+}
+
+fn edit(source: &mut String, doc: &Document, name: &str, data: Option<&str>, force: bool) -> Result<bool> {
+    let root = doc.root();
+    let start = doc.raw().find('{').ok_or(Error::Config)?;
+    let group = member(root, "mcpServers");
+    let field = |value: &str| format!("{}:{}", quote(name), value.trim());
+    let Some((_, offset, map)) = group.filter(|(_, _, m)| m.kind() != Kind::Null) else {
+        let entry = format!("{{{}}}", field(data.ok_or(Error::NotFound)?));
+        if let Some((_, pos, null)) = group {
+            source.replace_range(start+pos..start+pos+null.raw().len(), &entry);
+        } else {
+            let comma = if root.len() == 0 { "" } else { "," };
+            source.insert_str(start+1, &format!("\"mcpServers\":{entry}{comma}"));
+        }
+        return Ok(false);
+    };
+    let base = start + offset;
+    let Some((key, pos, old)) = member(map, name) else {
+        let comma = if map.len() == 0 { "" } else { "," };
+        source.insert_str(base+1, &format!("{}{comma}", field(data.ok_or(Error::NotFound)?)));
+        return Ok(false);
+    };
+    if remote(old) { return Err(Error::Unsupported); }
+    let end = pos + old.raw().len();
+    if let Some(raw) = data {
+        if !force { return Err(Error::Exists); }
+        source.replace_range(base+pos..base+end, raw.trim());
+    } else if map.len() == 1 {
+        source.replace_range(base..base+map.raw().len(), "{}");
+    } else {
+        // Ignore punctuation inside comments and strings when removing a separator.
+        if let Some(next) = map.raw()[end..].find(',') {
+            source.remove(base + end + next);
+            source.replace_range(base+key..base+end, "");
+        } else {
+            let prev = map.raw()[..key].rfind(',').ok_or(Error::Config)?;
+            source.replace_range(base+key..base+end, "");
+            source.remove(base + prev);
+        }
+    }
+    Ok(true)
+}
+
+fn writer_lock(dir: &Path) -> Result<File> {
+    let path = dir.join("settings.json.lock");
+    if let Ok(m) = path.symlink_metadata() {
+        if !m.is_file() || m.nlink() != 1 { return Err(Error::Config); }
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
+        .open(&path).map_err(|_| Error::SettingsIo)?;
+    for attempt in 0..10 {
+        match file.try_lock() {
+            Ok(()) => {
+                let m = path.symlink_metadata().map_err(|_| Error::SettingsIo)?;
+                let opened = file.metadata().map_err(|_| Error::SettingsIo)?;
+                if !m.is_file() || m.nlink() != 1 || m.dev() != opened.dev() || m.ino() != opened.ino() {
+                    return Err(Error::Config);
+                }
+                return Ok(file);
+            }
+            Err(TryLockError::WouldBlock) if attempt < 9 => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+            Err(TryLockError::Error(_)) => return Err(Error::SettingsIo),
+        }
+    }
+    Err(Error::Busy)
+}
+
+// Arguments may contain private data. Diagnostics and management output use Summary.
+pub struct Server {
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub enabled: bool,
+    pub enabled_tools: Option<Vec<String>>,
+    pub disabled_tools: Vec<String>,
+    pub startup_timeout_ms: u64,
+    pub call_timeout_ms: u64,
+}
+
+impl Server {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
+        let doc = Document::parse(raw).map_err(|_| Error::Config)?;
+        let entry = doc.root();
+        object(entry).map_err(|_| Error::Config)?;
+        if let Some(t) = entry.get("type") {
+            if string(t)? != "stdio" { return Err(Error::Unsupported); }
+        }
+        if entry.get("url").is_some() { return Err(Error::Unsupported); }
+        let command = string(entry.get("command").ok_or(Error::Config)?)?;
+        let cwd = entry.get("cwd").map(string).transpose()?;
+        if command.trim().is_empty() || cwd.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return Err(Error::Config);
+        }
+        let mut env = Map::new();
+        if let Some(vars) = entry.get("env") {
+            object(vars).map_err(|_| Error::Config)?;
+            for (child, reference) in vars.members() {
+                let source = string(reference.get("env").ok_or(Error::Config)?)?;
+                if reference.len() != 1 || !variable(&child) || !variable(&source) { return Err(Error::Config); }
+                env.insert(child, source);
+            }
+        }
+        let enabled = match entry.get("enabled") {
+            Some(v) => v.boolean().ok_or(Error::Config)?,
+            None => true,
+        };
+        Ok(Self {
+            command, cwd, env, enabled,
+            args: entry.get("args").map(strings).transpose()?.unwrap_or_default(),
+            enabled_tools: entry.get("enabledTools").map(strings).transpose()?,
+            disabled_tools: entry.get("disabledTools").map(strings).transpose()?.unwrap_or_default(),
+            startup_timeout_ms: timeout(entry.get("startupTimeoutMs"), STARTUP_MS)?,
+            call_timeout_ms: timeout(entry.get("callTimeoutMs"), CALL_MS)?,
+        })
+    }
+
+    pub(super) fn allows(&self, name: &str) -> bool {
+        !self.disabled_tools.iter().any(|s| s == name)
+            && self.enabled_tools.as_ref().is_none_or(|list| list.iter().any(|s| s == name))
+    }
+
+    pub(super) fn program(&self, workspace: &Path) -> Result<Program> {
+        if !self.enabled { return Err(Error::Disabled); }
+        let cwd = match &self.cwd {
+            Some(dir) => workspace.join(dir),
+            None => workspace.to_path_buf(),
+        };
+        let mut vars = Map::new();
+        for key in ["HOME", "PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR"] {
+            if let Ok(value) = env::var(key) { vars.insert(key.to_string(), value); }
+        }
+        for (child, source) in &self.env {
+            vars.insert(child.clone(), env::var(source).map_err(|_| Error::MissingEnv)?);
+        }
+        let command = Path::new(&self.command);
+        let path = if command.is_absolute() { command.to_path_buf() }
+        else if self.command.contains('/') { cwd.join(command) }
+        else {
+            // Do not resolve a bare program against an untrusted working directory.
+            let search = vars.get("PATH").map(|s| s.as_str()).unwrap_or("/usr/bin:/bin");
+            env::split_paths(search).filter(|dir| dir.is_absolute()).map(|dir| dir.join(command))
+                .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
+                .ok_or(Error::Launch)?
+        };
+        // The monitor needs a lifetime, independent of individual RPC deadlines.
+        Ok(Program { path, cwd, args: self.args.clone(), env: vars.into_iter().collect(),
+            timeout: Duration::from_secs(u32::MAX as u64) })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+}
+
+impl Summary {
+    fn from(name: &str, raw: &str) -> Result<Self> {
+        let enabled = Server::parse(raw)?.enabled;
+        Ok(Self { name: name.to_string(), kind: "stdio".to_string(), enabled })
+    }
+
+    fn format(&self, json: bool) -> String {
+        if json {
+            format!(r#"{{"name":{},"type":{},"enabled":{}}}"#, quote(&self.name), quote(&self.kind), self.enabled)
+        } else {
+            format!("{}: {}{}", self.name, self.kind, if self.enabled { "" } else { " (disabled)" })
+        }
+    }
+}
+
+/// The only configuration source is an explicit trusted user settings directory.
+/// There is deliberately no merged-settings or project-config constructor.
+#[derive(Clone)]
+pub struct Registry {
+    dir: PathBuf,
+}
+
+impl Registry {
+    pub fn user(dir: &Path) -> Result<Self> {
+        if !dir.is_absolute() { return Err(Error::Config); }
+        Ok(Self { dir: dir.to_path_buf() })
+    }
+
+    pub fn from_environment() -> Result<Self> {
+        for key in ["CODEDIVE_HOME", "CODEDIVE_STATE_DIR", "HOME"] {
+            if let Some(dir) = env::var_os(key).filter(|s| !s.is_empty()) {
+                let path = PathBuf::from(dir);
+                return Self::user(&if key == "HOME" { path.join(".codedive/agent") } else { path });
+            }
+        }
+        Err(Error::Config)
+    }
+
+    // Allow aliases above the root. A scoped .codedive path must stay under it.
+    fn check_scope(&self) -> Result<()> {
+        if self.dir.ends_with(".codedive/agent") {
+            let config = self.dir.parent().ok_or(Error::Config)?;
+            let root = config.parent().ok_or(Error::Config)?;
+            for dir in [config, self.dir.as_path()] {
+                if dir.is_symlink() {
+                    let target = dir.canonicalize().map_err(|_| Error::Config)?;
+                    if !target.starts_with(root.canonicalize().map_err(|_| Error::Config)?) {
+                        return Err(Error::Config);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self) -> Result<(String, Document)> {
+        let path = self.dir.join("settings.json");
+        self.check_scope()?;
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(("{}".to_string(), jsonc("{}")?)),
+            Err(_) => return Err(Error::SettingsIo),
+            Ok(m) => m,
+        };
+        if !meta.is_file() || meta.nlink() != 1 { return Err(Error::Config); }
+        let mut bytes = Vec::new();
+        let file = File::open(path).map_err(|_| Error::SettingsIo)?;
+        let opened = file.metadata().map_err(|_| Error::SettingsIo)?;
+        if opened.ino() != meta.ino() || opened.dev() != meta.dev() || opened.nlink() != 1 {
+            return Err(Error::Config);
+        }
+        file.take(SETTINGS_LIMIT as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|_| Error::SettingsIo)?;
+        if bytes.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
+        let source = String::from_utf8(bytes).map_err(|_| Error::Config)?;
+        let doc = jsonc(&source)?;
+        Ok((source, doc))
+    }
+
+    pub(super) fn entry(&self, name: &str) -> Result<String> {
+        if !name_ok(name) { return Err(Error::Name); }
+        let (_, doc) = self.read()?;
+        let entry = servers(&doc).and_then(|map| map.get(name)).ok_or(Error::NotFound)?;
+        if remote(entry) { return Err(Error::Unsupported); }
+        Ok(entry.raw().to_string())
+    }
+
+    pub fn mcp_get(&self, name: &str) -> Result<Server> { Server::parse(&self.entry(name)?) }
+
+    pub fn mcp_list(&self) -> Result<Vec<Summary>> {
+        let (_, doc) = self.read()?;
+        let mut list = Vec::new();
+        if let Some(entries) = servers(&doc) {
+            for (name, entry) in entries.members() {
+                if !remote(entry) { list.push(Summary::from(&name, entry.raw())?); }
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
+    }
+
+    fn update(&self, name: &str, data: Option<&str>, force: bool) -> Result<bool> {
+        if !name_ok(name) { return Err(Error::Name); }
+        self.check_scope()?;
+        fs::create_dir_all(&self.dir).map_err(|_| Error::SettingsIo)?;
+        let _lock = writer_lock(&self.dir)?;
+        let (mut output, doc) = self.read()?;
+        let old = edit(&mut output, &doc, name, data, force)?;
+        if output.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
+        jsonc(&output)?;
+        let temp = self.dir.join(".settings.json.mcp-new");
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)
+            .map_err(|e| if e.kind() == ErrorKind::AlreadyExists { Error::Busy } else { Error::SettingsIo })?;
+        let write = || {
+            file.write_all(output.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| Error::SettingsIo)?;
+            drop(file);
+            fs::rename(&temp, self.dir.join("settings.json")).map_err(|_| Error::SettingsIo)?;
+            Ok(old)
+        };
+        let result = write();
+        if result.is_err() { let _ = fs::remove_file(temp); }
+        result
+    }
+
+    /// Returns true on replacement. Opaque future fields are preserved.
+    pub fn mcp_add(&self, name: &str, config_json: &str, force: bool) -> Result<bool> {
+        if matches!(name, "linear" | "notion") { return Err(Error::Name); }
+        if config_json.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
+        Server::parse(config_json)?;
+        self.update(name, Some(config_json), force)
+    }
+
+    pub fn mcp_remove(&self, name: &str) -> Result<()> {
+        self.update(name, None, false).map(|_| ())
+    }
+}
+
+impl Registry {
+    /// Pass the words after "mcp". Options after the separator belong to the child.
+    pub fn manage(&self, args: &[&str]) -> Result<String> {
+        let mut words = Vec::new();
+        let (mut json, mut options) = (false, true);
+        for &arg in args {
+            if arg == "--" { options = false; }
+            if options && arg == "--json" {
+                if json { return Err(Error::Usage); }
+                json = true;
+            } else { words.push(arg); }
+        }
+        match words.as_slice() {
+            ["list"] => {
+                let entries = self.mcp_list()?;
+                let lines: Vec<_> = entries.iter().map(|entry| entry.format(json)).collect();
+                if json { Ok(format!("[{}]", lines.join(","))) }
+                else if entries.is_empty() { Ok("No user-configured MCP servers.".to_string()) }
+                else { Ok(lines.join("\n")) }
+            }
+            ["get", name] => Ok(Summary::from(name, &self.entry(name)?)?.format(json)),
+            ["remove", name] => {
+                self.mcp_remove(name)?;
+                Ok(change("Removed", name, json))
+            }
+            ["add", name, rest @ ..] => {
+                let (raw, force) = addition(rest)?;
+                let replaced = self.mcp_add(name, &raw, force)?;
+                Ok(change(if replaced { "Replaced" } else { "Added" }, name, json))
+            }
+            _ => Err(Error::Usage),
+        }
+    }
+}
+
+fn change(action: &str, name: &str, json: bool) -> String {
+    if json { format!(r#"{{"action":{},"name":{}}}"#, quote(action), quote(name)) }
+    else { format!("{action} MCP server \"{name}\".") }
+}
+
+fn addition(rest: &[&str]) -> Result<(String, bool)> {
+    let sep = rest.iter().position(|&s| s == "--").ok_or(Error::Usage)?;
+    let command = rest.get(sep+1).ok_or(Error::Usage)?;
+    let mut options = rest[..sep].iter().copied();
+    let mut force = false;
+    let mut config = Map::new();
+    let mut vars = Map::new();
+    while let Some(option) = options.next() {
+        match option {
+            "--force" if !force => force = true,
+            "--cwd" if !config.contains_key("cwd") => {
+                config.insert("cwd".to_string(), quote(options.next().ok_or(Error::Usage)?));
+            }
+            "--env" => {
+                let (child, source) = options.next().and_then(|v| v.split_once('=')).ok_or(Error::Usage)?;
+                if !variable(child) || !variable(source) || vars.contains_key(child) { return Err(Error::Usage); }
+                vars.insert(child.to_string(), format!(r#"{{"env":{}}}"#, quote(source)));
+            }
+            _ => return Err(Error::Usage),
+        }
+    }
+    config.insert("type".to_string(), quote("stdio"));
+    config.insert("command".to_string(), quote(command));
+    if !vars.is_empty() { config.insert("env".to_string(), encode(&vars)); }
+    let args: Vec<_> = rest[sep+2..].iter().map(|v| quote(v)).collect();
+    if !args.is_empty() { config.insert("args".to_string(), format!("[{}]", args.join(","))); }
+    Ok((encode(&config), force))
+}

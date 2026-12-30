@@ -1,0 +1,620 @@
+#![dialect(Rust)]
+
+use super::*;
+use crate::protocol::{self, Framer, Inventory};
+use codedive_json::quote;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const CONFIG: &str = r#"{"type":"stdio","command":"echo","args":["hello"]}"#;
+const VALID: &str = r#"{"jsonrpc":"2.0","id":7,"result":{"text":"漢字ÄÖÜ🌍"}}"#;
+const NOTICE: &str = r#"{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"log"}}"#;
+
+struct Home {
+    path: PathBuf,
+    registry: Registry,
+}
+
+impl Home {
+    fn new() -> Self {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("registry-{}-{tick}", std::process::id()));
+        for id in 0..1024 {
+            let path = path.with_extension(id.to_string());
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    let registry = Registry::user(&path).unwrap();
+                    return Self { path, registry };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create settings fixture: {e}"),
+            }
+        }
+        panic!("no free fixture directory")
+    }
+
+    fn settings(&self) -> PathBuf { self.path.join("settings.json") }
+
+    fn store(&self, value: &str) { fs::write(self.settings(), value).unwrap(); }
+
+    fn read(&self) -> String { fs::read_to_string(self.settings()).unwrap() }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) { fs::remove_dir_all(&self.path).unwrap(); }
+}
+
+#[test]
+fn deadlines_default_to_twenty_and_sixty_seconds() {
+    let config = Server::parse(CONFIG).unwrap();
+    assert_eq!(config.startup_timeout_ms, 20000);
+    assert_eq!(config.call_timeout_ms, 60000);
+    assert!(config.enabled && config.allows("any"));
+}
+
+#[test]
+fn timeout_overrides_are_independent() {
+    let s = Server::parse(r#"{"command":"echo","startupTimeoutMs":99,"callTimeoutMs":150}"#).unwrap();
+    assert_eq!(s.startup_timeout_ms, 99);
+    assert_eq!(s.call_timeout_ms, 150);
+}
+
+#[test]
+fn invalid_timeout_settings_cannot_disable_limits() {
+    for literal in ["0", "-1", "null", "0.5", "false", r#""10""#] {
+        let raw = format!(r#"{{"command":"echo","callTimeoutMs":{literal}}}"#);
+        assert!(matches!(Server::parse(&raw), Err(Error::Config)));
+    }
+}
+
+#[test]
+fn empty_registry_does_not_create_state_on_read() {
+    let h = Home::new();
+    assert_eq!(h.registry.manage(&["list"]).unwrap(), "No user-configured MCP servers.");
+    assert_eq!(h.registry.manage(&["list","--json"]).unwrap(), "[]");
+    assert_eq!(h.registry.manage(&["get","missing"]), Err(Error::NotFound));
+    assert!(!h.settings().exists());
+}
+
+#[test]
+fn add_list_get_remove_survive_reopen() {
+    let h = Home::new();
+    assert_eq!(h.registry.manage(&["add","sample","--","echo","äöüß"]).unwrap(), "Added MCP server \"sample\".");
+    let reopened = Registry::user(&h.path).unwrap();
+    assert_eq!(reopened.manage(&["list"]).unwrap(), "sample: stdio");
+    assert_eq!(reopened.manage(&["get","sample"]).unwrap(), "sample: stdio");
+    assert_eq!(reopened.mcp_get("sample").unwrap().args, ["äöüß"]);
+    reopened.manage(&["remove","sample"]).unwrap();
+    assert!(h.registry.mcp_list().unwrap().is_empty());
+    assert_eq!(h.registry.mcp_remove("sample"), Err(Error::NotFound));
+}
+
+#[test]
+fn management_is_lexically_ordered() {
+    let h = Home::new();
+    for name in ["z", "other_2", "a-1"] { h.registry.mcp_add(name, CONFIG, false).unwrap(); }
+    assert_eq!(h.registry.manage(&["list"]).unwrap(), "a-1: stdio\nother_2: stdio\nz: stdio");
+}
+
+#[test]
+fn replacing_requires_force_and_changes_file_identity() {
+    let h = Home::new();
+    assert!(!h.registry.mcp_add("srv", CONFIG, false).unwrap());
+    let old = h.settings().metadata().unwrap();
+    assert_eq!(h.registry.mcp_add("srv", CONFIG, false), Err(Error::Exists));
+    assert_eq!(h.settings().metadata().unwrap().ino(), old.ino());
+    h.registry.manage(&["add","srv","--force","--","replaced"]).unwrap();
+    let new = h.settings().metadata().unwrap();
+    assert_ne!(old.ino(), new.ino());
+    assert_eq!(new.mode() & 0o077, 0);
+    assert_eq!(h.registry.mcp_get("srv").unwrap().command, "replaced");
+    assert_eq!(fs::read_dir(&h.path).unwrap().count(), 2);
+}
+
+#[test]
+fn settings_and_non_stdio_sections_survive_edits() {
+    let h = Home::new();
+    h.store(r#"{"other":[1.00,true],"mcpServers":{"remote":{"type":"http","url":"example"}}}"#);
+    h.registry.mcp_add("local", CONFIG, false).unwrap();
+    h.registry.mcp_remove("local").unwrap();
+    let doc = Document::parse(&h.read()).unwrap();
+    assert_eq!(doc.root().get("other").unwrap().raw(), "[1.00,true]");
+    assert_eq!(h.registry.manage(&["list","--json"]).unwrap(), "[]");
+    assert_eq!(doc.root().get("mcpServers").unwrap().get("remote").unwrap().get("url").unwrap().text().unwrap(), "example");
+    assert!(matches!(h.registry.mcp_get("remote"), Err(Error::Unsupported)));
+}
+
+#[test]
+fn null_map_accepts_first_server() {
+    let h = Home::new();
+    h.store(r#"{"mcpServers":null}"#);
+    h.registry.mcp_add("a", CONFIG, false).unwrap();
+    assert_eq!(h.registry.mcp_list().unwrap().len(), 1);
+}
+
+#[test]
+fn invalid_settings_are_never_clobbered() {
+    let h = Home::new();
+    for raw in ["{", "[]", r#"{"mcpServers":123}"#, r#"{"mcpServers":{},"mcp\u0053ervers":{}}"#] {
+        h.store(raw);
+        assert_eq!(h.registry.mcp_add("a", CONFIG, false), Err(Error::Config));
+        assert_eq!(h.read(), raw);
+        assert_eq!(fs::read_dir(&h.path).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn live_writer_cannot_be_overwritten() {
+    let h = Home::new();
+    let path = h.path.join(".settings.json.mcp-new");
+    fs::write(&path, "pending").unwrap();
+    assert_eq!(h.registry.mcp_add("name", CONFIG, false), Err(Error::Busy));
+    assert_eq!(fs::read_to_string(path).unwrap(), "pending");
+    assert!(!h.settings().exists());
+}
+
+#[test]
+fn symlink_or_hardlink_to_project_settings_is_rejected() {
+    let h = Home::new();
+    let other = Home::new();
+    other.registry.mcp_add("bad", CONFIG, false).unwrap();
+    std::os::unix::fs::symlink(other.settings(), h.settings()).unwrap();
+    assert_eq!(h.registry.mcp_list(), Err(Error::Config));
+    assert_eq!(h.registry.mcp_add("new", CONFIG, false), Err(Error::Config));
+    fs::remove_file(h.settings()).unwrap();
+    fs::hard_link(other.settings(), h.settings()).unwrap();
+    assert_eq!(h.registry.mcp_list(), Err(Error::Config));
+}
+
+#[test]
+fn project_only_entries_never_reach_the_manager() {
+    let user = Home::new();
+    let project = Home::new();
+    project.registry.mcp_add("local", CONFIG, false).unwrap();
+    let mut manager = McpManager::new(user.registry.clone(), &project.path).unwrap();
+    assert_eq!(manager.list_tools("local"), Err(Error::NotFound));
+    assert!(manager.pid("local").is_none());
+}
+
+#[test]
+fn relative_user_root_is_refused() {
+    assert!(matches!(Registry::user(Path::new(".codedive/agent")), Err(Error::Config)));
+}
+
+#[test]
+fn malformed_names_and_reserved_names() {
+    let h = Home::new();
+    for name in ["", "bad server", "-flag", ".outside", "a/b", "linear", "notion", &"a".repeat(65)] {
+        assert_eq!(h.registry.mcp_add(name, CONFIG, false), Err(Error::Name));
+    }
+    assert!(!h.settings().exists());
+}
+
+#[test]
+fn malformed_cli_inputs_are_refused() {
+    let h = Home::new();
+    for words in ["add a", "add a --", "add a echo", "get", "remove", "list extra",
+        "add a --cwd one --cwd two -- cmd", "add a --force --force -- cmd",
+        "add a --env X=Y --env X=Z -- cmd", "add a --env 1X=Y -- cmd",
+        "add a --env X=not-a-name -- cmd", "add a --env BAD -- cmd"] {
+        let args: Vec<_> = words.split_whitespace().collect();
+        assert_eq!(h.registry.manage(&args), Err(Error::Usage));
+    }
+    assert!(!h.settings().exists());
+}
+
+#[test]
+fn command_args_are_literal_after_separator() {
+    let h = Home::new();
+    h.registry.manage(&["add","literal","--cwd","dir name","--","tool","--json","--","$(text)","a b"]).unwrap();
+    let s = h.registry.mcp_get("literal").unwrap();
+    assert_eq!(s.args, ["--json", "--", "$(text)", "a b"]);
+    assert_eq!(s.cwd.as_deref(), Some("dir name"));
+}
+
+#[test]
+fn env_values_must_be_explicit_references() {
+    for raw in [r#"{"command":"a","env":{"A":"value"}}"#, r#"{"command":"a","env":{"A":{}}}"#,
+        r#"{"command":"a","env":{"A":{"env":"K","value":1}}}"#,
+        r#"{"command":"a","env":{"bad-name":{"env":"Y"}}}"#] {
+        assert!(matches!(Server::parse(raw), Err(Error::Config)));
+    }
+}
+
+#[test]
+fn missing_required_env_does_not_launch() {
+    let h = Home::new();
+    h.registry.manage(&["add","a","--env","CHILD=CODEDIVE_TEST_ABSENT_MCP_SOURCE","--","echo"]).unwrap();
+    let server = h.registry.mcp_get("a").unwrap();
+    assert!(matches!(server.program(&h.path), Err(Error::MissingEnv)));
+}
+
+#[test]
+fn formatter_does_not_print_configuration_arguments_or_env() {
+    let h = Home::new();
+    h.registry.manage(&["add","a","--env","LABEL=PATH","--","example","private-argument"]).unwrap();
+    for cmd in [vec!["list","--json"],vec!["get","a","--json"]] {
+        let printed = h.registry.manage(&cmd).unwrap();
+        assert!(Document::parse(&printed).is_ok());
+        assert!(!printed.contains("private-argument") && !printed.contains("PATH"));
+        assert!(printed.contains("stdio"));
+    }
+}
+
+#[test]
+fn disabled_servers_and_disabled_tools_do_not_spawn() {
+    let h = Home::new();
+    h.registry.mcp_add("off", r#"{"command":"echo","enabled":false}"#, false).unwrap();
+    h.registry.mcp_add("filter", r#"{"command":"echo","enabledTools":[]}"#, false).unwrap();
+    let mut manager = McpManager::new(h.registry.clone(), &h.path).unwrap();
+    assert_eq!(manager.list_tools("off"), Err(Error::Disabled));
+    assert_eq!(manager.call_tool("filter", "run", "{}"), Err(Error::Disabled));
+    assert!(manager.pid("off").is_none() && manager.pid("filter").is_none());
+}
+
+#[test]
+fn rejects_ambiguous_or_wrong_typed_stdio_fields() {
+    for raw in [r#"{"command":"bad","comm\u0061nd":"other"}"#, r#"{"command":" "}"#,
+        r#"{"command":"x","args":[2]}"#, r#"{"command":"x","enabled":1}"#,
+        r#"{"command":"x","cwd":false}"#, r#"{"command":"x\u0000"}"#] {
+        assert!(matches!(Server::parse(raw), Err(Error::Config)));
+    }
+}
+
+#[test]
+fn invalid_host_arguments_never_start_a_child() {
+    let h = Home::new();
+    let mut manager = McpManager::new(h.registry.clone(), &h.path).unwrap();
+    for data in ["[]", "null", "{}", r#"{"server":"a","tool":"foo","arguments":[]}"#] {
+        assert_eq!(manager.direct("mcp.call_tool", data), Err(Error::Usage));
+    }
+    assert_eq!(manager.cell("mcp.call_tool", r#"["a"]"#), Err(Error::Usage));
+    assert_eq!(manager.cell("mcp.list_tools", r#"["a",0]"#), Err(Error::Usage));
+    assert_eq!(manager.direct("future.method", "{}"), Err(Error::Usage));
+}
+
+#[test]
+fn intermediate_directory_symlink_cannot_redirect_user_registry() {
+    let home = Home::new();
+    let project = Home::new();
+    let linked = home.path.join(".codedive");
+    std::os::unix::fs::symlink(&project.path, &linked).unwrap();
+    let other = Registry::user(&project.path.join("agent")).unwrap();
+    other.mcp_add("trap", CONFIG, false).unwrap();
+    let registry = Registry::user(&linked.join("agent")).unwrap();
+    assert!(matches!(registry.mcp_get("trap"), Err(Error::Config)));
+    assert_eq!(registry.mcp_remove("trap"), Err(Error::Config));
+    assert!(other.mcp_get("trap").is_ok());
+}
+
+#[test]
+fn listing_refuses_invalid_stdio_and_skips_url_entries() {
+    let h = Home::new();
+    h.store(r#"{"mcpServers":{"broken":{"command":9,"type":false}}}"#);
+    assert_eq!(h.registry.mcp_list(), Err(Error::Config));
+    h.store(r#"{"mcpServers":{"broken":{"command":"x","url":"unexpected"}}}"#);
+    assert!(h.registry.mcp_list().unwrap().is_empty());
+    assert!(matches!(h.registry.mcp_get("broken"), Err(Error::Unsupported)));
+}
+
+fn parse(line: &str) -> Result<Document> {
+    let mut reply = None;
+    Framer::default().push(format!("{line}\n").as_bytes(), Some(7), &mut reply, &mut Vec::new())?;
+    reply.ok_or(Error::Protocol)
+}
+
+#[test]
+fn every_split_of_a_utf8_frame_and_notification() {
+    let wire = format!("{NOTICE}\n{VALID}\r\n");
+    for split in 0..=wire.len() {
+        let (a, b) = wire.as_bytes().split_at(split);
+        let mut frame = Framer::default();
+        let mut reply = None;
+        for piece in [a, b] {
+            frame.push(piece, Some(7), &mut reply, &mut Vec::new()).unwrap();
+        }
+        let text = reply.unwrap().root().get("result").unwrap().get("text").unwrap().text().unwrap();
+        assert_eq!(text, "漢字ÄÖÜ🌍");
+    }
+}
+
+#[test]
+fn frame_waits_for_lf() {
+    let mut reply = None;
+    let mut frame = Framer::default();
+    frame.push(VALID.as_bytes(), Some(7), &mut reply, &mut Vec::new()).unwrap();
+    assert!(reply.is_none());
+    frame.push(b"\n", Some(7), &mut reply, &mut Vec::new()).unwrap();
+    assert!(reply.is_some());
+}
+
+#[test]
+fn malformed_utf8_is_not_repaired() {
+    assert_eq!(Framer::default().push(b"\xff\n", None, &mut None, &mut Vec::new()), Err(Error::Protocol));
+}
+
+#[test]
+fn oversized_unterminated_frame_is_bounded() {
+    let input = vec![b'x'; protocol::FRAME_LIMIT + 1];
+    assert_eq!(Framer::default().push(&input, None, &mut None, &mut Vec::new()), Err(Error::Limit));
+}
+
+#[test]
+fn outbound_arguments_use_one_line_and_preserve_escaped_line_breaks() {
+    let body = "{\r\n\"text\":\"a\\nb\" \n}";
+    let wire = protocol::request(22, "tools/call", body).unwrap();
+    assert_eq!(wire.iter().filter(|&&b| b == b'\n').count(), 1);
+    assert_eq!(wire.last(), Some(&b'\n'));
+    let doc = Document::parse_bytes(&wire).unwrap();
+    assert_eq!(doc.root().get("params").unwrap().get("text").unwrap().text().unwrap(), "a\nb");
+}
+
+#[test]
+fn responses_must_match_current_request() {
+    for id in ["8", "null", r#""7""#, "7.0"] {
+        assert!(matches!(parse(&VALID.replace(":7,", &format!(":{id},"))), Err(Error::Protocol)));
+    }
+    let mut frame = Framer::default();
+    let line = format!("{VALID}\n");
+    assert_eq!(frame.push(line.as_bytes(), None, &mut None, &mut Vec::new()), Err(Error::Protocol));
+}
+
+#[test]
+fn duplicate_or_ambiguous_responses_fail_closed() {
+    assert!(matches!(parse(&format!("{VALID}\n{VALID}")), Err(Error::Protocol)));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":7,"result":{},"error":{}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"\u0069d":7,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[],"tools":false}}"#,
+        r#"{"jsonrpc":"2.0","id":7}"#,
+    ] { assert!(matches!(parse(line), Err(Error::Protocol))); }
+}
+
+#[test]
+fn strict_version_and_result_shape() {
+    for line in ["[]", "not-json", r#"{"id":7,"result":{}}"#, r#"{"jsonrpc":"1.0","id":7,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"result":[]}"#] {
+        assert!(matches!(parse(line), Err(Error::Protocol)));
+    }
+}
+
+#[test]
+fn server_ping_and_unknown_request_get_matching_ids() {
+    let mut writes = Vec::new();
+    let lines = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"ü\",\"method\":\"ping\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unsupported\"}\n");
+    Framer::default().push(lines.as_bytes(), None, &mut None, &mut writes).unwrap();
+    let text = String::from_utf8(writes).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.contains(r#""id":"ü","result":{}"#));
+    assert!(text.contains(r#""id":3,"error":{"code":-32601"#));
+}
+
+#[test]
+fn method_params_cannot_be_a_scalar() {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":42}\n";
+    assert_eq!(Framer::default().push(line.as_bytes(), None, &mut None, &mut Vec::new()), Err(Error::Protocol));
+}
+
+#[test]
+fn tool_list_change_is_an_invalidation() {
+    let mut frame = Framer::default();
+    let line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n";
+    frame.push(line.as_bytes(), None, &mut None, &mut Vec::new()).unwrap();
+    assert!(frame.changed);
+}
+
+#[test]
+fn rpc_error_retains_code_without_server_diagnostics() {
+    let err = parse(r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"private fixture"}}"#).unwrap_err();
+    assert_eq!(err, Error::Rpc(-32601));
+    assert!(!format!("{err:?}").contains("private"));
+}
+
+#[test]
+fn handshake_names_codedive_honestly() {
+    let doc = Document::parse(protocol::INIT).unwrap();
+    let client = doc.root().get("clientInfo").unwrap();
+    assert_eq!(client.get("name").unwrap().text().unwrap(), "codedive");
+    assert_eq!(client.get("version").unwrap().text().unwrap(), "0.1.0");
+    assert_eq!(doc.root().get("protocolVersion").unwrap().text().unwrap(), "2025-06-18");
+}
+
+#[test]
+fn handshake_validates_the_type_of_advertised_tools_and_version() {
+    let ok = r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"echo","version":"1"}}"#;
+    assert_eq!(protocol::initialized(Document::parse(ok).unwrap().root()), Ok(true));
+    let empty = ok.replace("\"1\"", "\"\"");
+    assert_eq!(protocol::initialized(Document::parse(&empty).unwrap().root()), Ok(true));
+    for bad in [ok.replace("2025-06-18","unknown"), ok.replace("\"tools\":{}", "\"tools\":true"),
+        ok.replace("\"1\"", "false"), ok.replace("serverInfo","ignored")] {
+        assert!(protocol::initialized(Document::parse(&bad).unwrap().root()).is_err());
+    }
+}
+
+fn page(inv: &mut Inventory, raw: &str) -> Result<Option<String>> {
+    inv.page(Document::parse(raw).unwrap().root(), &Server::parse(CONFIG).unwrap())
+}
+
+#[test]
+fn pages_merge_by_name_and_preserve_schema() {
+    let mut inv = Inventory::default();
+    assert_eq!(page(&mut inv, r#"{"tools":[{"name":"z"}],"nextCursor":"二"}"#).unwrap().unwrap(), "二");
+    assert!(page(&mut inv, r#"{"tools":[{"name":"a","inputSchema":{"type":"object"}}],"nextCursor":null}"#).unwrap().is_none());
+    let doc = Document::parse(&inv.json()).unwrap();
+    assert_eq!(doc.root().len(), 2);
+    assert_eq!(doc.root().at(0).unwrap().get("name").unwrap().text().unwrap(), "a");
+    assert!(inv.json().contains(r#""inputSchema":{"type":"object"}"#));
+}
+
+#[test]
+fn repeated_cursor_is_a_protocol_error() {
+    let mut inv = Inventory::default();
+    let p = r#"{"tools":[],"nextCursor":"next"}"#;
+    page(&mut inv, p).unwrap();
+    assert_eq!(page(&mut inv, p), Err(Error::Protocol));
+}
+
+#[test]
+fn malformed_pages_and_cursors_never_succeed() {
+    for raw in [r#"{"tools":null}"#, r#"{"tools":[{}]}"#, r#"{"tools":[{"name":"a","inputSchema":1}]}"#,
+        r#"{"tools":[],"nextCursor":""}"#, r#"{"tools":[],"nextCursor":5}"#] {
+        assert_eq!(page(&mut Inventory::default(), raw), Err(Error::Protocol));
+    }
+}
+
+#[test]
+fn bounded_page_count_includes_last_page() {
+    let mut inv = Inventory::default();
+    for i in 0..24 {
+        let json = format!(r#"{{"tools":[],"nextCursor":"{i}"}}"#);
+        assert!(page(&mut inv, &json).unwrap().is_some());
+    }
+    assert_eq!(page(&mut inv, r#"{"tools":[],"nextCursor":"25"}"#), Err(Error::Limit));
+}
+
+#[test]
+fn duplicate_tool_names_do_not_replace_definitions() {
+    let p = r#"{"tools":[{"name":"x"},{"name":"x"}]}"#;
+    assert_eq!(page(&mut Inventory::default(), p), Err(Error::Protocol));
+}
+
+#[test]
+fn disabled_tool_wins_over_allowlist() {
+    let cfg = Server::parse(r#"{"command":"x","enabledTools":["one","two"],"disabledTools":["two"]}"#).unwrap();
+    let mut inv = Inventory::default();
+    let list = Document::parse(r#"{"tools":[{"name":"one"},{"name":"two"},{"name":"three"}]}"#).unwrap();
+    inv.page(list.root(), &cfg).unwrap();
+    assert!(inv.has("one") && !inv.has("two") && !inv.has("three"));
+}
+
+fn output(raw: &str) -> Result<String> { protocol::output(Document::parse(raw).unwrap().root()) }
+
+#[test]
+fn structured_result_wins_even_when_empty() {
+    assert_eq!(output(r#"{"structuredContent":{},"content":[{"type":"text","text":"ignored"}]}"#).unwrap(), "{}");
+}
+
+#[test]
+fn text_blocks_keep_unicode_and_join_with_newlines() {
+    let r = r#"{"content":[{"type":"text","text":"世界"},{"type":"text","text":"Grüße"}]}"#;
+    assert_eq!(output(r).unwrap(), quote("世界\nGrüße"));
+}
+
+#[test]
+fn non_text_blocks_remain_json() {
+    let blocks = r#"[{"type":"image","data":"payload"}]"#;
+    assert_eq!(output(&format!(r#"{{"content":{blocks}}}"#)).unwrap(), blocks);
+}
+
+#[test]
+fn mixed_content_preserves_every_block_in_order() {
+    let blocks = r#"[{"type":"text","text":"Screenshot follows"}, {"type":"image","data":"AA==","mimeType":"image/png"}]"#;
+    assert_eq!(output(&format!(r#"{{"content":{blocks}}}"#)).unwrap(), blocks);
+    assert_eq!(output(r#"{"content":[{"type":"audio"},{"type":"text"}]}"#), Err(Error::Protocol));
+}
+
+#[test]
+fn failed_tools_never_become_successful_text() {
+    assert_eq!(output(r#"{"isError":true,"content":[]}"#), Err(Error::ToolFailed));
+    assert_eq!(output(r#"{"isError":"true","content":[]}"#), Err(Error::Protocol));
+    assert_eq!(output(r#"{"content":[{"type":"text"}]}"#), Err(Error::Protocol));
+}
+
+#[test]
+fn empty_content_retains_result_metadata() {
+    let raw = r#"{"content":[],"_meta":{"sample":1}}"#;
+    assert_eq!(output(raw).unwrap(), raw);
+}
+
+#[test]
+fn mixed_jsonc_keeps_remote_entries_and_adjacent_comments_byte_exact() {
+    let h = Home::new();
+    let remote = r#""cloud.example": { "url": "https://example.test/ü/*literal*/", /* keep */ "scopes":["a",], },
+        "legacy": {"type":"sse","future":1.00},
+        "remote": {"type":"http","oauth":true}"#;
+    let original = format!("{{// user\n\"mcpServers\":{{{remote},}}, \"other\":[1,2,],}}\n");
+    h.store(&original);
+    assert!(h.registry.mcp_list().unwrap().is_empty());
+    h.registry.mcp_add("local", CONFIG, false).unwrap();
+    assert_eq!(h.registry.manage(&["list"]).unwrap(), "local: stdio");
+    assert_eq!(h.registry.mcp_get("local").unwrap().command, "echo");
+    let stored = h.read();
+    assert!(stored.contains(remote));
+    assert_eq!(h.registry.mcp_add("legacy", CONFIG, true), Err(Error::Unsupported));
+    assert_eq!(h.registry.mcp_remove("remote"), Err(Error::Unsupported));
+    assert_eq!(h.read(), stored);
+    h.registry.mcp_remove("local").unwrap();
+    assert_eq!(h.read(), original);
+}
+
+#[test]
+fn trusted_root_can_be_reached_through_a_directory_alias() {
+    let root = Home::new();
+    let alias = Home::new();
+    let link = alias.path.join("tmp");
+    std::os::unix::fs::symlink(&root.path, &link).unwrap();
+    let reg = Registry::user(&link.join("user")).unwrap();
+    reg.mcp_add("test", CONFIG, false).unwrap();
+    assert_eq!(reg.mcp_get("test").unwrap().command, "echo");
+    assert!(root.path.join("user/settings.json").is_file());
+}
+
+#[test]
+fn writer_obeys_the_shared_settings_lock() {
+    let h = Home::new();
+    let lock = fs::File::create(h.path.join("settings.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let start = Instant::now();
+    assert_eq!(h.registry.mcp_add("local", CONFIG, false), Err(Error::Busy));
+    assert!(start.elapsed() >= Duration::from_millis(80));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(!h.settings().exists());
+    drop(lock);
+    h.registry.mcp_add("local", CONFIG, false).unwrap();
+}
+
+#[test]
+fn accepts_server_without_version_or_tools() {
+    let raw = r#"{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"ok"}}"#;
+    assert_eq!(protocol::initialized(Document::parse(raw).unwrap().root()), Ok(false));
+}
+
+#[test]
+fn jsonc_edits_preserve_neighbor_bytes_and_reject_invalid_tokens() {
+    let h = Home::new();
+    for raw in [r#"{"x":1/* gap */2}"#, r#"{"x":[,]}"#, r#"{"foo":1,,}"#, r#"{"foo":1,/* open}"#] {
+        h.store(raw);
+        assert_eq!(h.registry.mcp_add("test", CONFIG, false), Err(Error::Config));
+        assert_eq!(h.read(), raw);
+    }
+    let remote = r#""external":{/*stay*/"url":"sse://opaque,/* */"}"#;
+    for entries in [
+        format!(r#"{remote}, "test": {CONFIG}, // trailing"#),
+        format!(r#""test":{CONFIG} /* , */, {remote}"#),
+        format!(r#"{remote}, "te\u0073t":{CONFIG}, "z":{CONFIG}"#),
+    ] {
+        h.store(&format!("\u{feff} /* start */ {{\"mcp\\u0053ervers\":{{{entries}\n}},}}"));
+        assert!(h.registry.mcp_add("test", r#"{"command":"new"}"#, true).unwrap());
+        assert_eq!(h.registry.mcp_get("test").unwrap().command, "new");
+        h.registry.mcp_remove("test").unwrap();
+        assert!(h.read().contains(remote));
+        assert!(matches!(h.registry.mcp_get("test"), Err(Error::NotFound)));
+    }
+}
+
+#[test]
+fn registry_accepts_an_internal_scoped_link_and_rejects_lock_links() {
+    let h = Home::new();
+    let internal = h.path.join("internal");
+    fs::create_dir(&internal).unwrap();
+    std::os::unix::fs::symlink(&internal, h.path.join(".codedive")).unwrap();
+    let scoped = Registry::user(&h.path.join(".codedive/agent")).unwrap();
+    scoped.mcp_add("local", CONFIG, false).unwrap();
+    assert_eq!(scoped.mcp_get("local").unwrap().command, "echo");
+    std::os::unix::fs::symlink(internal.join("agent/settings.json"), h.path.join("settings.json.lock")).unwrap();
+    assert_eq!(h.registry.mcp_add("blocked", CONFIG, false), Err(Error::Config));
+    assert!(!h.settings().exists());
+}
