@@ -1,6 +1,6 @@
 //! One blocking provider exchange on a Rattle thread. The event loop
-//! owns the log and the clients. A socket pair transfers bounded deltas
-//! and wakes the loop on completion, including when there is no text.
+//! owns the log and the clients. A bounded queue transfers typed deltas
+//! and a socket signals each entry and the terminal result.
 
 use crate::config::Settings;
 use crate::transport;
@@ -9,6 +9,7 @@ use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Default)]
@@ -16,6 +17,7 @@ pub struct Reply {
     pub text: String,
     pub thinking: String,
     pub usage: Option<String>,
+    pub tools: String,
     pub error: Option<String>,
     pub truncated: bool,
 }
@@ -42,26 +44,45 @@ impl Shared {
     }
 }
 
-fn run(request: &str, cfg: &Settings, mut output: &UnixStream, control: &Shared) -> Reply {
-    let mut sent = 0;
-    let key = cfg.secret();
-    let mut matched = false;
-    let result = transport::stream(cfg, request, 1, |socket| control.connect(socket), |text| {
-        if control.cancelled.load(Ordering::SeqCst) { return Err(io::Error::other("cancelled")); }
-        // A credential split across chunks must never cross into the
-        // public event stream. On a match wait for the redacted final.
-        if matched { return Ok(()); }
-        if !key.is_empty() && text[sent..].contains(key) {
-            matched = true;
-            return Ok(());
+#[derive(Default)]
+struct Preview {
+    sent: usize,
+    matched: bool,
+}
+
+impl Preview {
+    fn push(&mut self, stream: &UnixStream, queue: &SyncSender<Update>, kind: fn(String) -> Update,
+            text: &str, key: &str, complete: bool) -> io::Result<()> {
+        if !complete {
+            if self.matched { return Ok(()); }
+            if !key.is_empty() && text[self.sent..].contains(key) {
+                self.matched = true;
+                return Ok(());
+            }
         }
-        let mut end = text.len().saturating_sub(key.len().saturating_sub(1));
+        let mut end = if complete { text.len() } else { text.len().saturating_sub(key.len().saturating_sub(1)) };
         while !text.is_char_boundary(end) { end -= 1; }
-        if end > sent {
-            output.write_all(&text.as_bytes()[sent..end])?;
-            sent = end;
+        let mut signal = stream;
+        while self.sent < end {
+            let mut to = end.min(self.sent + 32768);
+            while !text.is_char_boundary(to) { to -= 1; }
+            queue.send(kind(text[self.sent..to].to_string()))
+                .map_err(|_| io::Error::other("session stopped receiving output"))?;
+            signal.write_all(b"+")?;
+            self.sent = to;
         }
         Ok(())
+    }
+}
+
+fn run(request: &str, cfg: &Settings, output: &UnixStream, queue: &SyncSender<Update>, control: &Shared) -> Reply {
+    let mut visible = Preview::default();
+    let mut reasoning = Preview::default();
+    let key = cfg.secret();
+    let result = transport::stream(cfg, request, 1, |socket| control.connect(socket), |text, thinking| {
+        if control.cancelled.load(Ordering::SeqCst) { return Err(io::Error::other("cancelled")); }
+        reasoning.push(output, queue, Update::Thinking, thinking, key, false)?;
+        visible.push(output, queue, Update::Text, text, key, false)
     });
     if control.cancelled.load(Ordering::SeqCst) { return Reply::failed("cancelled"); }
     match result {
@@ -73,16 +94,17 @@ fn run(request: &str, cfg: &Settings, mut output: &UnixStream, control: &Shared)
                 Some(String::from("no visible answer"))
             } else { None };
             let text = transport::redact(&answer.text, key);
-            // Also stream a plain JSON response and the final SSE bytes
-            // through the bounded socket before publishing completion.
-            if output.write_all(&text.as_bytes()[sent..]).is_err() {
+            let thinking = transport::redact(&answer.thinking, key);
+            if reasoning.push(output, queue, Update::Thinking, &thinking, key, true).is_err() ||
+               visible.push(output, queue, Update::Text, &text, key, true).is_err() {
                 return Reply::failed("session stopped receiving output");
             }
-            Reply {
-                text,
-                thinking: transport::redact(&answer.thinking, key),
-                usage: answer.usage, truncated: answer.stop == "length", error,
-            }
+            // Calls are displayed as inert data. Execution belongs to the
+            // turn loop and requires a complete, validated argument object.
+            let tools = answer.tools.iter().map(|call| {
+                transport::redact(&format!("{} {}", call.name, call.arguments), key)
+            }).collect::<Vec<_>>().join("\n");
+            Reply { text, thinking, tools, usage: answer.usage, truncated: answer.stop == "length", error }
         }
     }
 }
@@ -90,10 +112,10 @@ fn run(request: &str, cfg: &Settings, mut output: &UnixStream, control: &Shared)
 pub struct Feed {
     input: UnixStream,
     shared: Arc<Shared>,
-    partial: Vec<u8>,
+    messages: Receiver<Update>,
 }
 
-pub enum Update { Text(String), End(Reply), Wait }
+pub enum Update { Text(String), Thinking(String), End(Reply), Wait }
 
 impl Feed {
     pub fn start(cfg: Arc<Settings>, request: String) -> io::Result<Self> {
@@ -103,12 +125,13 @@ impl Feed {
             cancelled: AtomicBool::new(false), connection: OnceLock::new(), result: OnceLock::new(),
         });
         let control = shared.clone();
+        let (sender, messages) = mpsc::sync_channel(16);
         std::thread::Builder::new().spawn(move || {
-            let result = run(&request, &cfg, &output, &control);
+            let result = run(&request, &cfg, &output, &sender, &control);
             let _ = control.result.set(result);
             drop(output);
         })?;
-        Ok(Self { input, shared, partial: Vec::new() })
+        Ok(Self { input, shared, messages })
     }
 
     pub fn fd(&self) -> i32 { self.input.as_raw_fd() }
@@ -121,7 +144,7 @@ impl Feed {
     }
 
     pub fn read(&mut self) -> io::Result<Update> {
-        let mut bytes = [0; 32768];
+        let mut bytes = [0; 1];
         match self.input.read(&mut bytes) {
             Ok(0) => {
                 if self.shared.cancelled.load(Ordering::SeqCst) {
@@ -131,17 +154,7 @@ impl Feed {
                     .unwrap_or_else(|| Reply::failed("provider worker closed without a result"));
                 Ok(Update::End(reply))
             }
-            Ok(n) => {
-                self.partial.extend_from_slice(&bytes[..n]);
-                let end = match std::str::from_utf8(&self.partial) {
-                    Ok(text) => text.len(),
-                    Err(error) if error.error_len().is_none() => error.valid_up_to(),
-                    Err(_) => return Err(io::Error::other("invalid provider worker text")),
-                };
-                let text = String::from_utf8(self.partial.drain(..end).collect())
-                    .map_err(|_| io::Error::other("invalid provider worker text"))?;
-                Ok(Update::Text(text))
-            }
+            Ok(_) => self.messages.try_recv().map_err(|_| io::Error::other("missing provider event")),
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Ok(Update::Wait),
             Err(e) => Err(e),
         }
