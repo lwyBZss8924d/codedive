@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+//! Fixed Linux controls with real process boundaries and a private directory.
+use codedive_jobs::{Ledger, Process, now_ms};
+use codedive_sys::{Child, Program, State, Stream, terminal};
+use jobs_shell::{kill, run_in_background};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn failed() -> io::Error { io::Error::other("unexpected jobs probe result") }
+fn check(ok: bool) -> io::Result<()> { if ok { Ok(()) } else { Err(failed()) } }
+
+fn until(mut done: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+    let start = Instant::now();
+    while !done()? {
+        if start.elapsed() > Duration::from_secs(6) { return Err(failed()); }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+// Run an independent copy all the way through exit before the next operation.
+fn client(root: &Path, words: &[&str]) -> io::Result<Vec<u8>> {
+    let mut args = vec![root.to_str().ok_or_else(failed)?.to_string()];
+    args.extend(words.iter().map(|w| w.to_string()));
+    let mut client = Child::start(&Program { path: "/proc/self/exe".into(), args,
+        env: Vec::new(), cwd: root.into(), timeout: Duration::from_secs(15) })?;
+    client.close_input();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    loop {
+        let state = client.poll(|stream, data| {
+            if stream == Stream::Out { out.extend_from_slice(data); }
+            else { err.extend_from_slice(data); }
+            Ok(())
+        })?;
+        if let State::Complete(exit) = state {
+            if exit.code != Some(0) { return Err(io::Error::other(String::from_utf8_lossy(&err).into_owned())); }
+            return Ok(out);
+        }
+        terminal::wait(&client.readers(), Duration::from_millis(20))?;
+    }
+}
+
+fn background(root: &Path) -> io::Result<()> {
+    let ledger = Ledger::open(root)?;
+    let gate = "until test -e go; do sleep 0.02; done";
+    client(root, &["run", "one", &format!("{gate}; printf 'A\\000B'")])?;
+    client(root, &["run", "two", &format!("{gate}; printf two >&2; exit 17")])?;
+    check(ledger.list()?.len() == 2 && ledger.agent_inbox()?.is_none())?;
+    fs::write(root.join("go"), "")?;
+    until(|| Ok(ledger.list()?.iter().all(|j| j.exit.is_some())))?;
+    let one = ledger.get(1)?.exit.ok_or_else(failed)?;
+    let two = ledger.get(2)?.exit.ok_or_else(failed)?;
+    check(one.code == 0 && two.code == 17)?;
+    check(client(root, &["output", "1"])? == b"A\0B" && ledger.output(2, 2)? == b"wo")?;
+    until(|| Ok(ledger.agent_inbox()?.is_some()))?;
+    let batch = ledger.agent_inbox()?.ok_or_else(failed)?;
+    check(batch.jobs.len() == 2 && now_ms()? >= batch.first_ms + 1000)?;
+    check(Ledger::open(root)?.agent_inbox()?.as_ref() == Some(&batch))?;
+    check(!client(root, &["inbox"])?.is_empty() && client(root, &["inbox"])?.is_empty())?;
+    check(ledger.get(2)?.exit.ok_or_else(failed)?.code == 17)?;
+    println!("PASS background output and exits 0,17 in one replayable one-second batch");
+    Ok(())
+}
+
+fn shells(root: &Path) -> io::Result<()> {
+    client(root, &["persistent", "server", "printf ready; sleep 60"])?;
+    let ledger = Ledger::open(root)?;
+    let server = ledger.attach("server")?;
+    check(run_in_background(&ledger, "server", "exit 1", true, root).is_err())?;
+    let tmp = run_in_background(&ledger, "temp", "trap '' TERM; sleep 60 & echo $!; wait", false, root)?;
+    until(|| Ok(!ledger.output(tmp.id, 64)?.is_empty() && ledger.output(server.id, 64)? == b"ready"))?;
+    let child_pid = String::from_utf8_lossy(&ledger.output(tmp.id, 64)?).trim().parse().map_err(|_| failed())?;
+    let descendant = Process::observe(child_pid)?;
+    client(root, &["shutdown"])?;
+    check(ledger.get(tmp.id)?.exit.ok_or_else(failed)?.code == -9)?;
+    for p in [tmp.shell, descendant] { check(!Path::new(&format!("/proc/{}", p.pid)).exists())?; }
+    check(ledger.attach("server")? == server)?;
+    check(!client(root, &["attach", "server"])?.is_empty())?;
+    println!("PASS restart and shutdown preserve the named shell and reap a TERM-ignoring group");
+
+    // Reuse the live PID in an isolated stale ledger, never alter the real record.
+    let copy = Ledger::open(&root.join("stale"))?;
+    let data = fs::read_to_string(root.join("jobs.v1"))?;
+    let prefix = format!(",{},", server.shell.pid);
+    let stale = data.replacen(&format!("{prefix}{},", server.shell.start_time),
+        &format!("{prefix}{},", server.shell.start_time + 1), 1);
+    check(stale != data)?;
+    OpenOptions::new().create_new(true).write(true).mode(0o600).open(copy.root().join("jobs.v1"))?
+        .write_all(stale.as_bytes())?;
+    check(copy.attach("server").is_err() && copy.request_stop(server.id, true).is_err())?;
+    check(copy.get(server.id)?.stop.is_none() && ledger.attach("server")? == server)?;
+    client(root, &["kill", &server.id.to_string()])?;
+    check(ledger.get(server.id)?.exit.ok_or_else(failed)?.code == -15)?;
+    check(ledger.attach("server").is_err() && ledger.output(server.id, 32)? == b"ready")?;
+    check(!Path::new(&format!("/proc/{}", server.shell.pid)).exists())?;
+    println!("PASS recycled identity rejected on attach and kill, explicit kill reaped the original");
+    Ok(())
+}
+
+pub fn exercise() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("jobs-probe-{}-{}", std::process::id(), now_ms()?));
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let result = background(&root).and_then(|_| shells(&root));
+    if result.is_err() {
+        if let Ok(ledger) = Ledger::open(&root) {
+            for job in ledger.list()? {
+                if job.exit.is_none() { kill(&ledger, job.id)?; }
+            }
+        }
+    }
+    fs::remove_dir_all(&root)?;
+    result
+}
