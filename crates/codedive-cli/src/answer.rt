@@ -58,7 +58,10 @@ impl Answer {
         for (pos, choice) in choices.items().enumerate() {
             if choice.kind() != Kind::Object { return Err(invalid()); }
             if index(choice, pos)? != 0 { continue; }
-            let reason = choice.get("finish_reason").and_then(|v| v.text()).unwrap_or_default();
+            let reason = match choice.get("finish_reason") {
+                Some(v) if v.kind() != Kind::Null => v.text().ok_or_else(invalid)?,
+                _ => String::new(),
+            };
             if reason == "content_filter" {
                 self.error = Some(String::from("completion blocked by the provider content filter"));
                 return Ok(());
@@ -67,7 +70,12 @@ impl Answer {
                 self.error = Some(error_message(choice).unwrap_or_else(|| String::from("completion failed")));
                 return Ok(());
             }
-            if !reason.is_empty() { self.stop = reason; }
+            // Never let a later stop erase failure or a token limit. Keep
+            // collecting tool data and usage until the stream terminates.
+            if !reason.is_empty() && (matches!(self.stop.as_str(), "" | "stop") ||
+                (self.stop == "length" && reason != "stop")) {
+                self.stop = reason;
+            }
             let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else { continue; };
             if delta.kind() == Kind::Null { continue; }
             if delta.kind() != Kind::Object { return Err(invalid()); }
@@ -175,8 +183,10 @@ impl Events {
     pub fn finish(mut self) -> io::Result<Answer> {
         if !self.line.is_empty() { self.line()?; }
         if !self.done { self.deliver()?; }
-        if !self.done && self.answer.stop.is_empty() {
-            return Err(io::Error::other("incomplete event stream"));
+        if self.answer.stop.is_empty() && self.answer.error.is_none() {
+            if !self.done { return Err(io::Error::other("incomplete event stream")); }
+            // A standalone [DONE] also terminates an otherwise valid stream.
+            self.answer.stop = String::from("stop");
         }
         Ok(self.answer)
     }
@@ -244,6 +254,17 @@ mod tests {
         }
         let limited = complete(br#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#).unwrap();
         assert!(limited.error.is_none() && limited.text == "partial" && limited.stop == "length");
+    }
+
+    #[test]
+    fn unsuccessful_finish_survives_a_contradictory_stop() {
+        for reason in ["incomplete", "truncated", "max_tokens", "unrecognized", "tool_calls", "length"] {
+            let mut events = Events::default();
+            events.push(format!("data: {{\"choices\":[{{\"finish_reason\":\"{}\"}}]}}\n\n", reason).as_bytes()).unwrap();
+            events.push(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n").unwrap();
+            assert_eq!(events.finish().unwrap().stop, reason);
+        }
+        assert!(complete(br#"{"choices":[{"finish_reason":7}]}"#).is_err());
     }
 
     #[test]

@@ -120,6 +120,36 @@ try {
     s.end(headers + chunk(event({ tool_calls: [call] })) + done);
   });
   assert(calls.code !== 0 && !calls.out && /tool/.test(calls.err));
+  const refused: string[] = [];
+  const prefix = event({ content: "partial answer" });
+  const finish = (finish_reason: unknown) => "data: " + JSON.stringify({
+    choices: [{ index: 0, delta: {}, finish_reason }],
+  }) + "\n\n";
+  const body = (type: string, raw: string) => "HTTP/1.1 200 OK\r\nContent-Type: " + type +
+    "\r\nContent-Length: " + Buffer.byteLength(raw) + "\r\n\r\n" + raw;
+  async function reject(name: string, response: string, pattern: RegExp) {
+    const reply = await run(s => { s.end(response); });
+    if (reply.code !== 1 || reply.out !== "" || !pattern.test(reply.err)) refused.push(name);
+  }
+  for (const reason of ["incomplete", "truncated", "unknown", "max_tokens", "tool_calls"]) {
+    const choice = { message: { content: "partial answer" }, finish_reason: reason };
+    const failed = prefix + finish(reason);
+    const pattern = /incomplete|truncated|provider|tool/i;
+    await reject(reason + "-json", body("application/json", JSON.stringify({ choices: [choice] })), pattern);
+    await reject(reason + "-fixed", body("text/event-stream", failed + "data: [DONE]\n"), pattern);
+    await reject(reason + "-eof", "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + failed, pattern);
+    await reject(reason + "-chunked", headers + chunk(failed) + done, pattern);
+    await reject(reason + "-then-stop", headers + chunk(failed) + chunk(finish("stop")) + done, pattern);
+  }
+  const mixed = { content: "do not print", tool_calls: [{ id: "call", function: { name: "probe", arguments: "{}" } }] };
+  for (const reason of ["stop", "length", "tool_calls"]) {
+    await reject("mixed-" + reason, headers + chunk(event(mixed)) + chunk(finish(reason)) + done, /tool/i);
+    await reject("mixed-json-" + reason, body("application/json",
+      JSON.stringify({ choices: [{ message: mixed, finish_reason: reason }] })), /tool/i);
+  }
+  console.log("unexpected successes or outputs", refused.length, "of 31");
+  assert.deepEqual(refused, []);
+  answer(await run(s => { s.end(headers + ok + chunk(finish("stop")) + done); }));
   const largeID = chunk("id: " + "x".repeat(1048000) + "\n" + "\n".repeat(400000));
   const many = chunk(event({ reasoning_text: "." })).repeat(100000);
   for (const [name, bytes] of [["large id", largeID], ["100000 chunks", many]]) {
