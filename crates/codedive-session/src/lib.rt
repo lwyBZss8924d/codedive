@@ -15,6 +15,7 @@ use codedive_message::SessionRow;
 use lease::Lease;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -103,7 +104,7 @@ fn latest(folder: &Path, cwd: &str) -> io::Result<Option<PathBuf>> {
             Err(e) if e.kind() == io::ErrorKind::InvalidData ||
                 e.kind() == io::ErrorKind::Other => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("session");
-                eprintln!("codedive: skipping invalid header in {}", quote(name));
+                let _ = writeln!(io::stderr(), "codedive: skipping invalid header in {}", quote(name));
             }
             Err(e) => return Err(e),
         }
@@ -192,6 +193,30 @@ impl Session {
 
     pub fn path(&self) -> &Path { &self.path }
 
+    /// Borrowed for capacity checks on the actual transcript filesystem.
+    pub fn storage_fd(&self) -> i32 { self.file.as_raw_fd() }
+
+    /// Short, deterministic socket basename regardless of transcript path length.
+    pub fn socket_name(&self) -> io::Result<String> {
+        let name = self.path.file_name().and_then(|s| s.to_str()).ok_or_else(broken)?;
+        Ok(format!("chat-{}.sock", digest::checksum(name)))
+    }
+
+    pub fn needs_flush(&self) -> bool { self.pending.is_some() }
+
+    /// A refused user prompt must never get written by the next flush.
+    /// Roll back only an exact prefix of the candidate under our lease.
+    pub fn admit(&mut self, content: &str) -> io::Result<()> {
+        if self.pending.is_some() { return Err(broken()); }
+        let result = self.push_user(content);
+        if result.is_err() {
+            if let Some(row) = self.pending.take() {
+                row.rollback(&self.file, self.end, &self.lease)?;
+            }
+        }
+        result
+    }
+
     /// A comma-terminated list of OpenAI chat messages with the whole chat.
     pub fn context(&self) -> &str { &self.history.context }
 
@@ -215,11 +240,20 @@ impl Session {
             if current.dev() != meta.dev() || current.ino() != meta.ino() || current.nlink() != 1 {
                 return Err(broken());
             }
-            self.end = entry.commit(&self.file, self.end, &self.lease)?;
+            let start = self.end;
+            self.end = entry.commit(&self.file, start, &self.lease)?;
+            // Apply the same projection as a reopen, only to the newly
+            // committed row. A failed sync leaves no speculative context.
+            let appended = rows::history(&self.path, start, entry.data.as_bytes());
+            self.history.context.push_str(&appended.context);
             self.history.parent = Some(entry.id.clone());
             self.pending = None;
             if self.draft.take().is_some() {
-                fs::remove_file(self.lease.scratch("codedive-answer.partial")?)?;
+                // The transcript is committed. A disposable preview cleanup
+                // error cannot invalidate the commit or justify a second row.
+                if let Ok(path) = self.lease.scratch("codedive-answer.partial") {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
         Ok(())

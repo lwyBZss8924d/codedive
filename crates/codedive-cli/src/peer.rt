@@ -1,0 +1,262 @@
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::Instant;
+
+const FRAME_LIMIT: usize = 128 * 1024;
+const READ_CHUNK: usize = 4096;
+const IO_BUDGET: usize = 32 * 1024;
+const IO_ATTEMPTS: usize = 64;
+const READ_LINES: usize = 32;
+const EVENT_FRAMES: usize = 256;
+const REPLY_FRAMES: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Reply,
+    Event,
+    Snapshot,
+}
+
+struct Frame {
+    kind: Kind,
+    data: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Backlog {
+    bytes: usize,
+    frames: usize,
+}
+
+impl Backlog {
+    fn would_overflow(&self, bytes: usize, frame_limit: usize) -> bool {
+        self.frames >= frame_limit || bytes > FRAME_LIMIT - self.bytes
+    }
+
+    fn push(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        self.frames += 1;
+    }
+
+    fn pop(&mut self, bytes: usize) {
+        self.bytes -= bytes;
+        self.frames -= 1;
+    }
+}
+
+pub struct Peer {
+    socket: UnixStream,
+    input: Vec<u8>,
+    complete: usize,
+    started: Option<Instant>,
+    read_closed: bool,
+    output: VecDeque<Frame>,
+    offset: usize,
+    replies: Backlog,
+    events: Backlog,
+    needs_snapshot: bool,
+    snapshot_pending: bool,
+}
+
+impl Peer {
+    pub fn new(socket: UnixStream) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            input: Vec::new(),
+            complete: 0,
+            started: None,
+            read_closed: false,
+            output: VecDeque::new(),
+            offset: 0,
+            replies: Backlog::default(),
+            events: Backlog::default(),
+            needs_snapshot: true,
+            snapshot_pending: false,
+        })
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.socket.as_raw_fd()
+    }
+
+    pub fn wants_write(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.complete != 0
+    }
+
+    /// Timestamp of the first byte of the incomplete tail, if one exists.
+    pub fn since(&self) -> Option<Instant> {
+        self.started
+    }
+
+    /// Clean input EOF. Pending replies can still be flushed.
+    pub fn read_closed(&self) -> bool {
+        self.read_closed
+    }
+
+    /// Returns complete lines without their LF terminator.
+    pub fn pull(&mut self, now: Instant) -> io::Result<Vec<Vec<u8>>> {
+        let mut lines = Vec::new();
+        self.take_lines(&mut lines);
+        let mut buffer = [0; READ_CHUNK];
+        let mut budget = IO_BUDGET;
+        for _ in 0..IO_ATTEMPTS {
+            if self.read_closed || budget == 0 || lines.len() == READ_LINES {
+                break;
+            }
+            let read_limit = budget.min(buffer.len());
+            match self.socket.read(&mut buffer[..read_limit]) {
+                Ok(0) => {
+                    self.read_closed = true;
+                    if !self.input.is_empty() {
+                        return Err(io::Error::new(ErrorKind::UnexpectedEof, "incomplete JSONL frame"));
+                    }
+                    break;
+                }
+                Ok(count) => {
+                    budget -= count;
+                    self.ingest(&buffer[..count], now)?;
+                    self.take_lines(&mut lines);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(lines)
+    }
+
+    fn ingest(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
+        let base = self.input.len();
+        let mut complete = self.complete;
+        let mut partial = base - complete;
+        let mut started = self.started;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == b'\n' {
+                complete = base + index + 1;
+                partial = 0;
+                started = None;
+                continue;
+            }
+            if partial == 0 {
+                started = Some(now);
+            }
+            partial += 1;
+            if partial >= FRAME_LIMIT {
+                return Err(io::Error::new(ErrorKind::InvalidData, "JSONL frame exceeds 128 KiB"));
+            }
+        }
+        self.input.extend_from_slice(bytes);
+        self.complete = complete;
+        self.started = started;
+        Ok(())
+    }
+
+    fn take_lines(&mut self, lines: &mut Vec<Vec<u8>>) {
+        let mut used = 0;
+        for end in 0..self.complete {
+            if self.input[end] == b'\n' {
+                lines.push(self.input[used..end].to_vec());
+                used = end + 1;
+                if lines.len() == READ_LINES {
+                    break;
+                }
+            }
+        }
+        if used != 0 {
+            drop(self.input.drain(..used));
+            self.complete -= used;
+        }
+    }
+
+    /// Outbound frames are pre-encoded by the caller, including the final LF.
+    pub fn reply(&mut self, data: Arc<Vec<u8>>) -> io::Result<()> {
+        let size = data.len();
+        if self.replies.would_overflow(size, REPLY_FRAMES) {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "reply backlog is full"));
+        }
+        self.replies.push(size);
+        self.output.push_back(Frame { kind: Kind::Reply, data });
+        Ok(())
+    }
+
+    pub fn event(&mut self, data: Arc<Vec<u8>>) {
+        if self.needs_snapshot {
+            return;
+        }
+        let size = data.len();
+        if self.events.would_overflow(size, EVENT_FRAMES) {
+            self.discard_events();
+            self.needs_snapshot = true;
+            return;
+        }
+        self.events.push(size);
+        self.output.push_back(Frame { kind: Kind::Event, data });
+    }
+
+    fn discard_events(&mut self) {
+        for index in 0..self.output.len() {
+            let frame = self.output.pop_front().expect("queued frame");
+            if frame.kind == Kind::Event && (index != 0 || self.offset == 0) {
+                self.events.pop(frame.data.len());
+            } else {
+                self.output.push_back(frame);
+            }
+        }
+    }
+
+    /// True when a snapshot can be queued without interrupting a frame.
+    pub fn resync(&self) -> bool {
+        self.needs_snapshot && self.offset == 0 && !self.snapshot_pending
+    }
+
+    /// Queue the initial or recovery snapshot when `resync()` is true.
+    pub fn snapshot(&mut self, data: Arc<Vec<u8>>) {
+        if self.resync() {
+            self.output.push_back(Frame { kind: Kind::Snapshot, data });
+            self.needs_snapshot = false;
+            self.snapshot_pending = true;
+        }
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        let mut budget = IO_BUDGET;
+        for _ in 0..IO_ATTEMPTS {
+            if budget == 0 {
+                break;
+            }
+            let Some(frame) = self.output.front() else {
+                break;
+            };
+            let size = frame.data.len();
+            let limit = self.offset + (size - self.offset).min(budget);
+            match self.socket.write(&frame.data[self.offset..limit]) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "cannot write JSONL frame")),
+                Ok(count) => {
+                    budget -= count;
+                    self.offset += count;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+            if self.offset == size {
+                let frame = self.output.pop_front().expect("written frame");
+                self.offset = 0;
+                match frame.kind {
+                    Kind::Reply => self.replies.pop(size),
+                    Kind::Event => self.events.pop(size),
+                    Kind::Snapshot => self.snapshot_pending = false,
+                }
+            }
+        }
+        Ok(())
+    }
+}

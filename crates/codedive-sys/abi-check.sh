@@ -13,6 +13,7 @@ set -euo pipefail
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -39,6 +40,9 @@ _Static_assert(_Generic((pid_t)0, int: 1, default: 0) &&
 _Static_assert(FITS(posix_spawnattr_t, 48), "spawn attribute storage");
 _Static_assert(FITS(posix_spawn_file_actions_t, 16), "spawn action storage");
 _Static_assert(FITS(sigset_t, 16), "signal set storage");
+_Static_assert(FITS(struct statvfs, 16) && offsetof(struct statvfs, f_blocks) == 16 &&
+               offsetof(struct statvfs, f_bavail) == 32 && sizeof(fsblkcnt_t) == 8 &&
+               ENOSPC == 28, "available filesystem blocks");
 _Static_assert(_NSIG == 65 && __SIGRTMIN == 32 && offsetof(sigset_t, __val) == 0 &&
                sizeof(((sigset_t *)0)->__val[0]) == 8, "child signal disposition set");
 _Static_assert(SOL_SOCKET == 1 && SO_PEERCRED == 17 && SO_TYPE == 3 && SO_DOMAIN == 39 &&
@@ -96,4 +100,5 @@ MATCH(syscall, long (*)(long, ...));
 MATCH(getsockopt, int (*)(int, int, int, void *, socklen_t *));
 MATCH(getppid, pid_t (*)(void));
 MATCH(geteuid, uid_t (*)(void));
+MATCH(fstatvfs, int (*)(int, struct statvfs *));
 C

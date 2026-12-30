@@ -32,13 +32,19 @@ type Input = string | Uint8Array | null;
 
 async function invoke(args: string[], input?: Input, earlyClose = false, timeout?: number) {
   if (args.includes("-p")) args = ["--no-session", ...args];
+  const variables: Record<string, string> = { ...env, FIXTURE_CREDENTIAL: marker };
+  if (args.includes("PROMPT57")) {
+    delete variables.CODEDIVE_HOME;
+    delete variables.PRIME_AGENT_CODING_AGENT_DIR;
+    variables.CODEDIVE_STATE_DIR = home;
+  }
   // Bun's socket-based cancellation can produce ENOTCONN on macOS.
   // Exercise an actual shell pipe, passing all client arguments as data.
   const cmd = earlyClose
     ? ["/bin/bash", "-o", "pipefail", "-c", '"$@" | head -n 1', "pipe-test", binary, ...args]
     : [binary, ...args];
   const child = Bun.spawn(cmd, {
-    cwd: project, env: { ...env, FIXTURE_CREDENTIAL: marker },
+    cwd: project, env: variables,
     stdin: input === undefined ? "ignore" : input === null ? "pipe" : new Blob([input]),
     stdout: "pipe", stderr: "pipe",
   });

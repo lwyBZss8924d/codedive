@@ -1,0 +1,206 @@
+use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::peer::Peer;
+
+fn pair() -> (Peer, UnixStream) {
+    let (server, client) = UnixStream::pair().unwrap();
+    let fd = server.as_raw_fd();
+    let peer = Peer::new(server).unwrap();
+    assert_eq!(peer.fd(), fd);
+    client.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    (peer, client)
+}
+
+fn frame(bytes: &[u8]) -> Arc<Vec<u8>> {
+    assert_eq!(bytes.last(), Some(&b'\n'));
+    Arc::new(bytes.to_vec())
+}
+
+fn long_frame(size: usize, byte: u8) -> Arc<Vec<u8>> {
+    let mut bytes = vec![byte; size];
+    bytes[size - 1] = b'\n';
+    Arc::new(bytes)
+}
+
+fn receive_available(client: &mut UnixStream, bytes: &mut Vec<u8>) {
+    let mut buffer = [0; 4096];
+    loop {
+        match client.read(&mut buffer) {
+            Ok(0) => panic!("peer closed before draining"),
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => panic!("unexpected read error: {}", error),
+        }
+    }
+}
+
+fn drain(peer: &mut Peer, client: &mut UnixStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for _ in 0..512 {
+        peer.flush().unwrap();
+        receive_available(client, &mut bytes);
+        if !peer.wants_write() {
+            return bytes;
+        }
+    }
+    panic!("write queue did not drain");
+}
+
+#[test]
+fn fragment_age_and_buffered_line_budget() {
+    let (mut peer, mut client) = pair();
+    let start = Instant::now();
+    assert!(peer.pull(start).unwrap().is_empty());
+    assert!(!peer.read_closed());
+    client.write_all(b"fir").unwrap();
+    assert!(peer.pull(start).unwrap().is_empty());
+    assert_eq!(peer.since(), Some(start));
+    client.write_all(b"s").unwrap();
+    let later = start + Duration::from_millis(150);
+    assert!(peer.pull(later).unwrap().is_empty());
+    assert_eq!(peer.since(), Some(start));
+
+    let mut bytes = b"t\n".to_vec();
+    for _ in 0..40 {
+        bytes.extend_from_slice(b"next\n");
+    }
+    bytes.extend_from_slice(b"last");
+    let tail = later + Duration::from_millis(150);
+    client.write_all(&bytes).unwrap();
+    let lines = peer.pull(tail).unwrap();
+    assert_eq!(lines.len(), 32);
+    assert_eq!(lines[0], b"first");
+    assert!(lines[1..].iter().all(|line| line == b"next"));
+    assert!(peer.ready());
+    assert_eq!(peer.since(), Some(tail));
+    assert_eq!(peer.pull(tail).unwrap(), vec![b"next".to_vec(); 9]);
+    assert!(!peer.ready());
+    assert_eq!(peer.since(), Some(tail));
+    client.write_all(b"\n\n").unwrap();
+    assert_eq!(peer.pull(tail).unwrap(), vec![b"last".to_vec(), Vec::new()]);
+    assert_eq!(peer.since(), None);
+}
+
+#[test]
+fn exactly_128_kib_including_newline_and_oversize() {
+    let (mut peer, mut client) = pair();
+    let started = Instant::now();
+    let fragment = [b'x'; 4096];
+    for _ in 0..31 {
+        client.write_all(&fragment).unwrap();
+        assert!(peer.pull(started).unwrap().is_empty());
+    }
+    let mut ending = fragment;
+    ending[4095] = b'\n';
+    client.write_all(&ending).unwrap();
+    assert_eq!(peer.pull(started).unwrap(), vec![vec![b'x'; 128 * 1024 - 1]]);
+    assert_eq!(peer.since(), None);
+
+    for _ in 0..31 {
+        client.write_all(&fragment).unwrap();
+        assert!(peer.pull(started).unwrap().is_empty());
+    }
+    client.write_all(&fragment).unwrap();
+    assert_eq!(peer.pull(started).unwrap_err().kind(), ErrorKind::InvalidData);
+}
+
+#[test]
+fn input_half_close_keeps_reply_path_and_rejects_trailing_fragment() {
+    let (mut peer, mut client) = pair();
+    client.write_all(b"request\n").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(peer.pull(Instant::now()).unwrap(), vec![b"request".to_vec()]);
+    assert!(peer.read_closed());
+    assert!(!peer.ready());
+    peer.reply(frame(b"response\n")).unwrap();
+    peer.flush().unwrap();
+    let mut bytes = [0; 9];
+    client.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"response\n");
+    assert!(peer.pull(Instant::now()).unwrap().is_empty());
+
+    let (mut peer, mut client) = pair();
+    client.write_all(b"fragment").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(peer.pull(Instant::now()).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn byte_overflow_keeps_partially_written_event_and_replies_in_wire_order() {
+    let (mut peer, mut client) = pair();
+    client.set_nonblocking(true).unwrap();
+    assert!(peer.resync());
+    peer.snapshot(frame(b"initial\n"));
+    assert_eq!(drain(&mut peer, &mut client), b"initial\n");
+
+    let first = long_frame(40 * 1024, b'a');
+    peer.event(first.clone());
+    peer.flush().unwrap();
+    let mut transcript = Vec::new();
+    receive_available(&mut client, &mut transcript);
+    assert!(!transcript.is_empty());
+    assert!(transcript.len() <= 32 * 1024);
+    assert_eq!(transcript, first[..transcript.len()]);
+    peer.reply(frame(b"reply1\n")).unwrap();
+    peer.event(frame(b"discard\n"));
+    peer.reply(frame(b"reply2\n")).unwrap();
+    peer.event(long_frame(96 * 1024, b'b'));
+    assert!(!peer.resync());
+    peer.event(frame(b"suppressed\n"));
+    transcript.extend_from_slice(&drain(&mut peer, &mut client));
+    let mut expected = first.as_slice().to_vec();
+    expected.extend_from_slice(b"reply1\nreply2\n");
+    assert_eq!(transcript, expected);
+    assert!(peer.resync());
+    peer.snapshot(frame(b"replacement\n"));
+    peer.snapshot(frame(b"duplicate\n"));
+    peer.event(frame(b"after\n"));
+    assert_eq!(drain(&mut peer, &mut client), b"replacement\nafter\n");
+    assert!(!peer.resync());
+}
+
+#[test]
+fn frame_overflow_waits_for_one_blocked_large_snapshot() {
+    let (mut peer, mut client) = pair();
+    client.set_nonblocking(true).unwrap();
+    let original = long_frame(1024 * 1024, b'o');
+    peer.snapshot(original.clone());
+    peer.flush().unwrap();
+    assert!(peer.wants_write());
+    for _ in 0..256 {
+        peer.event(frame(b"x\n"));
+    }
+    peer.event(frame(b"over frame count\n"));
+    peer.event(frame(b"suppressed\n"));
+    assert!(!peer.resync());
+    peer.snapshot(frame(b"too early\n"));
+    assert_eq!(drain(&mut peer, &mut client), *original);
+    assert!(peer.resync());
+    peer.snapshot(frame(b"fresh\n"));
+    assert_eq!(drain(&mut peer, &mut client), b"fresh\n");
+    assert!(!peer.resync());
+}
+
+#[test]
+fn mandatory_reply_limits_do_not_discard_accepted_replies() {
+    let (mut peer, mut client) = pair();
+    client.set_nonblocking(true).unwrap();
+    let full = long_frame(128 * 1024, b'r');
+    peer.reply(full.clone()).unwrap();
+    assert_eq!(peer.reply(frame(b"overflow\n")).unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(drain(&mut peer, &mut client), *full);
+    for _ in 0..64 {
+        peer.reply(frame(b"r\n")).unwrap();
+    }
+    assert_eq!(peer.reply(frame(b"overflow\n")).unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(drain(&mut peer, &mut client), b"r\n".repeat(64));
+    peer.reply(frame(b"retry\n")).unwrap();
+    assert_eq!(drain(&mut peer, &mut client), b"retry\n");
+}
