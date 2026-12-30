@@ -66,10 +66,13 @@ A string or list replaces the action's defaults. An empty list disables
 an ordinary action. A malformed entry keeps its defaults while valid
 siblings apply. Diagnostics identify duplicate entries, repeated chords
 and competing claims. Newly assigned keys displace defaults only in the
-same editor or agents scope. Explicit claimants remain visible together.
+same editor or agents scope. Ordinary explicit claimants remain visible together.
 
 Interrupt, clear, prompt cancel and exit require valid nonempty
-replacements. By default Ctrl+C interrupts and a second Ctrl+C exits.
+replacements. By default Ctrl+C interrupts and a second consecutive Ctrl+C
+exits. Exit loses any keys shared with interrupt or clear. If none remain,
+Ctrl+D is reserved for exit and removed from interrupt and clear. An empty
+clear binding then regains Ctrl+C. A direct swap of the two keys works.
 `Bindings::reload` builds one table from a JSON or JSONC object. A missing
 file restores defaults. An unreadable file, bad syntax or a non-object
 leaves the previous table intact. Start with `Bindings::default()` so a
@@ -116,7 +119,7 @@ wait "$pid"
 )
 ```
 
-AnTT checks the override, collision, default retention, publication and
+AnTT checks the override, collision, default retention, dispatch, publication and
 single-row decisions in [policy.rt](src/policy.rt). The publication rule
 selects old or staged state pointwise with one decision. The parser,
 chord grouping, filesystem effects and menu behavior have executable
