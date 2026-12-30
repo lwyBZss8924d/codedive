@@ -59,6 +59,7 @@ fn invalid() -> io::Error { io::Error::other("process monitor unavailable") }
 struct Monitor {
     channel: UnixStream,
     pid: i32,
+    starting: bool,
 }
 
 impl Monitor {
@@ -77,6 +78,12 @@ impl Drop for Monitor {
         // EOF in the monitor requests cleanup of its own group. Keep
         // signals out of this process, which never owns the target PID.
         let _ = self.channel.shutdown(Shutdown::Both);
+        if self.starting {
+            // The caller has no Child handle on a failed startup. Its
+            // error must not become observable before this exact wait.
+            spawn::wait_until_reaped(self.pid);
+            return;
+        }
         if !matches!(self.reaped(), Ok(false)) { return; }
         let pid = self.pid;
         self.pid = 0;
@@ -102,6 +109,7 @@ pub struct Child {
     reason: Reason,
     sent: bool,
     forced: bool,
+    collecting: bool,
     status: Option<i32>,
     done: Option<Exit>,
 }
@@ -134,7 +142,7 @@ impl Child {
         spawn::reset_child_signal()?;
         let pid = spawn::spawn(exe, &[monitor::MODE.to_string()], Path::new("/"), &[],
             &[source.as_raw_fd(), output.as_raw_fd(), errors.as_raw_fd(), monitor_end.as_raw_fd()])?;
-        let mut control = Monitor { channel, pid };
+        let mut control = Monitor { channel, pid, starting: true };
         drop(monitor_end);
         drop(source);
         drop(output);
@@ -147,10 +155,11 @@ impl Child {
         if leader < 0 { return Err(startup_error(command, leader.saturating_neg())); }
         if leader <= 1 { return Err(invalid()); }
         control.channel.set_nonblocking(true)?;
+        control.starting = false;
         Ok(Self { control, leader, input: Some(input), out: Some(out), err: Some(err),
             final_out: None, final_err: None,
             partial: [0; 4], filled: 0, reason: Reason::Exited, sent: false,
-            forced: false, status: None, done: None })
+            forced: false, collecting: false, status: None, done: None })
     }
 
     /// Diagnostic only. Signals are routed over the control stream.
@@ -193,6 +202,7 @@ impl Child {
                     monitor::STOP_REQUEST => self.reason = Reason::Cancelled,
                     monitor::TIME_LIMIT => self.reason = Reason::Deadline,
                     monitor::KILL_SENT => self.forced = true,
+                    monitor::COLLECTING => self.collecting = true,
                     status if status >= 0 => self.status = Some(status),
                     _ => return Err(invalid()),
                 }
@@ -218,8 +228,17 @@ impl Child {
         drain(&mut self.out, &mut self.final_out, Stream::Out, &mut consume)?;
         drain(&mut self.err, &mut self.final_err, Stream::Err, &mut consume)?;
         if let Some(raw) = self.status {
-            if self.control.reaped()? && self.out.is_none() && self.err.is_none() {
+            if self.out.is_none() && self.err.is_none() {
                 self.close_input();
+                if !self.control.reaped()? {
+                    if !self.collecting { return Ok(State::Stopping); }
+                    // A detached descendant can live indefinitely. Its
+                    // private monitor stays as its reaper. Transfer only
+                    // that exact PID, with no process-wide wait here.
+                    let pid = self.control.pid;
+                    std::thread::Builder::new().spawn(move || spawn::wait_until_reaped(pid))?;
+                    self.control.pid = 0;
+                }
                 let signal = raw & 127;
                 let exit = Exit {
                     code: if signal == 0 { Some((raw >> 8) & 255) } else { None },

@@ -57,7 +57,7 @@ _Static_assert(F_GETFD == 1 && F_GETFL == 3 && F_SETFL == 4 &&
 _Static_assert(SIGKILL == 9 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19 &&
                PR_SET_CHILD_SUBREAPER == 36, "signals and subreaper");
 _Static_assert(SYS_pidfd_open == 434 && sizeof(long) == 8, "pidfd_open syscall");
-_Static_assert(P_PID == 1 && WNOHANG == 1 && WEXITED == 4 &&
+_Static_assert(P_ALL == 0 && P_PID == 1 && WNOHANG == 1 && WEXITED == 4 &&
                WNOWAIT == 0x01000000 && ESRCH == 3 && EINTR == 4 && ECHILD == 10,
                "wait flags and errno");
 
@@ -79,6 +79,11 @@ MATCH(posix_spawn_file_actions_adddup2, int (*)(posix_spawn_file_actions_t *, in
 MATCH(posix_spawn_file_actions_addclosefrom_np, int (*)(posix_spawn_file_actions_t *, int));
 MATCH(sigaction, int (*)(int, const struct sigaction *, struct sigaction *));
 MATCH(waitid, int (*)(idtype_t, id_t, siginfo_t *, int));
+_Static_assert(SIG_BLOCK == 0 && sizeof(sigset_t) == 128 &&
+               sizeof(struct timespec) == 16 && offsetof(struct timespec, tv_nsec) == 8,
+               "test TERM target ABI");
+MATCH(sigprocmask, int (*)(int, const sigset_t *, sigset_t *));
+MATCH(sigtimedwait, int (*)(const sigset_t *, siginfo_t *, const struct timespec *));
 MATCH(waitpid, pid_t (*)(pid_t, int *, int));
 MATCH(fcntl, int (*)(int, int, ...));
 MATCH(prctl, int (*)(int, ...));

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub(super) const STOP_REQUEST: i32 = -1;
 pub(super) const TIME_LIMIT: i32 = -2;
 pub(super) const KILL_SENT: i32 = -3;
+pub(super) const COLLECTING: i32 = -4;
 pub(super) const CANCEL: u8 = 1;
 pub(super) const MODE: &str = "--codedive-process-monitor";
 const GRACE: Duration = Duration::from_millis(250);
@@ -107,21 +108,22 @@ struct Group {
 impl Group {
     // The live or unreaped leader pins the group ID until the final
     // signal. No signal is sent once the PID has been returned to the OS.
-    fn finish(&mut self) -> io::Result<i32> {
-        spawn::signal_group(self.pid, 9)?;
+    fn finish(&mut self, signalled: bool) -> io::Result<(i32, bool)> {
+        if !signalled { spawn::signal_group(self.pid, 9)?; }
         let status = loop {
             if let Some(status) = spawn::reap(self.pid)? { break status; }
             std::thread::sleep(Duration::from_millis(2));
         };
         self.owned = false;
-        while !spawn::reap_group(self.pid)? { std::thread::sleep(Duration::from_millis(2)); }
-        Ok(status)
+        let mut killed = false;
+        while !spawn::reap_group(self.pid, &mut killed)? { std::thread::sleep(Duration::from_millis(2)); }
+        Ok((status, killed))
     }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if self.owned && spawn::exited(self.pid).is_ok() { let _ = self.finish(); }
+        if self.owned && spawn::exited(self.pid).is_ok() { let _ = self.finish(false); }
     }
 }
 
@@ -147,8 +149,23 @@ pub(super) fn run() -> io::Result<()> {
     let mut force = false;
     loop {
         if spawn::exited(pid)? {
-            let status = group.finish()?;
+            // A dead leader still pins the PGID. Its children keep
+            // their full grace period. Waiting on its pidfd would spin.
+            if let Some(due) = stopping {
+                let left = due.saturating_duration_since(Instant::now());
+                if !left.is_zero() { std::thread::sleep(left); continue; }
+            }
+            let (status, killed) = group.finish(force)?;
+            if stopping.is_some() && !force && killed { notify(&mut channel, KILL_SENT); }
+            let collecting = spawn::collect_detached(false)?;
+            if collecting { notify(&mut channel, COLLECTING); }
             notify(&mut channel, status);
+            if collecting {
+                // Release the command now. A live process outside the
+                // group belongs to this monitor until it exits naturally.
+                drop(channel);
+                spawn::collect_detached(true)?;
+            }
             return Ok(());
         }
         let now = Instant::now();
