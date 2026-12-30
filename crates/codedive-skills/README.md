@@ -12,7 +12,9 @@ for the `skills` command.
   A leading `/skill:review` becomes a skill block followed by any arguments.
   Inline references in template arguments prepend one block per name to
   the expanded prompt. Backtick runs of matching length delimit code,
-  where skill references stay literal. Unknown names
+  where skill references stay literal. An escaped tick in prose and an
+  unmatched run stay literal. Inside a span even a backslash immediately
+  before the matching run cannot prevent it from closing. Unknown names
   and unreadable or invalidated files leave the user's words in place.
 * Print `listing(false)` for human diagnostics or `listing(true)` for JSON.
   Both include inactive entries, sorted by name and path.
