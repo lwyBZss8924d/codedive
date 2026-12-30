@@ -6,7 +6,7 @@ use codedive_message::SessionRow;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DATE: &str = "2026-12-30";
 
@@ -19,8 +19,9 @@ struct Tree {
 
 impl Tree {
     fn new() -> Self {
-        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("codedive-prompt-{}-{tick}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("codedive-prompt-{}-{id}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         let home = root.join("settings");
@@ -148,23 +149,26 @@ fn global_directory_also_ancestor_is_seen_once() {
 }
 
 #[test]
-fn symlink_alias_cannot_unmask_a_second_candidate() {
+fn linked_guidance_reappears_after_intermediate_context_and_masks_siblings() {
     let t = Tree::new();
     let global = t.home.join("CLAUDE.md");
     fs::write(&global, "linked-guidance").unwrap();
+    fs::write(t.parent.join("AGENTS.md"), "intermediate").unwrap();
     symlink(&global, t.cwd.join("AGENTS.md")).unwrap();
     fs::write(t.cwd.join("CLAUDE.md"), "shadow-guidance").unwrap();
     let p = t.prompt(&[]);
-    assert_eq!(p.text().matches("linked-guidance").count(), 1);
+    assert_eq!(p.text().matches("linked-guidance").count(), 2);
+    before(p.text(), "linked-guidance", "intermediate");
+    assert!(p.text().rfind("linked-guidance").unwrap() > p.text().find("intermediate").unwrap());
     assert!(!p.text().contains("shadow-guidance"));
 }
 
 #[test]
-fn hardlinks_are_one_file() {
+fn hardlinks_at_distinct_paths_keep_both_levels() {
     let t = Tree::new();
     fs::write(t.parent.join("AGENTS.md"), "shared-inode").unwrap();
     fs::hard_link(t.parent.join("AGENTS.md"), t.cwd.join("CLAUDE.md")).unwrap();
-    assert_eq!(t.prompt(&[]).text().matches("shared-inode").count(), 1);
+    assert_eq!(t.prompt(&[]).text().matches("shared-inode").count(), 2);
 }
 
 #[test]
@@ -177,13 +181,13 @@ fn identical_contents_are_distinct_files() {
 }
 
 #[test]
-fn invalid_utf8_falls_through_to_claude() {
+fn invalid_utf8_masks_sibling_claude() {
     let t = Tree::new();
     fs::write(t.cwd.join("AGENTS.md"), b"partial\xff").unwrap();
     fs::write(t.cwd.join("CLAUDE.md"), "valid-replacement").unwrap();
     let p = t.prompt(&[]);
     assert!(!p.text().contains("partial"));
-    assert!(p.text().contains("valid-replacement"));
+    assert!(!p.text().contains("valid-replacement"));
     assert!(p.skipped.iter().any(|s| s.reason == "invalid UTF-8"));
 }
 
@@ -193,7 +197,7 @@ fn non_regular_context_is_skipped() {
     fs::create_dir(t.cwd.join("AGENTS.md")).unwrap();
     fs::write(t.cwd.join("CLAUDE.md"), "file-wins").unwrap();
     let p = t.prompt(&[]);
-    assert!(p.text().contains("file-wins"));
+    assert!(!p.text().contains("file-wins"));
     assert!(p.skipped.iter().any(|s| s.reason == "not a regular file"));
 }
 
@@ -229,9 +233,11 @@ fn oversized_file_is_not_partially_injected() {
     let t = Tree::new();
     let text = "x".repeat(MAX_FILE_BYTES + 1);
     fs::write(t.parent.join("AGENTS.md"), &text).unwrap();
+    fs::write(t.parent.join("CLAUDE.md"), "stale-sibling").unwrap();
     fs::write(t.cwd.join("AGENTS.md"), "small-local").unwrap();
     let p = t.prompt(&[]);
     assert!(!p.text().contains("xxxx"));
+    assert!(!p.text().contains("stale-sibling"));
     assert!(p.text().contains("small-local"));
     assert!(p.skipped.iter().any(|s| s.reason == "size limit"));
 }
@@ -398,54 +404,84 @@ fn explicit_append_suppresses_discovery() {
 }
 
 #[test]
-fn settings_keys_apply_to_inspection_and_wire() {
+fn settings_cannot_override_prompts_or_disable_user_context() {
     let t = Tree::row64();
-    fs::write(t.home.join("settings.json"),
-        r#"{"systemPrompt":"settings-core","appendSystemPrompt":["x","y"],"noContextFiles":true,"future":42}"#).unwrap();
-    let p = t.prompt(&[]);
-    assert!(p.text().starts_with("settings-core\n\n"));
-    assert!(p.text().ends_with("\n\nx\n\ny"));
-    assert!(!p.text().contains("MARK64"));
-    assert_eq!(outbound(&t.options(&[])), p.text());
-    assert!(p.parts[0].source.ends_with("settings.json"));
-}
-
-#[test]
-fn settings_merge_per_field_then_cli_wins() {
-    let t = Tree::row64();
-    fs::write(t.home.join("settings.json"), r#"{"systemPrompt":"base","appendSystemPrompt":"base-tail","noContextFiles":true}"#).unwrap();
-    fs::write(t.cwd.join(".codedive/agent/settings.json"), r#"{"appendSystemPrompt":"project-tail","noContextFiles":false}"#).unwrap();
-    let p = t.prompt(&[]);
-    assert!(p.text().starts_with("base\n\n"));
-    assert!(p.text().contains("MARK64a"));
-    assert!(p.text().ends_with("project-tail"));
-    let changed = t.prompt(&["--system-prompt", "custom", "-nc", "--append-system-prompt", "last"]);
-    assert!(changed.text().starts_with("custom\n\n"));
-    assert!(!changed.text().contains("MARK64"));
-    assert!(changed.text().ends_with("last"));
-    assert!(!changed.text().contains("project-tail"));
-}
-
-#[test]
-fn settings_text_does_not_open_other_files() {
-    let t = Tree::new();
-    fs::write(t.cwd.join("unexpected"), "private-fixture").unwrap();
-    fs::write(t.cwd.join(".codedive/agent/settings.json"), r#"{"systemPrompt":"unexpected"}"#).unwrap();
-    let p = t.prompt(&[]);
-    assert!(p.text().starts_with("unexpected\n\n"));
-    assert!(!p.text().contains("private-fixture"));
-}
-
-#[test]
-fn invalid_settings_are_reported_without_content() {
-    let t = Tree::new();
-    for input in ["invalid-sample", r#"{"appendSystemPrompt":["invalid-sample",1]}"#, "[]"] {
+    let baseline = render_prompt_json(&t.prompt(&[]));
+    for input in [r#"{"systemPrompt":"unexpected","appendSystemPrompt":"tail","noContextFiles":true}"#,
+        "{ // JSONC\n \"theme\":\"dark\", }", "not JSON"] {
         fs::write(t.home.join("settings.json"), input).unwrap();
+        fs::write(t.cwd.join(".codedive/agent/settings.json"), input).unwrap();
         let p = t.prompt(&[]);
-        assert_eq!(p.parts[0].role, "core");
-        assert!(p.skipped.iter().any(|s| s.reason == "invalid settings"));
-        assert!(!render_prompt_inspection(&p).contains("invalid-sample"));
+        assert_eq!(render_prompt_json(&p), baseline);
+        assert!(p.text().contains("GLOBAL64"));
+        assert_eq!(outbound(&t.options(&[])), p.text());
     }
+}
+
+#[test]
+fn broken_project_directory_allows_global_prompt_files() {
+    let t = Tree::new();
+    fs::write(t.home.join("SYSTEM.md"), "global-core").unwrap();
+    fs::write(t.home.join("APPEND_SYSTEM.md"), "global-tail").unwrap();
+    let config = t.cwd.join(".codedive");
+    fs::remove_dir_all(&config).unwrap();
+    for link in [false, true] {
+        if link { symlink(&config, &config).unwrap(); } else { fs::write(&config, "file").unwrap(); }
+        let p = t.prompt(&[]);
+        assert!(p.text().starts_with("global-core"));
+        assert!(p.text().ends_with("global-tail"));
+        fs::remove_file(&config).unwrap();
+    }
+}
+
+#[test]
+fn explicit_pipes_are_consumed_but_discovery_never_reads_them() {
+    use std::io::{pipe, Write};
+    use std::os::fd::AsRawFd;
+    let t = Tree::new();
+    for flag in ["--system-prompt", "--append-system-prompt"] {
+        let (read, mut write) = pipe().unwrap();
+        write.write_all(b"explicit-pipe-body").unwrap();
+        drop(write);
+        let path = format!("/dev/fd/{}", read.as_raw_fd());
+        let agent = t.cwd.join("AGENTS.md");
+        symlink(&path, &agent).unwrap();
+        fs::write(t.cwd.join("CLAUDE.md"), "stale").unwrap();
+        let auto = t.prompt(&[]);
+        assert!(!auto.text().contains("explicit-pipe-body"));
+        assert!(!auto.text().contains("stale"));
+        assert!(auto.skipped.iter().any(|s| s.reason == "not a regular file"));
+        let explicit = t.prompt(&[flag, &path]);
+        assert!(explicit.text().contains("explicit-pipe-body"));
+        fs::remove_file(agent).unwrap();
+    }
+}
+
+#[test]
+fn empty_cwd_is_rejected_and_tilde_expands_one_component() {
+    let t = Tree::new();
+    assert_eq!(t.options(&[]).flags(&["--cwd", ""]).err(), Some(Error::InvalidDirectory));
+    assert_eq!(t.options(&["--cwd", "~other"]).cwd, t.cwd.join("~other"));
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        let home = PathBuf::from(home);
+        assert_eq!(t.options(&["--cwd", "~"]).cwd, home);
+        assert_eq!(t.options(&["--cwd", "~/project"]).cwd, home.join("project"));
+    }
+}
+
+#[test]
+fn large_global_parent_and_project_files_all_survive() {
+    let t = Tree::new();
+    let big = "x".repeat(350_000);
+    for (dir, marker) in [(&t.home, "TOP"), (&t.parent, "MIDDLE"), (&t.cwd, "LEAF")] {
+        fs::write(dir.join("AGENTS.md"), format!("{marker}{big}")).unwrap();
+    }
+    fs::write(t.home.join("SYSTEM.md"), &big).unwrap();
+    let p = t.prompt(&[]);
+    assert!(p.text().starts_with(&big));
+    before(p.text(), "TOP", "MIDDLE");
+    before(p.text(), "MIDDLE", "LEAF");
+    assert!(p.text().len() > 1_400_000);
 }
 
 #[test]

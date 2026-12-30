@@ -1,6 +1,7 @@
 # Codedive system prompt
 
-`build_prompt(&options, functions, sections)` returns one prompt for a turn.
+Call `build_prompt(&options, functions, sections)` once per session. Reuse the
+result across turns, including after midnight, to preserve the provider cache.
 Give it the active host-function names in registration order. The generated
 core lists each name once. An empty table advertises no tools. Optional
 feature sections are ordered pairs of a source name and trusted text.
@@ -31,31 +32,31 @@ bazel test //crates/codedive-prompt:prompt_test
    `--system-prompt` wins. Empty text restores the generated core.
 2. Unless `--no-context-files` or `-nc` is set, the settings folder comes first,
    then every directory from the filesystem root through the canonical cwd.
-   At each level the first readable UTF-8 file wins, even if empty. Priority
-   is `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`. A repeated device and
-   inode counts once, including symbolic and hard links. A duplicate winner
-   still masks the lower-priority candidates.
+   At each level the first existing candidate masks all lower-priority names,
+   even if empty or skipped. Priority is `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`,
+   `CLAUDE.MD`. A settings path also visited as an ancestor counts once.
+   Distinct paths keep their own positions even when linked to the same file.
 3. Feature sections follow context, then the UTC date and working directory.
-   Supply a fixed calendar date to `Options::new` for reproducible turns.
+   Supply a fixed calendar date to `Options::new` for reproducible sessions.
 4. Repeated `--append-system-prompt` values follow in order, separated by
    blank lines. Disabling context leaves replacement and append sources active.
 
 Both prompt flags accept a literal or an existing file path relative to the
-selected working directory. An absolute path is used directly. Missing paths
-stay literal. The command chooses the first nonempty `CODEDIVE_HOME` or
+selected working directory. Explicit paths may also name FIFOs, including
+shell process substitutions such as `--system-prompt <(printf 'Read first')`.
+The writer must close its pipe. An absolute path is used directly. Missing
+paths stay literal. `--cwd` accepts `~` and `~/...` relative to `HOME` and
+rejects an empty argument. The command chooses the first nonempty `CODEDIVE_HOME` or
 `CODEDIVE_STATE_DIR`, falling back to `$HOME/.codedive/agent`.
 
-Codedive also supports optional `settings.json` defaults in that folder and
-in the project's `.codedive/agent` folder. The project wins per field. The
-keys are `systemPrompt` (string), `appendSystemPrompt` (string or ordered list)
-and `noContextFiles` (boolean). Settings strings are literal so a project
-setting cannot select another file to open. Explicit flags take priority.
-Without a replacement or append source the corresponding `SYSTEM.md` or
-`APPEND_SYSTEM.md` is discovered in the project configuration folder first,
-then the settings folder.
+Without an explicit flag, discovery looks for `SYSTEM.md` and `APPEND_SYSTEM.md`
+independently in the project's `.codedive/agent` folder, then the settings
+folder. An inaccessible project configuration directory leaves the global
+files available. Prompt assembly ignores `settings.json`.
 
-File reads accept regular files up to 64 KiB each. Context bodies share
-256 KiB. Unreadable, malformed or oversized inputs are skipped whole and
-reported separately. The final message is limited to 1 MiB. A violation
+Automatic discovery accepts regular files only. Each file or explicit pipe
+has a 1 MiB limit. Context bodies share 4 MiB in discovery order.
+Unreadable, malformed or oversized inputs are skipped whole and reported
+separately. The final message is limited to 8 MiB. A violation
 returns an error before sending a partial prompt. The report contains the
 same private context as the request. Treat it as private input.
