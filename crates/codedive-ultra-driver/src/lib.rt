@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_json::{Document, Kind as JsonKind, Value as Json, quote};
+use codedive_ultra_swarm::{self as swarm, Call, Cancel, Child, Event, Fault, Kind, Outcome,
+    Permit, Receipt, Report, Task, Usage};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+mod plan;
+mod read;
+mod wire;
+
+pub type Ordinary = Box<dyn Fn(&Call, &Permit) -> Option<Receipt> + Send + Sync>;
+
+pub struct Config {
+    pub root_base_url: String,
+    pub child_base_url: Option<String>,
+    pub attempt_id: String,
+    pub model: String,
+    pub thinking: String,
+    pub seed: Option<u64>,
+    pub project_root: PathBuf,
+    pub ordinary_fallback: Option<Ordinary>,
+}
+
+const CHILD_BYTES: usize = 12_000;
+const REDUCE_BYTES: usize = 32_768;
+const READ_BYTES: usize = 8192;
+
+fn output_limit(kind: Kind) -> u64 {
+    match kind {
+        Kind::Plan => 1024,
+        Kind::Agent => 1536,
+        Kind::Reduce => 2048,
+        Kind::Ordinary => 4096,
+        Kind::ReadTool => 0,
+    }
+}
+
+// Charge all input at the worst input rate, including any cached subset.
+fn charge(input: u64, output: u64, ms: u64) -> Usage {
+    Usage { ms, tokens: input + output, micro_usd: (input * 5 + 1) / 2 + output * 10 }
+}
+
+impl Config {
+    pub fn new(root: &str, model: &str, attempt: &str, project_root: PathBuf) -> Self {
+        Self {
+            root_base_url: root.to_string(), model: model.to_string(), attempt_id: attempt.to_string(),
+            child_base_url: std::env::var("CODEDIVE_CHILD_BASE_URL").ok(), project_root,
+            seed: None, thinking: "off".to_string(), ordinary_fallback: None,
+        }
+    }
+
+    pub fn from_env(model: &str, thinking: &str, project_root: PathBuf) -> Option<Self> {
+        let mut cfg = Self::new(&std::env::var("OPENAI_BASE_URL").ok()?, model,
+            &std::env::var("CODEDIVE_ATTEMPT_ID").ok()?, project_root);
+        cfg.thinking = thinking.to_string();
+        if let Some(seed) = std::env::var_os("C02_SEED") {
+            cfg.seed = Some(seed.to_str()?.parse().ok()?);
+        }
+        Some(cfg)
+    }
+
+    pub fn task(&self, prompt: &str) -> Task {
+        // Allow for the JSON envelope, model name and planning instructions.
+        let root = (quote(prompt).len() + quote(&self.model).len() + quote(&self.thinking).len() + 1536) as u64;
+        Task {
+            prompt: prompt.to_string(), ceiling: Usage { ms: 600_000, tokens: 524_288, micro_usd: 500_000 },
+            prior: Usage::default(), slots: 8, retries: 1,
+            plan: charge(root, output_limit(Kind::Plan), 90_000),
+            reduce: charge(root + REDUCE_BYTES as u64, output_limit(Kind::Reduce), 120_000),
+            ordinary: charge(root, output_limit(Kind::Ordinary), 180_000),
+        }
+    }
+
+    fn execute(&self, call: &Call, permit: &Permit) -> Option<Receipt> {
+        match call.kind {
+            Kind::ReadTool => {
+                let outcome = match read::inspect(&self.project_root, &call.prompt) {
+                    Some(text) => Outcome::Done(text, vec![]),
+                    None => Outcome::Failed,
+                };
+                return Some(Receipt { usage: Usage::default(), outcome });
+            }
+            Kind::Ordinary => {
+                if let Some(handle) = &self.ordinary_fallback { return handle(call, permit); }
+            }
+            // The engine always visits Reduce. With just the planner's value it is local.
+            Kind::Reduce if call.inputs.len() == 1 => {
+                return Some(Receipt::answer(&call.inputs[0].text, Usage::default()));
+            }
+            _ => {}
+        }
+        wire::post(self, call, permit)
+    }
+}
+
+// Worker is a bare function pointer. Serialize print turns, never their workers.
+static TURN: Mutex<()> = Mutex::new(());
+static ACTIVE: Mutex<Option<Arc<Config>>> = Mutex::new(None);
+
+// Worker cannot return Option. An impossible overrun fences the wave and burns exactly
+// its reservation, just like a lost receipt. Decode this private marker before export.
+const MISSING: Usage = Usage { ms: u64::MAX, tokens: u64::MAX, micro_usd: u64::MAX };
+
+fn worker(call: &Call, permit: &Permit) -> Receipt {
+    let active = ACTIVE.lock().unwrap().clone();
+    if permit.stopped() {
+        return Receipt { usage: Usage::default(), outcome: Outcome::Cancelled };
+    }
+    active.and_then(|cfg| cfg.execute(call, permit))
+        .unwrap_or(Receipt { usage: MISSING, outcome: Outcome::Cancelled })
+}
+
+/// Pass the exact ULTRA_SWARM_CODE_MODE setting. None selects ordinary execution.
+pub fn run(cfg: Config, task: &Task, setting: Option<&str>, stop: Cancel) -> Report {
+    let _turn = TURN.lock().unwrap();
+    *ACTIVE.lock().unwrap() = Some(Arc::new(cfg));
+    let mut report = swarm::run(task, setting, worker, stop);
+    *ACTIVE.lock().unwrap() = None;
+    if matches!(report.result, Err(Fault::Overrun | Fault::UnknownUsage)) {
+        let mut missing = false;
+        for event in &mut report.events {
+            if let Event::Returned(_, receipt) = event {
+                if receipt.as_ref().is_some_and(|r| r.usage == MISSING) {
+                    *receipt = None;
+                    missing = true;
+                }
+            }
+        }
+        // A later, genuine overrun can still be the wave's terminal fault.
+        if missing && report.result == Err(Fault::Overrun) && swarm::replay(task, setting, &report).is_err() {
+            report.result = Err(Fault::UnknownUsage);
+            if let Some(Event::End(result, _)) = report.events.last_mut() {
+                *result = report.result.clone();
+            }
+        }
+    }
+    report
+}
+
+fn object(value: Json<'_>) -> Option<()> {
+    if value.kind() != JsonKind::Object { return None; }
+    let mut keys = std::collections::BTreeSet::new();
+    for (key, _) in value.members() {
+        if !keys.insert(key) { return None; }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests;

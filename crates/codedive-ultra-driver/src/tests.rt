@@ -1,0 +1,418 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[test]
+fn direct_and_nested_plans() {
+    for raw in ["DIRECT: ok", "ok", r#"{"answer":"ok","children":[]}"#,
+        "```json\n{\"children\":[],\"context\":\"ok\"}\n```"] {
+        assert_eq!(plan::outcome(Kind::Plan, raw), Some(Outcome::Done("ok".to_string(), vec![])));
+    }
+    for raw in ["{broken", "[]", "{}", r#"{"children":false}"#, r#"{"children":[{"kind":"write"}]}"#,
+        r#"{"children":[],"children":[],"answer":"wrong"}"#] {
+        assert_eq!(plan::outcome(Kind::Plan, raw), None);
+    }
+    let raw = r#"{"context":"x","children":[{"kind":"read","path":"a"},{"kind":"agent","prompt":"b","after":[0],"prediction":"c"}]}"#;
+    let Some(Outcome::Done(text, children)) = plan::outcome(Kind::Agent, raw) else { panic!() };
+    assert_eq!(text, "x");
+    assert_eq!(children[0].kind, Kind::ReadTool);
+    assert_eq!(children[1].after, vec![0]);
+    assert_eq!(children[1].prediction.as_deref(), Some("c"));
+}
+
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("ultra-driver-{}-{name}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+}
+
+#[test]
+fn bounds_reads_and_never_follows_project_links() {
+    let project = Project::new("read");
+    let root = project.0.join("src");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(project.0.join("outside"), "external").unwrap();
+    fs::write(root.join(".git/config"), "private").unwrap();
+    fs::write(root.join(".env.local"), "private").unwrap();
+    fs::write(root.join("sub/file"), "bounded").unwrap();
+    fs::write(root.join("a"), "界".repeat(3000)).unwrap();
+    std::os::unix::fs::symlink("../outside", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+    assert_eq!(read::inspect(&root, ".").unwrap(), "a\nsub/\n");
+    assert_eq!(read::inspect(&root, "sub/file").unwrap(), "bounded");
+    assert_eq!(read::inspect(&root, "a").unwrap(), "界".repeat(READ_BYTES / 3));
+    for path in ["", "../outside", "sub/../a", "/outside", ".git/config", ".env.local",
+        "link", "up/outside", "sub/missing"] {
+        assert_eq!(read::inspect(&root, path), None);
+    }
+    fs::hard_link(project.0.join("outside"), root.join("alias")).unwrap();
+    assert_eq!(read::inspect(&root, "alias"), None);
+}
+
+fn relay() -> (Config, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/attempt/trial", listener.local_addr().unwrap());
+    let mut cfg = Config::new(&format!("{url}/root/v1/"), "test-model", "trial", PathBuf::from("."));
+    cfg.child_base_url = Some(format!("{url}/child/v1"));
+    cfg.seed = Some(17);
+    cfg.thinking = "high".to_string();
+    (cfg, listener)
+}
+
+fn header<'a>(head: &'a str, key: &str) -> &'a str {
+    head.lines().filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case(key)).unwrap().1.trim()
+}
+
+struct Request {
+    socket: TcpStream,
+    affinity: String,
+    text: String,
+    bytes: u64,
+}
+
+fn accept(listener: &TcpListener, route: &str, limit: u64) -> Request {
+    let start = Instant::now();
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "missing request");
+        thread::sleep(Duration::from_millis(2));
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+        assert!(head.len() < 8192);
+    }
+    let h = std::str::from_utf8(&head).unwrap();
+    assert_eq!(h.lines().next().unwrap(), format!("POST /attempt/trial/{route}/v1/chat/completions HTTP/1.1"));
+    let affinity = header(h, "x-session-affinity").to_string();
+    if limit != 1536 { assert_eq!(affinity, "trial-root"); }
+    assert!(!h.to_ascii_lowercase().contains("authorization:"));
+    let size = header(h, "content-length").parse::<usize>().unwrap();
+    let mut body = vec![0; size];
+    socket.read_exact(&mut body).unwrap();
+    let doc = Document::parse_bytes(&body).unwrap();
+    let v = doc.root();
+    assert_eq!(v.get("max_tokens").unwrap().unsigned(), Some(limit));
+    assert_eq!(v.get("seed").unwrap().unsigned(), Some(17));
+    assert_eq!(v.get("model").unwrap().text().unwrap(), "test-model");
+    assert_eq!(v.get("reasoning_effort").unwrap().text().unwrap(), "high");
+    assert_eq!(v.get("stream_options").unwrap().get("include_usage").unwrap().boolean(), Some(true));
+    let text = v.get("messages").unwrap().items().last().unwrap().get("content").unwrap().text().unwrap();
+    Request { socket, affinity, text, bytes: size as u64 }
+}
+
+const BILL: &str = r#"{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14}"#;
+
+fn fixed(status: u16, body: &str) -> String {
+    format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+fn json(text: &str) -> String {
+    fixed(200, &format!(r#"{{"choices":[{{"message":{{"content":{}}}}}],"usage":{BILL}}}"#, quote(text)))
+}
+
+fn sse(text: &str) -> String {
+    let frames = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\r\n\r\n\
+        data: {{\"choices\":[],\"usage\":{BILL}}}\r\rdata: [DONE]\n\n", quote(text));
+    let mut wire = String::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+    // Split CR from LF at HTTP chunk boundaries.
+    for part in frames.split_inclusive('\r') {
+        wire.push_str(&format!("{:x}\r\n{part}\r\n", part.len()));
+    }
+    wire.push_str("0\r\n\r\n");
+    wire
+}
+
+impl Request {
+    fn reply(mut self, raw: &str) {
+        self.socket.write_all(raw.as_bytes()).unwrap();
+        self.socket.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(self.socket.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+fn check_replay(task: &Task, setting: Option<&str>, report: &Report) {
+    let log = report.jsonl();
+    let replay = swarm::replay_jsonl(task, setting, &log).unwrap();
+    assert_eq!(&replay, report);
+    assert_eq!(replay.jsonl(), log);
+}
+
+#[test]
+fn four_admitted_children_prefetch_hit_miss_and_reduce() {
+    let (mut cfg, listener) = relay();
+    let project = Project::new("wave");
+    fs::write(project.0.join("source"), format!("prefetched {}", "a\"\n界".repeat(2000))).unwrap();
+    cfg.project_root = project.0.clone();
+    let task = cfg.task("ONLY_ROOT original task");
+    let server = thread::spawn(move || {
+        let plan = r#"{"context":"shared","children":[
+            {"kind":"read","path":"source"},
+            {"kind":"agent","prompt":"one","after":[0]},
+            {"kind":"agent","prompt":"two","after":[0]},
+            {"kind":"agent","prompt":"hit","after":[0,1],"prediction":"alpha"},
+            {"kind":"agent","prompt":"miss","after":[0,2],"prediction":"stale"}]}"#;
+        let root = accept(&listener, "root", 1024);
+        assert!(root.text.contains("ONLY_ROOT"));
+        root.reply(&json(plan));
+        let mut held = 58;
+        let mut tokens = 14;
+        let mut wave = Vec::new();
+        // No response is released until all four requests are in flight.
+        for _ in 0..4 {
+            let child = accept(&listener, "child", 1536);
+            let reservation = (child.bytes * 5 + 1) / 2 + 1536 * 10;
+            if held + reservation > 500_000 || tokens + child.bytes + 1536 > 524_288 {
+                child.reply(&fixed(429, ""));
+                panic!("relay capacity exceeded");
+            }
+            held += reservation;
+            tokens += child.bytes + 1536;
+            assert!(child.bytes <= 12_000 && child.text.contains("prefetched "));
+            assert!(child.text.contains("[input 0]\nshared") && !child.text.contains("ONLY_ROOT"));
+            wave.push(child);
+        }
+        wave.sort_by(|a, b| a.affinity.cmp(&b.affinity));
+        for (i, req) in wave.iter().enumerate() {
+            assert_eq!(req.affinity, format!("trial-child-{}", i + 2));
+        }
+        assert!(wave[2].text.ends_with("[input 2]\nalpha"));
+        assert!(wave[3].text.ends_with("[input 3]\nstale"));
+        // Even the discarded speculative answer has a settled bill.
+        wave.pop().unwrap().reply(&sse("discard me"));
+        wave.pop().unwrap().reply(&sse("kept"));
+        wave.pop().unwrap().reply(&json("beta"));
+        wave.pop().unwrap().reply(&json("alpha"));
+        let redo = accept(&listener, "child", 1536);
+        assert_eq!(redo.affinity, "trial-child-5");
+        assert!(redo.text.ends_with("[input 3]\nbeta") && !redo.text.contains("stale"));
+        redo.reply(&json("corrected"));
+        let reducer = accept(&listener, "root", 2048);
+        assert!(reducer.text.contains("ONLY_ROOT") && reducer.text.contains("kept"));
+        assert!(!reducer.text.contains("discard me") && reducer.text.ends_with("[input 5]\ncorrected"));
+        reducer.reply(&sse("final ✓"));
+    });
+    let report = run(cfg, &task, Some("1"), Cancel::default());
+    server.join().unwrap();
+    assert_eq!(report.result.as_deref(), Ok("final ✓"));
+    assert_eq!(report.charged.tokens, 14 * 7);
+    assert_eq!(report.charged.micro_usd, 58 * 7);
+    assert!(report.events.iter().any(|e| matches!(e, Event::Returned(1, Some(r))
+        if r.usage.tokens == 0 && r.usage.micro_usd == 0)));
+    assert!(report.events.iter().any(|e| matches!(e, Event::Commit(4, v) if v.text == "kept")));
+    assert!(report.events.contains(&Event::Abort(5)));
+    assert!(report.events.iter().any(|e| matches!(e, Event::Commit(6, v) if v.text == "corrected")));
+    check_replay(&task, Some("1"), &report);
+}
+
+fn root_script(script: Vec<(u64, String)>, setting: Option<&str>) -> Report {
+    let (cfg, listener) = relay();
+    let task = cfg.task("original");
+    let server = thread::spawn(move || {
+        for (limit, wire) in script {
+            let request = accept(&listener, "root", limit);
+            assert_eq!(request.text, "original");
+            request.reply(&wire);
+        }
+    });
+    let report = run(cfg, &task, setting, Cancel::default());
+    server.join().unwrap();
+    check_replay(&task, setting, &report);
+    report
+}
+
+#[test]
+fn bad_plan_or_http_failure_recovers_original_turn() {
+    for (raw, paid) in [(json("{broken"), 2), (fixed(500, "unavailable"), 1), (fixed(400, ""), 1)] {
+        let r = root_script(vec![(1024, raw), (4096, sse("recovered"))], Some("1"));
+        assert_eq!(r.result.as_deref(), Ok("recovered"));
+        assert!(r.events.contains(&Event::Fallback(Fault::Worker)));
+        assert_eq!(r.charged.tokens, paid * 14);
+        assert_eq!(r.charged.micro_usd, paid * 58);
+    }
+}
+
+#[test]
+fn rate_limit_then_single_billed_answer_and_default_off() {
+    let direct = root_script(vec![(1024, fixed(429, "")), (1024, sse("DIRECT: once"))], Some("1"));
+    assert_eq!(direct.result.as_deref(), Ok("once"));
+    assert!(direct.events.contains(&Event::Retry(0)));
+    assert_eq!(direct.charged.tokens, 14);
+    assert_eq!(direct.charged.micro_usd, 58);
+    let empty = root_script(vec![(1024, json(r#"{"children":[],"answer":"single"}"#))], Some("1"));
+    assert_eq!(empty.result.as_deref(), Ok("single"));
+    let off = root_script(vec![(4096, json("ordinary"))], None);
+    assert_eq!(off.result.as_deref(), Ok("ordinary"));
+    assert!(!off.events.iter().any(|e| matches!(e, Event::Reserve(c) if c.kind != Kind::Ordinary)));
+}
+
+#[test]
+fn handler_owns_ordinary_execution_and_accounting() {
+    let (mut cfg, listener) = relay();
+    let task = cfg.task("original");
+    let server = thread::spawn(move || accept(&listener, "root", 1024).reply(&fixed(500, "")));
+    let answer = String::from("multi-turn");
+    cfg.ordinary_fallback = Some(Box::new(move |call, permit| {
+        assert_eq!(call.kind, Kind::Ordinary);
+        assert!(call.inputs.is_empty() && !permit.stopped());
+        assert_eq!(call.prompt, "original");
+        Some(Receipt::answer(&answer, charge(20, 10, 0)))
+    }));
+    let report = run(cfg, &task, Some("1"), Cancel::default());
+    server.join().unwrap();
+    assert_eq!(report.result.as_deref(), Ok("multi-turn"));
+    assert_eq!(report.charged.micro_usd, 150);
+    check_replay(&task, Some("1"), &report);
+}
+
+#[test]
+fn uncertain_bills_burn_the_hold_without_recovery() {
+    let partial = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+        data: {{\"choices\":[],\"usage\":{BILL}}}\n\n");
+    for wire in [
+        fixed(200, r#"{"choices":[{"message":{"content":"DIRECT: free"}}]}"#),
+        json("free").replace(r#""total_tokens":14"#, r#""total_tokens":13"#),
+        json("free").replace(r#""prompt_tokens":11"#, r#""prompt_tokens":-1"#),
+        fixed(200, &format!(r#"{{"choices":[],"usage":{BILL},"usage":{BILL}}}"#)),
+        partial.clone(),
+        format!("{partial}data: {{\"choices\":[],\"usage\":{BILL}}}\n\ndata: [DONE]\n\n"),
+    ] {
+        let r = root_script(vec![(1024, wire)], Some("1"));
+        assert_eq!(r.result, Err(Fault::UnknownUsage));
+        assert!(r.events.contains(&Event::Returned(0, None)));
+        assert!(!r.events.iter().any(|e| matches!(e, Event::Fallback(_))));
+        let Event::Begin(task, _) = &r.events[0] else { panic!() };
+        assert_eq!(r.charged, task.plan);
+    }
+}
+
+#[test]
+fn child_without_a_separate_route_reuses_root_with_child_affinity() {
+    let (mut cfg, listener) = relay();
+    cfg.child_base_url = Some(String::new());
+    let task = cfg.task("original");
+    let server = thread::spawn(move || {
+        accept(&listener, "root", 1024).reply(&json(r#"{"children":[{"kind":"agent","prompt":"part"}]}"#));
+        let req = accept(&listener, "root", 1536);
+        assert_eq!(req.affinity, "trial-child-1");
+        req.reply(&json("partial"));
+        accept(&listener, "root", 2048).reply(&json("combined"));
+    });
+    let report = run(cfg, &task, Some("1"), Cancel::default());
+    server.join().unwrap();
+    assert_eq!(report.result.as_deref(), Ok("combined"));
+    check_replay(&task, Some("1"), &report);
+}
+
+#[test]
+fn a_wrong_prediction_closes_inflight_work_and_funds_the_real_input() {
+    let (cfg, listener) = relay();
+    let task = cfg.task("original");
+    let server = thread::spawn(move || {
+        let plan = r#"{"children":[{"kind":"agent","prompt":"first"},
+            {"kind":"agent","prompt":"next","after":[0],"prediction":"old"}]}"#;
+        accept(&listener, "root", 1024).reply(&json(plan));
+        let a = accept(&listener, "child", 1536);
+        let b = accept(&listener, "child", 1536);
+        let (source, mut stale) = if a.affinity == "trial-child-1" { (a, b) } else { (b, a) };
+        assert!(stale.text.ends_with("old"));
+        source.reply(&json("actual"));
+        // Leave the speculative POST unanswered until the client cancels it.
+        assert_eq!(stale.socket.read(&mut [0]).unwrap(), 0);
+        let actual = accept(&listener, "child", 1536);
+        assert!(actual.text.ends_with("actual"));
+        actual.reply(&json("fresh"));
+        accept(&listener, "root", 2048).reply(&json("result"));
+    });
+    let report = run(cfg, &task, Some("1"), Cancel::default());
+    assert_eq!(report.result.as_deref(), Ok("result"));
+    server.join().unwrap();
+    assert!(report.events.contains(&Event::Abort(2)));
+    assert_eq!(report.charged.micro_usd, 45_360 + 4 * 58);
+    assert_eq!(report.charged.tokens, 13_536 + 4 * 14);
+    check_replay(&task, Some("1"), &report);
+}
+
+#[test]
+fn escaped_multibyte_children_fit_and_retain_each_source() {
+    let mut cfg = Config::new("http://localhost", "model", "attempt", PathBuf::from("."));
+    cfg.child_base_url = None;
+    let long = "δ\t\"\\\0📚".repeat(4000);
+    let call = Call {
+        kind: Kind::Agent, node: 4, serial: 4, attempt: 0, prompt: long.clone(),
+        inputs: (0..3).map(|source| swarm::Value { source, text: long.clone() }).collect(),
+        reserve: charge(12_000, 1536, 60_000), guard: None,
+    };
+    let body = plan::body(&cfg, &call).unwrap();
+    assert!((11_900..=12_000).contains(&body.len()));
+    let doc = Document::parse(&body).unwrap();
+    assert!(doc.root().get("seed").is_none() && doc.root().get("reasoning_effort").is_none());
+    let text = doc.root().get("messages").unwrap().at(1).unwrap().get("content").unwrap().text().unwrap();
+    for i in 0..3 { assert!(text.contains(&format!("[input {i}]\nδ"))); }
+    assert_eq!(call.reserve.micro_usd * 4, 181_440);
+}
+
+#[test]
+fn invalid_request_or_small_reservation_never_reaches_listener() {
+    for attack in ["id", "path", "cost", "tokens"] {
+        let (mut cfg, listener) = relay();
+        let mut task = cfg.task("original");
+        match attack {
+            "id" => cfg.attempt_id.push_str("\r\nextra: value"),
+            "path" => cfg.root_base_url.push_str("escape\r\n"),
+            "cost" => task.ordinary.micro_usd = 1,
+            _ => task.ordinary.tokens = 4096,
+        }
+        let report = run(cfg, &task, None, Cancel::default());
+        assert_eq!(report.result, Err(Fault::Worker));
+        assert_eq!(report.charged.tokens, 0);
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
+
+#[test]
+fn usage_subsets_do_not_double_charge_or_hide_invalid_bills() {
+    let billed = |extra: &str| {
+        let payload = format!(r#"{{"choices":[{{"message":{{"content":"answer"}}}}],"usage":{{"prompt_tokens":11,"completion_tokens":3,{extra}}}}}"#);
+        root_script(vec![(1024, fixed(200, &payload))], Some("1"))
+    };
+    for extra in [
+        r#""prompt_tokens_details":{"cached_tokens":12}"#,
+        r#""completion_tokens_details":{"reasoning_tokens":4}"#,
+        r#""completion_tokens_details":{"reasoning_tokens":1.5}"#,
+        r#""prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":8}"#,
+        r#""cache_write_tokens_details":{"ttl_12h_tokens":1}"#,
+        r#""prompt_tokens":11"#,
+    ] {
+        assert_eq!(billed(extra).result, Err(Fault::UnknownUsage));
+    }
+    let report = billed(r#""prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":3}"#);
+    assert_eq!(report.result.as_deref(), Ok("answer"));
+    assert_eq!(report.charged.tokens, 14);
+    assert_eq!(report.charged.micro_usd, 58);
+}
