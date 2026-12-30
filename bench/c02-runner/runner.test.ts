@@ -100,6 +100,9 @@ const queued = { type: "response.queued", response: { status: "queued" } };
 const statusFault = "contradictory response status";
 const envelopeFault = "incompatible stream envelope";
 const duplicateFault = "duplicate JSON member";
+const extendedFault = "unpriced ttl_12h_tokens";
+const extendedWrites = { cache_write_tokens: 128,
+    cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 128 } };
 for (const key of ["usage", "\\u0075sage"]) {
     const chat = '{"choices":[],"usage":{"prompt_tokens":68000,"completion_tokens":8001},"' +
         key + '":{"prompt_tokens":1,"completion_tokens":1}}';
@@ -113,6 +116,9 @@ for (const key of ["usage", "\\u0075sage"]) {
     );
 }
 streamFaults.push(
+    ["responses", frame({ type: "response.in_progress", response: { status: "in_progress",
+        usage: { input_tokens: 68_000, output_tokens: 8_000, input_tokens_details: extendedWrites } } }),
+        extendedFault, 250_480],
     ["responses", errorEvent + failedEvent + frame(responseEvent("failed", "first", 68_000, 8_001)), envelopeFault, 250_010],
     ["responses", overrun + errorEvent + frame(smaller), "contradictory usage counters", 250_010],
     ["responses", "event: error\n" + frame({ ...nestedError, error: { usage: wrongRoute.response.usage } }), envelopeFault, 250_010],
@@ -2384,6 +2390,54 @@ test("hidden context, media, priority and paid tools get 400 before reservation 
     }
 });
 
+test("extended or unknown cache retention is refused before admission on both routes", async () => {
+    let hits = 0;
+    const mock = upstreamMock(() => { hits++; return Response.json(completed.response); });
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        for (const route of ["/responses", "/chat/completions"]) {
+            for (const config of [
+                { prompt_cache_retention: "12h" }, { prompt_cache_retention: "24h" }, { prompt_cache_ttl: "12h" },
+                { prompt_cache_ttl: 43200 }, { prompt_cache_options: { mode: "implicit", ttl: "12h" } },
+                { cache_control: { type: "ephemeral", ttl: "12h" } }, { prompt_cache: { retention: "extended" } },
+                { cache_control: "24h" }, { prompt_cache: { ttl_seconds: 43200 } }, { prompt_cache_options: [] },
+                { cache_write_ttl: "1h" }, { prompt_cache_lifetime: "12h" }, { prompt_cache_key: { ttl: "12h" } },
+            ]) expect((await post(a.rootUrl + route, config)).status).toBe(400);
+        }
+        const part = { type: "input_text", text: "hello", prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } };
+        expect((await post(a.childUrl + "/responses", { prompt_cache_options: { ttl: "30m" },
+            input: [{ role: "developer", content: [part] }] })).status).toBe(400);
+        expect(hits).toBe(0);
+        expect(await a.finish()).toMatchObject({ violations: [], refused: false,
+            relay: { calls: [], capacityRefusals: 0 } });
+    } finally { await relay.stop(); await mock.stop(true); }
+});
+
+test("short cache lifetimes pass and user data cannot be mistaken for retention options", async () => {
+    const mock = upstreamMock();
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        const text = 'ttl: 12h, "prompt_cache_retention": "24h"';
+        const properties = { ttl: { type: "string", default: "12h" }, prompt_cache_retention: { type: "string" } };
+        const tools = [{ type: "function", name: "lookup", parameters: { type: "object", properties } }];
+        const data = { tools, metadata: { ttl: "12h", prompt_cache_retention: "12h" }, prompt_cache_key: "12h" };
+        const input = [{ role: "user", content: [{ type: "input_text", text,
+            prompt_cache_breakpoint: { mode: "explicit", ttl: "30m" } }] }];
+        for (const options of [{ prompt_cache_options: { mode: "explicit", ttl: "30m" } },
+            { prompt_cache_retention: "in_memory" }, { prompt_cache_ttl: "5m" },
+            { cache_control: { type: "ephemeral", ttl: "5m" } }, { prompt_cache: null }]) {
+            expect((await post(a.rootUrl + "/responses", { ...data, ...options, input, instructions: text })).status).toBe(200);
+            expect((await post(a.childUrl + "/chat/completions", { ...data, ...options,
+                messages: [{ role: "user", content: text }] })).status).toBe(200);
+        }
+        const result = await a.finish();
+        expect(result.violations).toEqual([]);
+        expect(result.relay.calls).toHaveLength(10);
+    } finally { await relay.stop(); await mock.stop(true); }
+});
+
 test("all output fields clamp to the common ceiling and malformed ceilings never dispatch", async () => {
     const bodies: any[] = [];
     const mock = upstreamMock(async req => {
@@ -2414,6 +2468,138 @@ test("all output fields clamp to the common ceiling and malformed ceilings never
 
 const primeRates = { model: tariff.model, maxInputTokens: 1_050_000, inputMicrosPerMillion: 2_000_000,
     cachedMicrosPerMillion: 100_000, cacheWriteMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 10_000_000 };
+
+for (const chat of [false, true]) for (const stream of [false, true]) {
+    const route = chat ? "/chat/completions" : "/responses";
+    const label = route + (stream ? " SSE" : " JSON");
+    function reply(usage: object) {
+        const value = chat ? { choices: [], usage } : { status: "completed", usage };
+        return stream ? sse(chat ? value : { type: "response.completed", response: value }) : Response.json(value);
+    }
+    const details = chat ? "prompt_tokens_details" : "input_tokens_details";
+    test("gpt-6.2-sol standard cache write breakdown bills once on " + label, async () => {
+        const rates = { ...primeRates, model: "gpt-6.2-sol" };
+        const usage = chat ? { prompt_tokens: 1200, completion_tokens: 2 } : { input_tokens: 1200, output_tokens: 2 };
+        const empty = { ttl_30m_tokens: 0, ttl_12h_tokens: 0 };
+        const split = { ...empty, ttl_30m_tokens: 1024 };
+        const writes = { cache_write_tokens: 1024, cache_write_tokens_details: split };
+        const reports = [
+            { [details]: { cached_tokens: 64, cache_write_tokens: 0, cache_write_tokens_details: empty } },
+            { [details]: { cached_tokens: 64, ...writes } },
+            { ...writes, [details]: { cached_tokens: 64 } },
+            { ...writes, [details]: { cached_tokens: 64, ...writes } },
+            { cache_write_tokens_details: split, [details]: { cached_tokens: 64 } },
+        ];
+        let index = 0;
+        const mock = upstreamMock(() => reply({ ...usage, ...reports[index++] }));
+        const relay = startRelay({ upstream: mock.url.origin, tariff: rates });
+        try {
+            const a = relay.openAttempt();
+            for (const _ of reports) {
+                const result = await post(a.rootUrl + route, { model: rates.model, input: "x".repeat(1200), stream });
+                expect(result.status).toBe(200);
+                expect(await result.text()).toContain("cache_write_tokens_details");
+            }
+            const result = await a.finish();
+            expect(result.violations).toEqual([]);
+            expect(result.relay.calls.map(c => [c.cacheWriteTokens, c.costMicros, !!c.estimated])).toEqual([
+                [0, 2299, false], ...Array(4).fill([1024, 2811, false]),
+            ]);
+        } finally { await relay.stop(); await mock.stop(true); }
+    });
+
+    test("12h cache writes block retries and retain the extended rate on " + label, async () => {
+        const usage = chat ? { prompt_tokens: 128, completion_tokens: 1 } : { input_tokens: 128, output_tokens: 1 };
+        for (const report of [extendedWrites, { [details]: extendedWrites }, { ...extendedWrites, [details]: extendedWrites }]) {
+            const mock = upstreamMock(() => reply({ ...usage, ...report }));
+            const relay = startRelay({ upstream: mock.url.origin, tariff: { ...primeRates, maxInputTokens: 128, maxOutputTokens: 1 } });
+            try {
+                const a = relay.openAttempt();
+                const response = await post(a.rootUrl + route, { stream, input: "x".repeat(128) });
+                expect(await response.text()).toBe("");
+                expect((await post(a.childUrl + route)).status).toBe(429);
+                const result = await a.finish();
+                expect(result.violations).toContain(extendedFault);
+                expect(result.violations).toContain("reservation exceeded");
+                expect(result.relay.calls).toMatchObject([{ estimated: true, inputTokens: 128, outputTokens: 1, costMicros: 650 }]);
+            } finally { await relay.stop(); await mock.stop(true); }
+        }
+    });
+
+    test("malformed cache write breakdowns retain the reservation on " + label, async () => {
+        const usage = chat ? chatUsage : responseUsage;
+        for (const split of [null, [], 1, "bad", { ttl_12h_tokens: -1 }, { ttl_12h_tokens: "1" },
+            { ttl_12h_tokens: 0.5 }, { ttl_12h_tokens: null }, { ttl_30m_tokens: Number.MAX_SAFE_INTEGER + 1 },
+            { ttl_30m_tokens: -1 }, { ttl_30m_tokens: "4" }, { ttl_30m_tokens: 4.5 },
+            { ttl_30m_tokens: 5, ttl_12h_tokens: 0 }, { ttl_30m_tokens: 4, ttl_12h_tokens: 1 }]) {
+            await expectRejectedEnvelope(route, reply({ ...usage, cache_write_tokens: 4,
+                [details]: { cache_write_tokens_details: split } }), "invalid cache write usage");
+        }
+    });
+}
+
+test("12h cache writes on failures, interrupted streams or contradictory envelopes cannot become free", async () => {
+    const usage = { input_tokens: 128, output_tokens: 0, ...extendedWrites };
+    const failedBill = { type: "response.failed", response: { status: "failed", usage } };
+    for (const wire of [
+        () => Response.json(failedBill.response),
+        () => Response.json({ error: "busy", usage }, { status: 503 }),
+        () => eventStream(errorEvent + frame(failedBill)),
+        () => eventStream(frame({ type: "response.in_progress", response: { status: "in_progress", usage } })),
+        () => eventStream("event: response.completed\n" + frame(failedBill)),
+        () => eventStream(frame({ choices: [], usage: { prompt_tokens: 128, completion_tokens: 0,
+            prompt_tokens_details: extendedWrites } }).replaceAll("\n", "\r")),
+    ]) {
+        const mock = upstreamMock(wire);
+        const relay = startRelay({ upstream: mock.url.origin, tariff: { ...primeRates, maxInputTokens: 128, maxOutputTokens: 1 } });
+        try {
+            const a = relay.openAttempt();
+            await (await post(a.rootUrl + "/responses", { input: "x".repeat(128), stream: true })).text();
+            const result = await a.finish();
+            expect(result.violations).toContain(extendedFault);
+            expect(result.relay.calls).toMatchObject([{ estimated: true, costMicros: 640 }]);
+        } finally { await relay.stop(); await mock.stop(true); }
+    }
+});
+
+test("cache write details cannot contradict aliases, exceed input or release an unused reservation", async () => {
+    const writes = { cache_write_tokens: 4, cache_write_tokens_details: { ttl_30m_tokens: 4, ttl_12h_tokens: 0 } };
+    for (const fields of [
+        { ...writes, cache_creation_input_tokens: 3 },
+        { ...writes, input_tokens_details: { cache_write_tokens_details: { ttl_30m_tokens: 2 } } },
+        { ...writes, cache_write_tokens: "4" }, { ...writes, cache_write_tokens: null },
+        { cache_write_tokens_details: { ttl_30m_tokens: 13 } },
+        { ...writes, input_tokens_details: { cached_tokens: 9 } },
+    ]) {
+        await expectRejectedEnvelope("/responses", Response.json({ status: "completed", usage: {
+            ...responseUsage, ...fields } }), "invalid cache write usage");
+    }
+    const mock = upstreamMock(() => Response.json({ status: "completed",
+        usage: { input_tokens: 128, output_tokens: 0, ...extendedWrites } }));
+    const relay = startRelay({ upstream: mock.url.origin, tariff: primeRates });
+    try {
+        const a = relay.openAttempt();
+        await post(a.rootUrl + "/responses", fullReservation(68_000, false, false));
+        const result = await a.finish();
+        expect(result.violations).toContain(extendedFault);
+        expect(result.relay.calls).toMatchObject([{ estimated: true, costMicros: 250_000 }]);
+    } finally { await relay.stop(); await mock.stop(true); }
+});
+
+test("a duplicate usage key cannot erase a nested 12h cache charge", async () => {
+    const raw = '{"status":"completed","usage":{"input_tokens":128,"output_tokens":1,"input_tokens_details":' +
+        '{"cache_write_tokens":128,"cache_write_tokens_details":{"\\u0074tl_12h_tokens":128}}},' +
+        '"usage":{"input_tokens":1,"output_tokens":0}}';
+    const mock = upstreamMock(() => new Response(raw));
+    const relay = startRelay({ upstream: mock.url.origin, tariff: { ...primeRates, maxInputTokens: 128, maxOutputTokens: 1 } });
+    try {
+        const a = relay.openAttempt();
+        expect((await post(a.rootUrl + "/responses", { input: "x".repeat(128) })).status).toBe(502);
+        const result = await a.finish();
+        expect(result.violations).toContain(duplicateFault);
+        expect(result.relay.calls).toMatchObject([{ estimated: true, costMicros: 650 }]);
+    } finally { await relay.stop(); await mock.stop(true); }
+});
 
 test("four 48 KB calls overlap at one token per byte under an affordable synthetic tariff", async () => {
     const release = Promise.withResolvers<void>();

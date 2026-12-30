@@ -210,8 +210,12 @@ Only the relay supplies upstream authorization. Both JSON and SSE replies
 must match the requested endpoint. Chat chunks require a `choices` array
 and permit usage only at the top level. Chat SSE accepts only the default
 event name or `message`. The empty-choices usage chunk is provisional
-until `[DONE]`. Responses SSE requires a `response.*` payload type,
-matching any non-default event name, and usage belongs in `response.usage`.
+until `[DONE]`. Responses SSE accepts `response.*` events with usage in
+`response.usage`. It also forwards an unbilled `event: error` with type
+`error` and no generated output. A non-default event name must match the
+payload type. Only one `response.failed` may follow that error, immediately.
+Its valid usage settles the call. If the error stands alone or the failure
+has no usage, Rule G charges one reservation.
 Responses JSON carries its terminal status and usage at the top level.
 The relay rejects repeated JSON keys after decoding escapes, including in
 nested objects. Structured items cannot contain another endpoint's envelope
@@ -251,6 +255,15 @@ dispatch on either endpoint for top-level `previous_response_id`,
 priority service.
 A bill above the reservation invalidates the run.
 
+Both endpoints return 400 without a charge for extended cache retention
+(`12h`, `24h`) or unknown cache options. The relay checks
+[`prompt_cache_options.ttl` and explicit `prompt_cache_breakpoint.ttl` overrides](https://developers.openai.com/api/docs/guides/prompt-caching),
+as well as top-level `prompt_cache_retention`, `prompt_cache_ttl`,
+`cache_control` and `prompt_cache`. Omitted or null settings and the short
+values `30m`, `in_memory`, `5m` and `ephemeral` pass the retention check.
+Message text, tool schemas, metadata and the routing key `prompt_cache_key`
+do not set retention.
+
 All four arms share a 524,288-token, USD 0.50 attempt budget. Before dispatch,
 each call reserves one token per wire byte plus the forwarded output limit
 (clamped to 8,000). At USD 2.50/M input and USD 10/M output, 47,600 bytes
@@ -265,7 +278,16 @@ output limits. Version 0.1 measures unthrottled parallel client speed separately
 Reserve input at the highest input rate. Price cache reads and writes separately
 as disjoint input subsets. `cacheWriteMicrosPerMillion` defaults to the
 ordinary input rate. Round the sum up once per call using integer arithmetic.
-HTTP 4xx and 5xx replies without generated output release capacity and reach
+The relay checks `cache_write_tokens_details` on usage and under
+`input_tokens_details` or `prompt_tokens_details`. The `ttl_30m_tokens` and
+`ttl_12h_tokens` counts must be nonnegative safe integers. Their sum cannot
+exceed the reported write total and supplies it when omitted. Repeated
+counts must agree. Any positive `ttl_12h_tokens`, even on an interim or
+failed response, blocks dispatch and scoring. The audit retains at least
+the reservation and prices those tokens at 2.5 times the ordinary input
+rate, counting each once. The protocol v6 tariff stays unchanged.
+
+HTTP 4xx and 5xx replies without generated output or cache writes release capacity and reach
 the client with their original status and body. The receipt records
 `failed: true`, `httpStatus` and zero usage.
 
