@@ -1,0 +1,324 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn duration(v: &Node) -> Result<u64> {
+    let (mut total, mut last) = (0u64,u64::MAX);
+    let mut rest = v.text()?.trim();
+    let err = || v.err("invalid duration");
+    while !rest.is_empty() {
+        let n = rest.find(|c: char| !c.is_ascii_digit()).ok_or_else(err)?;
+        let unit = match rest.as_bytes()[n] {
+            b'd' => 86400000, b'h' => 3600000, b'm' => 60000, b's' => 1000, _ => return Err(err()),
+        };
+        if unit >= last { return Err(err()); }
+        let count = rest[..n].parse::<u64>().map_err(|_| err())?;
+        total = count.checked_mul(unit).and_then(|n| n.checked_add(total)).ok_or_else(err)?;
+        last = unit;
+        rest = &rest[n+1..];
+    }
+    v.check(total > 0, "empty budget")?;
+    Ok(total)
+}
+
+fn local(dir: &Path, name: &str, at: &Node) -> Result<PathBuf> {
+    let path = Path::new(name);
+    at.check(!path.is_absolute() && !name.split('/').any(|s| s == ".."), "expected local file")?;
+    let resolved = fs::canonicalize(dir.join(path)).map_err(|e| at.err(&format!("{name}: {e}")))?;
+    at.check(resolved.starts_with(dir) && resolved.is_file(), "file outside machine")?;
+    Ok(resolved)
+}
+
+fn placeholders(text: &str, first: usize, m: &Node, s: &Node) -> Result<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let doubled = rest.starts_with("{{");
+        let (start,end) = if doubled { (2,"}}") } else { (1,"}") };
+        let inner = &rest[start..];
+        let Some(close) = inner.find(end) else {
+            if doubled { return Err(format!("{}: unclosed placeholder",first + text[..text.len()-rest.len()].matches('\n').count())); }
+            out.push('{');
+            rest = inner;
+            continue;
+        };
+        let name = inner[..close].trim();
+        if ident(name) {
+            let known = m.get("params").has(name) || s.get("inputs").has(name);
+            if !policy::placeholder(doubled,known) {
+                let line = text[..text.len()-rest.len()].matches('\n').count()+first;
+                return Err(format!("{line}: invalid placeholder {name}"));
+            }
+            out.push_str(&format!("{{{name}}}"));
+        } else { out.push_str(&rest[..start+close+end.len()]); }
+        rest = &inner[close+end.len()..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn rubric(raw: &str, m: &Node, s: &Node) -> Result<String> {
+    let root = toml(raw)?;
+    root.schema("rule")?;
+    let rules = root.need("rule")?;
+    rules.check(rules.kind == Kind::Array && !rules.fields.is_empty(), "empty rubric")?;
+    let mut seen = BTreeSet::new();
+    let mut out = String::from("\n\n## Rubric\n\nJudge against these rules. Each finding names the rule it falls under and carries that rule's severity unless the evidence argues for another.\n");
+    for rule in rules.items() {
+        rule.schema("id default check")?;
+        let (id, level, check) = (rule.string("id")?,rule.string("default")?,rule.string("check")?.trim());
+        rule.get("id").check(id.split('.').all(word) && seen.insert(id), "invalid rule id")?;
+        rule.get("default").check(matches!(level,"blocker"|"major"|"minor"|"nit"), "invalid severity")?;
+        rule.get("check").check(!check.is_empty(), "empty rule")?;
+        let check = placeholders(check,rule.get("check").line,m,s)?;
+        out.push_str(&format!("\n- `{id}` ({level}): {check}"));
+    }
+    Ok(out)
+}
+
+fn agent(dir: &Path, m: &Node, s: &Node, context: Option<&str>, details: &str) -> Result<String> {
+    let a = s.need("agent")?;
+    a.schema("prompt role model thinking name rubric")?;
+    let name = a.string("prompt")?;
+    a.get("prompt").check(name.ends_with(".md"), "expected Markdown prompt")?;
+    let mut prompt = String::new();
+    if let Some(text) = context {
+        prompt.push_str(&placeholders(text.trim_end(),1,m,s).map_err(|e| format!("prompts/_context.md:{e}"))?);
+        prompt.push_str("\n\n");
+    }
+    let body = read(&local(dir,name,a.get("prompt"))?)?;
+    prompt.push_str(&placeholders(body.trim_end(),1,m,s).map_err(|e| format!("{name}:{e}"))?);
+    if a.has("rubric") {
+        let file = a.string("rubric")?;
+        let raw = read(&local(dir,file,a.get("rubric"))?)?;
+        prompt.push_str(&rubric(&raw,m,s).map_err(|e| format!("{file}:{e}"))?);
+    }
+    if !details.is_empty() {
+        let fields = s.get("outputs").fields.iter().map(|(k,_)| format!("{k}=...")).collect::<Vec<_>>();
+        prompt.push_str(&format!("\n\n## Outputs\n\nBefore you finish, hand back your outputs from your Python REPL:\n\n    await rlm.factory.emit({})\n\n{details}",fields.join(", ")));
+        prompt.push_str("\nThe call checks every value and raises with the exact field when one is wrong; fix it and call again. Each call sets the outputs it names, and a later call replaces them. A file output takes a path, and the file is copied when you emit it.");
+    }
+    if !s.get("inputs").fields.is_empty() {
+        prompt.push_str(if details.is_empty() { "\n\n## Inputs\n\n" } else { " " });
+        prompt.push_str("Your inputs, as typed values, are `await rlm.factory.inputs()`.");
+    }
+    let mut result = vec![("prompt",quote(&prompt))];
+    let mut role = a;
+    if a.has("role") {
+        let key = a.string("role")?;
+        a.get("role").check(!a.has("model") && m.get("roles").has(key), "unknown or conflicting role")?;
+        role = m.get("roles").get(key);
+    }
+    for key in ["name","model","thinking"] {
+        let source = if a.has(key) { a } else { role };
+        if source.has(key) {
+            let val = source.string(key)?;
+            source.get(key).check(!val.trim().is_empty() && (key != "name" || val.chars().count() <= 64), "invalid agent field")?;
+            result.push((key,quote(val)));
+        }
+    }
+    Ok(object(result))
+}
+
+fn python(dir: &Path, s: &Node) -> Result<String> {
+    let run = s.need("run")?;
+    let (file, func) = run.text()?.split_once(':').ok_or_else(|| run.err("expected module.py:function"))?;
+    let path = local(dir,file,run)?;
+    let module = Path::new(file).file_stem().and_then(|x| x.to_str()).unwrap_or("");
+    run.check(file.ends_with(".py") && ident(module) && ident(func), "invalid Python target")?;
+    let code = read(&path)?;
+    let prefix = format!("def {func}");
+    run.check(code.lines().any(|line| line.strip_prefix("async ").unwrap_or(line)
+        .strip_prefix(&prefix).is_some_and(|r| r.trim_start().starts_with('('))), "missing function")?;
+    let parent = dir.join(file).parent().unwrap().display().to_string();
+    Ok(object([("import",quote(module)),("callable",quote(func)),("path",quote(&parent))]))
+}
+
+fn port(name: &str, ty: &str) -> Vec<(&'static str,String)> {
+    vec![("name",quote(name)), ("type",quote(if ty.trim() == "text" { "text" } else { "json" }))]
+}
+
+fn state(dir: &Path, m: &Node, id: &str, s: &Node, context: Option<&str>, run_budget: u64) -> Result<String> {
+    s.schema("entry kind agent run inputs outputs next route join max_entries retries budget failure_policy foreach resident")?;
+    bounds(s,&[("max_entries",1,1_000_000),("retries",0,10)])?;
+    let entry = s.flag("entry")?;
+    let py = s.has("kind");
+    if py { s.get("kind").check(s.string("kind")? == "python" && !s.has("agent"), "invalid state kind")?; }
+    else { s.check(!s.has("run"), "run needs Python state")?; }
+    let outputs = s.get("outputs");
+    let inputs = s.get("inputs");
+    for table in [outputs,inputs] { table.check(!table.present() || table.kind == Kind::Object, "expected table")?; }
+    let (emit, details) = types::emit(outputs,m.get("types"),py)?;
+    let mut fields = vec![("id",quote(id))];
+    if entry { fields.push(("entry","true".into())); }
+    if py { fields.push(("python",python(dir,s)?)); }
+    else { fields.push(("subagent",agent(dir,m,s,context,&details)?)); }
+    let mut ports = Vec::new();
+    let each = s.get("foreach");
+    let mut fanout = false;
+    for (key,v) in &inputs.fields {
+        v.check(ident(key) && !m.get("params").has(key), "invalid input name")?;
+        let raw = v.text()?;
+        let source = raw.strip_suffix('?').unwrap_or(raw);
+        let (from,slot) = source.split_once('.').ok_or_else(|| v.err("expected state.port"))?;
+        let src = m.get("states").get(from);
+        let ty = src.get("outputs").get(slot);
+        let code = if !ty.present() || src.flag("resident")? { 0 } else if ty.value.trim() == "text" { 1 } else { 2 };
+        let optional = raw.ends_with('?');
+        v.check(policy::binding(code,if ty.value.trim()=="text" {1} else {2},entry || from == id,optional), "missing or incompatible input port")?;
+        let mut p = port(key,&ty.value);
+        p.push(("from",quote(source)));
+        if optional { p.push(("optional","true".into())); }
+        ports.push(object(p));
+        if each.get("over").value == *key { fanout = ty.value.trim() == "json" || types::list(ty.value.trim()).is_some(); }
+    }
+    if !ports.is_empty() { fields.push(("inputs",array(ports))); }
+    if !outputs.fields.is_empty() {
+        fields.push(("outputs",array(outputs.fields.iter().map(|(k,v)| object(port(k,&v.value))))));
+    }
+    fields.push(("emit",emit));
+    for key in ["max_entries","retries","failure_policy"] {
+        if s.has(key) { fields.push((key,s.get(key).json())); }
+    }
+    if s.has("budget") {
+        let ms = duration(s.get("budget"))?;
+        s.get("budget").check(ms <= run_budget, "state exceeds run budget")?;
+        fields.push(("budget_ms",ms.to_string()));
+    }
+    if each.present() {
+        each.schema("over max")?;
+        each.need("max")?.number(1,256)?;
+        each.need("over")?.text()?;
+        each.check(!py && !s.flag("resident")? && fanout, "foreach needs a list or JSON input")?;
+        fields.push(("foreach",each.json()));
+    }
+    if s.flag("resident")? {
+        s.get("resident").check(!py && !s.has("retries") && policy::terminal(true,
+            (s.get("next").strings(true)?.len() + s.get("route").fields.len()) as u64,outputs.fields.len() as u64),
+            "resident must be a terminal agent without outputs or retries")?;
+        fields.push(("lifecycle",quote("resident")));
+    }
+    Ok(object(fields))
+}
+
+fn transitions(m: &Node) -> Result<String> {
+    let states = m.need("states")?;
+    let mut graph = BTreeMap::new();
+    let mut edges = Vec::new();
+    let mut queue = Vec::new();
+    for (id,s) in &states.fields {
+        if s.flag("entry")? { queue.push(id.as_str()); }
+        let mut successors = BTreeSet::new();
+        let next = s.get("next");
+        for dst in next.strings(true)? {
+            next.check(states.has(dst) && successors.insert(dst), "unknown or duplicate successor")?;
+            if states.get(dst).get("join").fields.is_empty() {
+                edges.push(object([("from",quote(id)),("to",quote(dst))]));
+            }
+        }
+        let route = s.get("route");
+        if route.present() {
+            route.check(successors.is_empty() && route.kind == Kind::Object, "use next or route")?;
+            let on = route.string("on")?;
+            let (output,field) = on.split_once('.').map(|(p,f)| (p,Some(f))).unwrap_or((on,None));
+            let mut ty = s.get("outputs").get(output);
+            if let Some(key) = field { ty = m.get("types").get(ty.value.trim()).get(key); }
+            let boolean = ty.value.trim() == "bool";
+            let variants = if boolean { vec!["true","false"] } else { types::variants(ty.value.trim()).unwrap_or_default() };
+            let covered = variants.iter().filter(|v| **v != "on" && route.has(v)).count();
+            route.check(policy::route(variants.len() as u64,route.fields.len() as u64-1,covered as u64),
+                "route must cover exactly the enum or bool values")?;
+            for val in variants {
+                let dst = route.string(val)?;
+                route.get(val).check(states.has(dst) && states.get(dst).get("join").fields.is_empty(), "invalid route target")?;
+                successors.insert(dst);
+                let mut guard = vec![("output",quote(output)),("op",quote("eq")),("value",if boolean { val.into() } else { quote(val) })];
+                if let Some(f) = field { guard.push(("path",quote(f))); }
+                edges.push(object([("from",quote(id)),("to",quote(dst)),("when",object(guard))]));
+            }
+        }
+        let join = s.get("join");
+        let names = join.strings(false)?;
+        if !names.is_empty() {
+            let distinct: BTreeSet<_> = names.iter().copied().collect();
+            let mut incoming = BTreeSet::new();
+            for (other, src) in &states.fields {
+                if src.get("next").strings(true)?.contains(&id.as_str()) { incoming.insert(other.as_str()); }
+            }
+            join.check(policy::join(names.len() as u64,distinct.len() as u64,incoming.len() as u64,
+                distinct.intersection(&incoming).count() as u64), "join members must match incoming next edges")?;
+            edges.push(object([("from",array(names.into_iter().map(quote))),("to",quote(id))]));
+        }
+        graph.insert(id.as_str(),successors);
+    }
+    let entries = queue.len();
+    let mut reached = BTreeSet::new();
+    while let Some(id) = queue.pop() {
+        if reached.insert(id) { queue.extend(graph[id].iter().copied()); }
+    }
+    if !policy::coverage(entries as u64,states.fields.len() as u64,reached.len() as u64) {
+        if entries == 0 {
+            let at = states.items().find(|s| s.has("entry")).map(|s| s.get("entry")).unwrap_or(states);
+            return Err(at.err("missing entry state"));
+        }
+        for (id,s) in &states.fields { s.check(reached.contains(id.as_str()), &format!("unreachable state {id}"))?; }
+        return Err(states.err("invalid state count"));
+    }
+    Ok(array(edges))
+}
+
+pub fn compile(m: &Node, root: &Path, given: Option<&[String]>) -> Result<Machine> {
+    m.schema("format name version description author params run roles types states")?;
+    m.need("format")?.number(1,1)?;
+    let name = m.string("name")?;
+    m.get("name").check(machine_name(name), "invalid machine name")?;
+    let version = m.need("version")?.number(1,u64::MAX)?;
+    let description = m.string("description")?;
+    m.get("description").check(!description.trim().is_empty(), "empty description")?;
+    let author = if m.has("author") { m.get("author").text()? } else { "" };
+    for k in ["states","params","roles","types"] {
+        let table = m.get(k);
+        table.check(!table.present() || table.kind == Kind::Object, "expected table")?;
+    }
+    let states = m.need("states")?;
+    states.check((1..=1024).contains(&states.fields.len()), "expected 1 to 1024 states")?;
+    let dir = fs::canonicalize(root).map_err(|e| m.err(&e.to_string()))?;
+    let context = if dir.join("prompts/_context.md").exists() {
+        Some(read(&local(&dir,"prompts/_context.md",m)?)?)
+    } else { None };
+    for role in m.get("roles").items() {
+        role.schema("model thinking")?;
+        role.string("model")?;
+        if role.has("thinking") { role.get("thinking").text()?; }
+    }
+    types::records(m.get("types"))?;
+    let params = types::params(m.get("params"),m.get("types"),given)?;
+    let run = m.get("run");
+    run.schema("budget max_parallel max_children max_transitions failure_policy")?;
+    bounds(run,&[("max_parallel",1,64),("max_children",1,1_000_000),("max_transitions",1,10_000)])?;
+    let mut settings = Vec::new();
+    let mut budget = u64::MAX;
+    if run.has("budget") {
+        budget = duration(run.get("budget"))?;
+        settings.push(("budget_ms",budget.to_string()));
+    }
+    for k in ["max_parallel","max_children","max_transitions","failure_policy"] {
+        if run.has(k) { settings.push((k,run.get(k).json())); }
+    }
+    let mut spec = vec![("run",object(settings))];
+    if params != "{}" { spec.push(("params",params)); }
+    let mut labels = BTreeSet::new();
+    let mut compiled = Vec::new();
+    for (id,s) in &states.fields {
+        s.check(state_id(id), "invalid state id")?;
+        let label = s.get("agent").get("name");
+        label.check(!label.present() || labels.insert(&label.value), "duplicate label")?;
+        compiled.push(state(&dir,m,id,s,context.as_deref(),budget)?);
+    }
+    spec.push(("states",array(compiled)));
+    spec.push(("transitions",transitions(m)?));
+    Ok(Machine { name: name.to_string(), version: version.to_string(), description: description.to_string(),
+        author: author.to_string(), count: states.fields.len(), spec: object(spec) })
+}

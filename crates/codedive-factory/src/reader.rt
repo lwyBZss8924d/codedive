@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::{Document, Value};
+
+pub struct Node {
+    pub line: usize,
+    pub kind: Kind,
+    pub value: String,
+    pub fields: Vec<(String, Node)>,
+}
+
+static MISSING: Node = Node { line: 0, kind: Kind::Null, value: String::new(), fields: Vec::new() };
+
+impl Node {
+    fn new(line: usize, kind: Kind) -> Self {
+        Self { line, kind, value: String::new(), fields: Vec::new() }
+    }
+    pub fn get(&self, key: &str) -> &Node {
+        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v).unwrap_or(&MISSING)
+    }
+    pub fn has(&self, key: &str) -> bool { self.get(key).line > 0 }
+    pub fn present(&self) -> bool { self.kind != Kind::Null }
+    pub fn err(&self, msg: &str) -> String { format!("{}: {msg}", self.line.max(1)) }
+    pub fn check(&self, ok: bool, msg: &str) -> Result<()> {
+        if ok { Ok(()) } else { Err(self.err(msg)) }
+    }
+    pub fn schema(&self, names: &str) -> Result<()> {
+        if self.line == 0 { return Ok(()); }
+        self.check(self.kind == Kind::Object, "expected table")?;
+        for (k, v) in &self.fields {
+            v.check(names.split_whitespace().any(|name| name == k), &format!("unknown key {k}"))?;
+        }
+        Ok(())
+    }
+    pub fn need(&self, key: &str) -> Result<&Node> {
+        self.check(self.has(key), &format!("missing {key}"))?;
+        Ok(self.get(key))
+    }
+    pub fn text(&self) -> Result<&str> {
+        self.check(self.kind == Kind::String, "expected string")?;
+        Ok(&self.value)
+    }
+    pub fn string(&self, key: &str) -> Result<&str> {
+        let v = self.need(key)?;
+        let s = v.text()?;
+        v.check(!s.is_empty(), &format!("empty {key}"))?;
+        Ok(s)
+    }
+    pub fn flag(&self, key: &str) -> Result<bool> {
+        let v = self.get(key);
+        v.check(v.line == 0 || v.kind == Kind::Bool, &format!("expected boolean {key}"))?;
+        Ok(v.value == "true")
+    }
+    pub fn number(&self, min: u64, max: u64) -> Result<u64> {
+        let n = self.value.parse::<u64>().ok();
+        n.filter(|n| self.kind == Kind::Number && (min..=max).contains(n))
+            .ok_or_else(|| self.err(&format!("expected integer in {min}..{max}")))
+    }
+    pub fn items(&self) -> impl Iterator<Item=&Node> { self.fields.iter().map(|(_, v)| v) }
+    pub fn strings(&self, single: bool) -> Result<Vec<&str>> {
+        if single && self.kind == Kind::String { return Ok(vec![self.text()?]); }
+        self.check(!self.present() || self.kind == Kind::Array, "expected list")?;
+        self.items().map(Node::text).collect()
+    }
+    pub fn json(&self) -> String {
+        match self.kind {
+            Kind::String => quote(&self.value),
+            Kind::Object => object(self.fields.iter().map(|(k, v)| (k.as_str(), v.json()))),
+            Kind::Array => array(self.items().map(Node::json)),
+            _ => self.value.clone(),
+        }
+    }
+    fn insert(&mut self, key: String, v: Node) -> Result<()> {
+        v.check(!self.has(&key), &format!("duplicate key {key}"))?;
+        self.fields.push((key, v));
+        Ok(())
+    }
+}
+
+pub fn json(source: &str, line: usize) -> Result<Node> {
+    fn read(v: Value<'_>, line: usize, depth: usize) -> Result<Node> {
+        let mut node = Node::new(line, v.kind());
+        node.check(depth <= 256, "JSON nesting limit")?;
+        match v.kind() {
+            Kind::Object => for (k, val) in v.members() { node.insert(k, read(val, line, depth+1)?)?; },
+            Kind::Array => for val in v.items() { node.fields.push((String::new(), read(val, line, depth+1)?)); },
+            Kind::String => node.value = v.text().ok_or_else(|| node.err("invalid string"))?,
+            _ => node.value = v.raw().to_string(),
+        }
+        Ok(node)
+    }
+    let doc = Document::parse(source).map_err(|e| {
+        let n = source.as_bytes()[..e.offset()].iter().filter(|b| **b == b'\n').count();
+        format!("{}: invalid JSON", line + n)
+    })?;
+    read(doc.root(), line, 0)
+}
+
+struct Reader<'a> { rest: &'a str, line: usize }
+
+impl Reader<'_> {
+    fn take(&mut self, token: &str) -> bool {
+        if let Some(rest) = self.rest.strip_prefix(token) {
+            self.rest = rest;
+            if token == "\n" { self.line += 1; }
+            true
+        } else { false }
+    }
+    fn space(&mut self) { self.rest = self.rest.trim_start_matches([' ', '\t']); }
+    fn skip(&mut self) {
+        loop {
+            self.space();
+            if self.rest.starts_with('#') { self.rest = &self.rest[self.rest.find('\n').unwrap_or(self.rest.len())..]; }
+            if !self.take("\n") { break; }
+        }
+    }
+    fn expect(&mut self, token: &str) -> Result<()> {
+        self.space();
+        if self.take(token) { Ok(()) } else { Err(format!("{}: expected {token}", self.line)) }
+    }
+    fn quoted(&mut self) -> Result<String> {
+        let raw = self.rest;
+        let delim = raw.as_bytes()[0];
+        let mut escaped = false;
+        for (i, b) in raw.bytes().enumerate().skip(1) {
+            if b < 32 && b != b'\t' { break; }
+            if b == delim && !escaped {
+                self.rest = &raw[i+1..];
+                if delim == b'\'' { return Ok(raw[1..i].to_string()); }
+                return json(&raw[..=i].replace('\t', "\\t"), self.line).map(|v| v.value);
+            }
+            escaped = !escaped && b == b'\\';
+        }
+        Err(format!("{}: unterminated string", self.line))
+    }
+    fn key(&mut self) -> Result<String> {
+        self.space();
+        if self.rest.starts_with(['"', '\'']) { return self.quoted(); }
+        let n = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || b"_-".contains(b)).count();
+        if n == 0 { return Err(format!("{}: expected key", self.line)); }
+        let name = self.rest[..n].to_string();
+        self.rest = &self.rest[n..];
+        Ok(name)
+    }
+    fn value(&mut self, depth: usize) -> Result<Node> {
+        self.space();
+        let mut v = Node::new(self.line, Kind::String);
+        v.check(depth <= 40, "TOML nesting limit")?;
+        if self.rest.starts_with(['"', '\'']) {
+            v.value = self.quoted()?;
+        } else if self.take("[") {
+            v.kind = Kind::Array;
+            self.skip();
+            while !self.take("]") {
+                v.fields.push((String::new(), self.value(depth+1)?));
+                self.skip();
+                if self.take("]") { break; }
+                self.expect(",")?;
+                self.skip();
+            }
+        } else if self.take("{") {
+            v.kind = Kind::Object;
+            v.value = "inline".into();
+            self.skip();
+            while !self.take("}") {
+                let name = self.key()?;
+                self.expect("=")?;
+                v.insert(name, self.value(depth+1)?)?;
+                self.skip();
+                if self.take("}") { break; }
+                self.expect(",")?;
+                self.skip();
+            }
+        } else {
+            let end = self.rest.find([' ', '\t', '\n', '#', ',', '}', ']']).unwrap_or(self.rest.len());
+            let word = &self.rest[..end];
+            self.rest = &self.rest[end..];
+            if matches!(word, "true" | "false") {
+                v.kind = Kind::Bool;
+                v.value = word.into();
+            } else {
+                let digits = word.strip_prefix('+').unwrap_or(word);
+                v.check(!digits.starts_with(['-','+']) || digits == word, "invalid sign")?;
+                let b = digits.as_bytes();
+                for (i, c) in b.iter().enumerate() {
+                    if *c == b'_' { v.check(i > 0 && b[i-1].is_ascii_digit() && b.get(i+1).is_some_and(u8::is_ascii_digit), "bad number")?; }
+                }
+                v = json(&digits.replace('_', ""), self.line).map_err(|_| v.err("invalid TOML value"))?;
+                v.check(v.kind == Kind::Number, "expected TOML value")?;
+            }
+        }
+        Ok(v)
+    }
+}
+
+pub fn toml(source: &str) -> Result<Node> {
+    let text = source.replace("\r\n", "\n");
+    let mut r = Reader { rest: &text, line: 1 };
+    let mut root = Node::new(1, Kind::Object);
+    let mut section = Vec::new();
+    r.skip();
+    while !r.rest.is_empty() {
+        let line = r.line;
+        let header = r.take("[");
+        let repeated = header && r.take("[");
+        let mut path = if header { Vec::new() } else { section.clone() };
+        loop {
+            path.push(r.key()?);
+            r.space();
+            if !r.take(".") { break; }
+        }
+        if path.len() > 40 { return Err(format!("{line}: too many key segments")); }
+        let name = path.pop().unwrap();
+        let mut parent = &mut root;
+        for part in &path {
+            if !parent.has(part) { parent.insert(part.clone(), Node::new(line, Kind::Object))?; }
+            let (_, child) = parent.fields.iter_mut().find(|(k, _)| k == part).unwrap();
+            parent = if child.value == "tables" && child.kind == Kind::Array {
+                &mut child.fields.last_mut().unwrap().1
+            } else { child };
+            if parent.kind != Kind::Object || parent.value == "inline" {
+                return Err(format!("{line}: {part} already defined"));
+            }
+        }
+        if header {
+            r.expect(if repeated { "]]" } else { "]" })?;
+            let mut v = Node::new(line, Kind::Object);
+            v.value = "declared".into();
+            if repeated {
+                if !parent.has(&name) {
+                    let mut list = Node::new(line, Kind::Array);
+                    list.value = "tables".into();
+                    parent.insert(name.clone(), list)?;
+                }
+                let (_, list) = parent.fields.iter_mut().find(|(k, _)| k == &name).unwrap();
+                v.check(list.kind == Kind::Array && list.value == "tables", "table already defined")?;
+                list.fields.push((String::new(), v));
+            } else if let Some((_, old)) = parent.fields.iter_mut().find(|(k, _)| k == &name) {
+                v.check(old.kind == Kind::Object && old.value.is_empty(), "duplicate table")?;
+                old.value = v.value;
+                old.line = line;
+            } else { parent.insert(name.clone(), v)?; }
+            section = path;
+            section.push(name);
+        } else {
+            r.expect("=")?;
+            parent.insert(name, r.value(0)?)?;
+        }
+        r.space();
+        if !r.rest.is_empty() && !r.rest.starts_with(['#', '\n']) { return Err(format!("{}: trailing input", r.line)); }
+        r.skip();
+    }
+    Ok(root)
+}
