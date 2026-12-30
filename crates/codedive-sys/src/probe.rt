@@ -1,0 +1,394 @@
+#![dialect(Rust)]
+
+//! Offline executable checks of the actual low-level runtime. The
+//! operations below are fixed fixtures rather than a general shell CLI.
+
+use codedive_sys::{Child, Exit, Program, Reason, State, Stream, monitor_entry, terminal};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+fn command(program: &str, args: &[&str]) -> Program {
+    Program {
+        path: PathBuf::from(program),
+        cwd: PathBuf::from("/tmp"),
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        env: vec![(String::from("FIXTURE"), String::from("value with spaces"))],
+        timeout: Duration::from_secs(30),
+    }
+}
+
+fn shell(line: &str) -> Program { command("/bin/sh", &["-c", line]) }
+
+fn collect(mut child: Child) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
+    child.close_input();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let started = Instant::now();
+    loop {
+        let state = child.poll(|stream, part| {
+            if stream == Stream::Out { out.extend_from_slice(part); }
+            else { err.extend_from_slice(part); }
+            Ok(())
+        })?;
+        if let State::Complete(exit) = state { return Ok((exit, out, err)); }
+        if started.elapsed() >= Duration::from_secs(40) { return Err(io::Error::other("child not reaped")); }
+        let wait = child.readers();
+        if wait.is_empty() { std::thread::sleep(Duration::from_millis(1)); }
+        else { terminal::wait(&wait, Duration::from_millis(50))?; }
+    }
+}
+
+fn smoke() -> io::Result<()> {
+    let (exit, out, err) = collect(Child::start(&shell("printf a; printf b >&2; exit 3"))?)?;
+    assert_eq!(out, b"a");
+    assert_eq!(err, b"b");
+    assert_eq!(exit.code, Some(3));
+    assert_eq!(exit.signal, None);
+    assert_eq!(exit.reason, Reason::Exited);
+    println!("PASS stdout=a stderr=b code=3");
+
+    let cmd = command("/bin/sh", &["-c", "read x; printf '%s|%s|%s|%s' \"$1\" \"$FIXTURE\" \"$PWD\" \"$x\"",
+                                   "fixed", "literal $FIXTURE ; text"]);
+    let mut child = Child::start(&cmd)?;
+    assert_eq!(child.write(b"hello\n")?, 6);
+    let (exit, out, err) = collect(child)?;
+    assert_eq!(exit.code, Some(0));
+    assert_eq!(out, b"literal $FIXTURE ; text|value with spaces|/tmp|hello");
+    assert!(err.is_empty());
+
+    let (exit, out, _) = collect(Child::start(&command("/usr/bin/cat", &["/proc/self/status"]))?)?;
+    assert_eq!(exit.code, Some(0));
+    let text = String::from_utf8(out).unwrap();
+    for name in ["SigBlk:", "SigIgn:"] {
+        let mask = text.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim();
+        assert!(mask.bytes().all(|b| b == b'0'), "unexpected signal mask: {}", mask);
+    }
+    let (exit, _, _) = collect(Child::start(&shell("exit 127"))?)?;
+    assert_eq!(exit.code, Some(127));
+    match Child::start(&command("/tmp/codedive-no-such-executable", &[])) {
+        Ok(_) => return Err(io::Error::other("unexpected startup")),
+        Err(error) => assert!(error.to_string().contains("not started")),
+    }
+    println!("PASS literal arguments, cwd, environment, stdin, signals, real exit 127 vs startup failure");
+    Ok(())
+}
+
+fn tty() -> io::Result<()> {
+    if !terminal::is_terminal(0) { return Err(io::Error::other("requires a terminal")); }
+    let mut terminal = terminal::RawTerminal::enter(0)?;
+    let (rows, cols) = terminal::size(0)?;
+    println!("raw {} {}", rows, cols);
+    io::stdout().flush()?;
+    if !terminal::wait(&[0], Duration::from_secs(4))?[0] { return Err(io::Error::other("input timeout")); }
+    let mut byte = [0];
+    io::stdin().read_exact(&mut byte)?;
+    terminal.restore()?;
+    println!("byte {}", byte[0]);
+    Ok(())
+}
+
+fn readiness() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    let (left, mut right) = UnixStream::pair()?;
+    let interests = [(left.as_raw_fd(), true, true), (right.as_raw_fd(), true, false), (-1, true, true)];
+    let timeout = Duration::from_millis(100);
+    assert_eq!(terminal::multiplex(&interests, timeout)?,
+               vec![(false, true), (false, false), (false, false)]);
+    right.write_all(b"a")?;
+    assert_eq!(terminal::multiplex(&interests, timeout)?[0], (true, true));
+    drop(right);
+    assert!(terminal::wait(&[left.as_raw_fd()], timeout)?[0]);
+    assert_eq!(terminal::wait(&[-1], Duration::ZERO)?, vec![false]);
+    println!("PASS read and write interests, negative descriptor, hangup");
+    Ok(())
+}
+
+fn streams() -> io::Result<()> {
+    let mut large = Child::start(&command("/usr/bin/head", &["-c", "80000000", "/dev/zero"]))?;
+    let mut small = Child::start(&shell("printf other >&2; exit 7"))?;
+    large.close_input();
+    small.close_input();
+    let mut count = 0usize;
+    let mut observed = None;
+    let mut other = Vec::new();
+    let begin = Instant::now();
+    let mut elapsed = None;
+    loop {
+        let a = large.poll(|stream, bytes| {
+            assert_eq!(stream, Stream::Out);
+            count += bytes.len();
+            Ok(())
+        })?;
+        let b = small.poll(|stream, bytes| {
+            assert_eq!(stream, Stream::Err);
+            if observed.is_none() { observed = Some(count); }
+            other.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        if elapsed.is_none() && matches!(a, State::Complete(_)) { elapsed = Some(begin.elapsed()); }
+        if let (State::Complete(big), State::Complete(short)) = (a, b) {
+            assert_eq!(big.code, Some(0));
+            assert_eq!(short.code, Some(7));
+            break;
+        }
+        let mut fds = large.readers();
+        fds.extend(small.readers());
+        terminal::wait(&fds, Duration::from_millis(30))?;
+        assert!(begin.elapsed() < Duration::from_secs(25));
+    }
+    let elapsed = elapsed.unwrap();
+    assert_eq!(count, 80_000_000);
+    assert_eq!(other, b"other");
+    assert!(observed.unwrap() < count);
+    println!("read {} bytes in {} ms, concurrent stderr at byte {}", count, elapsed.as_millis(), observed.unwrap());
+    assert!(elapsed < Duration::from_secs(3));
+
+    let mut cat = Child::start(&command("/usr/bin/cat", &[]))?;
+    let text: Vec<u8> = (0..1_048_576).map(|i| (i % 251) as u8).collect();
+    let mut sent = 0;
+    let mut echo = Vec::new();
+    while sent < text.len() {
+        match cat.write(&text[sent..]) {
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        cat.poll(|stream, bytes| {
+            assert_eq!(stream, Stream::Out);
+            echo.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        if begin.elapsed() > Duration::from_secs(35) { return Err(io::Error::other("stdin timeout")); }
+    }
+    let (exit, last, err) = collect(cat)?;
+    echo.extend_from_slice(&last);
+    assert_eq!(exit.code, Some(0));
+    assert!(echo == text && err.is_empty());
+    println!("PASS 1 MiB duplex bytes preserved");
+    Ok(())
+}
+
+fn started(line: &str, timeout: Duration) -> io::Result<(Child, i32)> {
+    let mut cmd = shell(line);
+    cmd.timeout = timeout;
+    let mut child = Child::start(&cmd)?;
+    child.close_input();
+    let mut output = Vec::new();
+    let limit = Instant::now() + Duration::from_secs(15);
+    while !output.contains(&b'\n') {
+        if Instant::now() >= limit { return Err(io::Error::other("no ready line")); }
+        terminal::wait(&child.readers(), Duration::from_millis(50))?;
+        let state = child.poll(|stream, bytes| {
+            if stream == Stream::Out { output.extend_from_slice(bytes); }
+            Ok(())
+        })?;
+        if matches!(state, State::Complete(_)) && output.is_empty() {
+            return Err(io::Error::other("early program exit"));
+        }
+    }
+    let pid = String::from_utf8(output).unwrap().trim().parse::<i32>().unwrap();
+    assert!(pid > 1);
+    Ok((child, pid))
+}
+
+const TREE: &str = "trap '' TERM; /usr/bin/sleep 90 & echo $!; wait";
+
+fn lifecycle() -> io::Result<()> {
+    let (exit, _, _) = collect(Child::start(&shell("kill -11 $$"))?)?;
+    assert_eq!(exit.signal, Some(11));
+    for deadline in [false, true] {
+        let duration = if deadline { 1500 } else { 30000 };
+        let (mut child, sleeper) = started(TREE, Duration::from_millis(duration))?;
+        let pid = child.pid();
+        let begin = Instant::now();
+        if !deadline {
+            child.stop()?;
+            child.stop()?;
+            assert_eq!(child.poll(|_, _| Ok(()))?, State::Stopping);
+        }
+        let (exit, _, _) = collect(child)?;
+        assert_eq!(exit.reason, if deadline { Reason::Deadline } else { Reason::Cancelled });
+        assert_eq!(exit.signal, Some(9));
+        assert!(exit.forced);
+        assert!(begin.elapsed() < Duration::from_secs(6));
+        for killed in [pid, sleeper] {
+            assert!(!PathBuf::from(format!("/proc/{}", killed)).try_exists()?);
+        }
+        println!("PASS cancelled={} forced group cleanup after {} ms", !deadline, begin.elapsed().as_millis());
+    }
+    for redirect in ["", ">/dev/null 2>&1"] {
+        let begin = Instant::now();
+        let line = format!("/usr/bin/sleep 90 {} & echo $!; exit 7", redirect);
+        let (child, sleeper) = started(&line, Duration::from_secs(30))?;
+        let (exit, _, _) = collect(child)?;
+        assert_eq!(exit.code, Some(7));
+        assert!(!PathBuf::from(format!("/proc/{}", sleeper)).try_exists()?);
+        assert!(begin.elapsed() < Duration::from_secs(1));
+    }
+    println!("PASS signal 11, natural leader exit, descendants with open or closed pipes");
+    Ok(())
+}
+
+fn orphan() -> io::Result<()> {
+    let mut active = Vec::new();
+    for _ in 0..3 {
+        let (child, sleeper) = started(TREE, Duration::from_secs(80))?;
+        println!("owned {} {}", child.pid(), sleeper);
+        io::stdout().flush()?;
+        active.push(child);
+    }
+    std::thread::sleep(Duration::from_secs(45));
+    drop(active);
+    Err(io::Error::other("expected the fixture to end this owner"))
+}
+
+fn abandoned() -> io::Result<()> {
+    let (child, sleeper) = started(TREE, Duration::from_secs(35))?;
+    let leader = child.pid();
+    let start = Instant::now();
+    drop(child);
+    let elapsed = start.elapsed().as_millis();
+    let (exit, out, _) = collect(Child::start(&shell("printf next"))?)?;
+    assert_eq!(out, b"next");
+    assert_eq!(exit.code, Some(0));
+    let next = start.elapsed().as_millis();
+    let children = format!("/proc/self/task/{}/children", std::process::id());
+    while !std::fs::read_to_string(&children)?.trim().is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(18));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for ended in [leader, sleeper] {
+        assert!(!PathBuf::from(format!("/proc/{}", ended)).try_exists()?);
+    }
+    println!("PASS abandoned handle dropped in {} ms, other in {} ms, reaped in {} ms",
+             elapsed, next, start.elapsed().as_millis());
+    assert!(next < 4000);
+    Ok(())
+}
+
+fn idle() -> io::Result<()> {
+    let (exit, _, _) = collect(Child::start(&command("/usr/bin/sleep", &["10"]))?)?;
+    assert_eq!(exit.code, Some(0));
+    println!("PASS sleeping child");
+    Ok(())
+}
+
+fn repeated(n: usize) -> io::Result<()> {
+    let before = std::fs::read_dir("/proc/self/fd")?.count();
+    let started = Instant::now();
+    for _ in 0..n {
+        let (status, out, err) = collect(Child::start(&command("/usr/bin/true", &[]))?)?;
+        assert_eq!(status.code, Some(0));
+        assert!(err.is_empty() && out.is_empty());
+    }
+    let after = std::fs::read_dir("/proc/self/fd")?.count();
+    assert_eq!(before, after);
+    let children = format!("/proc/self/task/{}/children", std::process::id());
+    assert!(std::fs::read_to_string(children)?.trim().is_empty());
+    println!("PASS {} starts, {} descriptors before and after, no children, {} ms", n, before, started.elapsed().as_millis());
+    Ok(())
+}
+
+fn refusal(program: &str, expected: &str) -> io::Result<()> {
+    let error = match Child::start(&command(program, &[])) {
+        Ok(_) => return Err(io::Error::other("unexpected startup")),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("not started") && error.contains(program) && error.contains(expected), "{}", error);
+    Ok(())
+}
+
+fn invalid_commands() -> io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = format!("/tmp/codedive-exec-{}", std::process::id());
+    std::fs::create_dir(&dir)?;
+    let result = (|| {
+        refusal(&dir, "directory")?;
+        let file = format!("{}/fixture", dir);
+        refusal(&file, "os error 2")?;
+        std::fs::write(&file, b"exit 7\n")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        refusal(&file, "os error 13")?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700))?;
+        refusal(&file, "os error 8")?;
+        std::fs::write(&file, b"#!/nonexistent/codedive-interpreter\n")?;
+        refusal(&file, "os error 2")?;
+        let alias = format!("{}/link", dir);
+        symlink("/usr/bin/true", &alias)?;
+        let (exit, _, _) = collect(Child::start(&command(&alias, &[]))?)?;
+        assert_eq!(exit.code, Some(0));
+        println!("PASS folder, missing, non-executable, missing shebang, missing interpreter, symlink");
+        Ok(())
+    })();
+    result.and(std::fs::remove_dir_all(&dir))
+}
+
+// For a second run with delayed wait4 in the external tracer. The owner
+// keeps polling while the monitor is waiting to reap the first child.
+fn delayed() -> io::Result<()> {
+    let (mut one, _) = started(TREE, Duration::from_secs(40))?;
+    let mut two = Child::start(&shell("printf other; /usr/bin/sleep 1"))?;
+    one.stop()?;
+    let start = Instant::now();
+    let mut saw_stop = false;
+    let mut stop_ticks = 0usize;
+    let mut bytes = Vec::new();
+    loop {
+        let a = one.poll(|_, _| Ok(()))?;
+        if a == State::Stopping { saw_stop = true; stop_ticks += 1; }
+        let b = two.poll(|_, part| {
+            bytes.extend_from_slice(part);
+            if bytes.len() == 5 {
+                println!("received other at {} ms", start.elapsed().as_millis());
+                assert!(start.elapsed() < Duration::from_secs(4));
+            }
+            Ok(())
+        })?;
+        if let (State::Complete(first), State::Complete(second)) = (a, b) {
+            assert_eq!(first.signal, Some(9));
+            assert_eq!(second.code, Some(0));
+            assert_eq!(bytes, b"other");
+            assert!(saw_stop && stop_ticks >= 2);
+            println!("PASS stopping ticks={} both reaped after {} ms", stop_ticks, start.elapsed().as_millis());
+            return Ok(());
+        }
+        assert!(start.elapsed() < Duration::from_secs(50));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn run() -> io::Result<()> {
+    if monitor_entry()? { return Ok(()); }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()) {
+        Some("smoke") => smoke(),
+        Some("idle") => idle(),
+        Some("abandoned") => abandoned(),
+        Some("readiness") => readiness(),
+        Some("pid1") => {
+            assert_eq!(std::process::id(), 1);
+            smoke()?;
+            println!("PASS owner PID 1");
+            Ok(())
+        }
+        Some("invalid") => invalid_commands(),
+        Some("delayed") => delayed(),
+        Some("tty") => tty(),
+        Some("streams") => streams(),
+        Some("lifecycle") => lifecycle(),
+        Some("orphan") => orphan(),
+        Some("repeat") => repeated(500),
+        Some("short") => repeated(10),
+        _ => Err(io::Error::other("select a probe")),
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => { eprintln!("probe: {}", e); ExitCode::FAILURE }
+    }
+}

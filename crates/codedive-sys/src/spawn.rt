@@ -1,0 +1,357 @@
+//! Linux x86-64 glibc 2.34+ process startup and wait primitives.
+//!
+//! The caller retains source descriptors through spawn, owns its children
+//! exclusively, and serializes group signals with reaping. Check the glibc
+//! layouts and constants with abi-check.sh before building this module.
+
+use std::ffi::{CString, c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+
+const SETPGROUP: c_short = 2;
+const SETSIGDEF: c_short = 4;
+const SETSIGMASK: c_short = 8;
+
+const F_GETFD: c_int = 1;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const F_DUPFD_CLOEXEC: c_int = 1030;
+const O_NONBLOCK: c_int = 0x800;
+const FIRST_TEMP_FD: c_int = 4;
+
+const ESRCH: c_int = 3;
+const EINTR: c_int = 4;
+const ECHILD: c_int = 10;
+const SIGKILL: c_int = 9;
+const SIGTERM: c_int = 15;
+const SIGCHLD: c_int = 17;
+const SIGSTOP: c_int = 19;
+const PR_SET_CHILD_SUBREAPER: c_int = 36;
+const SYS_PIDFD_OPEN: c_long = 434;
+
+const P_PID: c_int = 1;
+const WNOHANG: c_int = 1;
+const WEXITED: c_int = 4;
+const WNOWAIT: c_int = 0x0100_0000;
+const SIGINFO_PID_WORD: usize = 2;
+
+unsafe extern "C" {
+    fn __errno_location() -> *mut c_int;
+    #[link_name = "fcntl"]
+    fn fcntl_int(fd: c_int, command: c_int, value: c_int) -> c_int;
+    #[link_name = "prctl"]
+    fn prctl_ulong(command: c_int, value: c_ulong, a: c_ulong, b: c_ulong, c: c_ulong) -> c_int;
+    #[link_name = "syscall"]
+    fn open_pidfd(number: c_long, pid: c_long, flags: c_long) -> c_long;
+
+    fn sigaction(signal: c_int, action: *const c_void, old: *mut c_void) -> c_int;
+
+    fn posix_spawnattr_init(attributes: *mut c_void) -> c_int;
+    fn posix_spawnattr_destroy(attributes: *mut c_void) -> c_int;
+    fn posix_spawnattr_setpgroup(attributes: *mut c_void, group: c_int) -> c_int;
+    fn posix_spawnattr_setsigdefault(attributes: *mut c_void, signals: *const c_void) -> c_int;
+    fn posix_spawnattr_setsigmask(attributes: *mut c_void, signals: *const c_void) -> c_int;
+    fn posix_spawnattr_setflags(attributes: *mut c_void, flags: c_short) -> c_int;
+    fn posix_spawn_file_actions_init(actions: *mut c_void) -> c_int;
+    fn posix_spawn_file_actions_destroy(actions: *mut c_void) -> c_int;
+    fn posix_spawn_file_actions_addchdir_np(actions: *mut c_void, path: *const c_char) -> c_int;
+    fn posix_spawn_file_actions_adddup2(actions: *mut c_void, fd: c_int, target: c_int) -> c_int;
+    fn posix_spawn_file_actions_addclosefrom_np(actions: *mut c_void, first: c_int) -> c_int;
+    fn posix_spawn(
+        pid: *mut c_int,
+        path: *const c_char,
+        actions: *const c_void,
+        attributes: *const c_void,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int;
+
+    fn waitid(kind: c_int, id: c_uint, information: *mut c_void, options: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn kill(pid: c_int, signal: c_int) -> c_int;
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message)
+}
+
+fn last_error() -> io::Error {
+    io::Error::from_raw_os_error(unsafe { *__errno_location() })
+}
+
+// POSIX spawn functions return errno directly.
+fn spawn_result(code: c_int) -> io::Result<()> {
+    if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(code)) }
+}
+
+fn syscall_zero(result: c_int) -> io::Result<()> {
+    if result == 0 { Ok(()) } else { Err(last_error()) }
+}
+
+fn c_string(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| invalid("NUL in spawn path, argument, or environment"))
+}
+
+fn pointer_list(strings: &[CString]) -> Vec<*const c_char> {
+    let mut pointers = Vec::new();
+    for string in strings {
+        pointers.push(string.as_c_str().as_ptr());
+    }
+    pointers.push(ptr::null());
+    pointers
+}
+
+fn fcntl(fd: c_int, command: c_int, value: c_int) -> io::Result<c_int> {
+    loop {
+        let answer = unsafe { fcntl_int(fd, command, value) };
+        if answer >= 0 {
+            return Ok(answer);
+        }
+        let error = last_error();
+        if error.raw_os_error() != Some(EINTR) {
+            return Err(error);
+        }
+    }
+}
+
+/// Map stdin, stdout, stderr, and optionally control fd 3. The caller keeps
+/// the source descriptors open. The returned child is its own group leader.
+pub(crate) fn spawn(
+    program: &Path,
+    args: &[String],
+    dir: &Path,
+    env: &[(String, String)],
+    fds: &[i32],
+) -> io::Result<i32> {
+    if !program.is_absolute() || !dir.is_absolute() {
+        return Err(invalid("spawn requires absolute program and directory paths"));
+    }
+    if fds.len() != 3 && fds.len() != 4 {
+        return Err(invalid("spawn requires three or four source descriptors"));
+    }
+
+    let directory = c_string(dir.as_os_str().as_bytes())?;
+    let mut arguments = vec![c_string(program.as_os_str().as_bytes())?];
+    for arg in args {
+        arguments.push(c_string(arg.as_bytes())?);
+    }
+
+    let mut environment = Vec::new();
+    for (key, value) in env {
+        if key.is_empty() || key.as_bytes().contains(&b'=') {
+            return Err(invalid("invalid spawn environment key"));
+        }
+        let mut entry = String::new();
+        entry.push_str(key.as_str());
+        entry.push('=');
+        entry.push_str(value.as_str());
+        environment.push(c_string(entry.as_bytes())?);
+    }
+
+    // Validate all sources before a duplicate can fill a closed source slot.
+    for fd in fds {
+        fcntl(*fd, F_GETFD, 0)?;
+    }
+    let mut copies = Vec::with_capacity(fds.len());
+    for fd in fds {
+        let copy = fcntl(*fd, F_DUPFD_CLOEXEC, FIRST_TEMP_FD)?;
+        copies.push(unsafe { OwnedFd::from_raw_fd(copy) });
+    }
+
+    let argv = pointer_list(&arguments);
+    let envp = pointer_list(&environment);
+    spawn_with_attributes(&directory, &argv, &envp, &copies)
+}
+
+fn spawn_with_attributes(
+    directory: &CString,
+    argv: &[*const c_char],
+    envp: &[*const c_char],
+    copies: &[OwnedFd],
+) -> io::Result<i32> {
+    let mut storage = [0u64; 48];
+    let attributes = storage.as_mut_ptr().cast::<c_void>();
+    spawn_result(unsafe { posix_spawnattr_init(attributes) })?;
+
+    let result = (|| {
+        let mut defaults = [0u64; 16];
+        let empty_mask = [0u64; 16];
+        // On the glibc fallback spawn path, sigfillset omits the two
+        // NPTL signals and the child would inherit them as ignored. This
+        // checked ABI has one word for Linux signals 1..64. Request the
+        // default disposition at exec, except for SIGKILL and SIGSTOP.
+        defaults[0] = u64::MAX & !(1u64 << (SIGKILL - 1)) & !(1u64 << (SIGSTOP - 1));
+        unsafe {
+            spawn_result(posix_spawnattr_setsigdefault(attributes, defaults.as_ptr().cast::<c_void>()))?;
+            spawn_result(posix_spawnattr_setsigmask(attributes, empty_mask.as_ptr().cast::<c_void>()))?;
+            spawn_result(posix_spawnattr_setpgroup(attributes, 0))?;
+            spawn_result(posix_spawnattr_setflags(attributes, SETPGROUP | SETSIGDEF | SETSIGMASK))?;
+        }
+        spawn_with_actions(attributes, directory, argv, envp, copies)
+    })();
+
+    // A successful spawn already transferred child ownership to the caller.
+    let _ = unsafe { posix_spawnattr_destroy(attributes) };
+    result
+}
+
+fn spawn_with_actions(
+    attributes: *const c_void,
+    directory: &CString,
+    argv: &[*const c_char],
+    envp: &[*const c_char],
+    copies: &[OwnedFd],
+) -> io::Result<i32> {
+    let mut storage = [0u64; 16];
+    let actions = storage.as_mut_ptr().cast::<c_void>();
+    spawn_result(unsafe { posix_spawn_file_actions_init(actions) })?;
+
+    let result = (|| {
+        spawn_result(unsafe {
+            posix_spawn_file_actions_addchdir_np(actions, directory.as_c_str().as_ptr())
+        })?;
+        for (target, source) in copies.iter().enumerate() {
+            let source = source.as_raw_fd();
+            spawn_result(unsafe {
+                posix_spawn_file_actions_adddup2(actions, source, target as c_int)
+            })?;
+        }
+        spawn_result(unsafe { posix_spawn_file_actions_addclosefrom_np(actions, copies.len() as c_int) })?;
+        let mut pid = 0;
+        spawn_result(unsafe {
+            posix_spawn(&mut pid, argv[0], actions, attributes, argv.as_ptr(), envp.as_ptr())
+        })?;
+        validate_pid(pid)?;
+        Ok(pid)
+    })();
+
+    let _ = unsafe { posix_spawn_file_actions_destroy(actions) };
+    result
+}
+
+/// Call once in a process that owns child waits, before it starts children.
+pub(crate) fn reset_child_signal() -> io::Result<()> {
+    // The checked glibc sigaction layout represents SIG_DFL, an empty mask,
+    // and zero flags (including SA_NOCLDWAIT) as all zero.
+    let action = [0u64; 19];
+    syscall_zero(unsafe { sigaction(SIGCHLD, action.as_ptr().cast::<c_void>(), ptr::null_mut()) })
+}
+
+/// Adopt orphaned descendants in a workload monitor that owns the group.
+pub(crate) fn subreaper() -> io::Result<()> {
+    syscall_zero(unsafe { prctl_ulong(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) })
+}
+
+fn validate_pid(pid: i32) -> io::Result<()> {
+    if pid > 1 { Ok(()) } else { Err(invalid("expected an owned child PID greater than one")) }
+}
+
+/// Observe a terminal child status while retaining its PID for group cleanup.
+pub(crate) fn exited(pid: i32) -> io::Result<bool> {
+    validate_pid(pid)?;
+    loop {
+        let mut information = [0u64; 16];
+        let answer = unsafe {
+            waitid(
+                P_PID, pid as c_uint, information.as_mut_ptr().cast::<c_void>(),
+                WEXITED | WNOHANG | WNOWAIT,
+            )
+        };
+        if answer == 0 {
+            // ABI check pins si_pid at the low 32 bits of this little-endian word.
+            let seen = (information[SIGINFO_PID_WORD] & 0xffff_ffff) as i32;
+            if seen == 0 || seen == pid {
+                return Ok(seen == pid);
+            }
+            return Err(io::Error::other("waitid reported a different child"));
+        }
+        let error = last_error();
+        if error.raw_os_error() != Some(EINTR) {
+            return Err(error);
+        }
+    }
+}
+
+/// Reap the exact direct child once. Return its unmodified Linux wait status.
+pub(crate) fn reap(pid: i32) -> io::Result<Option<i32>> {
+    validate_pid(pid)?;
+    wait_nonblocking(pid)
+}
+
+/// Optional readiness optimization. Only the monitor that owns the
+/// unreaped child can open a pidfd with this identity guarantee.
+pub(crate) fn watch(pid: i32) -> Option<OwnedFd> {
+    if pid <= 1 { return None; }
+    let fd = unsafe { open_pidfd(SYS_PIDFD_OPEN, pid as c_long, 0) };
+    if fd < 0 { return None; }
+    Some(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+/// A detached cleanup thread owns this exact monitor after its handle
+/// was abandoned. It waits without consuming CPU or reaping other jobs.
+pub(crate) fn wait_until_reaped(pid: i32) {
+    if pid <= 1 { return; }
+    loop {
+        let mut status = 0;
+        let result = unsafe { waitpid(pid, &mut status, 0) };
+        if result >= 0 || last_error().raw_os_error() != Some(EINTR) { return; }
+    }
+}
+
+fn wait_nonblocking(selector: i32) -> io::Result<Option<i32>> {
+    loop {
+        let mut status = 0;
+        let answer = unsafe { waitpid(selector, &mut status, WNOHANG) };
+        if answer == 0 {
+            return Ok(None);
+        }
+        if answer > 0 {
+            if selector > 0 && answer != selector {
+                return Err(io::Error::other("waitpid reported a different child"));
+            }
+            return Ok(Some(status));
+        }
+        let error = last_error();
+        if error.raw_os_error() != Some(EINTR) {
+            return Err(error);
+        }
+    }
+}
+
+/// In a subreaper monitor, drain group children after final signaling and
+/// exact leader reap. True means waitpid reports no matching child.
+pub(crate) fn reap_group(pid: i32) -> io::Result<bool> {
+    validate_pid(pid)?;
+    for _ in 0..32 {
+        match wait_nonblocking(-pid) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(false),
+            Err(error) if error.raw_os_error() == Some(ECHILD) => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// Send a termination signal while the caller still owns the group's leader.
+pub(crate) fn signal_group(pid: i32, signal: i32) -> io::Result<()> {
+    validate_pid(pid)?;
+    if signal != SIGTERM && signal != SIGKILL {
+        return Err(invalid("group signal must be SIGTERM or SIGKILL"));
+    }
+    if unsafe { kill(-pid, signal) } == 0 {
+        return Ok(());
+    }
+    let error = last_error();
+    if error.raw_os_error() == Some(ESRCH) { Ok(()) } else { Err(error) }
+}
+
+/// Enable O_NONBLOCK on this open file description, preserving other flags.
+pub(crate) fn nonblocking(fd: i32) -> io::Result<()> {
+    let flags = fcntl(fd, F_GETFL, 0)?;
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK)?;
+    Ok(())
+}
