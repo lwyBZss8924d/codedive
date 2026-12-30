@@ -213,6 +213,7 @@ bun crates/codedive-cli/probe/scroll.ts "$bin" --extended
 bun crates/codedive-cli/probe/slow.ts "$bin"
 bun tests/cell/cell.ts "$bin"
 bun tests/cell/turn-loop.ts "$bin"
+bun tests/cell/tool-policy.ts "$bin"
 bun tests/cell/replay.ts "$bin"
 bun tests/cell/live-tools.ts "$bin" --extended
 bun crates/codedive-cli/probe/waiting.ts "$bin"
