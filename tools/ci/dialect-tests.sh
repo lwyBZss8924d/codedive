@@ -7,6 +7,9 @@ cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
+fi
 rustc "+$toolchain" --version
 for unit in json message session cli; do
     src=crates/codedive-$unit/src

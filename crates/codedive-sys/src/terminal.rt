@@ -1,0 +1,205 @@
+//! Terminal attributes and descriptor readiness for Linux x86-64 glibc.
+
+use std::ffi::{c_int, c_short, c_uint, c_ulong, c_void};
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+const NCCS: usize = 32;
+const VTIME: usize = 5;
+const VMIN: usize = 6;
+const TCSANOW: c_int = 0;
+const RAW_LOCAL_MASK: c_uint = 0x804b;
+const TIOCGWINSZ: c_ulong = 0x5413;
+const FIONREAD: c_ulong = 0x541b;
+const F_DUPFD_CLOEXEC: c_int = 1030;
+
+const POLLIN: c_short = 0x01;
+const POLLOUT: c_short = 0x04;
+const POLLERR: c_short = 0x08;
+const POLLHUP: c_short = 0x10;
+const POLLNVAL: c_short = 0x20;
+const END: c_short = POLLERR | POLLHUP | POLLNVAL;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Termios {
+    input_flags: c_uint,
+    output_flags: c_uint,
+    control_flags: c_uint,
+    local_flags: c_uint,
+    line: u8,
+    control_chars: [u8; NCCS],
+    input_speed: c_uint,
+    output_speed: c_uint,
+}
+
+#[repr(C)]
+struct WindowSize {
+    rows: u16,
+    cols: u16,
+    pixels_x: u16,
+    pixels_y: u16,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+unsafe extern "C" {
+    fn isatty(fd: c_int) -> c_int;
+    fn tcgetattr(fd: c_int, mode: *mut Termios) -> c_int;
+    fn tcsetattr(fd: c_int, when: c_int, mode: *const Termios) -> c_int;
+    fn cfmakeraw(mode: *mut Termios);
+    // These variadic libc symbols each receive one integer or pointer under SysV.
+    fn fcntl(fd: c_int, command: c_int, minimum_fd: c_int) -> c_int;
+    fn ioctl(fd: c_int, request: c_ulong, argument: *mut c_void) -> c_int;
+    fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
+    fn __errno_location() -> *mut c_int;
+}
+
+fn errno() -> io::Error {
+    io::Error::from_raw_os_error(unsafe { *__errno_location() })
+}
+
+fn status(value: c_int) -> io::Result<()> {
+    if value == 0 { Ok(()) } else { Err(errno()) }
+}
+
+fn get_mode(fd: i32) -> io::Result<Termios> {
+    let mut mode = Termios {
+        input_flags: 0,
+        output_flags: 0,
+        control_flags: 0,
+        local_flags: 0,
+        line: 0,
+        control_chars: [0; NCCS],
+        input_speed: 0,
+        output_speed: 0,
+    };
+    status(unsafe { tcgetattr(fd, &mut mode) })?;
+    Ok(mode)
+}
+
+fn set_mode(fd: i32, mode: &Termios) -> io::Result<()> {
+    status(unsafe { tcsetattr(fd, TCSANOW, mode) })
+}
+
+/// Owns a close-on-exec duplicate until the terminal is restored. Use one
+/// guard per terminal and perform mode changes from its foreground group.
+#[must_use]
+pub struct RawTerminal {
+    saved: Option<(OwnedFd, Termios)>,
+}
+
+impl RawTerminal {
+    pub fn enter(fd: i32) -> io::Result<Self> {
+        let duplicate = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3) };
+        if duplicate < 0 { return Err(errno()); }
+        // fcntl returned a newly owned descriptor above the stdio range.
+        let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        let original = get_mode(duplicate)?;
+        let mut raw = original;
+        unsafe { cfmakeraw(&mut raw) };
+        raw.control_chars[VMIN] = 1;
+        raw.control_chars[VTIME] = 0;
+
+        let guard = Self { saved: Some((owned, original)) };
+        set_mode(duplicate, &raw)?;
+        let applied = get_mode(duplicate)?;
+        if applied.input_flags != raw.input_flags
+            || applied.output_flags != raw.output_flags
+            || applied.control_flags != raw.control_flags
+            || applied.local_flags & RAW_LOCAL_MASK != 0
+            || applied.control_chars[VMIN] != 1
+            || applied.control_chars[VTIME] != 0
+        {
+            return Err(io::Error::other("terminal did not enter raw mode"));
+        }
+        Ok(guard)
+    }
+
+    /// Restore the original settings and release the duplicate after readback.
+    /// A failed attempt leaves the restoration armed.
+    pub fn restore(&mut self) -> io::Result<()> {
+        let Some((owned, original)) = &self.saved else { return Ok(()); };
+        let fd = owned.as_raw_fd();
+        set_mode(fd, original)?;
+        if get_mode(fd)? != *original {
+            return Err(io::Error::other("terminal did not restore its original attributes"));
+        }
+        self.saved = None;
+        Ok(())
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) { let _ = self.restore(); }
+}
+
+pub fn is_terminal(fd: i32) -> bool {
+    unsafe { isatty(fd) == 1 }
+}
+
+/// The caller owns the only read end of this Linux pipe.
+pub(crate) fn buffered(fd: i32) -> io::Result<usize> {
+    let mut count: c_int = 0;
+    loop {
+        let ptr = (&mut count as *mut c_int).cast::<c_void>();
+        if unsafe { ioctl(fd, FIONREAD, ptr) } == 0 {
+            return usize::try_from(count).map_err(|_| io::Error::other("invalid pipe length"));
+        }
+        let e = errno();
+        if e.kind() != ErrorKind::Interrupted { return Err(e); }
+    }
+}
+
+/// Return the current row and column counts.
+pub fn size(fd: i32) -> io::Result<(u16, u16)> {
+    let mut window = WindowSize { rows: 0, cols: 0, pixels_x: 0, pixels_y: 0 };
+    let data = (&mut window as *mut WindowSize).cast::<c_void>();
+    status(unsafe { ioctl(fd, TIOCGWINSZ, data) })?;
+    if window.rows == 0 || window.cols == 0 {
+        return Err(io::Error::new(ErrorKind::InvalidData, "terminal window size is unset"));
+    }
+    Ok((window.rows, window.cols))
+}
+
+/// Report read, hangup, or error readiness in input order. Negative poll FDs
+/// are ignored. An empty list returns immediately.
+pub fn wait(fds: &[i32], timeout: Duration) -> io::Result<Vec<bool>> {
+    let interests: Vec<_> = fds.iter().map(|&fd| (fd, true, false)).collect();
+    Ok(multiplex(&interests, timeout)?.into_iter().map(|(read, _)| read).collect())
+}
+
+/// Wait for each requested direction in one poll, including hangs and
+/// errors. Use a write interest only while output is actually pending.
+pub fn multiplex(fds: &[(i32, bool, bool)], timeout: Duration) -> io::Result<Vec<(bool, bool)>> {
+    if fds.is_empty() { return Ok(Vec::new()); }
+    let deadline = Instant::now().checked_add(timeout)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "poll deadline out of range"))?;
+    let mut descriptors: Vec<PollFd> = fds.iter().map(|&(fd, read, write)| PollFd {
+        fd,
+        events: (if read { POLLIN } else { 0 }) | (if write { POLLOUT } else { 0 }),
+        revents: 0,
+    }).collect();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let millis = ((remaining.as_nanos() + 999_999) / 1_000_000).min(c_int::MAX as u128) as c_int;
+        let ready = unsafe { poll(descriptors.as_mut_ptr(), descriptors.len() as c_ulong, millis) };
+        if ready > 0 {
+            return Ok(descriptors.iter().map(|entry| (
+                entry.events & POLLIN != 0 && entry.revents & (POLLIN | END) != 0,
+                entry.events & POLLOUT != 0 && entry.revents & (POLLOUT | END) != 0,
+            )).collect());
+        }
+        if ready < 0 {
+            let error = errno();
+            if error.kind() != ErrorKind::Interrupted { return Err(error); }
+        }
+        if Instant::now() >= deadline { return Ok(vec![(false, false); fds.len()]); }
+    }
+}

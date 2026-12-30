@@ -1,0 +1,293 @@
+#![dialect(Rust)]
+
+//! Linux x86-64 process groups, descriptor readiness and terminal control.
+//! The executable using this crate must call monitor_entry before parsing
+//! normal arguments. See the package README for the supervision protocol.
+
+mod monitor;
+mod spawn;
+pub mod terminal;
+
+use std::io::{self, PipeReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// An explicit, trusted command. The caller chooses the entire environment.
+/// Arguments follow argv[0]. This layer never interprets shell syntax.
+pub struct Program {
+    pub path: PathBuf,
+    pub cwd: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream { Out, Err }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason { Exited, Cancelled, Deadline }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub reason: Reason,
+    pub forced: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State { Running, Stopping, Complete(Exit) }
+
+/// Handle the private monitor invocation. A true result always means
+/// exit immediately. Normal invocations return false.
+pub fn monitor_entry() -> io::Result<bool> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|s| s == monitor::MODE) {
+        if args.next().is_some() { return Err(invalid()); }
+        monitor::run()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn invalid() -> io::Error { io::Error::other("process monitor unavailable") }
+
+struct Monitor {
+    channel: UnixStream,
+    pid: i32,
+    starting: bool,
+}
+
+impl Monitor {
+    fn reaped(&mut self) -> io::Result<bool> {
+        if self.pid == 0 { return Ok(true); }
+        let Some(status) = spawn::reap(self.pid)? else { return Ok(false); };
+        self.pid = 0;
+        if status != 0 { return Err(invalid()); }
+        Ok(true)
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        if self.pid == 0 { return; }
+        // EOF in the monitor requests cleanup of its own group. Keep
+        // signals out of this process, which never owns the target PID.
+        let _ = self.channel.shutdown(Shutdown::Both);
+        if self.starting {
+            // The caller has no Child handle on a failed startup. Its
+            // error must not become observable before this exact wait.
+            spawn::wait_until_reaped(self.pid);
+            return;
+        }
+        if !matches!(self.reaped(), Ok(false)) { return; }
+        let pid = self.pid;
+        self.pid = 0;
+        // Keep ordinary cancellation nonblocking even if the target is
+        // stuck in an uninterruptible kernel wait. Under thread exhaustion
+        // prefer a synchronous wait over silently losing an owned child.
+        if std::thread::Builder::new().spawn(move || spawn::wait_until_reaped(pid)).is_err() {
+            spawn::wait_until_reaped(pid);
+        }
+    }
+}
+
+pub struct Child {
+    control: Monitor,
+    leader: i32,
+    input: Option<UnixStream>,
+    out: Option<PipeReader>,
+    err: Option<PipeReader>,
+    final_out: Option<usize>,
+    final_err: Option<usize>,
+    partial: [u8; 4],
+    filled: usize,
+    reason: Reason,
+    sent: bool,
+    forced: bool,
+    collecting: bool,
+    status: Option<i32>,
+    done: Option<Exit>,
+}
+
+fn startup_error(command: &Program, code: i32) -> io::Error {
+    let reason = if command.path.is_dir() {
+        "is a directory".to_string()
+    } else { io::Error::from_raw_os_error(code).to_string() };
+    io::Error::other(format!("not started: {:?}: {}", command.path, reason))
+}
+
+impl Child {
+    /// Spawn the same executable in monitor mode. It uses posix_spawn to
+    /// start the trusted workload after reading the exact bounded request.
+    pub fn start(command: &Program) -> io::Result<Self> {
+        let request = monitor::encode(command)?;
+        // Resolve our own executable at spawn even after a package update.
+        let exe = Path::new("/proc/self/exe");
+        let (input, source) = UnixStream::pair()?;
+        let (out, output) = io::pipe()?;
+        let (err, errors) = io::pipe()?;
+        let (channel, monitor_end) = UnixStream::pair()?;
+        input.set_nonblocking(true)?;
+        spawn::nonblocking(out.as_raw_fd())?;
+        spawn::nonblocking(err.as_raw_fd())?;
+        channel.set_read_timeout(Some(Duration::from_secs(15)))?;
+        channel.set_write_timeout(Some(Duration::from_secs(15)))?;
+        // This process is the sole waiter for its monitors. Establish
+        // waitable children even when the launcher ignored SIGCHLD.
+        spawn::reset_child_signal()?;
+        let pid = spawn::spawn(exe, &[monitor::MODE.to_string()], Path::new("/"), &[],
+            &[source.as_raw_fd(), output.as_raw_fd(), errors.as_raw_fd(), monitor_end.as_raw_fd()])?;
+        let mut control = Monitor { channel, pid, starting: true };
+        drop(monitor_end);
+        drop(source);
+        drop(output);
+        drop(errors);
+        control.channel.write_all(&(request.len() as u32).to_be_bytes())?;
+        control.channel.write_all(&request)?;
+        let mut first = [0; 4];
+        control.channel.read_exact(&mut first)?;
+        let leader = i32::from_be_bytes(first);
+        if leader < 0 { return Err(startup_error(command, leader.saturating_neg())); }
+        if leader <= 1 { return Err(invalid()); }
+        control.channel.set_nonblocking(true)?;
+        control.starting = false;
+        Ok(Self { control, leader, input: Some(input), out: Some(out), err: Some(err),
+            final_out: None, final_err: None,
+            partial: [0; 4], filled: 0, reason: Reason::Exited, sent: false,
+            forced: false, collecting: false, status: None, done: None })
+    }
+
+    /// Diagnostic only. Signals are routed over the control stream.
+    pub fn pid(&self) -> i32 { self.leader }
+
+    /// Nonblocking. A caller with more input should keep draining both
+    /// output streams while it waits for space.
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.input.as_mut().ok_or_else(|| io::Error::other("stdin closed"))?.write(bytes)
+    }
+
+    pub fn close_input(&mut self) {
+        if let Some(input) = self.input.take() { let _ = input.shutdown(Shutdown::Write); }
+    }
+
+    pub fn stop(&mut self) -> io::Result<()> {
+        if self.sent || self.status.is_some() { return Ok(()); }
+        match self.control.channel.write(&[monitor::CANCEL]) {
+            Ok(1) => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {}
+            Err(e) => return Err(e),
+            _ => return Err(invalid()),
+        }
+        self.sent = true;
+        Ok(())
+    }
+
+    fn receive(&mut self) -> io::Result<()> {
+        while self.status.is_none() {
+            match self.control.channel.read(&mut self.partial[self.filled..]) {
+                Ok(0) => return Err(invalid()),
+                Ok(n) => self.filled += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            if self.filled == 4 {
+                self.filled = 0;
+                match i32::from_be_bytes(self.partial) {
+                    monitor::STOP_REQUEST => self.reason = Reason::Cancelled,
+                    monitor::TIME_LIMIT => self.reason = Reason::Deadline,
+                    monitor::KILL_SENT => self.forced = true,
+                    monitor::COLLECTING => self.collecting = true,
+                    status if status >= 0 => self.status = Some(status),
+                    _ => return Err(invalid()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Yield after a bounded amount of work on each stream. The caller
+    /// chooses storage and retention limits. This method never blocks on
+    /// a child that has received SIGKILL but has not exited.
+    pub fn poll(&mut self, mut consume: impl FnMut(Stream, &[u8]) -> io::Result<()>) -> io::Result<State> {
+        if let Some(exit) = self.done { return Ok(State::Complete(exit)); }
+        self.receive()?;
+        // The monitor reports a status only after reaping the whole
+        // group. Snapshot the bytes now available on each pipe once.
+        // A detached writer must neither keep the handle alive forever
+        // nor make us abandon data already queued by the group.
+        if self.status.is_some() {
+            snapshot(&self.out, &mut self.final_out)?;
+            snapshot(&self.err, &mut self.final_err)?;
+        }
+        drain(&mut self.out, &mut self.final_out, Stream::Out, &mut consume)?;
+        drain(&mut self.err, &mut self.final_err, Stream::Err, &mut consume)?;
+        if let Some(raw) = self.status {
+            if self.out.is_none() && self.err.is_none() {
+                self.close_input();
+                if !self.control.reaped()? {
+                    if !self.collecting { return Ok(State::Stopping); }
+                    // A detached descendant can live indefinitely. Its
+                    // private monitor stays as its reaper. Transfer only
+                    // that exact PID, with no process-wide wait here.
+                    let pid = self.control.pid;
+                    std::thread::Builder::new().spawn(move || spawn::wait_until_reaped(pid))?;
+                    self.control.pid = 0;
+                }
+                let signal = raw & 127;
+                let exit = Exit {
+                    code: if signal == 0 { Some((raw >> 8) & 255) } else { None },
+                    signal: if signal != 0 { Some(signal) } else { None },
+                    reason: self.reason, forced: self.forced,
+                };
+                self.done = Some(exit);
+                return Ok(State::Complete(exit));
+            }
+        }
+        Ok(if self.sent || self.reason != Reason::Exited { State::Stopping } else { State::Running })
+    }
+
+    /// Borrow these descriptors only until the next mutable call.
+    pub fn readers(&self) -> Vec<i32> {
+        let mut result = Vec::new();
+        if self.control.pid != 0 { result.push(self.control.channel.as_raw_fd()); }
+        if let Some(reader) = &self.out { result.push(reader.as_raw_fd()); }
+        if let Some(reader) = &self.err { result.push(reader.as_raw_fd()); }
+        result
+    }
+}
+
+fn snapshot(pipe: &Option<PipeReader>, remaining: &mut Option<usize>) -> io::Result<()> {
+    if let Some(reader) = pipe {
+        if remaining.is_none() { *remaining = Some(terminal::buffered(reader.as_raw_fd())?); }
+    }
+    Ok(())
+}
+
+fn drain(pipe: &mut Option<PipeReader>, remaining: &mut Option<usize>, stream: Stream,
+         consume: &mut impl FnMut(Stream, &[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut data = [0; 32768];
+    if let Some(reader) = pipe.as_mut() {
+        for _ in 0..32 {
+            let limit = remaining.unwrap_or(data.len()).min(data.len());
+            if limit == 0 { break; }
+            match reader.read(&mut data[..limit]) {
+                Ok(0) => { *pipe = None; break; }
+                Ok(n) => {
+                    if let Some(left) = remaining { *left -= n; }
+                    consume(stream, &data[..n])?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if *remaining == Some(0) { *pipe = None; }
+    Ok(())
+}
