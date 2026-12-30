@@ -1,0 +1,292 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::net::TcpListener;
+use std::time::Instant;
+use wire::{Plain, Response};
+
+const FORM: &str = "application/x-www-form-urlencoded";
+
+struct Discovery {
+    binding: Binding,
+    authorization: String,
+    device: Option<String>,
+    registration: Option<String>,
+    scope: String,
+}
+
+pub(super) enum Pending {
+    Browser { binding: Binding, listener: TcpListener, redirect: String, state: String,
+        verifier: String, until: Instant },
+    Device { binding: Binding, code: String, interval: u64, next: Instant, until: Instant },
+}
+
+fn optional(v: Value<'_>, name: &str) -> Result<Option<String>> {
+    v.get(name).map(|_| required(v, name)).transpose()
+}
+
+fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { out.push(b as char); }
+        else { out.push_str(&format!("%{b:02X}")); }
+    }
+    out
+}
+
+fn form(fields: &[(&str, &str)]) -> String {
+    fields.iter().map(|(k, v)| format!("{k}={}", encode(v))).collect::<Vec<_>>().join("&")
+}
+
+fn decode(s: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut it = s.bytes();
+    while let Some(b) = it.next() {
+        let mut digit = || it.next().and_then(|x| (x as char).to_digit(16)).ok_or(Error::Callback);
+        bytes.push(match b {
+            b'%' => (16 * digit()? + digit()?) as u8,
+            b'+' => b' ',
+            _ => b,
+        });
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Callback)
+}
+
+pub(super) fn code(input: &str, uri: &str, state: &str, issuer: &str) -> Result<String> {
+    if input.len() > 8192 || input.contains('#') || !input.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(Error::Callback);
+    }
+    let (base, query) = input.split_once('?').ok_or(Error::Callback)?;
+    let mut fields = std::collections::BTreeMap::new();
+    for item in query.split('&') {
+        let (key, value) = item.split_once('=').ok_or(Error::Callback)?;
+        if fields.insert(decode(key)?, decode(value)?).is_some() { return Err(Error::Callback); }
+    }
+    if !mcp_auth_policy::callback(base.starts_with("http://127.0.0.1:"), base == uri,
+        fields.get("state").is_some_and(|s| s == state)) || fields.contains_key("error") ||
+        fields.get("iss").is_some_and(|s| s != issuer) { return Err(Error::Callback); }
+    fields.remove("code").filter(|s| valid(s)).ok_or(Error::Callback)
+}
+
+fn receive(listener: &TcpListener, uri: &str, state: &str, issuer: &str) -> Result<String> {
+    let (stream, peer) = listener.accept().map_err(|e| if e.kind() == io::ErrorKind::WouldBlock { Error::Waiting } else { Error::Transport })?;
+    if !peer.ip().is_loopback() { return Err(Error::Callback); }
+    // Darwin inherits the listener's nonblocking flag. The accepted stream uses a deadline.
+    stream.set_nonblocking(false)?;
+    let mut socket = Plain(stream, Instant::now() + Duration::from_secs(3));
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut b = [0u8; 1];
+        socket.read_exact(&mut b)?;
+        head.push(b[0]);
+        if head.len() > 12288 { return Err(Error::Callback); }
+    }
+    let mut lines = std::str::from_utf8(&head).map_err(|_| Error::Callback)?.split("\r\n");
+    let path = lines.next().and_then(|s| s.strip_prefix("GET /callback?"))
+        .and_then(|s| s.strip_suffix(" HTTP/1.1")).ok_or(Error::Callback)?;
+    let hosts = lines.filter_map(|s| s.split_once(':')).filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim()).collect::<Vec<_>>();
+    if hosts != [listener.local_addr()?.to_string()] { return Err(Error::Callback); }
+    let answer = code(&format!("{uri}?{path}"), uri, state, issuer);
+    let status = if answer.is_ok() { "200 OK" } else { "400 Bad Request" };
+    let _ = write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n");
+    answer
+}
+
+impl<T: Read + Write> Service<T> {
+    fn get(&self, url: &str) -> Result<Response> { self.net.request(url, "", "", "") }
+
+    fn discover(&self, client: &str) -> Result<Discovery> {
+        let endpoint = self.net.endpoint.canonical();
+        let root = &self.net.endpoint.origin;
+        let probe = self.get(&endpoint)?;
+        let hint = wire::bearer(&probe.challenge)?.metadata;
+        let standard = format!("{root}/.well-known/oauth-protected-resource");
+        let path = self.net.endpoint.path.split('?').next().unwrap();
+        let mut response = self.get(&hint.clone().unwrap_or_else(|| format!("{standard}{}", if path == "/" { "" } else { path })))?;
+        if hint.is_none() && response.status == 404 && path != "/" { response = self.get(&standard)?; }
+        let mut scope = self.config.scopes.clone();
+        let protected = response.status != 404 || hint.is_some();
+        let (resource, issuer) = if protected {
+            let doc = response.json()?;
+            let v = doc.root();
+            let resource = self.net.check(&required(v, "resource")?)?.canonical();
+            if resource != endpoint && &resource != root { return Err(Error::Binding); }
+            let issuer = v.get("authorization_servers").and_then(|x| x.at(0))
+                .and_then(|x| x.text()).ok_or(Error::Protocol)?;
+            if scope.is_empty() {
+                if let Some(scopes) = v.get("scopes_supported") {
+                    if scopes.kind() != Kind::Array { return Err(Error::Protocol); }
+                    let mut list = Vec::new();
+                    for s in scopes.items() { list.push(s.text().filter(|x| valid(x)).ok_or(Error::Protocol)?); }
+                    scope = list.join(" ");
+                }
+            }
+            (resource, issuer)
+        } else { (endpoint.clone(), root.clone()) };
+        let server = self.net.check(&issuer)?;
+        if server.path.contains('?') { return Err(Error::Destination); }
+        let tenant = server.path.trim_end_matches('/');
+        let mut meta = self.get(&format!("{root}/.well-known/oauth-authorization-server{tenant}"))?;
+        if meta.status == 404 { meta = self.get(&format!("{root}/.well-known/openid-configuration{tenant}"))?; }
+        if meta.status == 404 && !tenant.is_empty() {
+            meta = self.get(&format!("{root}{tenant}/.well-known/openid-configuration"))?;
+        }
+        let doc = meta.json()?;
+        let v = doc.root();
+        let declared = required(v, "issuer")?;
+        self.net.check(&declared)?;
+        if declared.trim_end_matches('/') != issuer.trim_end_matches('/') { return Err(Error::Binding); }
+        if !v.get("code_challenge_methods_supported").is_some_and(|a|
+            a.items().any(|m| m.text().as_deref() == Some("S256"))) { return Err(Error::Protocol); }
+        let authorization = required(v, "authorization_endpoint")?;
+        let token_url = required(v, "token_endpoint")?;
+        let registration = optional(v, "registration_endpoint")?;
+        let device = optional(v, "device_authorization_endpoint")?;
+        for url in [Some(&authorization), Some(&token_url), registration.as_ref(), device.as_ref()].into_iter().flatten() {
+            if self.net.check(url)?.path.contains('?') { return Err(Error::Destination); }
+        }
+        let binding = Binding { endpoint, resource, issuer: declared, token_url, client: client.to_string(),
+            registered: self.config.client_id.is_empty(), protected };
+        Ok(Discovery { binding, authorization, device, registration, scope })
+    }
+}
+fn random() -> Result<[u8; 43]> {
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(pkce::base64url(&bytes))
+}
+
+fn seconds(v: Value<'_>, key: &str, default: u64) -> Result<u64> {
+    match v.get(key) {
+        None => Ok(default),
+        Some(x) => x.unsigned().filter(|n| *n > 0).ok_or(Error::Protocol),
+    }
+}
+
+fn grant(response: Response, binding: Binding, prior: String) -> Result<Grant> {
+    if matches!(response.status, 400 | 401 | 403) { return Err(Error::SignIn); }
+    let doc = response.json()?;
+    let v = doc.root();
+    if v.get("error").is_some() || optional(v, "token_type")?.is_some_and(|s| !s.eq_ignore_ascii_case("bearer")) ||
+        optional(v, "resource")?.is_some_and(|s| s != binding.resource) { return Err(Error::Binding); }
+    let access = token(required(v, "access_token")?)?;
+    let refresh = optional(v, "refresh_token")?.unwrap_or(prior);
+    let lifetime = seconds(v, "expires_in", 3600)?;
+    let early = if refresh.is_empty() { 0 } else if lifetime <= 30 { lifetime / 2 } else { 30 };
+    let renew_at = now()?.checked_add(lifetime - early).ok_or(Error::Protocol)?;
+    Ok(Grant { binding, access, refresh, renew_at })
+}
+
+impl<T: Read + Write> Service<T> {
+    fn exchange(&self, b: &Binding, mut body: String) -> Result<Response> {
+        body.push('&');
+        body.push_str(&form(&[("client_id", &b.client), ("resource", &b.resource)]));
+        if !self.config.client_secret.is_empty() {
+            body.push_str(&format!("&client_secret={}", encode(&self.config.client_secret)));
+        }
+        self.net.request(&b.token_url, FORM, &body, "")
+    }
+
+    pub(super) fn begin(&mut self, device: bool) -> Result<Output> {
+        self.pending = None;
+        let mut d = self.discover(&self.config.client_id)?;
+        let b = &mut d.binding;
+        if device {
+            let url = d.device.as_ref().ok_or(Error::Protocol)?;
+            if b.registered { return Err(Error::Protocol); }
+            let body = form(&[("client_id", &b.client), ("resource", &b.resource), ("scope", &d.scope)]);
+            let doc = self.net.request(url, FORM, &body, "")?.json()?;
+            let v = doc.root();
+            let url = required(v, "verification_uri")?;
+            self.net.browser(&url)?;
+            let user_code = required(v, "user_code")?;
+            let interval = seconds(v, "interval", 5)?.min(86400);
+            let start = Instant::now();
+            self.pending = Some(Pending::Device { binding: d.binding, code: required(v, "device_code")?,
+                interval, next: start + Duration::from_secs(interval),
+                until: start + Duration::from_secs(seconds(v, "expires_in", 600)?.min(86400)) });
+            return Ok(Output::Device { url, user_code });
+        }
+        let listener = TcpListener::bind(("127.0.0.1", self.config.callback_port))?;
+        listener.set_nonblocking(true)?;
+        let redirect = format!("http://{}/callback", listener.local_addr()?);
+        if b.registered {
+            let url = d.registration.as_ref().ok_or(Error::Protocol)?;
+            let body = format!(r#"{{"client_name":"Codedive","token_endpoint_auth_method":"none","redirect_uris":[{}],"grant_types":["authorization_code","refresh_token"],"response_types":["code"]}}"#, quote(&redirect));
+            let response = self.net.request(url, JSON, &body, "")?;
+            b.client = required(response.json()?.root(), "client_id")?;
+        }
+        self.net.browser(&d.authorization)?;
+        let raw = random()?;
+        let verifier = String::from_utf8(raw.to_vec()).map_err(|_| Error::Protocol)?;
+        let challenge = pkce::challenge(&raw);
+        let state = String::from_utf8(random()?.to_vec()).map_err(|_| Error::Protocol)?;
+        let mut params = form(&[("response_type", "code"), ("client_id", &b.client), ("redirect_uri", &redirect),
+            ("resource", &b.resource), ("state", &state), ("code_challenge_method", "S256"),
+            ("code_challenge", std::str::from_utf8(&challenge).map_err(|_| Error::Protocol)?)]);
+        if !d.scope.is_empty() { params.push_str(&format!("&scope={}", encode(&d.scope))); }
+        self.pending = Some(Pending::Browser { binding: d.binding, listener, redirect, state, verifier,
+            until: Instant::now() + Duration::from_secs(300) });
+        Ok(Output::Browser(format!("{}?{params}", d.authorization)))
+    }
+
+    pub(super) fn finish(&mut self, paste: Option<&str>) -> Result<bool> {
+        let mut pending = self.pending.take().ok_or(Error::Callback)?;
+        let issued = match &mut pending {
+            Pending::Browser { binding, listener, redirect, state, verifier, until } => {
+                if Instant::now() >= *until { return Err(Error::Timeout); }
+                let result = match paste {
+                    Some(s) => code(s, redirect, state, &binding.issuer),
+                    None => receive(listener, redirect, state, &binding.issuer),
+                };
+                if matches!(result, Err(Error::Waiting)) { self.pending = Some(pending); return Ok(false); }
+                let body = form(&[("grant_type", "authorization_code"), ("code", &result?),
+                    ("redirect_uri", redirect), ("code_verifier", verifier)]);
+                grant(self.exchange(binding, body)?, binding.clone(), String::new())?
+            }
+            Pending::Device { binding, code, interval, next, until } => {
+                if paste.is_some() { return Err(Error::Callback); }
+                if Instant::now() >= *until { return Err(Error::Timeout); }
+                if Instant::now() < *next { self.pending = Some(pending); return Ok(false); }
+                let response = self.exchange(binding, form(&[("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ("device_code", code)]))?;
+                if response.status == 400 {
+                    let doc = object(&response.body)?;
+                    match required(doc.root(), "error")?.as_str() {
+                        "authorization_pending" => {}
+                        "slow_down" => *interval += 5,
+                        _ => return Err(Error::SignIn),
+                    }
+                    *next = Instant::now() + Duration::from_secs(*interval);
+                    self.pending = Some(pending);
+                    return Ok(false);
+                }
+                grant(response, binding.clone(), String::new())?
+            }
+        };
+        self.store.lock()?.save(&issued)?;
+        Ok(true)
+    }
+
+    pub(super) fn access(&self) -> Result<String> {
+        let tx = self.store.lock()?;
+        let g = tx.read()?.ok_or(Error::SignIn)?;
+        let b = &g.binding;
+        let endpoint = self.net.endpoint.canonical();
+        let client = if self.config.client_id.is_empty() { &b.client } else { &self.config.client_id };
+        if !mcp_auth_policy::bound(b.endpoint == endpoint, b.resource == endpoint || b.resource == self.net.endpoint.origin,
+            self.net.check(&b.issuer).is_ok(), self.net.check(&b.token_url).is_ok(),
+            &b.client == client && b.registered == self.config.client_id.is_empty()) { return Err(Error::Binding); }
+        if now()? < g.renew_at { return Ok(g.access); }
+        if g.refresh.is_empty() { tx.clear()?; return Err(Error::SignIn); }
+        let d = self.discover(client)?;
+        if !b.matches(&d.binding) { return Err(Error::Binding); }
+        let response = self.exchange(b, form(&[("grant_type", "refresh_token"), ("refresh_token", &g.refresh)]))?;
+        match grant(response, d.binding, g.refresh) {
+            Ok(new) => { tx.save(&new)?; Ok(new.access) }
+            Err(Error::SignIn) => { tx.clear()?; Err(Error::SignIn) }
+            Err(e) => Err(e),
+        }
+    }
+}

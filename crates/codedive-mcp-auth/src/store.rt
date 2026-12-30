@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+use super::{Error, Result, object, required, token};
+use codedive_json::quote;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub struct Grant {
+    pub binding: Binding,
+    pub access: String,
+    pub refresh: String,
+    pub renew_at: u64,
+}
+
+#[derive(Clone)]
+pub struct Binding {
+    pub endpoint: String,
+    pub resource: String,
+    pub issuer: String,
+    pub token_url: String,
+    pub client: String,
+    pub registered: bool,
+    pub protected: bool,
+}
+
+impl Binding {
+    pub fn matches(&self, other: &Self) -> bool {
+        mcp_auth_policy::bound(self.endpoint == other.endpoint, self.resource == other.resource,
+            self.issuer == other.issuer, self.token_url == other.token_url,
+            self.client == other.client && self.registered == other.registered && self.protected == other.protected)
+    }
+}
+
+pub struct Store {
+    dir: PathBuf,
+    id: (u64, u64, u32),
+}
+
+pub struct Locked<'a> {
+    store: &'a Store,
+    directory: File,
+    current: Option<File>,
+}
+
+impl Store {
+    /// The caller supplies a trusted user-owned parent, never the project.
+    pub fn new(parent: &Path, name: &str) -> Result<Self> {
+        let dir = fs::canonicalize(parent)?.join(format!("mcp-{name}"));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(Error::Storage),
+            _ => {}
+        }
+        let meta = fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 || meta.uid() != fs::metadata(parent)?.uid() {
+            return Err(Error::Storage);
+        }
+        Ok(Self { dir, id: (meta.dev(), meta.ino(), meta.uid()) })
+    }
+
+    pub fn lock(&self) -> Result<Locked<'_>> {
+        let directory = File::open(&self.dir)?;
+        let start = Instant::now();
+        loop {
+            match directory.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::Error(_)) => return Err(Error::Storage),
+                Err(fs::TryLockError::WouldBlock) => {}
+            }
+            if start.elapsed() >= Duration::from_secs(10) { return Err(Error::Busy); }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for m in [directory.metadata()?, fs::symlink_metadata(&self.dir)?] {
+            if !m.is_dir() || m.mode() & 0o7777 != 0o700 || (m.dev(), m.ino(), m.uid()) != self.id {
+                return Err(Error::Storage);
+            }
+        }
+        // No other writer can be using the staging file under this directory lock.
+        remove(&self.dir.join("grant.new"))?;
+        let path = self.dir.join("grant");
+        let current = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => return Err(Error::Storage),
+            Ok(m) => {
+                if !m.is_file() || m.nlink() != 1 || m.mode() & 0o7777 != 0o600 ||
+                    m.uid() != self.id.2 || m.len() > 65536 { return Err(Error::Storage); }
+                let file = File::open(path)?;
+                let opened = file.metadata()?;
+                if (opened.dev(), opened.ino()) != (m.dev(), m.ino()) { return Err(Error::Storage); }
+                Some(file)
+            }
+        };
+        Ok(Locked { store: self, directory, current })
+    }
+}
+
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::Storage),
+        _ => Ok(()),
+    }
+}
+
+impl Locked<'_> {
+    // Explicit sign-out and a new exchange need the validated lock, never an old token.
+    pub fn read(&self) -> Result<Option<Grant>> {
+        let Some(mut file) = self.current.as_ref() else { return Ok(None); };
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(65537).read_to_end(&mut bytes)?;
+        let doc = object(&bytes).map_err(|_| Error::Storage)?;
+        let v = doc.root();
+        let binding = Binding {
+            endpoint: required(v, "endpoint")?, resource: required(v, "resource")?,
+            issuer: required(v, "issuer")?, token_url: required(v, "token_url")?,
+            client: required(v, "client")?,
+            registered: v.get("registered").and_then(|x| x.boolean()).ok_or(Error::Storage)?,
+            protected: v.get("protected").and_then(|x| x.boolean()).ok_or(Error::Storage)?,
+        };
+        Ok(Some(Grant { binding, access: token(required(v, "access")?)?,
+            refresh: v.get("refresh").and_then(|x| x.text()).ok_or(Error::Storage)?,
+            renew_at: v.get("renew_at").and_then(|x| x.unsigned()).ok_or(Error::Storage)? }))
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        remove(&self.store.dir.join("grant"))?;
+        self.directory.sync_all()?;
+        Ok(())
+    }
+
+    pub fn save(&self, grant: &Grant) -> Result<()> {
+        let b = &grant.binding;
+        let text = format!(r#"{{"endpoint":{},"resource":{},"issuer":{},"token_url":{},"client":{},"registered":{},"protected":{},"access":{},"refresh":{},"renew_at":{}}}"#,
+            quote(&b.endpoint), quote(&b.resource), quote(&b.issuer), quote(&b.token_url), quote(&b.client),
+            b.registered, b.protected, quote(&grant.access), quote(&grant.refresh), grant.renew_at);
+        if text.len() > 65536 { return Err(Error::Storage); }
+        let temp = self.store.dir.join("grant.new");
+        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        let publish = || -> std::io::Result<()> {
+            if file.metadata()?.mode() & 0o7777 != 0o600 { return Err(std::io::Error::other("mode")); }
+            (&file).write_all(text.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&temp, self.store.dir.join("grant"))
+        };
+        if publish().is_err() { remove(&temp)?; return Err(Error::Storage); }
+        self.directory.sync_all()?;
+        Ok(())
+    }
+}

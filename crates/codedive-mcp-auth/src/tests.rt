@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::fs;
+use std::net::SocketAddr;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+
+#[test]
+fn route_classes_are_checked_even_with_local_development_enabled() {
+    for host in ["0.0.0.0", "10.2.3.4", "169.254.5.6", "172.16.1.2", "172.31.0.1", "192.168.1.2",
+        "100.64.0.1", "198.19.0.1", "224.1.2.3", "[::]", "[::ffff:127.0.0.1]", "[fc00::1]",
+        "[fe80::1]", "[2002:7f00:1::1]", "127.1", "0177.0.0.1", "example.com@localhost",
+        "host.example:0", "host.example:0443", "host.example#x", "host.example\\p"] {
+        assert!(Url::parse(&format!("https://{host}/mcp"), true).is_err(), "{host}");
+    }
+    for host in ["127.0.0.1", "[::1]"] {
+        assert!(Url::parse(&format!("https://{host}"), false).is_err());
+        assert!(Url::parse(&format!("http://{host}:1234/mcp"), true).is_ok());
+    }
+    assert!(Url::parse("http://example.org", true).is_err());
+    assert_eq!(Url::parse("https://EXAMPLE.org:443/", false).unwrap().canonical(), "https://example.org");
+}
+
+#[test]
+fn challenge_pointer_is_unambiguous() {
+    let header = r#"Bearer realm="a, resource_metadata=bogus", RESOURCE_METADATA = "https:\/\/example.org/m""#;
+    assert_eq!(wire::bearer(header).unwrap().metadata.unwrap(), "https://example.org/m");
+    assert!(wire::bearer("Bearer resource_metadata=\"a\", resource_metadata=\"b\"").is_err());
+    assert!(wire::bearer("Bearer resource_metadata=\"unfinished").is_err());
+}
+
+#[test]
+fn scope_is_bound_to_the_bearer_challenge() {
+    for header in [r#"bEaReR error="insufficient_scope""#, r#"Basic realm="a", Bearer scope="echo more""#,
+        r#"Bearer resource_metadata="https://example.org/meta""#] {
+        assert!(wire::bearer(header).unwrap().requires_scope());
+    }
+    for header in ["", r#"Basic scope="echo""#, r#"Bearer realm="a", Basic error="insufficient_scope""#,
+        r#"Bearer error="invalid_token", scope="echo""#] {
+        assert!(!wire::bearer(header).unwrap().requires_scope());
+    }
+    for header in [r#"Bearer scope="a", scope="b""#, r#"Bearer scope=" ""#, "Bearer scope="] {
+        assert!(wire::bearer(header).is_err());
+    }
+}
+
+#[test]
+fn s256_and_bound_paste() {
+    assert_eq!(challenge(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+        *b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let uri = "http://127.0.0.1:9555/callback";
+    let parse = |s: &str| oauth::code(s, uri, "nonce", "https://issuer.example");
+    assert_eq!(parse(&format!("{uri}?code=a%2Bb&state=nonce")).unwrap(), "a+b");
+    for input in ["http://127.0.0.1:9556/callback?state=nonce&code=a",
+        "http://127.0.0.1:9555/other?state=nonce&code=a", "http://127.0.0.1:9555@other.example/callback?code=a&state=nonce"] {
+        assert!(parse(input).is_err());
+    }
+    for query in ["code=a", "state=nonce", "code=a&state=b", "code=a&state=nonce&%73tate=nonce",
+        "code=a&state=nonce&error=denied", "code=a&state=nonce#x", "code=a&state=nonce&iss=other"] {
+        assert!(parse(&format!("{uri}?{query}")).is_err());
+    }
+}
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("auth-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+const ROOT: &str = "https://127.0.0.1:8543";
+
+struct Fake(io::Cursor<Vec<u8>>);
+impl Read for Fake {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> { self.0.read(out) }
+}
+impl Write for Fake {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let request = std::str::from_utf8(data).unwrap();
+        assert!(!request.contains("Authorization:"));
+        let path = request.split_whitespace().nth(1).unwrap();
+        let (status, body) = match path {
+            "/ok" | "/bad" => (401, String::new()),
+            "/.well-known/oauth-protected-resource/ok" | "/.well-known/oauth-protected-resource/bad" => {
+                let name = path.rsplit('/').next().unwrap();
+                (200, format!(r#"{{"resource":"{ROOT}","authorization_servers":["{ROOT}/{name}"]}}"#))
+            }
+            "/.well-known/oauth-authorization-server/ok" | "/.well-known/oauth-authorization-server/bad" => {
+                let name = path.rsplit('/').next().unwrap();
+                let dest = if name == "bad" { "https://127.0.0.1:8544" } else { ROOT };
+                (200, format!(r#"{{"issuer":"{ROOT}/{name}","authorization_endpoint":"{ROOT}/login","token_endpoint":"{dest}/token","registration_endpoint":"{ROOT}/register","code_challenge_methods_supported":["S256"]}}"#))
+            }
+            "/register" => {
+                assert!(request.contains("http://127.0.0.1:") && request.contains("/callback"));
+                (201, r#"{"client_id":"registered"}"#.to_string())
+            }
+            "/token" => {
+                assert!(request.contains("grant_type=refresh_token"));
+                (400, r#"{"error":"invalid_grant"}"#.to_string())
+            }
+            _ => panic!("unexpected path"),
+        };
+        self.0 = io::Cursor::new(format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes());
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn fake(dir: &Temp, path: &str, id: &str) -> Service<Fake> {
+    let mut cfg = Config::new("test", &format!("{ROOT}/{path}"));
+    cfg.allow_loopback = true;
+    cfg.client_id = id.to_string();
+    Service::new(cfg, &dir.0, |name, addr: SocketAddr, _| {
+        assert_eq!(name, "127.0.0.1");
+        assert_eq!(addr.to_string(), "127.0.0.1:8543");
+        Ok(Fake(io::Cursor::new(Vec::new())))
+    }).unwrap()
+}
+
+fn fixture() -> Grant {
+    Grant { binding: Binding { endpoint: format!("{ROOT}/ok"), issuer: format!("{ROOT}/ok"),
+        resource: ROOT.to_string(), token_url: format!("{ROOT}/token"), client: "client".to_string(),
+        registered: false, protected: true }, access: "example".to_string(), refresh: "fixture".to_string(), renew_at: 0 }
+}
+
+#[test]
+fn rfc_metadata_registration_and_wrong_token_origin() {
+    let dir = Temp::new("registration");
+    let mut s = fake(&dir, "ok", "");
+    assert!(matches!(s.act("/plugins", Action::SignIn), Ok(Output::Browser(url)) if url.contains("client_id=registered")));
+    s.act("/plugins", Action::Disable).unwrap();
+    assert!(s.pending.is_none());
+    assert!(matches!(fake(&dir, "bad", "").act("/mcp", Action::SignIn), Err(Error::Destination)));
+}
+
+#[test]
+fn refresh_is_bound_and_refusal_does_not_loop() {
+    let dir = Temp::new("renew");
+    let service = fake(&dir, "ok", "client");
+    for i in 0..6 {
+        let mut g = fixture();
+        match i {
+            0 => g.binding.issuer.push_str("/other"),
+            1 => g.binding.endpoint.push_str("/other"),
+            2 => g.binding.resource.push_str("/other"),
+            3 => g.binding.token_url.push_str("/other"),
+            4 => g.binding.client.push('2'),
+            _ => g.binding.protected = false,
+        }
+        service.store.lock().unwrap().save(&g).unwrap();
+        assert!(matches!(service.access(), Err(Error::Binding)));
+    }
+    service.store.lock().unwrap().save(&fixture()).unwrap();
+    assert!(matches!(service.access(), Err(Error::SignIn)));
+    assert!(service.store.lock().unwrap().read().unwrap().is_none());
+    assert!(matches!(service.access(), Err(Error::SignIn)));
+}
+
+#[test]
+fn grant_privacy_staging_and_link_checks() {
+    let dir = Temp::new("store");
+    let store = Store::new(&dir.0, "one").unwrap();
+    let root = dir.0.join("mcp-one");
+    store.lock().unwrap().save(&fixture()).unwrap();
+    fs::write(root.join("grant.new"), "interrupted").unwrap();
+    assert!(store.lock().unwrap().read().unwrap().is_some());
+    assert!(!root.join("grant.new").exists());
+    let path = root.join("grant");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.lock().is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&path, root.join("copy")).unwrap();
+    assert!(store.lock().is_err());
+    fs::remove_file(&path).unwrap();
+    symlink("copy", &path).unwrap();
+    assert!(store.lock().is_err());
+}
+
+#[test]
+fn only_explicit_replacement_or_removal_can_recover_a_damaged_grant() {
+    let dir = Temp::new("repair");
+    let mut service = fake(&dir, "ok", "client");
+    let path = dir.0.join("mcp-test/grant");
+    for invalid in ["{", r#"{"access":"alone"}"#] {
+        service.store.lock().unwrap().save(&fixture()).unwrap();
+        fs::write(&path, invalid).unwrap();
+        assert!(service.access().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        service.store.lock().unwrap().save(&fixture()).unwrap();
+        assert!(service.store.lock().unwrap().read().unwrap().is_some());
+        fs::write(&path, invalid).unwrap();
+        service.act("/plugins", Action::SignOut).unwrap();
+        assert!(!path.exists() && service.state() == State::NeedsSignIn);
+    }
+}
+
+#[test]
+fn no_request_for_bad_arguments_or_disabled_services() {
+    let dir = Temp::new("invalid");
+    let mut s = fake(&dir, "ok", "client");
+    for raw in ["", "1", "[]", "{\"a\":00}", "{\"a\":1,}", "{\"a\":\"\n\"}", " {\"a\":NaN}"] {
+        let Output::InvalidJson(value) = s.act("/mcp", Action::Call("x", raw)).unwrap() else { panic!() };
+        let doc = Document::parse(&value).unwrap();
+        assert_eq!(doc.root().get("INVALID_JSON").unwrap().text().unwrap().as_bytes(), raw.as_bytes());
+    }
+    assert!(matches!(s.cell("mcp.list_tools", r#"["wrong"]"#), Err(Error::Config)));
+    s.act("/plugins", Action::Disable).unwrap();
+    assert!(matches!(s.act("/mcp", Action::SignIn), Err(Error::Disabled)));
+    assert!(s.state() == State::Disabled);
+    assert!(reflected(Document::parse(r#"{"msg":["a\u0062cd"]}"#).unwrap().root(), "abcd"));
+}
