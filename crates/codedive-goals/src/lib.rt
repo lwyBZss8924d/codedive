@@ -26,7 +26,7 @@ impl std::fmt::Display for Error {
             Error::NoGoal => "No active goal.",
             Error::AlreadySet => "A goal already exists. Resume it or use /goal clear.",
             Error::NotActive => "Resume the paused goal before completing it.",
-            Error::InFlight => "A goal turn is already running.",
+            Error::InFlight => "A goal turn is still awaiting settlement.",
             Error::StaleTurn => "This turn no longer owns the goal.",
             Error::Corrupt => "Invalid persisted goal. Check the session state.",
             Error::Storage => "Cannot persist the goal. Reopen the session before continuing.",
@@ -70,6 +70,8 @@ pub struct Goal {
     pub completion_summary: Option<String>,
     pub in_flight_turn: Option<u64>,
     pub created_at: u64,
+    // Only this session owner can receive the final bill. Zero means no outstanding answer.
+    billing_ticket: u64,
     goal_id: u64,
     revision: u64,
 }
@@ -79,7 +81,7 @@ impl Goal {
         Self {
             aim: String::new(), status: Status::Idle, turn_count: 0, used_tokens: 0,
             budget_tokens: None, completion_summary: None, in_flight_turn: None,
-            goal_id: 0, revision, created_at: 0,
+            billing_ticket: 0, goal_id: 0, revision, created_at: 0,
         }
     }
 
@@ -159,12 +161,20 @@ impl Engine {
         let mut next = self.goal.clone();
         if next.status != Status::Active && next.in_flight_turn.is_none() { return Ok(()); }
         next.transition(next.status == Status::Completed, true);
+        // Revoke worker calls now. The provider may still return billed usage.
         next.in_flight_turn = None;
         self.commit(next)
     }
 
+    fn abandon_unbilled(&mut self) -> Result<()> {
+        self.interrupt()?;
+        self.goal.billing_ticket = 0;
+        Ok(())
+    }
+
     pub fn resume(&mut self) -> Result<()> {
         if !matches!(self.goal.status, Status::Paused | Status::BudgetExhausted) { return Ok(()); }
+        if self.goal.billing_ticket != 0 { return Err(Error::InFlight); }
         let mut next = self.goal.clone();
         next.transition(false, false);
         if next.status == self.goal.status { return Ok(()); }
@@ -188,27 +198,26 @@ impl Engine {
     /// Persist one unique admission before exposing the prompt to a provider.
     pub fn begin_turn(&mut self) -> Result<Option<Turn>> {
         if !self.goal.should_continue() { return Ok(None); }
-        if self.goal.in_flight_turn.is_some() { return Err(Error::InFlight); }
+        if self.goal.billing_ticket != 0 { return Err(Error::InFlight); }
         let mut next = self.goal.clone();
         let ticket = next.revision.checked_add(1).ok_or(Error::Overflow)?;
         next.in_flight_turn = Some(ticket);
+        next.billing_ticket = ticket;
         self.commit(next)?;
         Ok(Some(Turn::new(ticket, &self.goal)))
     }
 
     /// Settle exactly one answer. An interrupted answer may still have billable usage.
     pub fn end_turn(&mut self, ticket: u64, usage: Usage, stopped: bool) -> Result<Status> {
-        if self.goal.in_flight_turn != Some(ticket) { return Err(Error::StaleTurn); }
-        self.settle(usage, stopped)
-    }
-
-    fn settle(&mut self, usage: Usage, stopped: bool) -> Result<Status> {
+        let (accepted, pending, total) = policy::settle(self.goal.goal_id, self.goal.billing_ticket,
+            ticket, self.goal.used_tokens, usage.input, usage.output, usage.children);
+        if !accepted { return Err(Error::StaleTurn); }
         let mut next = self.goal.clone();
         next.turn_count = next.turn_count.checked_add(1).ok_or(Error::Overflow)?;
-        next.used_tokens = next.used_tokens.saturating_add(usage.input)
-            .saturating_add(usage.output).saturating_add(usage.children);
+        next.used_tokens = total;
+        next.billing_ticket = pending;
         next.in_flight_turn = None;
-        next.transition(next.status == Status::Completed, stopped);
+        next.transition(next.status == Status::Completed, stopped || next.status == Status::Paused);
         self.commit(next)?;
         Ok(self.goal.status)
     }
@@ -220,22 +229,16 @@ impl Engine {
         while self.goal.should_continue() {
             if stop.load(Ordering::Acquire) { self.interrupt()?; break; }
             let Some(turn) = self.begin_turn()? else { break; };
-            if stop.load(Ordering::Acquire) { self.interrupt()?; break; }
-            let settled_before = self.goal.turn_count;
+            if stop.load(Ordering::Acquire) { self.abandon_unbilled()?; break; }
             let result = answer(self, &turn);
-            if self.goal.in_flight_turn != Some(turn.ticket) {
-                let usage = result?;
-                // An interrupt inside this callback retired its ticket. Only that
-                // single transition may receive the just-returned usage.
-                if self.goal.status == Status::Paused && self.goal.turn_count == settled_before &&
-                    turn.ticket.checked_add(1) == Some(self.goal.revision) {
-                    self.settle(usage, true)?;
-                }
+            if self.goal.billing_ticket != turn.ticket {
+                // The callback settled this answer or replaced the goal.
+                result?;
                 break;
             }
             match result {
                 Ok(usage) => { self.end_turn(turn.ticket, usage, stop.load(Ordering::Acquire))?; }
-                Err(e) => { self.interrupt()?; return Err(e); }
+                Err(e) => { self.abandon_unbilled()?; return Err(e); }
             }
         }
         Ok(self.goal.status)
@@ -415,7 +418,7 @@ mod host {
                 let mut extra = String::new();
                 if let Some(n) = self.budget_tokens {
                     extra.push_str(&format!(r#","token_budget":{n}"#));
-                    if self.status == Status::Completed && self.in_flight_turn.is_none() {
+                    if self.status == Status::Completed && self.billing_ticket == 0 {
                         report = quote(&format!("Goal achieved. Report final budget usage to the user: tokens used: {} of {n}.", self.used_tokens));
                     }
                 }
@@ -460,7 +463,7 @@ mod host {
             match function {
                 "goal.create" => {
                     if !matches!(self.goal().status, Status::Idle | Status::Completed)
-                        || self.goal().in_flight_turn.is_some() { return Err(Error::AlreadySet); }
+                        || self.goal().billing_ticket != 0 { return Err(Error::AlreadySet); }
                     let objective = arg(0).and_then(|s| s.text()).ok_or(Error::Usage)?;
                     let budget = arg(1).filter(|v| v.kind() != Kind::Null)
                         .map(|n| n.unsigned().ok_or(Error::Budget)).transpose()?;
@@ -536,6 +539,7 @@ mod store {
             _ => return Err(Error::Corrupt),
         };
         let g = Goal {
+            billing_ticket: 0,
             created_at: number(v, "created_at")?,
             status, completion_summary, goal_id: number(v, "goal_id")?, revision: number(v, "revision")?,
             aim: v.get("aim").and_then(|s| s.text()).ok_or(Error::Corrupt)?,
@@ -848,16 +852,59 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_invalidates_outstanding_ticket() {
+    fn interrupt_revokes_tools_but_settles_children_once_before_resume() {
         let f = Folder::new("cancel");
         let mut e = f.open();
-        e.start("a", None).unwrap();
+        e.start("a", Some(121)).unwrap();
         let t = e.begin_turn().unwrap().unwrap();
         e.interrupt().unwrap();
+        e.interrupt().unwrap();
+        assert_eq!(t.cell(&mut e, "goal.complete", "[]"), Err(Error::StaleTurn));
+        assert_eq!(t.direct(&mut e, "goal.get", "{}"), Err(Error::StaleTurn));
         assert!(e.begin_turn().unwrap().is_none());
-        assert_eq!(e.end_turn(t.ticket, bill(), false), Err(Error::StaleTurn));
+        let usage = Usage { children: 11, ..bill() };
+        assert_eq!(e.end_turn(t.ticket, usage, true), Ok(Status::Paused));
+        let settled = f.raw();
+        assert_eq!(e.end_turn(t.ticket, usage, true), Err(Error::StaleTurn));
+        assert_eq!(f.raw(), settled);
+        assert_eq!((e.goal().turn_count, e.goal().used_tokens), (1, 121));
+        e.resume().unwrap();
+        assert_eq!(e.goal().status, Status::BudgetExhausted);
+        assert!(e.begin_turn().unwrap().is_none());
         drop(e);
-        assert_eq!(f.open().goal().status, Status::Paused);
+        assert_eq!(f.open().goal().remaining(), Some(0));
+    }
+
+    #[test]
+    fn complete_then_interrupt_still_settles_callback_usage() {
+        let f = Folder::new("complete-stop");
+        let mut e = f.open();
+        e.start("a", Some(120)).unwrap();
+        let status = e.run(&AtomicBool::new(false), |engine, turn| {
+            turn.cell(engine, "goal.complete", r#"["done"]"#)?;
+            engine.interrupt()?;
+            assert!(engine.direct("goal.get", "{}")?.contains(r#""completion_budget_report":null"#));
+            assert_eq!(engine.cell("goal.create", r#"["new"]"#), Err(Error::AlreadySet));
+            Ok(Usage { children: 11, ..bill() })
+        }).unwrap();
+        assert_eq!(status, Status::Completed);
+        assert_eq!((e.goal().turn_count, e.goal().used_tokens), (1, 121));
+        assert_eq!(e.goal().completion_summary.as_deref(), Some("done"));
+        assert!(e.direct("goal.get", "{}").unwrap().contains("121 of 120"));
+    }
+
+    #[test]
+    fn interrupted_bill_cannot_cross_goal_replacement() {
+        let f = Folder::new("cancel-replace");
+        let mut e = f.open();
+        e.start("same aim", Some(200)).unwrap();
+        let old = e.begin_turn().unwrap().unwrap();
+        e.interrupt().unwrap();
+        e.start("same aim", Some(200)).unwrap();
+        let new = e.begin_turn().unwrap().unwrap();
+        assert_eq!(e.end_turn(old.ticket, bill(), true), Err(Error::StaleTurn));
+        assert_eq!(e.end_turn(new.ticket, bill(), false), Ok(Status::Active));
+        assert_eq!((e.goal().turn_count, e.goal().used_tokens), (1, 110));
     }
 
     #[test]
@@ -868,6 +915,9 @@ mod tests {
         assert_eq!(e.run(&AtomicBool::new(false), |_, _| Err(Error::Provider)), Err(Error::Provider));
         assert_eq!(e.goal().status, Status::Paused);
         assert!(e.goal().in_flight_turn.is_none());
+        e.resume().unwrap();
+        assert_eq!(e.goal().turn_count, 0);
+        assert!(e.begin_turn().unwrap().is_some());
     }
 
     #[test]
@@ -1402,8 +1452,12 @@ mod tests {
         e.start("first", None).unwrap();
         let old = e.begin_turn().unwrap().unwrap();
         e.interrupt().unwrap();
+        assert_eq!(e.resume(), Err(Error::InFlight));
+        assert_eq!(e.end_turn(0, bill(), true), Err(Error::StaleTurn));
+        assert_eq!(e.end_turn(old.ticket, bill(), false), Ok(Status::Paused));
         e.resume().unwrap();
         e.begin_turn().unwrap().unwrap();
+        assert_eq!(e.end_turn(old.ticket, bill(), true), Err(Error::StaleTurn));
         assert_eq!(old.cell(&mut e, "goal.complete", "[]"), Err(Error::StaleTurn));
         assert_eq!(e.goal().status, Status::Active);
     }

@@ -43,6 +43,12 @@ Use `Goal::update_event` to publish the current state.
 
 ## Durability and billing
 
+An interrupt revokes worker calls immediately. The same owner must still
+call `end_turn` once with final usage, including children, even after STOP
+or completion. Use zero usage for a confirmed unbilled answer. A paused
+goal returns `InFlight` on resume until settlement updates the balance.
+Clearing, replacing or reopening the goal invalidates old billing tickets.
+
 The engine records the ticket before handing out a prompt. Every mutation
 writes a private sibling file, syncs it, renames it over `goal.json` and
 syncs the directory. A failed write disables later writes until reopen.
@@ -61,8 +67,9 @@ after the answer settles. Goal age is wall time since creation.
 Run `bazel build //crates/codedive-goals:codedive_goals` and
 `bazel test //crates/codedive-goals:goals_test`. The AnTT contracts cover
 the continuation predicate and transitions, including equality at the
-budget, completion and interruption. The host tests exercise the disk
-protocol and callbacks. Filesystem durability depends on the host.
+budget, completion, interruption and once-only billing with child usage.
+The host tests exercise the disk protocol and callbacks. Filesystem
+durability depends on the host.
 
 ## Attribution
 
