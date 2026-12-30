@@ -1,0 +1,92 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn feed(parser: &mut Decoder, bytes: &[u8]) -> Vec<Event> {
+    let mut events = Vec::new();
+    for &byte in bytes {
+        if let Some(event) = parser.push(byte).unwrap() {
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[test]
+fn fragments_utf8_and_crlf_at_every_boundary() {
+    let bytes = "\u{feff}: keepalive\r\nid: 7\revent: token\ndata: λ\r\ndata:  字\r\n\r\n".as_bytes();
+    for cut in 0..=bytes.len() {
+        let mut parser = Decoder::new();
+        let (left, right) = bytes.split_at(cut);
+        let mut events = feed(&mut parser, left);
+        events.append(&mut feed(&mut parser, right));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "λ\n 字");
+        assert_eq!(events[0].kind, "token");
+        assert_eq!(events[0].id, "7");
+        assert_eq!(parser.last_event_id(), "7");
+    }
+}
+
+#[test]
+fn fields_reset_and_ids_persist() {
+    let mut parser = Decoder::new();
+    let events = feed(&mut parser, b"id: first\n\nevent: ignored\n\nid: bad\0id\ndata\n\nid:\ndata: [DONE]\n\n");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].kind, "message");
+    assert_eq!(events[0].id, "first");
+    assert_eq!(events[0].data, "");
+    assert_eq!(events[1].id, "");
+    assert_eq!(events[1].data, "[DONE]");
+}
+
+#[test]
+fn discard_uncommitted_tail_on_disconnect() {
+    let mut parser = Decoder::new();
+    let events = feed(&mut parser, b"id: 1\ndata: saved\n\nid: 2\ndata: partial\n");
+    assert_eq!(events.len(), 1);
+    parser.finish();
+    assert_eq!(parser.last_event_id(), "1");
+    assert_eq!(parser.push(b'\n').unwrap_err(), StreamError::Closed);
+}
+
+#[test]
+fn reject_bad_utf8_and_excessive_lines() {
+    let mut parser = Decoder::new();
+    assert!(parser.push(255).is_ok());
+    assert_eq!(parser.push(b'\n').unwrap_err(), StreamError::InvalidUtf8);
+    assert_eq!(parser.push(b'a').unwrap_err(), StreamError::Closed);
+    let mut long = Decoder::new();
+    for _ in 0..MAX_LINE_BYTES {
+        assert!(long.push(b'x').is_ok());
+    }
+    assert_eq!(long.push(b'x').unwrap_err(), StreamError::LineLimit);
+}
+
+#[test]
+fn deliver_a_full_mebibyte_in_a_single_provider_data_line() {
+    let mut parser = Decoder::new();
+    let payload = "a".repeat(1024 * 1024);
+    let wire = format!("\u{feff}data: {}\n\n", payload);
+    let events = feed(&mut parser, wire.as_bytes());
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].data, payload);
+}
+
+#[test]
+fn bound_the_total_of_many_data_lines() {
+    let mut parser = Decoder::new();
+    for _ in 0..4 {
+        feed(&mut parser, b"data:");
+        for _ in 0..(MAX_DATA_BYTES / 4 - 1) {
+            assert!(parser.push(b'a').is_ok());
+        }
+        assert!(parser.push(b'\n').is_ok());
+    }
+    // Four payloads and three separators leave room for only the final
+    // separator. One additional byte must fail even across split fields.
+    feed(&mut parser, b"data:");
+    assert!(parser.push(b'a').is_ok());
+    assert_eq!(parser.push(b'\n').unwrap_err(), StreamError::EventLimit);
+    assert_eq!(parser.push(b'\n').unwrap_err(), StreamError::Closed);
+}

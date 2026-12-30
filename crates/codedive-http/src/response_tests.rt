@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+
+use crate::response::{read, stream};
+use std::io;
+
+fn decode(data: &str) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    stream(&mut data.as_bytes(), |part| {
+        body.extend_from_slice(part);
+        Ok(())
+    })?;
+    Ok(body)
+}
+
+const START: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n";
+const INVALID: &str = "unsupported or invalid event-stream response";
+
+fn rejected_before_body(data: &str) -> String {
+    stream(&mut data.as_bytes(), |_| panic!("unexpected bytes")).unwrap_err().to_string()
+}
+
+#[test]
+fn emits_only_the_entity_bytes() -> io::Result<()> {
+    let fixed = format!("{}Content-Length: 4\r\n\r\ntest", START);
+    let chunked = format!("{}Transfer-Encoding: chunked\r\n\r\n1\r\nt\r\n3\r\nest\r\n0\r\n\r\n", START);
+    assert_eq!(decode(&fixed)?.as_slice(), b"test");
+    assert_eq!(decode(&chunked)?.as_slice(), b"test");
+    Ok(())
+}
+
+#[test]
+fn long_fixed_stream_does_not_need_one_body_allocation() -> io::Result<()> {
+    use std::io::Read;
+    let header = format!("{}Content-Length: 67108864\r\n\r\n", START);
+    let mut input = header.as_bytes().chain(io::repeat(b'x').take(67108864));
+    let mut seen = 0usize;
+    stream(&mut input, |fragment| {
+        assert!(fragment.len() <= 4096);
+        seen += fragment.len();
+        Ok(())
+    })?;
+    assert_eq!(seen, 67108864);
+    Ok(())
+}
+
+#[test]
+fn reports_only_the_validated_non_200_status() {
+    let body = "body marker";
+    assert_eq!(rejected_before_body("HTTP/1.1 204 No Content\r\n\r\n"), "HTTP 204");
+    for code in ["400", "401", "404", "429", "500", "301", "302", "307", "308", "599"] {
+        let response = format!(
+            "HTTP/1.1 {} remote reason marker\r\nLocation: https://example.invalid/header-marker\r\n\
+             Content-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+            code, body.len(), body,
+        );
+        assert_eq!(rejected_before_body(&response), format!("HTTP {}", code));
+    }
+}
+
+#[test]
+fn malformed_status_lines_use_a_generic_error() {
+    for line in [
+        "HTTP/1.1 42 remote reason", "HTTP/1.1 4299 remote reason",
+        "HTTP/1.1 4x9 remote reason", "HTTP/1.1 +29 remote reason", "HTTP/1.1 099 remote reason",
+        "HTTP/1.1 600 remote reason", "HTTP/1.1  429 remote reason",
+        "HTTP/1.0 429 remote reason", "HTTP/2 429 remote reason",
+        "HTTP/1.1 429 remote\nreason",
+    ] {
+        let input = format!("{}\r\nContent-Length: 1\r\n\r\na", line);
+        assert_eq!(rejected_before_body(&input), INVALID);
+    }
+}
+
+#[test]
+fn distinguishes_unsupported_content_type_from_invalid_framing() {
+    for content_type in [
+        "Content-Type: text/html; remote-parameter\r\n",
+        "Content-Type: application/json\r\n",
+        "Content-Type: text/event-stream; charset=utf-16\r\n",
+        "",
+    ] {
+        let input = format!("HTTP/1.1 200 remote reason\r\n{}Content-Length: 1\r\n\r\na", content_type);
+        assert_eq!(rejected_before_body(&input), "expected text/event-stream Content-Type");
+    }
+    let conflict = "HTTP/1.1 200 remote reason\r\nContent-Type: text/html\r\n\
+                    Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\na";
+    assert_eq!(rejected_before_body(conflict), INVALID);
+}
+
+#[test]
+fn refuses_unusable_body_metadata_before_emitting() {
+    for head in [
+        "Content-Length: 67108865", "Content-Length: 1\r\nContent-Length: 1",
+        "Content-Length: 1\r\nTransfer-Encoding: chunked",
+        "Content-Encoding: gzip\r\nContent-Length: 1", "Transfer-Encoding: identity",
+        "Content-Type: text/event-stream\r\nContent-Length: 1",
+    ] {
+        let input = format!("{}{}\r\n\r\na", START, head);
+        assert_eq!(rejected_before_body(&input), INVALID);
+    }
+}
+
+#[test]
+fn truncation_and_missing_chunk_end_cannot_settle() {
+    assert!(decode(&format!("{}Content-Length: 2\r\n\r\na", START)).is_err());
+    for wire in ["1\r\na\r\n", "1\r\na\r\n0\r\n", "1\r\naXX0\r\n\r\n", "1000000\r\n", "+1\r\na\r\n0\r\n\r\n"] {
+        assert!(decode(&format!("{}Transfer-Encoding: chunked\r\n\r\n{}", START, wire)).is_err());
+    }
+}
+
+#[test]
+fn propagates_consumer_cancellation() {
+    let input = format!("{}Content-Length: 4\r\n\r\ntest", START);
+    assert!(stream(&mut input.as_bytes(), |_| Err(io::Error::other("cancelled"))).is_err());
+}
+
+struct Fragments<'a>(&'a [u8]);
+impl io::Read for Fragments<'_> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if self.0.is_empty() || dst.is_empty() { return Ok(0); }
+        dst[0] = self.0[0];
+        self.0 = &self.0[1..];
+        Ok(1)
+    }
+}
+
+#[test]
+fn fragmented_hints_extensions_obs_text_and_trailers() -> io::Result<()> {
+    let wire = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102\r\n\r\n\
+        HTTP/1.1 103 Early Hints\r\nLink: hint\r\n\r\nHTTP/1.1 200\r\n\
+        !#$%&'*+-.^_`|~: \t\xff\x80\t\r\ncf-ray: edge\r\n\
+        X-RateLimit-Remaining-Tokens: 17\r\nAnthropic-Beta: enabled\r\n\
+        Content-Type: Text/Event-Stream; charset = \"UTF-8\"\r\n\
+        Transfer-Encoding: Chunked\r\nTrailer: x-final\r\n\r\n\
+        A;ext=val;foo=\"bar;\\\"b\"\r\ndata: hi\n\n\r\n\
+        a ; flag ; x = \"two words\"\r\ndata: ok\n\n\r\n\
+        0;end=yes\r\nX-Final: ok\r\n\r\n";
+    let r = read(Fragments(wire))?;
+    assert_eq!(r.status, 200);
+    assert!(r.header("link").is_none());
+    assert_eq!(r.header("!#$%&'*+-.^_`|~").unwrap(), b"\xff\x80");
+    assert_eq!(r.header("CF-RAY").unwrap(), b"edge");
+    assert_eq!(r.header("x-ratelimit-remaining-tokens").unwrap(), b"17");
+    let mut data = Vec::new();
+    r.events(|event| { data.push(event.data); Ok(()) })?;
+    assert_eq!(data, ["hi", "ok"]);
+    Ok(())
+}
+
+#[test]
+fn fixed_eof_bodyless_and_error_responses() -> io::Result<()> {
+    for status in ["200", "200 ", "200 OK"] {
+        let wire = format!("HTTP/1.1 {}\r\nContent-Type: text/event-stream\r\n\r\ndata: hello\n\n", status);
+        assert_eq!(decode(&wire)?, b"data: hello\n\n");
+    }
+    for code in [204, 304, 403, 503] {
+        let wire = format!("HTTP/1.1 {}\r\ncf-ray: edge\r\n\r\nbody", code);
+        let response = read(wire.as_bytes())?;
+        assert_eq!(response.status, code);
+        let mut body = Vec::new();
+        response.body(|part| { body.extend_from_slice(part); Ok(()) })?;
+        assert_eq!(body.len(), if code < 400 { 0 } else { 4 });
+    }
+    assert_eq!(rejected_before_body("HTTP/1.1 429\r\n\r\n"), "HTTP 429");
+    Ok(())
+}
+
+#[test]
+fn bad_heads_chunks_and_trailers_fail_closed() {
+    for head in ["101 Switching Protocols", "100\r\nContent-Length: 0", "204\r\nTransfer-Encoding: chunked",
+        "200\r\nfold: x\r\n more", "200\r\nBad Name: x", "200\r\nbad : x", "200\r\nX: x\x7f",
+        "200\r\nContent-Length: +1", "200\r\nTransfer-Encoding: chunked, chunked"] {
+        let wire = format!("HTTP/1.1 {}\r\n\r\n", head);
+        assert!(read(wire.as_bytes()).is_err());
+    }
+    for tail in ["0;\r\n\r\n", "0;a=\r\n\r\n", "0;a=\"bad\r\n\r\n", "0;=x\r\n\r\n",
+        "0;bad=x y\r\n\r\n", "0\r\nbroken\r\n\r\n", "0\r\nX: truncated\r\n", "0\r\nContent-Length: 0\r\n\r\n",
+        "0\r\nTransfer-Encoding: chunked\r\n\r\n", "FFFFFFFFFFFFFFFFFFFF\r\n"] {
+        assert!(decode(&format!("{}Transfer-Encoding: chunked\r\n\r\n{}", START, tail)).is_err());
+    }
+}
+
+#[test]
+fn request_rejects_injection_before_writing() -> io::Result<()> {
+    let mut out = Vec::new();
+    for (host, path, auth) in [("bad\r\nhost", "/x", "test"), ("api.test", "/x\ny", "test"),
+        ("api.test", "relative", "test"), ("api.test", "/x", "x\r\ny")] {
+        assert!(crate::post(&mut out, host, path, Some(auth), b"{}").is_err());
+        assert!(out.is_empty());
+    }
+    crate::post(&mut out, "api.test:443", "/v1/responses", None, b"{}")?;
+    assert!(out.ends_with(b"Content-Length: 2\r\nConnection: close\r\n\r\n{}"));
+    Ok(())
+}
