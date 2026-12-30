@@ -29,7 +29,7 @@ With the provider files below, run `codedive` on its own. Start typing as soon a
 
 While an answer streams, you can type the next draft or scroll through the loaded conversation. Headings, list items and fenced code have a simple text layout. The screen labels provider reasoning, tool requests and their results. A failed or interrupted turn shows an incomplete notice. A token limit has a separate warning.
 
-After a response with usage data, the top line shows the latest token count and, when available, the model's context window. A new connection starts with the current turn. Use the saved transcript for earlier turns.
+After a response with usage data, the top line shows the latest token count and, when available, the model's context window. Open a saved conversation with `codedive ui --resume ID`, `codedive ui --resume PATH` or `codedive ui --continue`. The first screen reads the saved branch directly. When the connection opens, it replaces the current turn with the live version so you can follow an answer in progress.
 
 | Key | Effect |
 | --- | --- |
@@ -129,8 +129,8 @@ codedive --offline --continue -p 'Which requirement affects the build machine?'
 
 Use `--continue` to open the most recently modified chat for the current project. Without a match it starts a new chat. Use `--resume ID` or `--resume PATH` for a specific transcript in the same sessions directory. Its header must identify the same project path.
 
-* The private directory defaults to `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The filename without `.jsonl` is the ID. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
-* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. The whole chat is sent with each new prompt. A prompt stays in the chat if its answer failed, and the failed answer is left out. Nothing is sent without a new prompt.
+* The private directory defaults to `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The first line contains the session ID and project directory. New chats use the ID as the filename stem. Imported Prime files can keep their original names. If multiple files in the project have the same ID, pass the exact `.jsonl` path. Only regular files with a single link inside the private sessions directory are eligible. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
+* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. The model and screen follow the final record back through its parents. Unrelated branches stay on disk. Unknown records preserve the links and their original spelling. A provider failure keeps its prompt and excludes the failed answer from future requests. A user interruption keeps the visible answer. Reopening a chat does not resubmit an interrupted request. Previously queued prompts can still run.
 * Writers coordinate through a Prime-compatible owner record under `session-leases/`. Mutual exclusion requires a shared canonical filename, lease directory and Linux PID namespace, with all writers observing the same protocol. Do not open a live transcript from a separate container or machine.
 * The writer syncs completed records and repairs a torn final line on reopen. A broken link or a damaged middle row produces a warning. Inspect the original file before relying on incomplete history. The client syncs tool requests before execution and results before the next provider call. A missing result after interruption becomes an unknown outcome in future requests. Check the underlying effect before asking the model to repeat it. A save failure in print mode returns an error without printing an unconfirmed answer.
 
@@ -232,6 +232,9 @@ bun tests/cell/live-tools.ts "$bin" --extended
 bun crates/codedive-cli/probe/waiting.ts "$bin"
 bun crates/codedive-cli/probe/steer.ts "$bin"
 bun crates/codedive-cli/probe/steer-screen.ts "$bin"
+bun crates/codedive-cli/probe/saved-screen.ts "$bin"
+# In an isolated Linux PID namespace with strace available
+bun crates/codedive-cli/probe/finish.ts "$bin"
 bun crates/codedive-cli/probe/stop-shell.ts "$bin"
 bun crates/codedive-cli/probe/shell.ts "$bin" --extended
 bun crates/codedive-cli/probe/shell-owner.ts "$bin"
