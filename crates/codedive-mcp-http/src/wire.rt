@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use crate::{Client, Error, Result, config::Endpoint, protocol};
+use crate::{Client, Error, Result, config::{Endpoint, HeaderValue, valid_value}, protocol};
 use codedive_http::response::{self, Response};
 use codedive_json::Document;
 use codedive_tls::{ConnectError, Context};
@@ -62,7 +62,7 @@ fn routes(url: &Endpoint, end: Deadline) -> Result<Vec<SocketAddr>> {
     rx.recv_timeout(end.left()?).map_err(|_| Error::Timeout)?.map_err(|_| Error::Transport)
 }
 
-fn body<R: Read>(response: Response<R>, id: u64, token: Option<&str>, end: Deadline) -> Result<Document> {
+fn body<R: Read>(response: Response<R>, id: u64, secrets: &[String], end: Deadline) -> Result<Document> {
     let mime = response.header("content-type").and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|s| s.split(';').next()).ok_or(Error::Protocol)?.trim();
     if response.header("content-encoding").is_some() { return Err(Error::Unsupported); }
@@ -80,13 +80,13 @@ fn body<R: Read>(response: Response<R>, id: u64, token: Option<&str>, end: Deadl
         if oversized { return Err(Error::Limit); }
         result.map_err(|e| end.io(e))?;
         if bytes.is_empty() { return Err(Error::Transport); }
-        return protocol::message(&bytes, id, token)?.ok_or(Error::Protocol);
+        return protocol::message(&bytes, id, secrets)?.ok_or(Error::Protocol);
     }
     if !mime.eq_ignore_ascii_case("text/event-stream") { return Err(Error::Unsupported); }
     let mut reply = None;
     let result = response.events(|event| {
         if event.data.is_empty() { return Ok(()); }
-        reply = match protocol::message(event.data.as_bytes(), id, token) {
+        reply = match protocol::message(event.data.as_bytes(), id, secrets) {
             Ok(None) => return Ok(()),
             Ok(Some(doc)) => Some(Ok(doc)),
             Err(e) => Some(Err(e)),
@@ -99,18 +99,18 @@ fn body<R: Read>(response: Response<R>, id: u64, token: Option<&str>, end: Deadl
     Err(Error::Transport)
 }
 
-fn session_id(value: &[u8], token: Option<&str>) -> Result<String> {
+fn session_id(value: &[u8], secrets: &[String]) -> Result<String> {
     if value.is_empty() || value.len() > 4096 || !value.iter().all(|b| b.is_ascii_graphic()) {
         return Err(Error::Protocol);
     }
     let id = std::str::from_utf8(value).map_err(|_| Error::Protocol)?;
-    if token.is_some_and(|s| id.contains(s)) { return Err(Error::Credential); }
+    if secrets.iter().any(|s| id.contains(s)) { return Err(Error::Credential); }
     Ok(id.to_string())
 }
 
 impl Client {
     pub(super) fn send(&self, bytes: &[u8], end: Deadline, stream: &mut (impl Read + Write),
-        id: Option<u64>, token: Option<&str>) -> Result<(Option<String>, Option<Document>)> {
+        id: Option<u64>, secrets: &[String]) -> Result<(Option<String>, Option<Document>)> {
         stream.write_all(bytes).and_then(|_| stream.flush()).map_err(|e| end.io(e))?;
         let response = response::read(stream).map_err(|e| end.io(e))?;
         match response.status {
@@ -120,48 +120,66 @@ impl Client {
             202 | 204 if id.is_none() => (),
             code => return Err(Error::Http(code)),
         }
-        let session = response.header("mcp-session-id").map(|h| session_id(h, token)).transpose()?;
-        if self.version.is_some() && session.is_some() && session != self.session {
+        let session = response.header("mcp-session-id").map(|h| session_id(h, secrets)).transpose()?;
+        if self.negotiated.is_some() && session.is_some() && session != self.session {
             return Err(Error::Protocol);
         }
         let reply = match id {
-            Some(i) => Some(body(response, i, token, end)?),
+            Some(i) => Some(body(response, i, secrets, end)?),
             None => None,
         };
         end.left()?;
         Ok((session, reply))
     }
 
-    pub(super) fn request_bytes(&self, raw: &str, token: Option<&str>) -> Result<Vec<u8>> {
+    pub(super) fn request_bytes(&self, raw: &str, token: Option<&str>) -> Result<(Vec<u8>, Vec<String>)> {
         let url = &self.config.endpoint;
         let mut head = format!("POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n\
             Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n\
             Connection: close\r\nContent-Length: {}\r\n", url.target, url.authority, raw.len());
-        if let Some(v) = &self.version { head.push_str(&format!("MCP-Protocol-Version: {v}\r\n")); }
+        if let Some(caps) = &self.negotiated { head.push_str(&format!("MCP-Protocol-Version: {}\r\n", caps.version)); }
         if let Some(s) = &self.session { head.push_str(&format!("Mcp-Session-Id: {s}\r\n")); }
+        let mut secrets = Vec::new();
+        for (name, source) in &self.config.headers {
+            let (value, sensitive) = match source {
+                HeaderValue::Literal(text) => {
+                    let lower = name.to_ascii_lowercase();
+                    let sensitive = ["key", "secret", "token", "auth", "cookie", "password", "credential"]
+                        .iter().any(|part| lower.contains(*part));
+                    (text.clone(), sensitive)
+                }
+                HeaderValue::Env(key) => ((self.lookup)(key).ok_or(Error::Credential)?, true),
+            };
+            if !valid_value(&value) { return Err(Error::Credential); }
+            if sensitive && (url.target.contains(&value) || url.authority.contains(&value) ||
+                self.session.as_ref().is_some_and(|id| id.contains(&value))) { return Err(Error::Credential); }
+            head.push_str(&format!("{name}: {value}\r\n"));
+            if sensitive { secrets.push(value); }
+        }
         if let Some(s) = token {
             if s.is_empty() || s.len() > 8192 || !s.bytes().all(|b| b.is_ascii_graphic()) ||
-                head.contains(s) || raw.contains(s) { return Err(Error::Credential); }
-            if raw.contains('\\') {
-                protocol::protect(&Document::parse(raw).map_err(|_| Error::Usage)?, token)?;
-            }
+                head.contains(s) { return Err(Error::Credential); }
+            secrets.push(s.to_string());
             head.push_str("Authorization: Bearer ");
             head.push_str(s);
             head.push_str("\r\n");
         }
+        if !secrets.is_empty() && raw.contains('\\') {
+            protocol::protect(&Document::parse(raw).map_err(|_| Error::Usage)?, &secrets)?;
+        } else if secrets.iter().any(|s| raw.contains(s)) { return Err(Error::Credential); }
         head.push_str("\r\n");
         head.push_str(raw);
-        Ok(head.into_bytes())
+        Ok((head.into_bytes(), secrets))
     }
 
     pub(super) fn post(&mut self, raw: &str, id: Option<u64>, end: Deadline) -> Result<Option<Document>> {
         if raw.len() > protocol::LIMIT { return Err(Error::Limit); }
         let secret = match &self.config.bearer_env {
             Some(key) => Some((self.lookup)(key).ok_or(Error::Credential)?),
+            None if self.config.oauth == Some(true) => return Err(Error::Credential),
             None => None,
         };
-        let token = secret.as_deref();
-        let buf = self.request_bytes(raw, token)?;
+        let (buf, secrets) = self.request_bytes(raw, secret.as_deref())?;
         let url = &self.config.endpoint;
         for route in routes(url, end)? {
             // Only try another address before sending any request bytes.
@@ -176,17 +194,19 @@ impl Client {
                     Err(ConnectError::Transport) => continue,
                     Err(_) => return Err(Error::Tls),
                 };
-                self.send(&buf, end, &mut stream, id, token)?
+                self.send(&buf, end, &mut stream, id, &secrets)?
             } else {
-                if token.is_some() && !route.ip().is_loopback() { return Err(Error::TlsRequired); }
+                if (!secrets.is_empty() || !self.config.headers.is_empty()) && !route.ip().is_loopback() {
+                    return Err(Error::TlsRequired);
+                }
                 let mut stream = match TcpStream::connect_timeout(&route, end.left()?) {
                     Ok(s) => Plain(s, end),
                     Err(e) if e.kind() == io::ErrorKind::TimedOut || end.left().is_err() => return Err(Error::Timeout),
                     Err(_) => continue,
                 };
-                self.send(&buf, end, &mut stream, id, token)?
+                self.send(&buf, end, &mut stream, id, &secrets)?
             };
-            if self.version.is_none() { self.session = session; }
+            if self.negotiated.is_none() { self.session = session; }
             return Ok(reply);
         }
         Err(Error::Transport)

@@ -443,7 +443,7 @@ fn rejects_credential_in_request_body_or_target() {
     assert!(!format!("{client:?}").contains(MARKER));
 }
 
-fn drain_post(socket: &mut TcpStream) {
+fn read_post(socket: &mut TcpStream) -> (String, String) {
     let mut bytes = Vec::new();
     let mut b = [0; 1];
     while !bytes.ends_with(b"\r\n\r\n") {
@@ -451,9 +451,15 @@ fn drain_post(socket: &mut TcpStream) {
         bytes.push(b[0]);
     }
     let h = std::str::from_utf8(&bytes).unwrap();
-    assert!(header(h, "authorization").is_none() && header(h, "mcp-session-id").is_none());
     let n = header(h, "content-length").unwrap().parse::<usize>().unwrap();
-    socket.read_exact(&mut vec![0; n]).unwrap();
+    let mut body = vec![0; n];
+    socket.read_exact(&mut body).unwrap();
+    (h.to_string(), String::from_utf8(body).unwrap())
+}
+
+fn drain_post(socket: &mut TcpStream) {
+    let (h, _) = read_post(socket);
+    assert!(header(&h, "authorization").is_none() && header(&h, "mcp-session-id").is_none());
 }
 
 #[test]
@@ -605,11 +611,180 @@ fn duplicate_tools_and_bad_cursors_fail() {
 }
 
 #[test]
+fn prime_http_settings_accept_comments_oauth_and_custom_headers() {
+    let entry = r#"{
+        // Use the bearer when configured.
+        "url":"https://example.test/mcp?x=/*literal*/",
+        "bearerTokenEnvVar":"MCP_FIXTURE", "oauth":true,
+        "clientId":"public", "clientSecret":"fixture-private", "callbackPort":1455,
+        "scopes":"read write", /* multi-line
+        comment */ "enabledTools":["echo",],
+        "headers":{"X-Api-Key":"fixture-key", "X-Project":"test space",},
+    }"#;
+    let c = Config::parse(entry).unwrap();
+    assert_eq!(c.oauth, Some(true));
+    assert_eq!(c.client_id.as_deref(), Some("public"));
+    assert_eq!(c.client_secret.as_deref(), Some("fixture-private"));
+    assert_eq!(c.callback_port, Some(1455));
+    assert_eq!(c.scopes.as_deref(), Some("read write"));
+    assert_eq!(c.endpoint.target, "/mcp?x=/*literal*/");
+    assert!(c.allows("echo") && !c.allows("other"));
+    let client = Client::new(c);
+    let (bytes, _) = client.request_bytes("{}", Some(MARKER)).unwrap();
+    let request = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(header(request, "x-api-key"), Some("fixture-key"));
+    assert_eq!(header(request, "x-project"), Some("test space"));
+    assert!(!request.contains("fixture-private"));
+}
+
+#[test]
+fn mixed_settings_register_only_http_servers_and_do_not_start_them() {
+    let raw = br#"{
+        "unrelated": ["comma,] \" // ok",],
+        "mcpServers": {
+            "local": {"command":"local-program","args":["--stdio"],"env":{},"cwd":"/"},
+            "other": {"type":"stdio","command":"also-local"},
+            // Shared file, only the URL entries belong to this manager.
+            "remote": {"url":"https://example.test", "oauth":true, "scopes":null,},
+            "off": {"type":"http","url":"https://example.test","disabled":true,"enabled":true,},
+        },
+    }"#;
+    let mut manager = McpManager::from_settings_bytes(raw).unwrap();
+    assert_eq!(manager.servers.len(), 2);
+    assert_eq!(manager.list_tools("local"), Err(Error::NotFound));
+    assert_eq!(manager.list_tools("other"), Err(Error::NotFound));
+    assert!(!manager.server("remote").unwrap().snapshot().initialized);
+    assert_eq!(manager.list_tools("off"), Err(Error::Disabled));
+    assert_eq!(manager.list_tools("remote"), Err(Error::Credential));
+    assert!(McpManager::from_settings_bytes(b"{}").unwrap().servers.is_empty());
+    assert!(McpManager::from_settings_bytes(br#"{"mcpServers":null}"#).unwrap().servers.is_empty());
+}
+
+#[test]
+fn invalid_settings_and_rpc_json_stay_invalid() {
+    for text in [r#"{"mcpServers":{,}}"#, r#"{"mcpServers":{},,}"#,
+        r#"{"mcpServers":{},"mcpServers":{}}"#, r#"{"mcpServers":{"x":{"command":"a","url":"https://example.test"}}}"#,
+        r#"{"mcpServers":{"x":{"command":"a"},"x":{"url":"https://example.test"}}}"#,
+        r#"{"mcpServers":{"bad":{"type":"http","command":"a"}}}"#, r#"{"mcpServers":{"bad":{"args":[]}}}"#,
+        r#"{"other":1/* gap */2}"#, r#"{"other":true,/* open}"#, r#"{"mcpServers":[]}"#] {
+        assert!(matches!(McpManager::from_settings_bytes(text.as_bytes()), Err(Error::Config)));
+    }
+    for fields in [r#""oauth":"true""#, r#""callbackPort":65536"#, r#""scopes":true"#,
+                   r#""clientSecret":{}"#, r#""clientId":0"#] {
+        assert!(matches!(config(fields), Err(Error::Config)));
+    }
+    let mut client = Client::new(Config::new("https://example.test").unwrap());
+    assert_eq!(client.call_tool("echo", r#"{"a":1,}"#), Err(Error::Usage));
+    assert_eq!(client.call_tool("echo", r#"{"a":/* gap */1}"#), Err(Error::Usage));
+}
+
+#[test]
+fn custom_headers_cannot_override_transport_or_repeat_credentials() {
+    for fields in [r#""headers":{"Content-Length":"9"}"#, r#""headers":{"user-AGENT":"other"}"#,
+        r#""headers":{"Mcp-Session-Id":"forged"}"#, r#""headers":{"X-T":"x","x-t":"y"}"#,
+        r#""headers":{"X:\nBad":"x"}"#, r#""headers":{"X-Test":"ok\r\nHost: bad"}"#,
+        r#""headers":{"X-Api-Key":" padded "}"#,
+        r#""headers":{"Transfer-Encoding":"chunked"}"#, r#""headers":{"X-Key":{"env":"0BAD"}}"#] {
+        assert!(matches!(config(fields), Err(Error::Config)));
+    }
+    let mut client = Client::new(config(r#""headers":{"X-Test":{"env":"CUSTOM"}}"#).unwrap());
+    client.lookup = |_| Some("bad\r\nInjected: yes".to_string());
+    assert!(matches!(client.request_bytes("{}", None), Err(Error::Credential)));
+    client.lookup = |_| Some("padded ".to_string());
+    assert!(matches!(client.request_bytes("{}", None), Err(Error::Credential)));
+    client.lookup = |_| Some(MARKER.to_string());
+    assert!(matches!(client.request_bytes("{}", Some(MARKER)), Err(Error::Credential)));
+    client.lookup = |_| None;
+    assert!(matches!(client.request_bytes("{}", None), Err(Error::Credential)));
+}
+
+#[test]
+fn custom_credentials_are_protected_on_requests_and_replies() {
+    let mut client = Client::new(Config::parse(r#"{"url":"http://192.0.2.1","headers":{"X-Api-Key":"fixture-key"}}"#).unwrap());
+    assert_eq!(client.list_tools(), Err(Error::TlsRequired));
+    assert!(matches!(client.request_bytes(r#"{"a":"fixture-\u006bey"}"#, None), Err(Error::Credential)));
+    let (_, secrets) = client.request_bytes("{}", None).unwrap();
+    let raw = br#"{"jsonrpc":"2.0","id":1,"result":{"content":"fixture-\u006bey"}}"#;
+    assert!(matches!(protocol::message(raw, 1, &secrets), Err(Error::Credential)));
+    assert!(!format!("{client:?}").contains("fixture-key"));
+}
+
+fn no_tools(tls: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = listener.local_addr().unwrap().port();
+    let port = if tls { tls_port(backend, 2) } else { backend };
+    let scheme = if tls { "https" } else { "http" };
+    let settings = r#"{"mcpServers":{
+        "stdio":{"command":"local"},
+        "http":{"url":"BASE/mcp","bearerTokenEnvVar":"BEARER","oauth":true,
+                "clientSecret":"login-only","headers":{"X-Api-Key":{"env":"CUSTOM"},"X-Project":"red team"}},
+    }}"#.replace("BASE", &format!("{scheme}://127.0.0.1:{port}"));
+    let mut manager = McpManager::from_settings_bytes(settings.as_bytes()).unwrap();
+    let client = manager.server("http").unwrap();
+    client.lookup = |key| match key {
+        "BEARER" => Some(MARKER.to_string()),
+        "CUSTOM" => Some("custom-value".to_string()),
+        _ => None,
+    };
+    if tls {
+        let ca = std::env::var_os("MCP_TEST_CA").unwrap();
+        client.trust = Some(Context::with_extra_ca(Some(std::path::Path::new(&ca))).unwrap());
+    }
+    let task = thread::spawn(move || {
+        for phase in 0..2 {
+            let mut socket = accept(&listener);
+            let (h, body) = read_post(&mut socket);
+            assert_eq!(header(&h, "authorization"), Some(format!("Bearer {MARKER}").as_str()));
+            assert_eq!(header(&h, "x-api-key"), Some("custom-value"));
+            assert_eq!(header(&h, "x-project"), Some("red team"));
+            assert!(!h.contains("login-only") && !body.contains("login-only"));
+            assert!(!body.contains(MARKER) && !body.contains("custom-value"));
+            if phase == 0 {
+                assert!(body.contains(r#""method":"initialize""#));
+                let reply = fixed(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"basic"}}}"#);
+                socket.write_all(reply.as_bytes()).unwrap();
+            } else {
+                assert_eq!(header(&h, "mcp-protocol-version"), Some("2024-11-05"));
+                assert_eq!(body, protocol::READY);
+                socket.write_all(b"HTTP/1.1 204\r\n\r\n").unwrap();
+            }
+        }
+    });
+    assert_eq!(client.list_tools().unwrap(), "[]");
+    task.join().unwrap();
+    assert_eq!(client.list_tools().unwrap(), "[]");
+    assert_eq!(client.call_tool("missing", "{}"), Err(Error::ToolNotFound));
+    assert_eq!(client.counter, 1);
+    assert!(client.snapshot().initialized);
+}
+
+#[test]
+fn legacy_server_without_tools_initializes_without_listing() {
+    no_tools(false);
+    if external_peer() { no_tools(true); }
+}
+
+#[test]
+fn legacy_version_and_optional_initialize_fields() {
+    for result in [INIT.replace("2025-03-26", "2024-11-05"),
+                   INIT.replace(r#","version":"1""#, ""),
+                   INIT.replace("tools", "prompts")] {
+        let doc = Document::parse(&result).unwrap();
+        let caps = protocol::negotiate(doc.root()).unwrap();
+        assert_eq!(caps.tools, result.contains("tools"));
+    }
+}
+
+#[test]
 fn unsupported_version_and_capabilities() {
     let v = Document::parse(&INIT.replace("2025-03-26", "2099-01-01")).unwrap();
-    assert_eq!(protocol::version(v.root()), Err(Error::Unsupported));
-    let v = Document::parse(&INIT.replace("tools", "prompts")).unwrap();
-    assert_eq!(protocol::version(v.root()), Err(Error::Unsupported));
+    assert_eq!(protocol::negotiate(v.root()), Err(Error::Unsupported));
+    for malformed in [INIT.replace(r#""tools":{}"#, r#""tools":false"#),
+                      INIT.replace(r#""version":"1""#, r#""version":1"#),
+                      INIT.replace("capabilities", "unrelated"), INIT.replace("serverInfo", "other")] {
+        let v = Document::parse(&malformed).unwrap();
+        assert_eq!(protocol::negotiate(v.root()), Err(Error::Protocol));
+    }
 }
 
 #[test]
@@ -619,14 +794,14 @@ fn malformed_envelopes_cannot_complete_calls() {
         r#"{"jsonrpc":"2.0","id":"1","result":{}}"#, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/message","params":false}"#,
         r#"{"jsonrpc":"2.0","id":1,"result":[]}"#, r#"{"id":1,"result":{}}"#] {
-        assert!(matches!(protocol::message(raw.as_bytes(), 1, None), Err(Error::Protocol)));
+        assert!(matches!(protocol::message(raw.as_bytes(), 1, &[]), Err(Error::Protocol)));
     }
 }
 
 #[test]
 fn rpc_errors_have_no_remote_text() {
     let raw = r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"internal text"}}"#;
-    assert!(matches!(protocol::message(raw.as_bytes(), 7, None), Err(Error::Rpc)));
+    assert!(matches!(protocol::message(raw.as_bytes(), 7, &[]), Err(Error::Rpc)));
 }
 
 fn output(input: &str) -> Result<String> {
@@ -751,7 +926,7 @@ fn oversized_call_is_rejected_before_initialization() {
 #[test]
 fn deep_escaped_reflection_detected() {
     let json = format!("{}{}{}", "[".repeat(510), r#""\u0073ynthetic-marker-54""#, "]".repeat(510));
-    assert_eq!(protocol::protect(&Document::parse(&json).unwrap(), Some(MARKER)), Err(Error::Credential));
+    assert_eq!(protocol::protect(&Document::parse(&json).unwrap(), &[MARKER.to_string()]), Err(Error::Credential));
 }
 
 // Exercise the post-handshake Read + Write boundary with a scripted peer.
@@ -761,7 +936,7 @@ fn secure_post(reply: &str) -> Result<()> {
     let address = listener.local_addr().unwrap();
     let config = Config::new(&format!("https://{address}/mcp?mode=test")).unwrap();
     let client = Client::new(config);
-    let bytes = client.request_bytes(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, None)?;
+    let (bytes, secrets) = client.request_bytes(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, None)?;
     let response = reply.to_string();
     let task = thread::spawn(move || {
         let mut socket = accept(&listener);
@@ -770,7 +945,7 @@ fn secure_post(reply: &str) -> Result<()> {
     });
     let mut stream = TcpStream::connect(address).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let result = client.send(&bytes, Deadline::after(Duration::from_secs(2)), &mut stream, Some(1), None);
+    let result = client.send(&bytes, Deadline::after(Duration::from_secs(2)), &mut stream, Some(1), &secrets);
     task.join().unwrap();
     result.map(|_| ())
 }
