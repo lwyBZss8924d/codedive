@@ -1,7 +1,7 @@
 //! The launcher supervises the tty and observes the manager. The foreground
 //! screen connects directly to its session, so manager loss cannot end a turn.
 
-use crate::{catalog, config, door, registry, viewport::{Lane, Queue, Queued, View}};
+use crate::{catalog, commands, config, door, registry, viewport::{Lane, Queue, Queued, View}};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::{guard, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
@@ -50,13 +50,38 @@ impl Target {
         // This control socket is separate from the live chat. A shutdown
         // frame is deliberate. Only EOF or a reset should elect a new door.
         let doc = Document::parse(&record).map_err(|_| bad())?;
-        let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
-        let address = string(doc.root(), "socket").ok_or_else(bad)?;
+        let mut id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+        let mut address = string(doc.root(), "socket").ok_or_else(bad)?;
         let mut attempts = 0;
-        loop {
+        'observe: loop {
             manager.get_ref().set_read_timeout(None)?;
             let attached = Instant::now();
             loop {
+                if manager.buffer().is_empty() {
+                    let ready = terminal::multiplex(&[(manager.get_ref().as_raw_fd(), true, false),
+                                                       (remote.as_raw_fd(), true, false)], Duration::from_secs(3600))?;
+                    if ready[1].0 {
+                        let mut operation = [0u8; 1];
+                        remote.read_exact(&mut operation)?;
+                        if operation[0] != b'N' { return Err(bad()); }
+                        // Only the foreground launcher may switch management
+                        // connections. No draft or provider text crosses here.
+                        match door::exchange(&self.socket, &self.root, "attach", None, &self.defaults) {
+                            Ok((text, next)) => {
+                                let doc = Document::parse(&text).map_err(|_| bad())?;
+                                id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+                                address = string(doc.root(), "socket").ok_or_else(bad)?;
+                                writeln!(remote, "{{\"new\":{}}}", text)?;
+                                manager = next;
+                                record = text;
+                                attempts = 0;
+                                continue 'observe;
+                            }
+                            Err(e) => writeln!(remote, "{{\"changeError\":{}}}", quote(&e.to_string()))?,
+                        }
+                    }
+                    if !ready[0].0 { continue; }
+                }
                 let event = match registry::next_record(&mut manager, 128 * 1024) {
                     Ok(event) => event,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -285,7 +310,7 @@ impl QueueEdit {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reply { Prompt, Retry, Mutation, Abort(u64) }
+enum Reply { Prompt, Retry, Shell, Mutation, Abort(u64), Info(&'static str), NewName }
 
 struct Pending { reply: Reply, body: String }
 
@@ -299,6 +324,9 @@ struct Ui {
     draft: Editor,
     edit: Option<QueueEdit>,
     pending: Option<Pending>,
+    switching: Option<commands::New>,
+    switch_sent: bool,
+    clipboard: Option<String>,
     interrupted: Option<String>,
     replies: VecDeque<Reply>,
     deadline: Option<Instant>,
@@ -315,6 +343,7 @@ impl Ui {
     fn new(root: PathBuf, report: bool) -> Self {
         Self {
             root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
+            switching: None, switch_sent: false, clipboard: None,
             replies: VecDeque::new(), deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
@@ -324,7 +353,7 @@ impl Ui {
         self.view.notice = format!("refused: {}", why);
         // Do not run any later line of an unmarked paste against a
         // rejected prompt. Keep the first draft available for editing.
-        if self.pending.as_ref().is_some_and(|pending| pending.reply == Reply::Prompt) {
+        if self.pending.as_ref().is_some_and(|pending| matches!(pending.reply, Reply::Prompt | Reply::Shell)) {
             self.keys.clear();
         }
         self.clear_pending();
@@ -438,7 +467,11 @@ impl Ui {
                     self.view.notice = String::from("interrupted prompt available · Ctrl+R to send it again");
                 }
                 self.view.ready = true;
-                self.view.running = string(event, "state").as_deref() != Some("idle");
+                let state = string(event, "state");
+                self.view.running = state.as_deref() != Some("idle");
+                if state.as_deref() == Some("stopping") {
+                    self.view.notice = String::from("Stopping shell command");
+                }
                 self.turn = turn;
                 self.set_queue(event)?;
                 if let Some(saved) = &self.saved {
@@ -464,6 +497,20 @@ impl Ui {
                     self.view.scroll.append("notice", "[incomplete]\n");
                 }
             }
+            Some("info") if sequence.is_none() => self.info(event)?,
+            Some("shell_started") if sequence.is_none() && self.take_reply(Reply::Shell) => {
+                self.clear_pending();
+                self.draft.acknowledge();
+                self.view.notice.clear();
+            }
+            Some("shell_stopping") if turn == self.turn => {
+                self.view.notice = String::from("Stopping shell command");
+            }
+            Some("shell_result") if turn == self.turn => {
+                if self.view.notice == "Stopping shell command" { self.view.notice.clear(); }
+                self.view.scroll.begin(&self.view.prompt, true);
+                self.view.scroll.append("result", &string(event, "text").ok_or_else(bad)?);
+            }
             Some("retried") => {
                 self.interrupted = None;
                 if self.view.notice.starts_with("interrupted prompt") { self.view.notice.clear(); }
@@ -477,6 +524,7 @@ impl Ui {
             Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Prompt) => {
                 self.clear_pending();
                 self.draft.acknowledge();
+                self.view.menu.clear();
                 self.view.notice.clear();
             }
             Some("mutation") if sequence.is_none() && self.take_reply(Reply::Mutation) => {
@@ -552,7 +600,8 @@ impl Ui {
             Some("error") => {
                 let reason = string(event, "message").unwrap_or_else(|| String::from("session error"));
                 match if sequence.is_none() { self.replies.pop_front() } else { None } {
-                    Some(Reply::Prompt | Reply::Retry | Reply::Mutation) => self.refused(reason),
+                    Some(Reply::Prompt | Reply::Retry | Reply::Shell | Reply::Mutation | Reply::Info(_) | Reply::NewName) =>
+                        self.refused(reason),
                     Some(Reply::Abort(turn)) => {
                         if self.abort_requested == Some(turn) { self.abort_requested = None; }
                         self.view.notice = format!("refused: {}", reason);
@@ -618,18 +667,135 @@ impl Ui {
         }
     }
 
+    fn panel(&mut self, title: &str, body: String) {
+        self.view.panel = Some((title.to_string(), crate::scroll::Scroll::panel(body)));
+        self.view.notice.clear();
+        self.view.menu.clear();
+        self.dirty = true;
+    }
+
+    fn inspect(&mut self, name: &str, argument: &str, reply: Reply) {
+        self.prepare(reply, format!("{{\"type\":\"info\",\"command\":{},\"argument\":{}}}",
+                                   quote(name), quote(argument)));
+    }
+
+    fn info(&mut self, event: Value<'_>) -> io::Result<()> {
+        // Only the reply to an explicit /copy may send a clipboard request.
+        let name = string(event, "command").ok_or_else(bad)?;
+        let mut body = string(event, "body").ok_or_else(bad)?;
+        let reply = self.replies.pop_front();
+        if reply == Some(Reply::NewName) && name == "name" {
+            self.clear_pending();
+            self.view.notice = body;
+            if !self.draft.text().is_empty() { self.prompt(Lane::Steering); }
+            return Ok(());
+        }
+        if !matches!(reply, Some(Reply::Info(key)) if key == name) { return Err(bad()); }
+        self.clear_pending();
+        self.draft.acknowledge();
+        self.view.menu.clear();
+        match name.as_str() {
+            "copy" => {
+                if body.len() > 512 * 1024 || body.trim().is_empty() { return Err(bad()); }
+                let mut wire = String::from("\x1b]52;c;");
+                crate::input::push_base64(&mut wire, body.as_bytes());
+                wire.push('\x07');
+                self.clipboard = Some(wire);
+                self.view.notice = String::from("Clipboard request sent to terminal (OSC 52)");
+            }
+            "name" => self.view.notice = body,
+            "context" => {
+                if let Some(n) = self.view.window { body.push_str(&format!("\nContext window  {} tokens", n)); }
+                self.panel("Context and usage", body);
+            }
+            "session" => self.panel("Session", body),
+            "system-prompt" => {
+                self.panel(&format!("System prompt · {} UTF-16 units", body.encode_utf16().count()), body);
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, command: commands::Command) {
+        use commands::Command::*;
+        self.view.menu.clear();
+        match command {
+            Quit => self.quit = true,
+            Invalid(error) => {
+                self.view.notice = error;
+                self.keys.clear();
+            }
+            Notice(text) => {
+                self.draft.acknowledge();
+                self.view.notice = text;
+            }
+            Panel(title, body) => {
+                self.draft.acknowledge();
+                self.panel(title, body);
+            }
+            Remote(name, argument) => self.inspect(name, &argument, Reply::Info(name)),
+            New(request) => {
+                if self.view.detached || !self.view.ready {
+                    self.view.notice = String::from("open a session before using /new");
+                    return;
+                }
+                self.switching = Some(request);
+                self.view.notice = String::from("starting a new session");
+            }
+        }
+    }
+
+    fn fresh(&mut self, doc: &Document) -> io::Result<Link> {
+        let task = self.switching.take().ok_or_else(bad)?;
+        self.switch_sent = false;
+        let link = Link::from_record(&self.root, doc)?;
+        let route = self.route.take();
+        *self = Ui::new(self.root.clone(), self.report);
+        self.route = route;
+        self.draft = Editor::with_text(task.prompt.unwrap_or_default());
+        // Name the new chat before admitting its optional prompt. If that
+        // fails the prompt stays editable and no provider call is issued.
+        if let Some(name) = task.name {
+            self.inspect("name", &name, Reply::NewName);
+        } else if !self.draft.text().is_empty() { self.prompt(Lane::Steering); }
+        Ok(link)
+    }
+
+    fn prompt(&mut self, lane: Lane) {
+        let mode = match lane { Lane::Steering => "steer", Lane::FollowUp => "followUp" };
+        let body = format!("{{\"type\":\"prompt\",\"text\":{},\"streamingBehavior\":\"{}\"}}",
+                           quote(self.draft.text()), mode);
+        self.prepare(Reply::Prompt, body);
+    }
+
     fn submit(&mut self, lane: Lane) {
         if let Some(edit) = &self.edit {
             let text = edit.draft.text();
+            if text.trim_start().starts_with('!') {
+                self.view.notice = String::from("shell commands cannot replace a queued model prompt");
+                self.keys.clear();
+                return;
+            }
             let change = if text.trim().is_empty() { String::from(r#"{"type":"delete"}"#) } else {
                 format!("{{\"type\":\"replace\",\"text\":{},\"lane\":\"{}\"}}", quote(text), lane.name())
             };
             self.prepare(Reply::Mutation, edit.mutation(&change));
         } else if !self.draft.text().trim().is_empty() {
-            let mode = match lane { Lane::Steering => "steer", Lane::FollowUp => "followUp" };
-            let body = format!("{{\"type\":\"prompt\",\"text\":{},\"streamingBehavior\":\"{}\"}}",
-                               quote(self.draft.text()), mode);
-            self.prepare(Reply::Prompt, body);
+            if let Some(rest) = self.draft.text().trim().strip_prefix('!') {
+                let (exclude, command) = match rest.strip_prefix('!') {
+                    Some(text) => (true, text.trim()),
+                    None => (false, rest.trim()),
+                };
+                if command.is_empty() {
+                    self.view.notice = String::from("type a command after !");
+                } else {
+                    self.prepare(Reply::Shell, format!(concat!("{{\"type\":\"shell\",",
+                        "\"command\":{},\"excludeFromContext\":{}}}"), quote(command), exclude));
+                }
+            } else if let Some(command) = commands::parse(self.draft.text()) {
+                self.command(command);
+            } else { self.prompt(lane); }
         }
     }
 
@@ -651,6 +817,7 @@ impl Ui {
     }
 
     fn next_key(&mut self) -> Option<Action> {
+        if self.switching.is_some() || self.quit { return None; }
         if self.pending.is_none() { return self.keys.pop_front(); }
         let index = self.keys.iter().position(|key| matches!(key, Action::Stop | Action::Interrupt))?;
         self.keys.remove(index)
@@ -659,6 +826,28 @@ impl Ui {
     fn apply(&mut self) {
         while let Some(key) = self.next_key() {
             self.dirty = true;
+            if let Some((_, panel)) = self.view.panel.as_mut() {
+                match key {
+                    Action::PageUp | Action::Up => { panel.page(true); continue; }
+                    Action::PageDown | Action::Down => { panel.page(false); continue; }
+                    Action::Enter | Action::Stop | Action::Interrupt => { self.view.panel = None; continue; }
+                    _ => self.view.panel = None,
+                }
+            }
+            if self.edit.is_none() && self.view.menu.open() {
+                match key {
+                    Action::Up | Action::Down => { self.view.menu.step(key == Action::Up); continue; }
+                    Action::Stop if !self.view.running => { self.view.menu.clear(); continue; }
+                    Action::Tab | Action::Enter => {
+                        if let Some(word) = self.view.menu.completion(key == Action::Enter) {
+                            self.draft = Editor::with_text(word);
+                            self.view.menu.clear();
+                        }
+                        if key == Action::Tab { continue; }
+                    }
+                    _ => {}
+                }
+            }
             match key {
                 Action::Quit if self.edit.is_none() && self.draft.text().is_empty() => { self.quit = true; return; }
                 Action::Stop if self.edit.is_some() => { self.close_edit(); self.view.notice.clear(); }
@@ -680,7 +869,10 @@ impl Ui {
                 Action::Enter => self.submit(Lane::Steering),
                 Action::FollowUp => self.submit(Lane::FollowUp),
                 _ => if let Some(edit) = self.edit.as_mut() { edit.draft.apply(key); }
-                     else { self.draft.apply(key); },
+                     else {
+                         self.draft.apply(key);
+                         self.view.menu.update(self.draft.text(), self.draft.cursor_byte());
+                     },
             }
         }
     }
@@ -777,6 +969,7 @@ impl Tty {
         if !ui.dirty || !self.bytes.is_empty() || self.next > Instant::now() { return Ok(()); }
         let draft = ui.edit.as_ref().map_or(&ui.draft, |edit| &edit.draft);
         ui.view.draw(&mut self.render, &mut self.bytes, size, draft.text(), draft.cursor_byte())?;
+        if let Some(wire) = ui.clipboard.take() { self.bytes.extend_from_slice(wire.as_bytes()); }
         self.next = Instant::now() + FRAME;
         ui.dirty = false;
         self.flush()
@@ -813,6 +1006,14 @@ pub fn screen(args: &[String]) -> io::Result<()> {
     loop {
         ui.apply();
         if ui.quit { return Ok(()); }
+        if ui.switching.is_some() && !ui.switch_sent {
+            if watching && parent.get_mut().write_all(b"N").is_ok() {
+                ui.switch_sent = true;
+            } else {
+                ui.switching = None;
+                ui.refused(String::from("manager disconnected, check the session list"));
+            }
+        }
         if let Some(room) = &mut link {
             if let Err(error) = ui.send(room) { ui.lost(error.to_string()); link = None; }
         }
@@ -847,7 +1048,20 @@ pub fn screen(args: &[String]) -> io::Result<()> {
             match registry::next_record(&mut parent, 128 * 1024) {
                 Ok(record) => {
                     let doc = Document::parse(&record).map_err(|_| bad())?;
-                    if let Some(why) = string(doc.root(), "recovering") {
+                    if let Some(new) = doc.root().get("new") {
+                        let record = Document::parse(new.raw()).map_err(|_| bad())?;
+                        match ui.fresh(&record) {
+                            Ok(opened) => link = Some(opened),
+                            Err(error) => {
+                                link = None;
+                                ui.lost(format!("check session list before retrying: {}", error));
+                            }
+                        }
+                    } else if let Some(why) = string(doc.root(), "changeError") {
+                        ui.switching = None;
+                        ui.switch_sent = false;
+                        ui.refused(format!("{} (check the session list before retrying)", why));
+                    } else if let Some(why) = string(doc.root(), "recovering") {
                         ui.lost(format!("interrupted: {}", why));
                         link = None;
                     } else {
@@ -863,6 +1077,8 @@ pub fn screen(args: &[String]) -> io::Result<()> {
                 }
                 Err(_) => {
                     watching = false;
+                    ui.switching = None;
+                    ui.switch_sent = false;
                     if connected {
                         if !ui.view.detached { ui.view.notice = String::from("manager disconnected"); }
                         ui.dirty = true;
@@ -910,6 +1126,37 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn shell_lines_are_never_admitted_as_model_prompts() {
+        for (command, hidden) in [("!echo once", false), (" !!echo once", true)] {
+            let mut ui = running();
+            ui.actions(vec![Paste(command.into()), FollowUp]);
+            let frame = sent(&mut ui);
+            assert_eq!(string(frame.root(), "type").as_deref(), Some("shell"));
+            assert_eq!(string(frame.root(), "command").as_deref(), Some("echo once"));
+            assert_eq!(frame.root().get("excludeFromContext").and_then(Value::boolean), Some(hidden));
+            event(&mut ui, r#"{"type":"error","message":"disabled"}"#);
+            assert_eq!(ui.draft.text(), command);
+            assert!(ui.pending.is_none());
+        }
+        let mut ui = running();
+        ui.actions(vec![QueueNext, Home, KillEnd, Paste("!!secret".into()), Enter]);
+        assert!(ui.pending.is_none() && ui.edit.is_some());
+        assert!(ui.view.notice.contains("cannot replace"));
+    }
+
+    #[test]
+    fn an_unsolicited_session_reply_cannot_write_the_clipboard() {
+        let mut ui = running();
+        let msg = Document::parse(r#"{"type":"info","command":"copy","body":"unrequested"}"#).unwrap();
+        assert!(ui.event(msg.root()).is_err());
+        assert!(ui.clipboard.is_none());
+        ui.actions(vec![Paste("/copy".into()), Enter]);
+        sent(&mut ui);
+        event(&mut ui, r#"{"type":"info","command":"copy","body":"hi"}"#);
+        assert_eq!(ui.clipboard.as_deref(), Some("\x1b]52;c;aGk=\x07"));
     }
 
     #[test]

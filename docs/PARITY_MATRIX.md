@@ -12,6 +12,7 @@ Every row is open until the corresponding executable check has passed with a pin
 | File tools | Read in one route and edit in the other. Reject stale edits and invalid multi-file patches. | [Function probe](../crates/codedive-sys/cpython/probe/functions.ts) covers live calls, journal agreement and policy. Independent patch comparison remains open. |
 | Recursive calls | Spawn, enforce depth and spending limits, collect once, cancel descendants | Open |
 | Daemon | Detach mid-job, reattach after supervisor restart and verify one completion | [Two displays](../crates/codedive-cli/probe/attach.ts) and [50 joins](../crates/codedive-cli/probe/attach-many.ts) cover detach, live recovery, drafts and cancellation. Automatic manager and worker restart remain open. |
+| Interactive commands | Compare slash spellings and visible panels. Confirm shell inclusion, exclusion, cancellation and reconnection. | [Command probe](../crates/codedive-cli/probe/slash-pty.ts), [shell probe](../crates/codedive-cli/probe/bang-pty.ts) and [live-job replay](../crates/codedive-cli/probe/reconnect.ts) cover a subset. Other menu actions and multi-agent usage remain open. |
 | Multi-session concurrency | Isolate state, test fairness, measure successful throughput | Open |
 | Context | Compact a long session and verify references and usage across turns | Open |
 | Fully Rattle delivery | Verify dependency inventory, install from clean source and run offline | Open |

@@ -151,8 +151,104 @@ pub(super) fn result(parent: Option<&str>, id: &str, name: &str, text: &str, err
         "\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{}"), quote(id), quote(name), quote(text), error))
 }
 
+/// A terminal command is a local observation, never a provider tool
+/// request. Its output is already bounded and redacted by the worker.
+pub struct Bash {
+    pub command: String,
+    pub output: String,
+    pub code: Option<i32>,
+    pub cancelled: bool,
+    pub truncated: bool,
+    pub exclude: bool,
+}
+
+impl Bash {
+    fn read(message: Message<'_>) -> io::Result<Self> {
+        let value = message.value();
+        let flag = |key: &str| -> io::Result<bool> {
+            if value.members().filter(|(k, _)| k == key).count() > 1 { return Err(broken()); }
+            value.get(key).map(|v| v.boolean().ok_or_else(broken)).unwrap_or(Ok(false))
+        };
+        Ok(Self {
+            command: value.get("command").and_then(Value::text).ok_or_else(broken)?,
+            output: value.get("output").and_then(Value::text).ok_or_else(broken)?,
+            code: value.get("exitCode").and_then(|v| v.raw().parse().ok()),
+            cancelled: flag("cancelled")?,
+            truncated: flag("truncated")?,
+            exclude: flag("excludeFromContext")?,
+        })
+    }
+
+    pub(super) fn entry(&self, parent: Option<&str>) -> io::Result<Pending> {
+        let exit = self.code.map(|c| format!(",\"exitCode\":{}", c)).unwrap_or_default();
+        entry(parent, &format!(concat!("\"role\":\"bashExecution\",\"command\":{},\"output\":{}{},",
+              "\"cancelled\":{},\"truncated\":{},\"excludeFromContext\":{}"),
+              quote(&self.command), quote(&self.output), exit, self.cancelled, self.truncated, self.exclude))
+    }
+
+    pub fn prompt(&self) -> String {
+        format!("{}{}", if self.exclude { "!!" } else { "!" }, self.command)
+    }
+
+    pub fn display(&self) -> String {
+        let status = if self.cancelled { "cancelled".to_string() }
+            else { self.code.map_or_else(|| "status unknown".into(), |code| format!("exit {}", code)) };
+        let extra = if self.truncated { ", output truncated" } else { "" };
+        format!("{}{}[{}{}]", self.output, if self.output.is_empty() || self.output.ends_with('\n') { "" } else { "\n" },
+            status, extra)
+    }
+
+    fn observation(&self) -> String {
+        let mut result = format!("Ran `{}`\n", self.command);
+        if self.output.is_empty() {
+            result.push_str("(no output)");
+        } else {
+            let mut run = 0;
+            let mut width = 3;
+            for byte in self.output.bytes() {
+                run = if byte == b'`' { run + 1 } else { 0 };
+                width = width.max(run + 1);
+            }
+            let marks = "`".repeat(width);
+            result.push_str(&format!("{}\n{}\n{}", marks, self.output, marks));
+        }
+        if self.cancelled { result.push_str("\n\n(command cancelled)"); }
+        else if let Some(code) = self.code.filter(|&c| c != 0) {
+            result.push_str(&format!("\n\nCommand exited with code {}", code));
+        }
+        if self.truncated { result.push_str("\n\n[Output truncated.]"); }
+        result
+    }
+}
+
+pub(super) fn name_row(parent: Option<&str>, name: &str) -> io::Result<Pending> {
+    if name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
+        return Err(io::Error::other("session name must be one line of 1 to 512 bytes"));
+    }
+    let id = nonce()?;
+    let data = format!(concat!("{{\"type\":\"session_info\",\"id\":\"{}\",\"parentId\":{},",
+        "\"timestamp\":\"{}\",\"name\":{}}}\n"),
+        id, parent.map_or_else(|| "null".into(), quote), time::timestamp(millis()?), quote(name));
+    Ok(Pending { id, data })
+}
+
+/// Incremental statistics follow the selected branch on both replay and
+/// append. Missing usage never contributes a measured zero.
+#[derive(Default)]
+pub struct Stats {
+    pub name: Option<String>,
+    pub prompts: u64,
+    pub answers: u64,
+    pub results: u64,
+    pub last_tokens: Option<u64>,
+    pub total_tokens: u64,
+    pub unknown: u64,
+    pub last_answer: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct History {
+    pub stats: Stats,
     pub parent: Option<String>,
     pub context: String,
     pub users: BTreeSet<String>,
@@ -258,6 +354,12 @@ fn show(lines: &mut Vec<crate::SavedText>, message: Message<'_>) {
             }
         }
         Some(Role::ToolResult) => push("result", text),
+        Some(Role::BashExecution) => {
+            if let Ok(entry) = Bash::read(message) {
+                push("user", entry.prompt());
+                push("result", entry.display());
+            }
+        }
         _ => {}
     }
 }
@@ -292,6 +394,9 @@ impl History {
                 self.users.insert(id.clone());
             }
             self.parent = Some(id);
+            if row.kind().as_deref() == Some("session_info") {
+                self.stats.name = row.value().get("name").and_then(|v| v.text());
+            }
             if let Some(message) = row.message() {
                 if let Some(screen) = &mut self.display { show(screen, message); }
                 else if self.message(message).is_err() { damaged(path, start); }
@@ -304,6 +409,7 @@ impl History {
         match message.role() {
             Some(Role::User) => {
                 self.finish_calls();
+                self.stats.prompts += 1;
                 let value = message.value().get("content").ok_or_else(broken)?;
                 let converted;
                 let user = if value.kind() == Kind::String { value.raw() } else {
@@ -321,6 +427,14 @@ impl History {
             Some(Role::Assistant) => {
                 self.finish_calls();
                 self.retryable = None;
+                self.stats.answers += 1;
+                self.stats.last_tokens = if message.value().get("usageKnown").and_then(|v| v.boolean()) == Some(false) {
+                    None
+                } else { message.usage().and_then(|v| v.total_tokens()) };
+                if let Some(tokens) = self.stats.last_tokens {
+                    self.stats.total_tokens = self.stats.total_tokens.saturating_add(tokens);
+                } else { self.stats.unknown += 1; }
+                self.stats.last_answer = None;
                 if message.stop_reason() != Some(StopReason::ToolUse) { self.unanswered = false; }
                 match message.stop_reason() {
                     Some(StopReason::ToolUse) => self.assistant_calls(message)?,
@@ -331,12 +445,23 @@ impl History {
                             self.context.push_str("{\"role\":\"assistant\",\"content\":");
                             codedive_json::write_string(&mut self.context, &text);
                             self.context.push_str("},");
+                            if text.len() <= 512 * 1024 { self.stats.last_answer = Some(text); }
                         }
                     }
                     _ => {}
                 }
             }
+            Some(Role::BashExecution) => {
+                let entry = Bash::read(message)?;
+                self.stats.results += 1;
+                if !entry.exclude {
+                    self.context.push_str("{\"role\":\"user\",\"content\":");
+                    codedive_json::write_string(&mut self.context, &entry.observation());
+                    self.context.push_str("},");
+                }
+            }
             Some(Role::ToolResult) => {
+                self.stats.results += 1;
                 self.retryable = None;
                 self.tool_result(message)?;
             }
