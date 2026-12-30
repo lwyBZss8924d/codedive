@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// The adapter runs exactly one bounded, side-effect-free call. It must enforce
+/// the supplied limits before spending, including during cancellation.
+pub type Worker = fn(&Call, &Permit) -> Receipt;
+
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn stop(&self) { self.0.store(true, Ordering::Release); }
+    pub fn stopped(&self) -> bool { self.0.load(Ordering::Acquire) }
+}
+
+pub struct Permit {
+    root: Cancel,
+    branch: Cancel,
+    end: Instant,
+}
+
+impl Permit {
+    pub fn remaining(&self) -> Duration {
+        if self.root.stopped() || self.branch.stopped() { return Duration::ZERO; }
+        self.end.saturating_duration_since(Instant::now())
+    }
+
+    pub fn stopped(&self) -> bool { self.remaining().is_zero() }
+}
+
+struct Flight {
+    cancel: Cancel,
+    end: Instant,
+    receiver: Receiver<Receipt>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Flight {
+    fn start(call: &Call, work: Worker, root: &Cancel, deadline: Instant) -> Self {
+        let (send, receiver) = mpsc::channel();
+        let cancel = Cancel::default();
+        let start = Instant::now();
+        let end = start.checked_add(Duration::from_millis(call.reserve.ms)).unwrap_or(deadline).min(deadline);
+        let permit = Permit { root: root.clone(), branch: cancel.clone(), end };
+        let request = call.clone();
+        let handle = thread::Builder::new().spawn(move || {
+            let mut receipt = if permit.stopped() {
+                Receipt { usage: Usage::default(), outcome: Outcome::Cancelled }
+            } else {
+                work(&request, &permit)
+            };
+            receipt.usage.ms = receipt.usage.ms.max(millis(start.elapsed()));
+            if Instant::now() >= end { receipt.outcome = Outcome::Cancelled; }
+            let _ = send.send(receipt);
+        }).ok();
+        Self { cancel, end, receiver, handle }
+    }
+
+    fn collect(&mut self) -> Option<Receipt> {
+        let Some(handle) = self.handle.take() else {
+            return Some(Receipt { usage: Usage::default(), outcome: Outcome::Retry });
+        };
+        let left = self.end.saturating_duration_since(Instant::now());
+        match self.receiver.recv_timeout(left) {
+            Ok(receipt) => handle.join().ok().map(|_| receipt),
+            Err(_) => {
+                // Never wait past the lease for a missing receipt. Fence late results.
+                self.cancel.stop();
+                None
+            }
+        }
+    }
+}
+
+fn millis(elapsed: Duration) -> u64 { u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX) }
+
+pub(super) enum Driver<'a> {
+    Live { work: Worker, stop: Cancel, start: Instant, deadline: Instant },
+    Replay(&'a [Event]),
+    Journal(&'a [&'a str]),
+}
+
+impl Driver<'_> {
+    fn observation(&self, index: usize) -> Option<Event> {
+        match self {
+            Self::Replay(log) => log.get(index).cloned(),
+            Self::Journal(lines) => ledger::observation(lines.get(index)?),
+            Self::Live { .. } => None,
+        }
+    }
+
+    pub(super) fn clock(&self, index: usize) -> Result<(u64, bool), Fault> {
+        match self {
+            Self::Live { start, stop, .. } => Ok((millis(start.elapsed()), stop.stopped())),
+            _ => match self.observation(index) {
+                Some(Event::Clock(ms, stopped)) => Ok((ms, stopped)),
+                _ => Err(Fault::Replay),
+            }
+        }
+    }
+
+    pub(super) fn dispatch(&self, calls: &[Call], events: &mut Vec<Event>)
+        -> Result<Vec<Option<Receipt>>, Fault> {
+        let mut flights = Vec::new();
+        if let Self::Live { work, stop, deadline, .. } = self {
+            for call in calls { flights.push(Flight::start(call, *work, stop, *deadline)); }
+        }
+
+        // Settle in reservation order, independent of OS completion order.
+        let mut receipts = Vec::new();
+        for (i, call) in calls.iter().enumerate() {
+            let result = match self {
+                Self::Live { .. } => {
+                    let receipt = flights[i].collect();
+                    for (other, flight) in calls.iter().zip(&flights).skip(i + 1) {
+                        if let Some(guard) = &other.guard {
+                            if guard.source == call.node && !matches!(&receipt, Some(Receipt {
+                                outcome: Outcome::Done(text, _), .. }) if text == &guard.text) {
+                                flight.cancel.stop();
+                            }
+                        }
+                        if receipt.is_none() { flight.cancel.stop(); }
+                    }
+                    receipt
+                }
+                _ => match self.observation(events.len()) {
+                    Some(Event::Returned(serial, receipt)) if serial == call.serial => receipt,
+                    _ => return Err(Fault::Replay),
+                }
+            };
+            events.push(Event::Returned(call.serial, result.clone()));
+            receipts.push(result);
+        }
+        Ok(receipts)
+    }
+}
+
+/// The caller supplies the exact setting or None. No process configuration is mutated.
+pub fn run(task: &Task, setting: Option<&str>, work: Worker, stop: Cancel) -> Report {
+    let start = Instant::now();
+    let remaining = task.ceiling.ms.saturating_sub(task.prior.ms);
+    let deadline = start.checked_add(Duration::from_millis(remaining)).unwrap_or(start);
+    drive(task, setting, Driver::Live { work, stop, start, deadline })
+}
+
+/// Recompute decisions from clock samples and receipts alone, then compare every event.
+/// No worker, clock or provider is consulted during replay.
+pub fn replay(task: &Task, setting: Option<&str>, record: &Report) -> Result<Report, Fault> {
+    let actual = drive(task, setting, Driver::Replay(&record.events));
+    if &actual != record || actual.result == Err(Fault::Replay) { return Err(Fault::Replay); }
+    Ok(actual)
+}

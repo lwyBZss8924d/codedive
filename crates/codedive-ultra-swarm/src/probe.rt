@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_ultra_swarm::{Call, Cancel, Child, Event, Fault, Kind, Outcome, Permit, Receipt,
+    Report, Task, Usage, replay, replay_jsonl, run};
+use std::thread;
+use std::time::Duration;
+
+fn quota() -> Usage { Usage { ms: 2000, tokens: 10, micro_usd: 5 } }
+fn billed() -> Usage { Usage { ms: 1, tokens: 10, micro_usd: 5 } }
+
+fn task(prompt: &str) -> Task {
+    Task { prompt: prompt.to_string(), ceiling: Usage { ms: 60000, tokens: 400, micro_usd: 200 },
+        prior: Usage { ms: 1, tokens: 3, micro_usd: 2 }, ordinary: quota(), plan: quota(),
+        reduce: quota(), slots: 4, retries: 1 }
+}
+
+fn branch(name: &str, after: usize, guess: &str, kind: Kind) -> Child {
+    Child { kind, after: vec![after], prediction: Some(guess.to_string()), ..Child::agent(name, quota()) }
+}
+
+fn worker(call: &Call, permit: &Permit) -> Receipt {
+    let answer = |s: &str| Receipt::answer(s, billed());
+    let failure = |outcome| Receipt { usage: billed(), outcome };
+    match call.kind {
+        Kind::Ordinary => {
+            assert!(call.inputs.is_empty() && call.guard.is_none());
+            return answer(&call.prompt);
+        }
+        Kind::Plan => {
+            if call.prompt == "timed" {
+                return Receipt::split("root", &["x"], quota(), Usage { ms: 1500, ..billed() });
+            }
+            if call.prompt != "pipeline" {
+                return Receipt::split("root", &[&call.prompt], quota(), billed());
+            }
+            let tasks = vec![
+                Child::agent("left", quota()),
+                Child::agent("right", quota()),
+                branch("lookup", 0, "alpha", Kind::ReadTool),
+                branch("infer", 1, "stale", Kind::Agent),
+                Child { after: vec![2, 3], ..Child::agent("combine", quota()) },
+            ];
+            return failure(Outcome::Done("root".to_string(), tasks));
+        }
+        Kind::Reduce => {
+            if call.prompt == "reduce-fault" { return failure(Outcome::Failed); }
+            for (i, input) in call.inputs.iter().enumerate() { assert_eq!(input.source, i); }
+            let result = call.inputs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("|");
+            return answer(&result);
+        }
+        _ => {}
+    }
+    assert_eq!(call.inputs[0].text, if call.node > 5 { "alpha" } else { "root" });
+    match call.prompt.as_str() {
+        "left" => Receipt::split("alpha", &["x", "y"], quota(), billed()),
+        "right" => { thread::sleep(Duration::from_millis(15)); answer("beta") }
+        "lookup" => {
+            assert!(call.kind == Kind::ReadTool && call.guard.is_some());
+            assert_eq!(call.inputs[1].text, "alpha");
+            answer("cached")
+        }
+        "infer" if call.guard.is_some() => {
+            assert_eq!(call.inputs[1].text, "stale");
+            while !permit.stopped() { thread::sleep(Duration::from_millis(1)); }
+            // Even a late writer returning success cannot publish a stale child.
+            Receipt::split("poison", &["unreachable"], quota(), billed())
+        }
+        "infer" => { assert_eq!(call.inputs[1].text, "beta"); answer("corrected") }
+        "combine" => {
+            assert_eq!(call.inputs[1].text, "cached");
+            assert_eq!(call.inputs[2].text, "corrected");
+            if call.attempt == 0 { failure(Outcome::Retry) } else { answer("joined") }
+        }
+        "fail" => failure(Outcome::Retry),
+        "x" | "y" | "reduce-fault" => answer(&call.prompt),
+        _ => panic!("unexpected work"),
+    }
+}
+
+fn exercise(task: &Task, mode: Option<&str>) -> Report {
+    let report = run(task, mode, worker, Cancel::default());
+    assert!(report.charged.ms <= task.ceiling.ms);
+    assert!(report.charged.tokens <= task.ceiling.tokens);
+    assert!(report.charged.micro_usd <= task.ceiling.micro_usd);
+    assert_eq!(replay(task, mode, &report).unwrap(), report);
+    let bytes = report.jsonl();
+    assert_eq!(replay_jsonl(task, mode, &bytes).unwrap(), report);
+    assert!(replay_jsonl(task, mode, bytes.trim_end()).is_err());
+    report
+}
+
+fn main() {
+    let on = Some("1");
+    let t = task("pipeline");
+    for value in [None, Some("0"), Some("true"), Some("1 ")] {
+        let off = exercise(&t, value);
+        assert_eq!(off.result.unwrap(), t.prompt);
+        assert_eq!(off.events.iter().filter(|e| matches!(e, Event::Reserve(_))).count(), 1);
+        assert_eq!(off.charged.tokens, 13);
+    }
+    let r = exercise(&t, on);
+    assert_eq!(r.result.as_deref(), Ok("root|alpha|beta|cached|corrected|joined|x|y"));
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Abort(_))).count(), 1);
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Retry(_))).count(), 1);
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Reserve(c) if c.guard.is_some())).count(), 2);
+    let mut sum = t.prior;
+    for event in &r.events {
+        if let Event::Returned(_, Some(receipt)) = event {
+            sum.ms += receipt.usage.ms;
+            sum.tokens += receipt.usage.tokens;
+            sum.micro_usd += receipt.usage.micro_usd;
+        }
+    }
+    assert_eq!(r.charged, sum);
+    println!("PASS ordinary parity, dynamic fan-out and reduction, guard hit, miss, cancellation, retry and replay");
+    for prompt in ["fail", "reduce-fault"] {
+        let fallback = exercise(&task(prompt), on);
+        assert_eq!(fallback.result.as_deref(), Ok(prompt));
+        assert_eq!(fallback.charged.tokens, 43);
+        assert_eq!(fallback.charged.micro_usd, 22);
+        assert!(fallback.events.contains(&Event::Fallback(Fault::Worker)));
+    }
+    for dimension in 0..3 {
+        let mut capped = task("pipeline");
+        match dimension {
+            0 => capped.ceiling.tokens = 22,
+            1 => capped.ceiling.micro_usd = 11,
+            _ => { capped.prompt = "timed".to_string(); capped.ceiling.ms = 3000; }
+        }
+        let refused = exercise(&capped, on);
+        assert_eq!(refused.result, Err(Fault::Budget));
+        assert_eq!(refused.events.iter().filter(|e| matches!(e, Event::Reserve(_))).count(), 1);
+        assert_eq!((refused.charged.tokens, refused.charged.micro_usd), (13, 7));
+    }
+    println!("PASS exhausted retry, reducer fallback and total root plus child time, token and USD limits");
+}
