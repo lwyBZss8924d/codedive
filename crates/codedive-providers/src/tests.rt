@@ -26,6 +26,87 @@ fn registry_is_exact_and_capabilities_fail_closed() {
 
 fn chat_model() -> Model<'static> { Model::new("openai-completions","openai","m").unwrap() }
 
+fn first_call_id(row: &SessionRow) -> String {
+    let Some(Content::Blocks(blocks)) = row.message().unwrap().content() else { panic!("blocks"); };
+    blocks.at(0).unwrap().tool_call().unwrap().id().unwrap()
+}
+
+fn check_two_turns(api: Api, root: Value<'_>) {
+    let kind = format(api);
+    let key = match kind { Format::Items => "input", Format::Parts => "contents", _ => "messages" };
+    let turns = root.get(key).unwrap();
+    assert_eq!(turns.len(),5);
+    let mut seen = std::collections::BTreeSet::new();
+    for (i,answer) in [(1,"done"),(3,"second")] {
+        let call = turns.at(i).unwrap();
+        let result = turns.at(i+1).unwrap();
+        assert!(result.raw().contains(answer));
+        let (id,paired) = match kind {
+            Format::Chat | Format::Conversations => (
+                call.get("tool_calls").unwrap().at(0).unwrap().get("id"),result.get("tool_call_id")),
+            Format::Items => (call.get("call_id"),result.get("call_id")),
+            Format::Parts => {
+                let f = call.get("parts").unwrap().at(0).unwrap().get("functionCall").unwrap();
+                let r = result.get("parts").unwrap().at(0).unwrap().get("functionResponse").unwrap();
+                assert_eq!(f.get("name").unwrap().raw(),r.get("name").unwrap().raw());
+                continue;
+            }
+            Format::Messages | Format::Converse => {
+                let c = call.get("content").unwrap().at(0).unwrap();
+                let r = result.get("content").unwrap().at(0).unwrap();
+                if kind==Format::Messages { (c.get("id"),r.get("tool_use_id")) }
+                else { (c.get("toolUse").unwrap().get("toolUseId"),r.get("toolResult").unwrap().get("toolUseId")) }
+            }
+        };
+        let id = id.unwrap().text().unwrap();
+        assert_eq!(id,paired.unwrap().text().unwrap());
+        assert!(seen.insert(id));
+    }
+}
+
+#[test]
+fn google_calls_at_part_zero_replay_across_two_turns_and_nine_routes() {
+    let input = r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{}}}]},"finishReason":"STOP"}],"usageMetadata":{}}"#;
+    for source in ["google-generative-ai","google-vertex"] {
+        let google = Model::new(source,"google","m").unwrap();
+        for legacy in [false,true] {
+            let body = if legacy { input.replace(r#""name":"read""#,r#""id":"call_0","name":"read""#) }
+                else { input.to_string() };
+            // Two replies can arrive in the same millisecond.
+            let a = google.decode(&Recorded,body.as_bytes(),2).unwrap();
+            let b = google.decode(&Recorded,body.as_bytes(),2).unwrap();
+            let (first,second) = (first_call_id(&a),first_call_id(&b));
+            let last = fixtures::result(&second).raw().replace("done","second");
+            let rows = [fixtures::user(),a,fixtures::result(&first),b,SessionRow::parse(&last).unwrap()];
+            let saved: Vec<_> = rows.iter().map(|row| row.raw().to_string()).collect();
+            let history: Vec<_> = rows.iter().map(|row| row.message().unwrap()).collect();
+            for (dest,api) in APIS {
+                let model = Model::new(dest,"openai","m").unwrap();
+                let req = model.follow_up(&Recorded,&history,"fixture").unwrap();
+                check_two_turns(api,req.body.root());
+                assert_eq!(req.body.raw(),model.follow_up(&Recorded,&history,"fixture").unwrap().body.raw());
+            }
+            assert_eq!(first==second,legacy);
+            if legacy { assert_eq!(first,"call_0"); }
+            for (row,original) in rows.iter().zip(saved) { assert_eq!(row.raw(),original); }
+        }
+    }
+}
+
+#[test]
+fn a_reused_id_requires_a_completed_pair() {
+    let row = chat_model().decode(&Recorded,fixtures::recording(Api::Completions).as_bytes(),1).unwrap();
+    let result = fixtures::result("lookup123");
+    let call = row.message().unwrap();
+    let answer = result.message().unwrap();
+    for (name,_) in APIS {
+        let model = Model::new(name,"fixture","m").unwrap();
+        for bad in [[call,call,answer],[call,answer,answer],[call,answer,call]] {
+            assert!(model.follow_up(&Recorded,&bad,"fixture").is_err(),"{}",name);
+        }
+    }
+}
+
 #[test]
 fn stream_joins_interleaved_calls_and_trailing_usage_bytewise() {
     let events = [

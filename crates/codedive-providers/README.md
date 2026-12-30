@@ -12,6 +12,13 @@ results in `Model::follow_up`. Only a complete tool turn passing
 argument string survives in `INVALID_JSON` with its whitespace intact.
 Do not log headers or pass credentials to an untrusted destination.
 
+Gemini and Vertex calls without IDs get the decode timestamp and a
+process-local sequence number. During replay, a completed ID may recur in
+older rows or after a process restart. Formats with wire IDs assign a fresh
+ID to that call and its result together. Google parts pair by name and turn.
+Overlapping calls with the same ID, missing results and orphan results fail
+locally. Replay leaves the saved rows unchanged.
+
 * Anthropic Messages delegates to the existing converter.
 * Chat Completions accepts system guidance, text and image input, function
   schemas, results, an output limit and reasoning effort. `chat::request`

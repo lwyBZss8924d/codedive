@@ -92,6 +92,7 @@ impl<'a> Model<'a> {
     pub fn follow_up(self, wire: &impl Siblings, history: &[Message<'_>], key: &str) -> Result<Request> {
         match self.route(true, false, history.iter().any(|m| m.tool_result().is_some()))? {
             Format::Messages => {
+                check_message_pairs(history)?;
                 let model = self.anthropic();
                 let mut req = anthropic::request(&model, history, &anthropic::Options::default(), key)
                     .map_err(|_| "messages request")?;
@@ -102,6 +103,34 @@ impl<'a> Model<'a> {
             _ => wire.follow_up(self,history),
         }
     }
+}
+
+// The Messages converter normally fills missing results and skips orphans.
+fn check_message_pairs(history: &[Message<'_>]) -> Result<()> {
+    use codedive_message::{Content, Role, StopReason};
+    let mut pending = std::collections::BTreeMap::new();
+    for &m in history {
+        if let Some(result) = m.tool_result() {
+            let id = result.tool_call_id().ok_or("result id")?;
+            let name = pending.remove(&id).ok_or("orphan result")?;
+            if result.tool_name().is_some_and(|n| n!=name) { return Err("result name"); }
+            continue;
+        }
+        if !pending.is_empty() { return Err("missing result"); }
+        if m.role()!=Some(Role::Assistant) || matches!(m.stop_reason(),Some(StopReason::Error | StopReason::Aborted)) {
+            continue;
+        }
+        let Some(Content::Blocks(blocks)) = m.content() else { continue; };
+        for call in blocks.iter().filter_map(|b| b.tool_call()) {
+            let id = call.id().ok_or("call id")?;
+            let name = call.name().ok_or("call name")?;
+            if id.trim().is_empty() || name.trim().is_empty() || pending.insert(id,name).is_some() {
+                return Err("ambiguous call");
+            }
+        }
+    }
+    if !pending.is_empty() { return Err("missing result"); }
+    Ok(())
 }
 
 fn parse(bytes: &[u8]) -> Result<Document> {
@@ -130,6 +159,16 @@ fn text(s: &str) -> String { format!(r#"{{"type":"text","text":{}}}"#, quote(s))
 
 fn thought(s: &str, sig: &str) -> String {
     format!(r#"{{"type":"thinking","thinking":{},"thinkingSignature":{}}}"#,quote(s),quote(sig))
+}
+
+// A completed ID can recur in saved rows. Reserve a fresh wire spelling for the next pair.
+fn unique_call_id(mut id: String, used: &mut std::collections::BTreeSet<String>) -> String {
+    let mut n = used.len();
+    while !used.insert(id.clone()) {
+        id = format!("c{:08}",n);
+        n += 1;
+    }
+    id
 }
 
 fn call(id: &str, name: &str, raw: &str, sig: Option<String>, cut: bool) -> Result<String> {

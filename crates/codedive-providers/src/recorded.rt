@@ -4,8 +4,11 @@
 use super::{Api, Format, Model, Replay, Reply, Request, Result, Siblings, call, chat, count, format, optional, parse, required, string, text, thought};
 use codedive_json::{Value, quote};
 use codedive_message::{BlockKind, Content, Message, Role, SessionRow, StopReason};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Recorded;
+
+static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
 
 fn items(root: Value<'_>, r: &mut Reply) -> Result<()> {
     if string(root,"status")? != "completed" { return Err("incomplete response"); }
@@ -41,18 +44,20 @@ fn items(root: Value<'_>, r: &mut Reply) -> Result<()> {
     Ok(())
 }
 
-fn parts(root: Value<'_>, r: &mut Reply) -> Result<()> {
+fn parts(root: Value<'_>, r: &mut Reply, now: u64) -> Result<()> {
     let candidates = required(root,"candidates")?;
     if candidates.len()!=1 { return Err("one candidate"); }
     let c = candidates.at(0).ok_or("candidate")?;
     if string(c,"finishReason")? != "STOP" { return Err("unfinished candidate"); }
     let content = required(c,"content")?;
     if string(content,"role")? != "model" { return Err("model turn"); }
-    for (i,v) in required(content,"parts")?.items().enumerate() {
+    for v in required(content,"parts")?.items() {
         let sig = optional(v,"thoughtSignature")?;
         if let Some(f) = v.get("functionCall") {
             r.calls = true;
-            let id = optional(f,"id")?.unwrap_or_else(|| format!("call_{}",i));
+            let id = optional(f,"id")?.unwrap_or_else(|| {
+                format!("call_{:x}_{:x}",now,NEXT_CALL.fetch_add(1,Ordering::Relaxed))
+            });
             r.blocks.push(call(&id,&string(f,"name")?,required(f,"args")?.raw(),sig,false)?);
         } else {
             let s = string(v,"text")?;
@@ -97,7 +102,7 @@ impl Siblings for Recorded {
         let mut r = Reply::default();
         let reason = match format(model.api()) {
             Format::Items => { items(root,&mut r)?; "completed".to_string() }
-            Format::Parts => { parts(root,&mut r)?; "STOP".to_string() }
+            Format::Parts => { parts(root,&mut r,now)?; "STOP".to_string() }
             Format::Converse => { converse(root,&mut r)?; string(root,"stopReason")? }
             Format::Conversations => return chat::decode(model,bytes,now),
             _ => return Err("builtin"),
@@ -159,6 +164,7 @@ fn history_items(model: Model<'_>, history: &[Message<'_>]) -> Result<String> {
     let key = if google { "parts" } else { "content" };
     let mut out = Vec::new();
     let mut pending = std::collections::BTreeMap::new();
+    let mut used = std::collections::BTreeSet::new();
     let mut results = Vec::new();
     for &m in history {
         if let Some(t) = m.tool_result() {
@@ -232,18 +238,20 @@ fn history_items(model: Model<'_>, history: &[Message<'_>]) -> Result<String> {
                     let name = c.name().ok_or("call name")?;
                     let args = c.arguments().ok_or("arguments")?.raw();
                     let (id,item) = raw.split_once('|').unwrap_or((&raw,""));
-                    if id.is_empty() || name.is_empty() || pending.values().any(|(v,_)| v==id) { return Err("ambiguous id"); }
+                    if id.trim().is_empty() || name.trim().is_empty() || pending.contains_key(&raw)
+                        || pending.values().any(|(v,_)| v==id) { return Err("ambiguous id"); }
+                    let id = super::unique_call_id(id.to_string(),&mut used);
                     if items {
                         let extra = if same && !item.is_empty() { format!(r#","id":{}"#,quote(item)) } else { String::new() };
                         parts.push(format!(r#"{{"type":"function_call","call_id":{},"name":{},"arguments":{}{}}}"#,
-                            quote(id),quote(&name),quote(args),extra));
+                            quote(&id),quote(&name),quote(args),extra));
                     } else if google {
                         parts.push(format!(r#"{{"functionCall":{{"name":{},"args":{}}}{}}}"#,
                             quote(&name),args,signature(same,c.thought_signature())));
                     } else {
-                        parts.push(format!(r#"{{"toolUse":{{"toolUseId":{},"name":{},"input":{}}}}}"#,quote(id),quote(&name),args));
+                        parts.push(format!(r#"{{"toolUse":{{"toolUseId":{},"name":{},"input":{}}}}}"#,quote(&id),quote(&name),args));
                     }
-                    pending.insert(raw.clone(),(id.to_string(),name));
+                    pending.insert(raw,(id,name));
                 }
                 _ => return Err("unsupported block"),
             }
