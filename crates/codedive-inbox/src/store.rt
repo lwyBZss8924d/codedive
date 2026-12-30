@@ -1,0 +1,263 @@
+use super::{Member, Message, Mode, Receipt, Sender, advance, wake};
+use super::wire::{State, bad, denied, status_ok};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const STORE: &str = "inbox.v1";
+const STAGE: &str = ".inbox.pending";
+const LIMIT: usize = 8 * 1024 * 1024;
+
+/// Supervisor authority over one private session tree. Pass only a bound
+/// Inbox to a session. A peer never submits its own source identity on wire.
+#[derive(Clone)]
+pub struct Tree {
+    root: PathBuf,
+    identity: (u64, u64),
+    uid: u32,
+}
+
+struct Transaction<'a> {
+    tree: &'a Tree,
+    directory: File,
+    state: State,
+}
+
+impl Transaction<'_> {
+    fn commit(&self) -> io::Result<()> {
+        let data = self.state.encode();
+        // Reserve cursor growth so a full tree can still acknowledge its tail.
+        let reserved: usize = self.state.peers.iter().map(|p| 5 - p.cursor.to_string().len()).sum();
+        if data.len() + reserved > LIMIT { return Err(io::Error::other("inbox capacity reached")); }
+        let temp = self.tree.root.join(STAGE);
+        let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&temp)?;
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp, self.tree.root.join(STORE))?;
+        self.directory.sync_all()
+    }
+
+    fn publish(&mut self, sender: Sender, key: &str, to: &str, text: &str) -> io::Result<Receipt> {
+        let receipt = self.state.publish(sender, key, to, text)?;
+        if receipt.fresh { self.commit()?; } else { self.directory.sync_all()?; }
+        Ok(receipt)
+    }
+}
+
+impl Tree {
+    pub fn create(dir: &Path, root: Member) -> io::Result<Self> {
+        let mut state = State::empty();
+        state.register(root, 0)?;
+        DirBuilder::new().mode(0o700).create(dir)?;
+        let tree = Self::locate(dir)?;
+        File::open(tree.root.parent().ok_or_else(bad)?)?.sync_all()?;
+        let directory = tree.lock()?;
+        Transaction { tree: &tree, directory, state }.commit()?;
+        Ok(tree)
+    }
+
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let tree = Self::locate(dir)?;
+        tree.transaction()?;
+        Ok(tree)
+    }
+
+    fn locate(dir: &Path) -> io::Result<Self> {
+        let m = fs::symlink_metadata(dir)?;
+        if !m.is_dir() || m.mode() & 0o7777 != 0o700 { return Err(denied()); }
+        Ok(Self { root: fs::canonicalize(dir)?, identity: (m.dev(), m.ino()), uid: m.uid() })
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        let file = File::open(&self.root)?;
+        file.lock()?;
+        for m in [file.metadata()?, fs::symlink_metadata(&self.root)?] {
+            if !m.is_dir() || m.uid() != self.uid || m.mode() & 0o7777 != 0o700
+                || (m.dev(), m.ino()) != self.identity { return Err(denied()); }
+        }
+        Ok(file)
+    }
+
+    fn check(&self, path: &Path) -> io::Result<()> {
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_file() || m.nlink() != 1 || m.uid() != self.uid
+            || m.mode() & 0o7777 != 0o600 || m.len() > LIMIT as u64 { return Err(bad()); }
+        Ok(())
+    }
+
+    fn transaction(&self) -> io::Result<Transaction<'_>> {
+        let directory = self.lock()?;
+        let path = self.root.join(STORE);
+        self.check(&path)?;
+        let state = State::decode(&fs::read_to_string(&path)?)?;
+        // Rename is the commit point. A crashed writer's uncommitted file
+        // cannot be observed by another writer until the lock is released.
+        let stage = self.root.join(STAGE);
+        match self.check(&stage) {
+            Ok(()) => fs::remove_file(stage)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Transaction { tree: self, directory, state })
+    }
+
+    pub fn register(&self, member: Member) -> io::Result<()> {
+        let mut tx = self.transaction()?;
+        let count = tx.state.messages.len() as u64;
+        tx.state.register(member, count)?;
+        tx.commit()
+    }
+
+    /// Bind an authenticated worker once. The roster is append-only.
+    pub fn inbox(&self, session: &str) -> io::Result<Inbox> {
+        let index = self.transaction()?.state.index(session)?;
+        Ok(Inbox { tree: self.clone(), id: session.to_string(), index })
+    }
+
+    /// client comes from the authenticated local transport, key from its
+    /// stable request envelope. Only the three command words come from argv.
+    pub fn command(&self, client: &str, key: &str, args: &[&str]) -> io::Result<Receipt> {
+        match args {
+            ["send", to, text] => {
+                self.transaction()?.publish(Sender::Client(client.to_string()), key, to, text)
+            }
+            _ => Err(io::Error::other("usage: codedive send SESSION MESSAGE")),
+        }
+    }
+}
+
+pub struct Inbox {
+    tree: Tree,
+    id: String,
+    index: usize,
+}
+
+/// This descriptor excludes another consumer until ack or drop. A process
+/// crash releases the descriptor without changing the durable cursor.
+pub struct Delivery<'a> {
+    inbox: &'a Inbox,
+    message: Message,
+    _claim: File,
+}
+
+impl Delivery<'_> {
+    pub fn message(&self) -> &Message { &self.message }
+
+    pub fn ack(self) -> io::Result<()> {
+        self.inbox.commit_ack(self.message.id)
+    }
+}
+
+impl Inbox {
+    fn transaction(&self) -> io::Result<Transaction<'_>> {
+        let tx = self.tree.transaction()?;
+        if tx.state.index(&self.id)? != self.index { return Err(denied()); }
+        Ok(tx)
+    }
+
+    pub fn send(&self, to: &str, key: &str, text: &str) -> io::Result<Receipt> {
+        self.transaction()?.publish(Sender::Session(self.id.clone()), key, to, text)
+    }
+
+    /// Progress replaces one roster field. It never appends a message.
+    pub fn status(&self, text: &str) -> io::Result<()> {
+        let text = text.trim();
+        if !status_ok(text) { return Err(io::Error::other("expected 1 to 512 UTF-16 units")); }
+        let mut tx = self.transaction()?;
+        tx.state.peers[self.index].status = text.to_string();
+        tx.commit()
+    }
+
+    pub fn notes(&self) -> io::Result<Vec<(String, String)>> {
+        let tx = self.transaction()?;
+        Ok(tx.state.peers.iter().filter(|p| !p.status.is_empty())
+            .map(|p| (p.member.id.clone(), p.status.clone())).collect())
+    }
+
+    pub fn notice(&self) -> io::Result<Option<String>> {
+        let tx = self.transaction()?;
+        let count = tx.state.peers[self.index].pending().count();
+        if count == 0 { return Ok(None); }
+        Ok(Some(format!("{count} unread. Use rlm.inbox.read()")))
+    }
+
+    fn claim(&self) -> io::Result<File> {
+        let path = self.tree.root.join(format!("turn-{}.lock", self.index));
+        let file = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                self.tree.check(&path)?;
+                OpenOptions::new().write(true).open(path)?
+            }
+            Err(e) => return Err(e),
+        };
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(file)
+    }
+
+    fn next(&self, automatic: bool, idle: bool) -> io::Result<Option<Delivery<'_>>> {
+        let tx = self.transaction()?;
+        let peer = &tx.state.peers[self.index];
+        let Some(id) = peer.pending().next() else { return Ok(None); };
+        let msg = &tx.state.messages[(id - 1) as usize];
+        let ok = tx.state.admitted(msg, self.index);
+        if !ok { return Err(denied()); }
+        if automatic && !wake(ok, peer.member.mode == Mode::Push, false, idle) { return Ok(None); }
+        let claim = match self.claim() {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(Delivery { inbox: self, message: msg.clone(), _claim: claim }))
+    }
+
+    /// Explicit reads are available in either mode, including during a turn.
+    pub fn read(&self) -> io::Result<Option<Delivery<'_>>> { self.next(false, false) }
+
+    pub fn start_turn(&self, idle: bool) -> io::Result<Option<Delivery<'_>>> { self.next(true, idle) }
+
+    /// An idle worker watches for durable push input. No sender-side process
+    /// or transient notification is needed to resume after a restart.
+    pub fn wait_for_turn(&self, timeout: Duration) -> io::Result<Option<Delivery<'_>>> {
+        let start = Instant::now();
+        loop {
+            // Pin the snapshot before looking for work. A concurrent rename
+            // unlinks it, even when the send raced the start of the wait.
+            let snapshot = File::open(self.tree.root.join(STORE))?;
+            if let Some(item) = self.start_turn(true)? { return Ok(Some(item)); }
+            let checked = Instant::now();
+            loop {
+                let left = timeout.saturating_sub(start.elapsed());
+                if left.is_zero() { return Ok(None); }
+                std::thread::sleep(left.min(Duration::from_millis(25)));
+                // A crashed consumer can release a claim without publishing.
+                if snapshot.metadata()?.nlink() == 0 || checked.elapsed() >= Duration::from_millis(250) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn commit_ack(&self, id: u64) -> io::Result<()> {
+        let mut tx = self.transaction()?;
+        let peer = &mut tx.state.peers[self.index];
+        let head = peer.pending().next().unwrap_or(0);
+        let cursor = advance(peer.cursor, head, id);
+        if cursor == peer.cursor {
+            if id <= cursor && peer.fifo.contains(&id) { return tx.directory.sync_all(); }
+            return Err(io::Error::other("ack must identify the next message"));
+        }
+        peer.cursor = cursor;
+        tx.commit()
+    }
+
+    /// Retry a lost acknowledgement. Never skip or consume another delivery.
+    pub fn retry_ack(&self, id: u64) -> io::Result<()> {
+        let tx = self.transaction()?;
+        let peer = &tx.state.peers[self.index];
+        if id <= peer.cursor && peer.fifo.contains(&id) { return tx.directory.sync_all(); }
+        Err(io::Error::other("ack not committed"))
+    }
+}

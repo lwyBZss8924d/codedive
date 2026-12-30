@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_inbox::{Delivery, Member, Mode, Receipt, Tree};
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::Duration;
+
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn member(id: &str, parent: &str, mode: Mode, client: &str) -> Member {
+    Member { id: id.to_string(), parent: parent.to_string(), mode, client: client.to_string() }
+}
+
+fn setup(dir: &Path) -> io::Result<Tree> {
+    let tree = Tree::create(dir, member("parent", "", Mode::Push, "local"))?;
+    tree.register(member("left", "parent", Mode::Push, ""))?;
+    tree.register(member("right", "parent", Mode::Pull, ""))?;
+    Ok(tree)
+}
+
+fn demo(dir: &Path) -> io::Result<()> {
+    let tree = setup(dir)?;
+    let parent = tree.inbox("parent")?;
+    let left = tree.inbox("left")?;
+    let right = tree.inbox("right")?;
+    left.status("working")?;
+    assert_eq!(parent.notes()?[0].1, "working");
+    assert!(parent.start_turn(true)?.is_none());
+    left.send("right", "one", "sibling")?;
+    left.send("all", "two", "broadcast")?;
+    assert!(right.start_turn(true)?.is_none());
+    assert_eq!(right.notice()?.unwrap(), "2 unread. Use rlm.inbox.read()");
+    for text in ["sibling", "broadcast"] {
+        let delivery = right.read()?.unwrap();
+        assert_eq!(delivery.message().text, text);
+        delivery.ack()?;
+    }
+    let turn = parent.start_turn(true)?.unwrap();
+    assert_eq!(turn.message().text, "broadcast");
+    turn.ack()?;
+    let argv = ["send", "parent", "MSG31"];
+    let receipt = tree.command("local", "cli", &argv)?;
+    let recovered = Tree::open(dir)?;
+    assert!(!recovered.command("local", "cli", &argv)?.fresh);
+    let reader = recovered.inbox("parent")?;
+    let turn = reader.wait_for_turn(Duration::from_secs(1))?.unwrap();
+    assert_eq!(turn.message().id, receipt.id);
+    assert_eq!(turn.message().text, "MSG31");
+    turn.ack()?;
+    assert!(reader.start_turn(true)?.is_none());
+    assert!(right.read()?.is_none());
+    println!("31 push=2 pull=2 status_wakes=0 cli_retries=1 remaining=0");
+    Ok(())
+}
+
+fn sent(receipt: Receipt) {
+    println!("{} {}", if receipt.fresh { "sent" } else { "duplicate" }, receipt.id);
+}
+
+fn consume(item: Option<Delivery<'_>>, action: &str) -> io::Result<()> {
+    let Some(delivery) = item else { println!("idle"); return Ok(()); };
+    let message = delivery.message();
+    println!("{} {} {}", action, message.id, message.text);
+    io::stdout().flush()?;
+    if action == "hold" {
+        // Give the process test a bounded window to kill the unacked reader.
+        std::thread::sleep(Duration::from_secs(10));
+        return Ok(());
+    }
+    delivery.ack()
+}
+
+// The probe selects fixture workers by name. The shell command has a
+// separate fixed local identity, granted access only to the parent.
+fn run(dir: &Path, args: &[&str]) -> io::Result<()> {
+    if args == ["init"] { setup(dir)?; return Ok(()); }
+    let tree = Tree::open(dir)?;
+    if args.first() == Some(&"send") {
+        let key = match env::var("CODEDIVE_REQUEST_ID") {
+            Ok(k) => k,
+            Err(env::VarError::NotPresent) => nonce()?,
+            Err(_) => return Err(io::Error::other("invalid request ID")),
+        };
+        sent(tree.command("local", &key, args)?);
+        return Ok(());
+    }
+    let Some((session, command)) = args.split_first() else { return Err(io::Error::other("missing command")); };
+    let peer = tree.inbox(session)?;
+    match command {
+        ["post", to, key, text] => sent(peer.send(to, key, text)?),
+        ["status", text] => peer.status(text)?,
+        ["notes"] => {
+            for (who, note) in peer.notes()? { println!("{who} {note}"); }
+        }
+        ["notice"] => println!("{}", peer.notice()?.as_deref().unwrap_or("empty")),
+        ["read"] => consume(peer.read()?, "read")?,
+        ["poll"] => consume(peer.start_turn(true)?, "turn")?,
+        ["wait"] => consume(peer.wait_for_turn(Duration::from_secs(5))?, "turn")?,
+        ["hold"] => consume(peer.wait_for_turn(Duration::from_secs(5))?, "hold")?,
+        _ => return Err(io::Error::other("unknown fixture operation")),
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let words: Vec<String> = env::args().skip(1).collect();
+    if let Some((dir, args)) = words.split_first() {
+        let args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        return run(Path::new(dir), &args);
+    }
+    let dir = env::temp_dir().join(format!("inbox-probe-{}", nonce()?));
+    let result = demo(&dir);
+    fs::remove_dir_all(dir)?;
+    result
+}

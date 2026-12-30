@@ -1,0 +1,240 @@
+use super::*;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn member(id: &str, parent: &str, mode: Mode, client: &str) -> Member {
+    Member { id: id.to_string(), parent: parent.to_string(), mode, client: client.to_string() }
+}
+
+fn fixture() -> io::Result<(Fixture, Tree)> {
+    let mut salt = [0; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    let path = std::env::temp_dir().join(format!("inbox-{:032x}", u128::from_be_bytes(salt)));
+    let tree = Tree::create(&path, member("root", "", Mode::Push, "shell"))?;
+    let f = Fixture(path);
+    tree.register(member("alice", "root", Mode::Push, ""))?;
+    tree.register(member("bob", "root", Mode::Pull, ""))?;
+    Ok((f, tree))
+}
+
+#[test]
+fn routing_and_wake_truth_tables() {
+    for mask in 0u32..32 {
+        let a = mask & 1 != 0;
+        let b = mask & 2 != 0;
+        let c = mask & 4 != 0;
+        let d = mask & 8 != 0;
+        let e = mask & 16 != 0;
+        assert_eq!(route(a, b, c, d, e), a && if d { e } else { b && !c });
+        assert_eq!(wake(a, b, c, d), a && b && !c && d);
+    }
+    assert_eq!(advance(1, 3, 4), 1);
+    assert_eq!(advance(1, 3, 3), 3);
+    assert_eq!(advance(3, 4, 3), 3);
+    assert_eq!(advance(3, 0, 0), 3);
+}
+
+#[test]
+fn push_restarts_replay_only_until_ack() -> io::Result<()> {
+    let (f, tree) = fixture()?;
+    let a = tree.inbox("alice")?;
+    let b = tree.inbox("bob")?;
+    let one = b.send("alice", "first", "hello\n🌍")?;
+    let two = b.send("alice", "second", "later")?;
+    assert!(a.retry_ack(two.id).is_err());
+    assert!(a.start_turn(false)?.is_none());
+    let held = a.start_turn(true)?.unwrap();
+    assert_eq!(held.message().id, one.id);
+    let again = Tree::open(&f.0)?.inbox("alice")?;
+    assert!(again.start_turn(true)?.is_none());
+    assert!(again.read()?.is_none());
+    drop(held);
+    let redelivered = again.start_turn(true)?.unwrap();
+    assert_eq!(redelivered.message().text, "hello\n🌍");
+    redelivered.ack()?;
+    again.retry_ack(one.id)?;
+    assert!(!b.send("alice", "first", "hello\n🌍")?.fresh);
+    assert!(b.send("alice", "first", "changed").is_err());
+    assert!(b.send("root", "first", "hello\n🌍").is_err());
+    let tail = a.read()?.unwrap();
+    assert_eq!(tail.message().id, two.id);
+    tail.ack()?;
+    assert!(Tree::open(&f.0)?.inbox("alice")?.notice()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn pull_is_silent_broadcast_has_a_fixed_audience() -> io::Result<()> {
+    let (f, tree) = fixture()?;
+    let alice = tree.inbox("alice")?;
+    let direct = alice.send("bob", "1", "sibling")?;
+    let all = alice.send("all", "2", "group")?;
+    tree.register(member("late", "alice", Mode::Push, ""))?;
+    assert_eq!(alice.send("all", "2", "group")?, Receipt { id: all.id, fresh: false });
+    let reopened = Tree::open(&f.0)?;
+    let b = reopened.inbox("bob")?;
+    assert!(b.wait_for_turn(Duration::from_millis(2))?.is_none());
+    assert_eq!(b.notice()?.unwrap(), "2 unread. Use rlm.inbox.read()");
+    for id in [direct.id, all.id] {
+        let msg = b.read()?.unwrap();
+        assert_eq!(msg.message().id, id);
+        msg.ack()?;
+    }
+    assert!(b.read()?.is_none());
+    assert!(alice.notice()?.is_none());
+    assert!(reopened.inbox("late")?.notice()?.is_none());
+    let root = reopened.inbox("root")?;
+    let turn = root.start_turn(true)?.unwrap();
+    assert_eq!(turn.message().id, all.id);
+    turn.ack()?;
+    assert!(root.start_turn(true)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn no_impersonation_unknown_target_self_or_external_broadcast() -> io::Result<()> {
+    let (f, tree) = fixture()?;
+    let root = tree.inbox("root")?;
+    let before = fs::read(f.0.join("inbox.v1"))?;
+    assert!(tree.register(member("orphan", "missing", Mode::Push, "")).is_err());
+    assert!(tree.register(member("alice", "root", Mode::Pull, "shell")).is_err());
+    assert!(tree.inbox("stranger").is_err());
+    assert!(root.send("root", "1", "self").is_err());
+    assert!(root.send("other", "1", "outside").is_err());
+    assert!(tree.command("root", "1", &["send", "root", "spoof"]).is_err());
+    assert!(tree.command("shell", "1", &["send", "alice", "no grant"]).is_err());
+    assert!(tree.command("shell", "1", &["send", "all", "spam"]).is_err());
+    assert!(tree.command("shell", "1", &["send", "root", "x", "from"]).is_err());
+    assert_eq!(before, fs::read(f.0.join("inbox.v1"))?);
+    let args = ["send", "root", "MSG31"];
+    let first = tree.command("shell", "1", &args)?;
+    let turn = root.start_turn(true)?.unwrap();
+    assert_eq!(turn.message().sender, Sender::Client("shell".to_string()));
+    assert_eq!(turn.message().text, "MSG31");
+    turn.ack()?;
+    assert_eq!(Tree::open(&f.0)?.command("shell", "1", &args)?, Receipt { id: first.id, fresh: false });
+    assert!(root.start_turn(true)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn progress_is_a_roster_field_even_at_the_unicode_boundary() -> io::Result<()> {
+    let (f, tree) = fixture()?;
+    let alice = tree.inbox("alice")?;
+    alice.status(" first ")?;
+    alice.status(&"x".repeat(512))?;
+    assert!(alice.status(&"y".repeat(513)).is_err());
+    assert!(alice.status(" \n").is_err());
+    let text = "🧪".repeat(256);
+    alice.status(&text)?;
+    assert!(alice.status(&format!("{text}a")).is_err());
+    let reopened = Tree::open(&f.0)?;
+    for id in ["root", "alice", "bob"] {
+        let peer = reopened.inbox(id)?;
+        assert_eq!(peer.notes()?, vec![("alice".to_string(), text.clone())]);
+        assert!(peer.notice()?.is_none());
+        assert!(peer.start_turn(true)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_write_does_not_replace_a_committed_record() -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (f, tree) = fixture()?;
+    tree.inbox("root")?.send("alice", "1", "committed")?;
+    let stage = f.0.join(".inbox.pending");
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&stage)?;
+    file.write_all(b"inbox.v1 3 2\n[")?;
+    file.sync_all()?;
+    drop(file);
+    let a = Tree::open(&f.0)?.inbox("alice")?;
+    assert!(!stage.exists());
+    assert_eq!(a.read()?.unwrap().message().text, "committed");
+    let path = f.0.join("inbox.v1");
+    let data = fs::read_to_string(&path)?;
+    for broken in [data[..data.len() - 1].to_string(), data.replace("inbox.v1 3 1", "inbox.v1 3 2"),
+                   data.replace(",0,0,\"\"", ",0,9,\"\"")] {
+        assert_ne!(broken, data);
+        fs::write(&path, &broken)?;
+        assert!(a.send("root", "test", "do not overwrite").is_err());
+        assert_eq!(fs::read_to_string(&path)?, broken);
+    }
+    Ok(())
+}
+
+#[test]
+fn modes_reject_unknown_configuration() {
+    assert_eq!(Mode::settings("{}").unwrap(), Mode::Push);
+    assert_eq!(Mode::settings(r#"{"agentInbox":{"mode":"pull"}}"#).unwrap(), Mode::Pull);
+    assert!(Mode::settings(r#"{"agentInbox":{"mode":"invalid"}}"#).is_err());
+}
+
+#[test]
+fn simultaneous_writers_share_a_single_sequence_and_idempotency_index() -> io::Result<()> {
+    let (_dir, tree) = fixture()?;
+    let mut writers = Vec::new();
+    for i in 0..6 {
+        let a = tree.inbox("alice")?;
+        writers.push(std::thread::spawn(move || {
+            a.send("root", "common", "once").unwrap();
+            a.send("root", &format!("key{i}"), &format!("message{i}")).unwrap();
+        }));
+    }
+    for writer in writers { writer.join().unwrap(); }
+    let root = tree.inbox("root")?;
+    for id in 1..=7 {
+        let delivery = root.start_turn(true)?.unwrap();
+        assert_eq!(delivery.message().id, id);
+        if id == 1 { assert_eq!(delivery.message().text, "once"); }
+        delivery.ack()?;
+    }
+    assert!(root.notice()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn waiter_rechecks_a_claim_released_without_a_write() -> io::Result<()> {
+    let (_f, tree) = fixture()?;
+    tree.inbox("root")?.send("alice", "1", "recover")?;
+    let first = tree.inbox("alice")?;
+    let held = first.start_turn(true)?.unwrap();
+    let second = tree.inbox("alice")?;
+    let waiter = std::thread::spawn(move || {
+        let next = second.wait_for_turn(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(next.message().text, "recover");
+        next.ack().unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    drop(held);
+    waiter.join().unwrap();
+    assert!(first.read()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn replaced_directory_and_linked_snapshot_fail_closed() -> io::Result<()> {
+    let (f, tree) = fixture()?;
+    let a = tree.inbox("alice")?;
+    let path = f.0.join("inbox.v1");
+    let link = f.0.join("alias");
+    fs::hard_link(&path, &link)?;
+    assert!(a.send("root", "1", "rejected").is_err());
+    fs::remove_file(link)?;
+    let old = f.0.with_extension("old");
+    fs::rename(&f.0, &old)?;
+    let _saved = Fixture(old);
+    let replacement = Tree::create(&f.0, member("root", "", Mode::Push, "shell"))?;
+    replacement.register(member("alice", "root", Mode::Push, ""))?;
+    assert!(a.send("root", "1", "stale handle").is_err());
+    assert!(replacement.inbox("root")?.notice()?.is_none());
+    Ok(())
+}
