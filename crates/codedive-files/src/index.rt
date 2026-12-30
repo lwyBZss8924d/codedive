@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+use std::cmp::Ordering;
+
+pub const MAX_RESULTS: usize = 128;
+const GROUP: usize = 64;
+const SYMBOLS: usize = 256;
+const GRAMS: usize = 512;
+
+struct Entry {
+    path: String,
+    lower: String,
+    base: usize,
+    depth: usize,
+    hidden: bool,
+}
+
+impl Entry {
+    fn new(path: String) -> Self {
+        let lower = path.to_ascii_lowercase();
+        let body = lower.trim_end_matches('/');
+        let base = body.rfind('/').map_or(0, |i| i + 1);
+        let depth = body.bytes().filter(|&b| b == b'/').count();
+        let hidden = body.split('/').any(|s| s.starts_with('.'));
+        Self { path, lower, base, depth, hidden }
+    }
+
+    fn menu_order(&self, other: &Self) -> Ordering {
+        self.hidden.cmp(&other.hidden)
+            .then(self.depth.cmp(&other.depth))
+            .then_with(|| other.path.ends_with('/').cmp(&self.path.ends_with('/')))
+            .then_with(|| self.path.cmp(&other.path))
+    }
+
+    fn contiguous(&self, query: &str, boundary: &str, scoped: bool) -> Option<u8> {
+        let body = self.lower.trim_end_matches('/');
+        let name = &body[self.base..];
+        if name == query || body == query { return Some(0); }
+        if name.starts_with(query) || (scoped && self.lower.starts_with(query)) { return Some(1); }
+        if self.lower.starts_with(query) || self.lower.contains(boundary) { return Some(2); }
+        self.lower.contains(query).then_some(3)
+    }
+
+    fn subsequence(&self, query: &str) -> bool {
+        let mut chars = self.lower.chars();
+        query.chars().all(|c| chars.any(|next| c == next))
+    }
+}
+
+fn gram(g: &[u8]) -> usize {
+    let value = (usize::from(g[0]) << 16) | (usize::from(g[1]) << 8) | usize::from(g[2]);
+    SYMBOLS + ((value as u32).wrapping_mul(0x9e37_79b1) >> 23) as usize
+}
+
+/// Every bit represents one path. A collision only adds a candidate to verify.
+#[derive(Default)]
+pub struct FileIndex {
+    entries: Vec<Entry>,
+    groups: Vec<Vec<u64>>,
+    menu: Vec<usize>,
+    path_bytes: usize,
+}
+
+impl FileIndex {
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.path.as_str())
+    }
+
+    pub fn suggestions(&self, text: &str, cursor_byte: usize, limit: usize) -> Vec<&str> {
+        match crate::active_token(text, cursor_byte) {
+            Some(token) => self.search(&token.query, limit),
+            None => Vec::new(),
+        }
+    }
+
+    /// Retained buffer capacities, including owned path strings, excluding allocator bookkeeping.
+    pub fn storage_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<Entry>() + self.path_bytes
+            + self.groups.capacity() * std::mem::size_of::<Vec<u64>>()
+            + self.groups.len() * (SYMBOLS + GRAMS) * 8
+            + self.menu.capacity() * std::mem::size_of::<usize>()
+    }
+
+    pub(super) fn insert(&mut self, path: String) {
+        let id = self.len();
+        let entry = Entry::new(path);
+        self.path_bytes += entry.path.capacity() + entry.lower.capacity();
+        let entries = &self.entries;
+        if self.menu.len() < MAX_RESULTS || entry.menu_order(&entries[self.menu[MAX_RESULTS-1]]).is_lt() {
+            let pos = self.menu.partition_point(|&i| entries[i].menu_order(&entry).is_lt());
+            if self.menu.len() == MAX_RESULTS { self.menu.pop(); }
+            self.menu.insert(pos, id);
+        }
+        self.entries.push(entry);
+        // Publish small first pages without allocating the trigram tables.
+        if self.len() % GROUP == 0 {
+            let mut mask = vec![0; SYMBOLS + GRAMS];
+            for (i, entry) in self.entries[self.len()-GROUP..].iter().enumerate() {
+                let bit = 1u64 << i;
+                for b in entry.lower.bytes() { mask[b as usize] |= bit; }
+                for g in entry.lower.as_bytes().windows(3) { mask[gram(g)] |= bit; }
+            }
+            self.groups.push(mask);
+        }
+    }
+
+    /// Search the snapshot published so far. Pass the decoded token without its @.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<&str> {
+        let limit = limit.min(MAX_RESULTS);
+        if limit == 0 { return Vec::new(); }
+        let query = query.strip_prefix("./").unwrap_or(query);
+        if query.is_empty() {
+            return self.menu.iter().take(limit).map(|&i| self.entries[i].path.as_str()).collect();
+        }
+        let q = query.to_ascii_lowercase();
+        let scoped = q.contains('/');
+        let boundary = format!("/{q}");
+        let dotted = q.split('/').any(|s| s.starts_with('.'));
+        let grams: Vec<_> = q.as_bytes().windows(3).map(gram).collect();
+        let mut best: Vec<(u8, bool, usize, &str)> = Vec::new();
+        for (block, entries) in self.entries.chunks(GROUP).enumerate() {
+            let mut bits = u64::MAX >> (GROUP - entries.len());
+            let mut adjacent = bits;
+            if let Some(planes) = self.groups.get(block) {
+                for ch in q.bytes() {
+                    bits &= planes[ch as usize];
+                    if bits == 0 { break; }
+                }
+                if bits == 0 { continue; }
+                adjacent = bits;
+                for &key in &grams { adjacent &= planes[key]; }
+            }
+            // Missing trigrams cannot exclude a non-contiguous subsequence.
+            let full = best.len() == limit && best[limit - 1].0 < 4;
+            if full { bits = adjacent; }
+            while bits != 0 {
+                let offset = bits.trailing_zeros() as usize;
+                let contiguous = adjacent & (1u64 << offset) != 0;
+                bits &= bits - 1;
+                let e = &entries[offset];
+                if q.ends_with('/') && e.lower == q { continue; }
+                let rank = match if contiguous { e.contiguous(&q, &boundary, scoped) } else { None } {
+                    Some(r) => r,
+                    None if !full && e.subsequence(&q) => 4,
+                    None => continue,
+                };
+                let hit = (rank, e.hidden && !dotted, e.depth, e.path.as_str());
+                if best.len() == limit && hit >= best[limit - 1] { continue; }
+                let place = best.partition_point(|p| p < &hit);
+                if best.len() == limit { best.pop(); }
+                best.insert(place, hit);
+            }
+        }
+        best.into_iter().map(|row| row.3).collect()
+    }
+}
