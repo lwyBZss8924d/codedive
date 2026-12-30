@@ -1,0 +1,307 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Session-owned Factory execution. The caller authenticates switches and owns the child task registry.
+
+mod graph;
+mod journal;
+
+use codedive_json::{Document, Kind, Value};
+use factory_runner_policy as policy;
+use graph::{Machine, State, matches_guard};
+use journal::Journal;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{Error, ErrorKind, Result};
+use std::path::Path;
+
+fn invalid(message: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, message.to_string())
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn parse(raw: &str) -> Result<Document> {
+    let doc = Document::parse(raw).map_err(|_| invalid("invalid factory JSON"))?;
+    let mut stack = vec![doc.root()];
+    while let Some(v) = stack.pop() {
+        if v.kind() == Kind::Array {
+            stack.extend(v.items());
+        }
+        if v.kind() == Kind::Object {
+            let mut names = BTreeSet::new();
+            for (k, child) in v.members() {
+                if !names.insert(k) {
+                    return Err(invalid("duplicate factory field"));
+                }
+                stack.push(child);
+            }
+        }
+    }
+    Ok(doc)
+}
+
+#[derive(Clone, Copy)]
+pub enum Source {
+    User,
+    Project,
+}
+
+#[derive(Default)]
+pub struct Session {
+    enabled: bool,
+}
+
+pub struct Child<'a> {
+    pub key: String,
+    pub state: &'a str,
+    pub entry: u64,
+    pub index: usize,
+    pub prompt: Option<String>,
+    pub inputs: Document,
+    pub spec: Value<'a>,
+    pub run: Option<Value<'a>>,
+}
+
+pub enum Admission {
+    Absent,
+    Accepted,
+    Unknown,
+}
+
+/// The session owns child execution. A key identifies one durable admission and one result.
+pub trait Dispatcher {
+    fn submit(&mut self, child: &Child<'_>) -> Result<()>;
+    fn collect(&mut self, key: &str) -> Result<String>;
+    fn lookup(&mut self, _key: &str) -> Result<Admission> {
+        Ok(Admission::Unknown)
+    }
+    fn settled(&mut self, _state: &str, _entry: u64) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Report {
+    pub entries: u64,
+    pub children: u64,
+    pub transitions: u64,
+    pub blocked: u64,
+    pub truncated: usize,
+    pub outputs: BTreeMap<String, Document>,
+}
+
+impl Session {
+    pub fn settings(&mut self, source: Source, settings: &str) {
+        let user = matches!(source, Source::User);
+        let on = parse(settings).ok().and_then(|doc| doc.root().get("factory")?.get("enabled")?.boolean())
+            == Some(true);
+        self.enabled = policy::enabled(user, on) || (!user && self.enabled);
+    }
+
+    /// Accept only the authenticated user's session command.
+    pub fn command(&mut self, command: &str) -> Result<()> {
+        let on = match command.trim() {
+            "/factory on" => true,
+            "/factory off" => false,
+            _ => return Err(invalid("expected /factory on or /factory off")),
+        };
+        self.enabled = policy::enabled(true, on);
+        Ok(())
+    }
+
+    fn require_enabled(&self) -> Result<()> {
+        if self.enabled {
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::PermissionDenied, "Factory is disabled. Run /factory on to enable it."))
+    }
+
+    pub fn run(&self, root: &Path, id: &str, compiled: &str, host: &mut impl Dispatcher) -> Result<Report> {
+        self.require_enabled()?;
+        let doc = parse(compiled)?;
+        let machine = Machine::read(doc.root())?;
+        let mut journal = Journal::open(root, id, true)?;
+        journal.append("factory-v1", id, doc.root().raw())?;
+        execute(id, &machine, &mut journal, host)
+    }
+
+    pub fn resume(&self, root: &Path, id: &str, host: &mut impl Dispatcher) -> Result<Report> {
+        self.require_enabled()?;
+        let mut journal = Journal::open(root, id, false)?;
+        let doc = journal.take("factory-v1", id)?.ok_or_else(|| invalid("missing factory machine"))?;
+        let machine = Machine::read(doc.root())?;
+        execute(id, &machine, &mut journal, host)
+    }
+}
+
+fn batch(
+    journal: &mut Journal,
+    host: &mut impl Dispatcher,
+    state: &State<'_>,
+    jobs: &[Child<'_>],
+    results: &mut Vec<Document>,
+) -> Result<()> {
+    // Persist the batch before admitting any member, then replay its ordered prefix of results.
+    let first = journal.position();
+    let mut fresh = Vec::new();
+    for child in jobs {
+        fresh.push(journal.record("intent", &child.key, child.inputs.raw())?);
+    }
+    let mut saved = Vec::new();
+    for (child, new) in jobs.iter().zip(fresh) {
+        let committed = journal.take("result", &child.key)?;
+        let absent = if committed.is_some() {
+            false
+        } else if new {
+            true
+        } else {
+            match host.lookup(&child.key)? {
+                Admission::Absent => true,
+                Admission::Accepted => false,
+                Admission::Unknown => {
+                    return Err(Error::new(ErrorKind::WouldBlock, "unresolved factory admission"));
+                }
+            }
+        };
+        let durable = first + (saved.len() as u64) < journal.position();
+        if policy::dispatch(durable, committed.is_some(), absent) {
+            host.submit(child)?;
+        }
+        saved.push(committed);
+    }
+    for (child, prior) in jobs.iter().zip(saved) {
+        let new = prior.is_none();
+        let result = match prior {
+            Some(value) => value,
+            None => parse(&host.collect(&child.key)?)?,
+        };
+        state.validate(result.root())?;
+        if new {
+            journal.append("result", &child.key, result.root().raw())?;
+        }
+        results.push(result);
+    }
+    Ok(())
+}
+
+fn settle(
+    machine: &Machine<'_>,
+    state: &State<'_>,
+    key: &str,
+    entry: u64,
+    report: &mut Report,
+    journal: &mut Journal,
+    host: &mut impl Dispatcher,
+) -> Result<()> {
+    let inputs = state.bind(machine, &report.outputs)?;
+    let (count, skipped) = state.instances(inputs.root())?;
+    if count as u64 > machine.max_children - report.children {
+        return Err(invalid("factory max_children reached"));
+    }
+    report.truncated += skipped;
+    let mut results = Vec::new();
+    for first in (0..count).step_by(machine.parallel) {
+        let mut jobs = Vec::new();
+        for index in first..(first + machine.parallel).min(count) {
+            let (inputs, prompt) = state.arguments(inputs.root(), index)?;
+            jobs.push(Child {
+                key: format!("{key}/{index}"),
+                state: &state.id,
+                entry,
+                index,
+                prompt,
+                inputs,
+                spec: state.spec,
+                run: machine.run,
+            });
+        }
+        batch(journal, host, state, &jobs, &mut results)?;
+    }
+    let outputs = state.gather(results)?;
+    let new = journal.record("settled", key, outputs.raw())?;
+    report.outputs.insert(state.id.clone(), outputs);
+    report.children += count as u64;
+    report.entries += 1;
+    if new {
+        host.settled(&state.id, entry)?;
+    }
+    Ok(())
+}
+
+fn execute(
+    id: &str,
+    machine: &Machine<'_>,
+    journal: &mut Journal,
+    host: &mut impl Dispatcher,
+) -> Result<Report> {
+    let mut report = Report::default();
+    let mut queue = VecDeque::new();
+    let mut entered = vec![0u64; machine.states.len()];
+    let mut settled = vec![0u64; machine.states.len()];
+    let mut fired = vec![Vec::new(); machine.edges.len()];
+    for (i, state) in machine.states.iter().enumerate() {
+        if state.entry {
+            queue.push_back(i);
+            entered[i] = 1;
+        }
+    }
+    while !queue.is_empty() {
+        let ready = queue
+            .iter()
+            .position(|&i| {
+                machine.states[i]
+                    .inputs
+                    .iter()
+                    .all(|p| settled[p.source] > 0 || (p.optional && (p.source == i || entered[p.source] == 0)))
+            })
+            .ok_or_else(|| invalid("factory inputs cannot settle"))?;
+        let i = queue.remove(ready).ok_or_else(|| invalid("missing ready state"))?;
+        let state = &machine.states[i];
+        let key = format!("{id}/{}/{}", state.id, settled[i]);
+        settle(machine, state, &key, settled[i], &mut report, journal, host)?;
+        settled[i] += 1;
+
+        // Reserve ordinary arrivals before testing whether all members of a join are idle.
+        for join in [false, true] {
+            for (n, edge) in machine.edges.iter().enumerate() {
+                if (edge.from.len() > 1) != join || !edge.from.contains(&i) {
+                    continue;
+                }
+                if join {
+                    let signature: Vec<_> = edge.from.iter().map(|&s| settled[s]).collect();
+                    let done = signature.iter().filter(|&&v| v > 0).count();
+                    let idle = edge.from.iter().all(|&s| entered[s] == settled[s]);
+                    if !policy::quorum(edge.from.len() as u64, done as u64, idle, fired[n] != signature) {
+                        continue;
+                    }
+                    fired[n] = signature;
+                }
+                let guard = match edge.guard {
+                    Some(g) => matches_guard(g, report.outputs[&state.id].root())?,
+                    None => true,
+                };
+                let to = edge.to;
+                if policy::route(
+                    guard,
+                    entered[to],
+                    machine.states[to].limit,
+                    report.transitions,
+                    machine.max_transitions,
+                ) {
+                    queue.push_back(to);
+                    entered[to] += 1;
+                    report.transitions += 1;
+                } else if guard {
+                    report.blocked += 1;
+                }
+            }
+        }
+    }
+    journal.finish(id)?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests;

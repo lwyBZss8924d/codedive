@@ -1,0 +1,530 @@
+#![dialect(Rust)]
+
+use super::{invalid, parse};
+use codedive_json::{Document, Kind, Value, quote};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Result;
+
+pub struct Machine<'a> {
+    pub states: Vec<State<'a>>,
+    pub edges: Vec<Edge<'a>>,
+    pub params: Option<Value<'a>>,
+    pub run: Option<Value<'a>>,
+    pub parallel: usize,
+    pub max_children: u64,
+    pub max_transitions: u64,
+}
+
+pub struct Edge<'a> {
+    pub from: Vec<usize>,
+    pub to: usize,
+    pub guard: Option<Value<'a>>,
+}
+
+pub struct Input {
+    pub name: String,
+    pub source: usize,
+    pub port: String,
+    pub optional: bool,
+    text: bool,
+}
+
+pub struct State<'a> {
+    pub id: String,
+    pub spec: Value<'a>,
+    pub entry: bool,
+    pub limit: u64,
+    pub inputs: Vec<Input>,
+    pub each: Option<(String, u64)>,
+    pub prompt: Option<String>,
+    outputs: BTreeMap<String, bool>,
+}
+
+fn field(v: Value<'_>, key: &str) -> Result<String> {
+    v.get(key).and_then(|x| x.text()).filter(|s| !s.trim().is_empty()).ok_or_else(|| invalid(key))
+}
+
+fn flag(v: Value<'_>, key: &str) -> Result<bool> {
+    match v.get(key) {
+        Some(x) => x.boolean().ok_or_else(|| invalid(key)),
+        None => Ok(false),
+    }
+}
+
+fn bound(v: Option<Value<'_>>, key: &str, default: u64, max: u64) -> Result<u64> {
+    let n = match v.and_then(|x| x.get(key)) {
+        Some(x) => x.unsigned().ok_or_else(|| invalid(key))?,
+        None => default,
+    };
+    if n == 0 || n > max {
+        return Err(invalid(key));
+    }
+    Ok(n)
+}
+
+fn array<'a>(v: Value<'a>, key: &str) -> Result<Vec<Value<'a>>> {
+    match v.get(key) {
+        Some(x) if x.kind() == Kind::Array => Ok(x.items().collect()),
+        Some(_) => Err(invalid(key)),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn port_type(port: Value<'_>) -> Result<bool> {
+    match field(port, "type")?.as_str() {
+        "text" => Ok(true),
+        "json" => Ok(false),
+        _ => Err(invalid("invalid factory port type")),
+    }
+}
+
+fn worker(s: Value<'_>) -> Result<Option<String>> {
+    match (s.get("subagent"), s.get("python")) {
+        (Some(a), None) if a.kind() == Kind::String => field(s, "subagent").map(Some),
+        (Some(a), None) => field(a, "prompt").map(Some),
+        (None, Some(p)) => {
+            field(p, "import")?;
+            field(p, "callable")?;
+            Ok(None)
+        }
+        _ => Err(invalid("expected one factory worker")),
+    }
+}
+
+impl<'a> Machine<'a> {
+    pub fn read(root: Value<'a>) -> Result<Self> {
+        let spec = root.get("spec").unwrap_or(root);
+        let dag = spec.get("nodes").is_some();
+        if dag && (spec.get("states").is_some() || spec.get("transitions").is_some()) {
+            return Err(invalid("mixed factory graphs"));
+        }
+        let run = spec.get("run");
+        let params = spec.get("params");
+        for obj in [params, run].into_iter().flatten() {
+            if obj.kind() != Kind::Object {
+                return Err(invalid("expected factory settings object"));
+            }
+        }
+        let mut states = Vec::new();
+        let mut ids = BTreeMap::new();
+        let list = array(spec, if dag { "nodes" } else { "states" })?;
+        if list.is_empty() || list.len() > 1024 {
+            return Err(invalid("factory state count"));
+        }
+        for s in list {
+            let id = field(s, "id")?;
+            if !super::identifier(&id) || ids.insert(id.clone(), states.len()).is_some() {
+                return Err(invalid("invalid or duplicate state id"));
+            }
+            let mut outputs = BTreeMap::new();
+            for p in array(s, "outputs")? {
+                if outputs.insert(field(p, "name")?, port_type(p)?).is_some() {
+                    return Err(invalid("duplicate output"));
+                }
+            }
+            if let Some(emit) = s.get("emit") {
+                let mut seen = BTreeSet::new();
+                let ports = array(emit, "outputs")?;
+                if emit.get("outputs").is_none() || ports.len() != outputs.len() {
+                    return Err(invalid("emit contract does not match outputs"));
+                }
+                for p in ports {
+                    let name = field(p, "name")?;
+                    field(p, "type")?;
+                    if !outputs.contains_key(&name) || !seen.insert(name) {
+                        return Err(invalid("invalid emit port"));
+                    }
+                }
+            }
+            let each = match s.get("foreach") {
+                Some(e) => Some((field(e, "over")?, bound(Some(e), "max", 0, 256)?)),
+                None => None,
+            };
+            let limit = if dag { 1 } else { bound(Some(s), "max_entries", 1, 1_000_000)? };
+            states.push(State {
+                id,
+                spec: s,
+                entry: flag(s, "entry")?,
+                limit,
+                inputs: Vec::new(),
+                outputs,
+                each,
+                prompt: worker(s)?,
+            });
+        }
+        let find = |name: &str| ids.get(name).copied().ok_or_else(|| invalid("unknown factory state"));
+        let mut edges = Vec::new();
+        for i in 0..states.len() {
+            let s = states[i].spec;
+            let mut deps = BTreeSet::new();
+            if dag {
+                for source in array(s, "depends_on")? {
+                    deps.insert(find(&source.text().ok_or_else(|| invalid("depends_on"))?)?);
+                }
+            }
+            let mut inputs = Vec::new();
+            let mut names = BTreeSet::new();
+            for p in array(s, "inputs")? {
+                let name = field(p, "name")?;
+                let from = field(p, "from")?;
+                let (id, key) = from.split_once('.').ok_or_else(|| invalid("expected state.port"))?;
+                let source = find(id)?;
+                let text = port_type(p)?;
+                let optional = flag(p, "optional")?;
+                if !names.insert(name.clone())
+                    || states[source].outputs.get(key) != Some(&text)
+                    || (!dag && states[i].entry && !optional)
+                {
+                    return Err(invalid("invalid factory input binding"));
+                }
+                deps.insert(source);
+                inputs.push(Input { name, source, port: key.to_string(), optional, text });
+            }
+            if let Some((over, _)) = &states[i].each {
+                if !inputs.iter().any(|p| p.name == *over && !p.text) {
+                    return Err(invalid("invalid foreach.over"));
+                }
+            }
+            states[i].inputs = inputs;
+            if dag {
+                if deps.contains(&i) {
+                    return Err(invalid("cyclic dependency"));
+                }
+                states[i].entry = deps.is_empty();
+                if !deps.is_empty() {
+                    edges.push(Edge { from: deps.into_iter().collect(), to: i, guard: None });
+                }
+            }
+        }
+        for edge in array(spec, "transitions")? {
+            let to = find(&field(edge, "to")?)?;
+            let raw = edge.get("from").ok_or_else(|| invalid("missing transition source"))?;
+            let mut from = Vec::new();
+            if raw.kind() == Kind::Array {
+                for item in raw.items() {
+                    let i = find(&item.text().ok_or_else(|| invalid("invalid join source"))?)?;
+                    if from.contains(&i) {
+                        return Err(invalid("duplicate join source"));
+                    }
+                    from.push(i);
+                }
+                if from.len() < 2 {
+                    return Err(invalid("join needs two sources"));
+                }
+            } else {
+                from.push(find(&field(edge, "from")?)?);
+            }
+            if edge.get("on").is_some() && field(edge, "on")? != "settled" {
+                return Err(invalid("unsupported transition trigger"));
+            }
+            let guard = edge.get("when");
+            if let Some(g) = guard {
+                let output = field(g, "output")?;
+                if from.len() != 1 || !states[from[0]].outputs.contains_key(&output) {
+                    return Err(invalid("invalid guard source"));
+                }
+                if g.get("path").is_some() {
+                    field(g, "path")?;
+                }
+                let op = field(g, "op")?;
+                let valid = match op.as_str() {
+                    "exists" => true,
+                    "eq" | "ne" => {
+                        g.get("value").is_some_and(|v| !matches!(v.kind(), Kind::Object | Kind::Array))
+                    }
+                    "gt" | "gte" | "lt" | "lte" => g.get("value").is_some_and(|v| v.kind() == Kind::Number),
+                    "contains" => g.get("value").is_some_and(|v| v.kind() == Kind::Array && !v.is_empty()),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(invalid("invalid transition guard"));
+                }
+            }
+            edges.push(Edge { from, to, guard });
+        }
+        let mut reached: BTreeSet<_> = (0..states.len()).filter(|&i| states[i].entry).collect();
+        loop {
+            let before = reached.len();
+            for e in &edges {
+                if e.from.iter().all(|s| reached.contains(s)) {
+                    reached.insert(e.to);
+                }
+            }
+            if before == reached.len() {
+                break;
+            }
+        }
+        if reached.len() != states.len() {
+            return Err(invalid("missing entry or unreachable factory state"));
+        }
+        let cap = (states.len() as u64 * 10).min(10_000);
+        Ok(Self {
+            states,
+            edges,
+            params,
+            run,
+            parallel: bound(run, "max_parallel", 8, 64)? as usize,
+            max_children: bound(run, "max_children", 10_000, 1_000_000)?,
+            max_transitions: bound(run, "max_transitions", cap, 10_000)?,
+        })
+    }
+}
+
+// Decimal comparison avoids rounding distinct large integer guards through a float.
+fn decimal(v: Value<'_>) -> Option<(i8, i64, String)> {
+    if v.kind() != Kind::Number {
+        return None;
+    }
+    let raw = v.raw();
+    let sign = if raw.starts_with('-') { -1 } else { 1 };
+    let s = raw.trim_start_matches('-');
+    let (m, e) = s.split_once(['e', 'E']).unwrap_or((s, "0"));
+    let (a, b) = m.split_once('.').unwrap_or((m, ""));
+    let digits = format!("{a}{b}");
+    let d = digits.trim_start_matches('0');
+    if d.is_empty() {
+        return Some((0, 0, String::new()));
+    }
+    let scale = e.parse::<i64>().ok()?.checked_add(d.len() as i64 - b.len() as i64)?;
+    Some((sign, scale, d.trim_end_matches('0').to_string()))
+}
+
+fn compare(a: Value<'_>, b: Value<'_>) -> Option<Ordering> {
+    let (s, x, m) = decimal(a)?;
+    let (t, y, n) = decimal(b)?;
+    if s != t {
+        return Some(s.cmp(&t));
+    }
+    let cmp = (x, m).cmp(&(y, n));
+    Some(if s < 0 { cmp.reverse() } else { cmp })
+}
+
+fn equal(a: Value<'_>, b: Value<'_>) -> bool {
+    if a.kind() != b.kind() {
+        return false;
+    }
+    match a.kind() {
+        Kind::Number => compare(a, b) == Some(Ordering::Equal),
+        Kind::String => a.text() == b.text(),
+        Kind::Bool | Kind::Null => a.raw() == b.raw(),
+        _ => false,
+    }
+}
+
+pub fn matches_guard(g: Value<'_>, result: Value<'_>) -> Result<bool> {
+    let Some(mut v) = result.get(&field(g, "output")?) else {
+        return Ok(false);
+    };
+    if let Some(path) = g.get("path").and_then(|x| x.text()) {
+        for key in path.split('.') {
+            let Some(child) = v.get(key) else {
+                return Ok(false);
+            };
+            v = child;
+        }
+    }
+    let op = field(g, "op")?;
+    if op == "exists" {
+        return Ok(true);
+    }
+    let arg = g.get("value").ok_or_else(|| invalid("guard value"))?;
+    Ok(match op.as_str() {
+        "eq" => equal(v, arg),
+        "ne" => !equal(v, arg),
+        "gt" => compare(v, arg) == Some(Ordering::Greater),
+        "gte" => compare(v, arg).is_some_and(|c| c != Ordering::Less),
+        "lt" => compare(v, arg) == Some(Ordering::Less),
+        "lte" => compare(v, arg).is_some_and(|c| c != Ordering::Greater),
+        "contains" => {
+            !arg.is_empty()
+                && arg.items().all(|item| {
+                    if let Some(s) = v.text() {
+                        item.text().is_some_and(|part| s.contains(&part))
+                    } else {
+                        v.items().any(|x| equal(x, item))
+                    }
+                })
+        }
+        _ => false,
+    })
+}
+
+fn render(template: &str, fields: &BTreeMap<String, String>, inputs: &[Input]) -> String {
+    let mut used = BTreeSet::new();
+    let mut rest = template;
+    let mut text = String::new();
+    while let Some((before, tail)) = rest.split_once('{') {
+        text.push_str(before);
+        let n = tail.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        if tail[n..].starts_with('}') {
+            if let Some(value) = fields.get(&tail[..n]) {
+                text.push_str(value);
+                used.insert(&tail[..n]);
+                rest = &tail[n + 1..];
+                continue;
+            }
+        }
+        text.push('{');
+        rest = tail;
+    }
+    text.push_str(rest);
+    let mut header = false;
+    for input in inputs {
+        if !used.contains(input.name.as_str()) {
+            if !header {
+                text.push_str("\n\n## Inputs\n");
+                header = true;
+            }
+            text.push_str(&format!("- {}: {}\n", input.name, fields[&input.name]));
+        }
+    }
+    text
+}
+
+fn fits(v: Value<'_>, ty: &str, records: Option<Value<'_>>, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let ty = ty.trim_end_matches('?');
+    if let Some(inner) = ty.strip_prefix("list[").and_then(|s| s.strip_suffix(']')) {
+        return v.kind() == Kind::Array && v.items().all(|x| fits(x, inner, records, depth + 1));
+    }
+    if let Some(values) = ty.strip_prefix("enum(").and_then(|s| s.strip_suffix(')')) {
+        return v.text().is_some_and(|s| values.split(',').any(|val| val.trim() == s));
+    }
+    match ty {
+        "json" => true,
+        "text" | "file" => v.kind() == Kind::String,
+        "bool" => v.kind() == Kind::Bool,
+        "int" => v.kind() == Kind::Number && !v.raw().contains(['.', 'e', 'E']),
+        "float" => v.kind() == Kind::Number,
+        _ => {
+            let Some(fields) = records.and_then(|r| r.get(ty)) else {
+                return false;
+            };
+            v.kind() == Kind::Object
+                && fields.kind() == Kind::Array
+                && fields.items().all(|f| {
+                    let Some(k) = f.at(0).and_then(|x| x.text()) else {
+                        return false;
+                    };
+                    let Some(t) = f.at(1).and_then(|x| x.text()) else {
+                        return false;
+                    };
+                    match v.get(&k) {
+                        Some(x) => fits(x, &t, records, depth + 1),
+                        None => t.ends_with('?'),
+                    }
+                })
+        }
+    }
+}
+
+impl State<'_> {
+    pub fn bind(&self, machine: &Machine<'_>, outputs: &BTreeMap<String, Document>) -> Result<Document> {
+        let mut fields = Vec::new();
+        if let Some(params) = machine.params {
+            for (k, v) in params.members() {
+                if !self.inputs.iter().any(|input| input.name == k) {
+                    fields.push(format!("{}:{}", quote(&k), v.raw()));
+                }
+            }
+        }
+        for p in &self.inputs {
+            let source = &machine.states[p.source].id;
+            let v = outputs.get(source).and_then(|d| d.root().get(&p.port));
+            let raw = match v {
+                Some(x) => x.raw(),
+                None if p.optional && self.each.as_ref().is_some_and(|(k, _)| k == &p.name) => "[]",
+                None if p.optional => "null",
+                None => return Err(invalid("missing required factory output")),
+            };
+            fields.push(format!("{}:{}", quote(&p.name), raw));
+        }
+        parse(&format!("{{{}}}", fields.join(",")))
+    }
+
+    pub fn instances(&self, input: Value<'_>) -> Result<(usize, usize)> {
+        let Some((over, limit)) = &self.each else {
+            return Ok((1, 0));
+        };
+        let list = input
+            .get(over)
+            .filter(|v| v.kind() == Kind::Array)
+            .ok_or_else(|| invalid("foreach expects an array"))?;
+        let mut count = 0;
+        while factory_runner_policy::item(count, list.len() as u64, *limit) {
+            count += 1;
+        }
+        Ok((count as usize, list.len() - count as usize))
+    }
+
+    pub fn arguments(&self, input: Value<'_>, index: usize) -> Result<(Document, Option<String>)> {
+        let mut fields = Vec::new();
+        let mut words = BTreeMap::new();
+        for (name, v) in input.members() {
+            let item = self.each.as_ref().is_some_and(|(over, _)| *over == name);
+            let value = if item { v.at(index).ok_or_else(|| invalid("foreach item"))? } else { v };
+            fields.push(format!("{}:{}", quote(&name), value.raw()));
+            let json = !item && self.inputs.iter().any(|p| p.name == name && !p.text);
+            let word = if json {
+                value.raw().to_string()
+            } else {
+                value.text().unwrap_or_else(|| value.raw().to_string())
+            };
+            words.insert(name, word);
+        }
+        let prompt = self.prompt.as_ref().map(|s| render(s, &words, &self.inputs));
+        Ok((parse(&format!("{{{}}}", fields.join(",")))?, prompt))
+    }
+
+    pub fn validate(&self, result: Value<'_>) -> Result<()> {
+        if result.kind() != Kind::Object {
+            return Err(invalid("expected child output object"));
+        }
+        for (key, value) in result.members() {
+            match self.outputs.get(&key) {
+                Some(true) if value.kind() != Kind::String => return Err(invalid("expected text output")),
+                None => return Err(invalid("undeclared factory output")),
+                _ => {}
+            }
+        }
+        if let Some(emit) = self.spec.get("emit") {
+            for p in array(emit, "outputs")? {
+                let ty = field(p, "type")?;
+                match result.get(&field(p, "name")?) {
+                    Some(v) if fits(v, &ty, emit.get("records"), 0) => {}
+                    None if ty.ends_with('?') => {}
+                    _ => return Err(invalid("child result violates emit contract")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn gather(&self, mut results: Vec<Document>) -> Result<Document> {
+        if self.each.is_none() {
+            return results.pop().ok_or_else(|| invalid("missing child result"));
+        }
+        let mut fields = Vec::new();
+        for (name, text) in &self.outputs {
+            let mut values = Vec::new();
+            for result in &results {
+                if let Some(v) = result.root().get(name) {
+                    values.push(if *text {
+                        v.text().ok_or_else(|| invalid("expected text output"))?
+                    } else {
+                        v.raw().to_string()
+                    });
+                }
+            }
+            if *text && values.is_empty() {
+                continue;
+            }
+            let body = if *text { quote(&values.join("\n\n")) } else { format!("[{}]", values.join(",")) };
+            fields.push(format!("{}:{}", quote(name), body));
+        }
+        parse(&format!("{{{}}}", fields.join(",")))
+    }
+}
