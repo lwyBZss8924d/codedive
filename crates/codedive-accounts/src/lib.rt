@@ -1,0 +1,381 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod login;
+mod wire;
+#[cfg(test)]
+mod tests;
+
+use accounts_policy::{fallback, remove, status};
+pub use accounts_policy::State;
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_keys::{Helper, Inputs, KeyStore, Keys, Source, private_mode};
+use std::collections::BTreeMap;
+pub use login::{Progress, Prompt};
+use login::{Access, Pending};
+pub use wire::{Request, Transport};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    Untrusted, Denied, Protocol, Expired, NeedsLogin, Network, Http(u16), Wait(u64), Store, WrongMethod,
+}
+
+impl From<codedive_keys::Error> for Error {
+    fn from(_: codedive_keys::Error) -> Self { Self::Store }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provider { Prime, Copilot, Xai }
+
+pub struct Descriptor {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub api: &'static str,
+    pub models: &'static [&'static str],
+    pub device: Option<&'static str>,
+    pub token: Option<&'static str>,
+}
+
+impl Provider {
+    pub fn descriptor(self) -> Descriptor {
+        match self {
+            Self::Prime => Descriptor {
+                id: "prime-inference", label: "Prime Inference", api: wire::PRIME,
+                models: PRIME_MODELS, device: None, token: None,
+            },
+            Self::Copilot => Descriptor {
+                id: "github-copilot", label: "GitHub Copilot", api: wire::COPILOT,
+                models: &["claude-fable-5", "gemini-3.5-flash", "gpt-5-mini"],
+                device: Some(wire::GH_DEVICE), token: Some(wire::GH_TOKEN),
+            },
+            Self::Xai => Descriptor {
+                id: "xai", label: "xAI", api: wire::XAI,
+                models: &["grok-4.20-0309-non-reasoning"],
+                device: Some(wire::XAI_DEVICE), token: Some(wire::XAI_TOKEN),
+            },
+        }
+    }
+}
+
+/// Numbers are stable local slots. Remote display names and tokens are never identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Account {
+    pub provider: Provider,
+    pub number: u32,
+}
+
+impl Account {
+    fn name(self, device: bool) -> String {
+        let mode = if device { "device" } else { "key" };
+        format!("account.{}.{}.{mode}", self.provider.descriptor().id, self.number)
+    }
+
+    fn parse(name: &str) -> Result<(Self, bool), Error> {
+        let mut fields = name.split('.');
+        if fields.next() != Some("account") { return Err(Error::Store); }
+        let provider = match fields.next() {
+            Some("github-copilot") => Provider::Copilot,
+            Some("xai") => Provider::Xai,
+            Some("prime-inference") => Provider::Prime,
+            _ => return Err(Error::Store),
+        };
+        let number = fields.next().and_then(|s| s.parse::<u32>().ok()).ok_or(Error::Store)?;
+        let slot = Self { provider, number };
+        let device = fields.next() == Some("device");
+        if slot.name(device) != name || (device && provider == Provider::Prime)
+            || (!device && provider == Provider::Copilot) { return Err(Error::Store); }
+        Ok((slot, device))
+    }
+}
+
+struct Grant {
+    durable: Keys,
+    device: bool,
+    access: Option<Access>,
+    denied: bool,
+}
+
+impl Grant {
+    fn due(&self, now: u64) -> bool {
+        self.device && self.access.as_ref().is_none_or(|a| now >= a.refresh_at)
+    }
+}
+
+struct NoCommands;
+impl Helper for NoCommands {
+    fn run(&mut self, _: &str) -> Option<String> { None }
+}
+
+/// Application-owned client registrations. Empty disables the corresponding device flow.
+#[derive(Default)]
+pub struct Clients {
+    pub github: String,
+    pub xai: String,
+}
+
+/// One serialized owner for account updates and refresh. The host supplies a private KeyStore.
+pub struct Accounts<S, H> {
+    store: S,
+    http: H,
+    clients: Clients,
+    grants: BTreeMap<Account, Grant>,
+    selected: BTreeMap<Provider, u32>,
+    pending: BTreeMap<Account, Pending>,
+}
+
+impl<S: KeyStore, H: Transport> Accounts<S, H> {
+    pub fn open(mut store: S, http: H, clients: Clients) -> Result<Self, Error> {
+        let mut grants = BTreeMap::new();
+        if let Some((mode, data)) = store.read()? {
+            if !private_mode(mode) || data.len() > 1024 * 1024 { return Err(Error::Store); }
+            let doc = Document::parse(&data).map_err(|_| Error::Store)?;
+            if doc.root().kind() != Kind::Object { return Err(Error::Store); }
+            for (name, _) in doc.root().members() {
+                if !name.starts_with("account.") { continue; }
+                let (slot, device) = Account::parse(&name)?;
+                let mut durable = Keys::new(&name)?;
+                let source = durable.resolve(&Inputs::default(), &mut store, &mut NoCommands)?;
+                if source != Source::KeyFile || grants.contains_key(&slot) { return Err(Error::Store); }
+                grants.insert(slot, Grant { durable, device, access: None, denied: false });
+            }
+        }
+        Ok(Self { store, http, clients, grants, selected: BTreeMap::new(), pending: BTreeMap::new() })
+    }
+
+    pub fn into_parts(self) -> (S, H) { (self.store, self.http) }
+
+    fn save(&mut self, slot: Account, secret: &str, access: Option<Access>) -> Result<(), Error> {
+        let device = access.is_some();
+        if self.grants.get(&slot).is_some_and(|g| g.device != device) { return Err(Error::WrongMethod); }
+        if !wire::valid(secret) { return Err(Error::Protocol); }
+        let mut durable = Keys::new(&slot.name(device))?;
+        durable.login();
+        durable.input(secret)?;
+        durable.submit(&mut self.store)?;
+        self.grants.insert(slot, Grant { durable, access, device, denied: false });
+        self.pending.remove(&slot);
+        self.selected.insert(slot.provider, slot.number);
+        Ok(())
+    }
+
+    pub fn select(&mut self, slot: Account) -> Result<(), Error> {
+        if self.grants.get(&slot).is_none_or(|g| g.denied) { return Err(Error::NeedsLogin); }
+        self.selected.insert(slot.provider, slot.number);
+        Ok(())
+    }
+
+    pub fn active(&self, provider: Provider) -> Option<Account> {
+        let mut least = None;
+        let selected = self.selected.get(&provider);
+        for (slot, grant) in &self.grants {
+            if slot.provider != provider || grant.denied { continue; }
+            if selected == Some(&slot.number) { return Some(*slot); }
+            least = Some(least.map_or(slot.number, |a| fallback(a, slot.number)));
+        }
+        least.map(|number| Account { provider, number })
+    }
+
+    pub fn logout(&mut self, target: Account) -> Result<(), Error> {
+        let cancelled = self.pending.remove(&target).is_some();
+        let slot = self.grants.keys().find(|s| remove(s.provider as u8, s.number,
+            target.provider as u8, target.number)).copied();
+        if let Some(slot) = slot {
+            let grant = self.grants.get_mut(&slot).ok_or(Error::NeedsLogin)?;
+            grant.access = None;
+            grant.denied = true;
+            grant.durable.logout(&mut self.store)?;
+            self.grants.remove(&slot);
+            if self.selected.get(&slot.provider) == Some(&slot.number) { self.selected.remove(&slot.provider); }
+        } else if !cancelled { return Err(Error::NeedsLogin); }
+        Ok(())
+    }
+
+    /// Stable, terminal-safe rows. /logout lists only stored accounts.
+    pub fn view(&self, command: &str, now: u64) -> Result<String, Error> {
+        if !matches!(command, "/login" | "/logout") { return Err(Error::WrongMethod); }
+        let mut out = String::new();
+        let mut providers = [Provider::Prime, Provider::Copilot, Provider::Xai];
+        providers.sort_by_key(|p| (*p != Provider::Prime, self.active(*p).is_none(), *p));
+        for provider in providers {
+            let label = provider.descriptor().label;
+            let active = self.active(provider);
+            for device in [true, false] {
+                if (provider == Provider::Prime && device) || (provider == Provider::Copilot && !device) { continue; }
+                let method = if device { "device" } else if provider == Provider::Prime { "account" } else { "API key" };
+                let mut any = false;
+                for (slot, grant) in &self.grants {
+                    if slot.provider != provider || device != grant.device { continue; }
+                    let current = Some(*slot) == active;
+                    let state = status(current, grant.due(now), grant.denied, grant);
+                    let mark = if current { "*" } else { " " };
+                    out.push_str(&format!("{mark} {label} #{} ({method}) {state:?}\n", slot.number));
+                    any = true;
+                }
+                if !any && command == "/login" { out.push_str(&format!("  {label} ({method}) SignIn\n")); }
+            }
+        }
+        Ok(out)
+    }
+
+    fn api(&mut self, provider: Provider, now: u64, body: Option<&str>) -> Result<Document, Error> {
+        let slot = self.active(provider).ok_or(Error::NeedsLogin)?;
+        self.refresh(slot, now)?;
+        let grant = self.grants.get_mut(&slot).ok_or(Error::NeedsLogin)?;
+        let (base, token) = if let Some(access) = &grant.access {
+            (access.base, access.token.as_str())
+        } else {
+            (provider.descriptor().api, grant.durable.request_header().ok_or(Error::NeedsLogin)?)
+        };
+        let path = if body.is_some() { "chat/completions" } else { "models" };
+        let response = wire::request(&mut self.http, &format!("{base}/{path}"), Some(token),
+            body.map(|s| ("application/json", s)));
+        if matches!(response, Err(Error::Http(401 | 403))) { grant.denied = true; grant.access = None; }
+        response
+    }
+
+    // Success bodies can echo a credential too. Reject the entire projection, even for escaped JSON.
+    fn public_text(&self, text: &str) -> Result<(), Error> {
+        for grant in self.grants.values() {
+            if grant.durable.request_header().is_some_and(|s| text.contains(s)) ||
+                grant.access.as_ref().is_some_and(|a| text.contains(&a.token)) { return Err(Error::Protocol); }
+        }
+        Ok(())
+    }
+
+    pub fn models(&mut self, provider: Provider, now: u64) -> Result<Vec<String>, Error> {
+        let doc = self.api(provider, now, None)?;
+        let models = model_ids(doc.root())?;
+        for id in &models { self.public_text(id)?; }
+        Ok(models)
+    }
+
+    /// A single Chat Completions turn for compatible models. No automatic retries.
+    pub fn chat(&mut self, provider: Provider, now: u64, model: &str, text: &str) -> Result<String, Error> {
+        let body = format!(r#"{{"model":{},"messages":[{{"role":"user","content":{}}}]}}"#, quote(model), quote(text));
+        let doc = self.api(provider, now, Some(&body))?;
+        let text = doc.root().get("choices").and_then(|v| v.at(0)).and_then(|v| v.get("message"))
+            .and_then(|v| v.get("content")).and_then(Value::text).ok_or(Error::Protocol)?;
+        self.public_text(&text)?;
+        Ok(text)
+    }
+}
+
+fn model_ids(root: Value<'_>) -> Result<Vec<String>, Error> {
+    let data = root.get("data").filter(|d| d.kind() == Kind::Array).ok_or(Error::Protocol)?;
+    data.items().map(|m| wire::field(m, "id")).collect()
+}
+
+// Prime Agent v0.10.10 bundled catalog. The live list is account-specific.
+const PRIME_MODELS: &[&str] = &[
+    "PrimeIntellect/INTELLECT-4",
+    "anthropic/claude-fable-5",
+    "anthropic/claude-fable-5.1",
+    "anthropic/claude-haiku-4.5",
+    "anthropic/claude-opus-4.1",
+    "anthropic/claude-opus-4.5",
+    "anthropic/claude-opus-4.6",
+    "anthropic/claude-opus-4.7",
+    "anthropic/claude-opus-4.8",
+    "anthropic/claude-opus-5",
+    "anthropic/claude-sonnet-4",
+    "anthropic/claude-sonnet-4.5",
+    "anthropic/claude-sonnet-4.6",
+    "anthropic/claude-sonnet-5",
+    "deepseek/deepseek-chat",
+    "deepseek/deepseek-chat-v3-0324",
+    "deepseek/deepseek-chat-v3.1",
+    "deepseek/deepseek-v3.1-terminus",
+    "deepseek/deepseek-v3.2",
+    "deepseek/deepseek-v3.2-exp",
+    "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-v4-flash-0731",
+    "deepseek/deepseek-v4-pro",
+    "google/gemini-2.5-flash",
+    "google/gemini-2.5-flash-lite",
+    "google/gemini-2.5-pro",
+    "google/gemini-3-flash-preview",
+    "google/gemini-3.1-pro-preview",
+    "google/gemini-3.5-flash",
+    "google/gemini-3.6-flash",
+    "google/gemini-3.7-flash",
+    "google/gemini-3.8-flash",
+    "google/gemma-3-27b-it",
+    "meta-llama/Llama-3.2-1B-Instruct",
+    "meta-llama/Llama-3.2-3B-Instruct",
+    "meta-llama/llama-3.3-70b-instruct",
+    "meta-llama/llama-4-maverick",
+    "minimax/minimax-m2.5",
+    "minimax/minimax-m2.7",
+    "minimax/minimax-m3",
+    "mistralai/mistral-large-2512",
+    "mistralai/mistral-nemo",
+    "mistralai/mistral-small-2603",
+    "mistralai/mixtral-8x22b-instruct",
+    "moonshotai/kimi-k2-0905",
+    "moonshotai/kimi-k2.5",
+    "moonshotai/kimi-k2.6",
+    "moonshotai/kimi-k2.7-code",
+    "moonshotai/kimi-k3",
+    "nvidia/nemotron-3-nano-30b-a3b",
+    "nvidia/nemotron-3-super-120b-a12b",
+    "openai/gpt-4.1",
+    "openai/gpt-4.1-mini",
+    "openai/gpt-4.1-nano",
+    "openai/gpt-4o",
+    "openai/gpt-4o-mini",
+    "openai/gpt-5",
+    "openai/gpt-5-mini",
+    "openai/gpt-5-nano",
+    "openai/gpt-5.1",
+    "openai/gpt-5.2",
+    "openai/gpt-5.2-pro",
+    "openai/gpt-5.3-codex",
+    "openai/gpt-5.4",
+    "openai/gpt-5.4-mini",
+    "openai/gpt-5.4-nano",
+    "openai/gpt-5.4-pro",
+    "openai/gpt-5.5",
+    "openai/gpt-5.6",
+    "openai/gpt-5.6-luna",
+    "openai/gpt-5.6-luna-pro",
+    "openai/gpt-5.6-sol",
+    "openai/gpt-5.6-sol-pro",
+    "openai/gpt-5.6-terra",
+    "openai/gpt-5.6-terra-pro",
+    "openai/gpt-6-astra",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "poolside/laguna-s-2.1",
+    "poolside/laguna-xs-2.1",
+    "qwen/qwen3-235b-a22b-2507",
+    "qwen/qwen3-30b-a3b-instruct-2507",
+    "qwen/qwen3-8b",
+    "qwen/qwen3-coder",
+    "qwen/qwen3-coder-next",
+    "qwen/qwen3-max",
+    "qwen/qwen3-vl-235b-a22b-instruct",
+    "qwen/qwen3-vl-235b-a22b-thinking",
+    "qwen/qwen3-vl-30b-a3b-instruct",
+    "qwen/qwen3-vl-8b-instruct",
+    "qwen/qwen3.5-35b-a3b",
+    "qwen/qwen3.5-397b-a17b",
+    "qwen/qwen3.6-27b",
+    "qwen/qwen3.6-35b-a3b",
+    "qwen/qwen3.7-flash",
+    "qwen/qwen3.8-max",
+    "x-ai/grok-4.20",
+    "x-ai/grok-4.20-multi-agent",
+    "x-ai/grok-4.6",
+    "xiaomi/mimo-v2.5",
+    "xiaomi/mimo-v2.5-pro",
+    "z-ai/glm-4.5",
+    "z-ai/glm-4.5-air",
+    "z-ai/glm-4.6",
+    "z-ai/glm-4.7",
+    "z-ai/glm-4.7-flash",
+    "z-ai/glm-5",
+    "z-ai/glm-5.1",
+    "z-ai/glm-5.2",
+    "z-ai/glm-5.3",
+    "z-ai/glm-5.3-flash",
+];

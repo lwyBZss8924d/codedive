@@ -1,0 +1,265 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Feature 14. Synthetic credentials, an isolated key file and an IPv4 loopback peer.
+use codedive_accounts::{Account, Accounts, Clients, Error, Progress, Provider, Request, Transport};
+use codedive_keys::{Error as KeyError, Inputs, KeyStore, Keys};
+use std::collections::VecDeque;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
+use std::time::Duration;
+
+struct Fixture {
+    root: PathBuf,
+    staged: Option<File>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut salt = [0; 16];
+        File::open("/dev/urandom").unwrap().read_exact(&mut salt).unwrap();
+        let root = std::env::temp_dir().join(format!("account-probe-{:032x}", u128::from_be_bytes(salt)));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        Self { root, staged: None }
+    }
+}
+
+impl KeyStore for Fixture {
+    fn read(&mut self) -> Result<Option<(u32, String)>, KeyError> {
+        let mut file = match File::open(self.root.join("keys")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(KeyError::Io),
+        };
+        let mode = file.metadata().map_err(|_| KeyError::Io)?.permissions().mode() & 0o777;
+        let mut data = String::new();
+        file.read_to_string(&mut data).map_err(|_| KeyError::Io)?;
+        Ok(Some((mode, data)))
+    }
+    fn stage(&mut self, mode: u32) -> Result<u32, KeyError> {
+        let file = OpenOptions::new().write(true).create_new(true).mode(mode)
+            .open(self.root.join("next")).map_err(|_| KeyError::Io)?;
+        let actual = file.metadata().map_err(|_| KeyError::Io)?.permissions().mode() & 0o777;
+        self.staged = Some(file);
+        Ok(actual)
+    }
+    fn publish(&mut self, data: &str) -> Result<(), KeyError> {
+        let mut file = self.staged.take().ok_or(KeyError::Io)?;
+        file.write_all(data.as_bytes()).map_err(|_| KeyError::Io)?;
+        file.sync_all().map_err(|_| KeyError::Io)?;
+        fs::rename(self.root.join("next"), self.root.join("keys")).map_err(|_| KeyError::Io)?;
+        File::open(&self.root).and_then(|dir| dir.sync_all()).map_err(|_| KeyError::Io)
+    }
+    fn discard(&mut self) {
+        self.staged = None;
+        let _ = fs::remove_file(self.root.join("next"));
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+}
+
+struct Step {
+    target: &'static str,
+    bearer: Option<&'static str>,
+    contains: &'static str,
+    status: u16,
+    response: &'static str,
+}
+
+struct Local {
+    listener: TcpListener,
+    script: VecDeque<Step>,
+    count: usize,
+}
+
+impl Local {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Self { listener, script: VecDeque::new(), count: 0 }
+    }
+    fn add(&mut self, target: &'static str, bearer: Option<&'static str>, contains: &'static str,
+        status: u16, response: &'static str)
+    {
+        self.script.push_back(Step { target, bearer, contains, status, response });
+    }
+}
+
+fn receive(peer: &mut TcpStream, n: usize) -> String {
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut bytes = vec![0; n];
+    peer.read_exact(&mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+impl Transport for Local {
+    fn send(&mut self, request: Request<'_>) -> Result<(u16, Vec<u8>), Error> {
+        let expected = self.script.pop_front().expect("unexpected network call");
+        let (host, path) = request.url.strip_prefix("https://").unwrap().split_once('/').unwrap();
+        let addr = self.listener.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, remote) = self.listener.accept().unwrap();
+        assert!(remote.ip().is_loopback());
+        let mut wire = format!("{} /{path} HTTP/1.1\r\nHost: {host}\r\n", request.method);
+        for (name, value) in request.headers {
+            wire.push_str(&format!("{name}: {value}\r\n"));
+        }
+        wire.push_str(&format!("Content-Length: {}\r\n\r\n{}", request.body.len(), request.body));
+        assert!(wire.len() < 8192);
+        client.write_all(wire.as_bytes()).unwrap();
+        let message = receive(&mut server, wire.len());
+        let (head, body) = message.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with(&format!("{} /{path} HTTP/1.1\r\nHost: {host}\r\n", request.method)));
+        assert!(format!("{host}/{path}") == expected.target);
+        assert!(head.contains("Accept: application/json") && head.contains("User-Agent: codedive/"));
+        assert!(!head.contains("Editor-Version") && !head.contains("Copilot-Integration-Id"));
+        let auth = head.lines().filter_map(|s| s.strip_prefix("Authorization: Bearer ")).collect::<Vec<_>>();
+        assert!(auth == expected.bearer.into_iter().collect::<Vec<_>>());
+        if expected.contains.is_empty() {
+            assert!(request.method == "GET" && body.is_empty());
+        } else {
+            assert!(request.method == "POST" && body.contains(expected.contains));
+            let mime = if body.starts_with('{') { "application/json" } else { "application/x-www-form-urlencoded" };
+            assert!(head.contains(&format!("Content-Type: {mime}")));
+        }
+        let response = format!("HTTP/1.1 {} Mock\r\nContent-Length: {}\r\n\r\n{}",
+            expected.status, expected.response.len(), expected.response);
+        server.write_all(response.as_bytes()).unwrap();
+        let reply = receive(&mut client, response.len());
+        let (headers, raw) = reply.split_once("\r\n\r\n").unwrap();
+        let code = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        self.count += 1;
+        Ok((code, raw.as_bytes().to_vec()))
+    }
+}
+
+const MARKER: &str = "marker-only-14";
+const MODELS: &str = r#"{"data":[{"id":"fixture-model"}]}"#;
+const ANSWER: &str = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+const X: Account = Account { provider: Provider::Xai, number: 1 };
+const Y: Account = Account { provider: Provider::Xai, number: 2 };
+const G: Account = Account { provider: Provider::Copilot, number: 1 };
+const P: Account = Account { provider: Provider::Prime, number: 1 };
+
+fn scenario() -> Local {
+    let mut server = Local::new();
+    let x_models = "api.x.ai/v1/models";
+    let x_chat = "api.x.ai/v1/chat/completions";
+    let x_token = "auth.x.ai/oauth2/token";
+    let g_token = "github.com/login/oauth/access_token";
+    let exchange = "api.github.com/copilot_internal/v2/token";
+    let g_chat = "api.individual.githubcopilot.com/chat/completions";
+    let prime_poll = "api.primeintellect.ai/api/v1/auth_challenge/status?challenge=ok%2B7";
+    server.add(x_models, Some(MARKER), "", 200, MODELS);
+    server.add(x_chat, Some(MARKER), "hello", 401, MARKER);
+    server.add("github.com/login/device/code", None, "client_id=cd-test&scope=read%3Auser", 200,
+        r#"{"device_code":"gh+/=","user_code":"G-42","verification_uri":"https://github.com/login/device","interval":1,"expires_in":900}"#);
+    server.add(g_token, None, "device_code=gh%2B%2F%3D", 200, r#"{"error":"authorization_pending"}"#);
+    server.add(g_token, None, "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code", 200,
+        r#"{"access_token":"gh-fixture"}"#);
+    server.add(exchange, Some("gh-fixture"), "", 200, r#"{"token":"cp-one","expires_at":500}"#);
+    server.add(g_chat, Some("cp-one"), "hello", 200, ANSWER);
+    server.add(exchange, Some("gh-fixture"), "", 200, r#"{"token":"cp-two","expires_at":900}"#);
+    server.add("api.individual.githubcopilot.com/models", Some("cp-two"), "", 200, MODELS);
+    server.add(x_models, Some("x-key"), "", 200, MODELS);
+    server.add("auth.x.ai/oauth2/device/code", None, "client_id=owned-x&scope=openid+profile+email", 200,
+        r#"{"device_code":"x-internal","user_code":"X-42","verification_uri":"https://auth.x.ai/activate","interval":2,"expires_in":120}"#);
+    server.add(x_token, None, "device_code=x-internal", 200,
+        r#"{"access_token":"x-one","refresh_token":"x-long","expires_in":60}"#);
+    server.add(x_chat, Some("x-one"), "hello", 200, ANSWER);
+    server.add(x_token, None, "grant_type=refresh_token&client_id=owned-x&refresh_token=x-long", 200,
+        r#"{"access_token":"x-two","refresh_token":"x-rotated","expires_in":600}"#);
+    server.add(x_models, Some("x-two"), "", 200, MODELS);
+    server.add(x_chat, Some("x-key"), "hello", 200, ANSWER);
+    server.add("api.primeintellect.ai/api/v1/auth_challenge/generate", None, "encryptionPublicKey", 200,
+        r#"{"challenge":"ok+7","status_auth_token":"status-fixture"}"#);
+    server.add(prime_poll, Some("status-fixture"), "", 200, "{}");
+    server.add(prime_poll, Some("status-fixture"), "", 200, r#"{"result":"c2VhbGVk"}"#);
+    server.add("api.primeintellect.ai/api/v1/user/whoami", Some("prime-key"), "", 200,
+        r#"{"data":{"scope":{"inference":{"write":true}}}}"#);
+    server.add("api.pinference.ai/api/v1/chat/completions", Some("prime-key"), "hello", 200, ANSWER);
+    server.add("api.pinference.ai/api/v1/models", Some("prime-key"), "", 200, MODELS);
+    server
+}
+
+fn marker(file: &mut Fixture) {
+    let mut keys = Keys::new("xai").unwrap();
+    keys.login();
+    keys.input(MARKER).unwrap();
+    assert!(!keys.prompt().contains(MARKER));
+    keys.submit(file).unwrap();
+    let (mode, data) = file.read().unwrap().unwrap();
+    assert!(mode == 0o600 && data.contains(MARKER));
+    let env = Inputs { env: &[("COPY", MARKER), ("XAI_API_KEY", MARKER), ("PATH", "/bin")], ..Inputs::default() };
+    assert_eq!(keys.child_env(&env), vec![("PATH", "/bin")]);
+    assert!(!keys.scrub(&format!("Fail(401, {MARKER}) panic: {MARKER}")).contains(MARKER));
+    keys.logout(file).unwrap();
+    assert!(keys.request_header().is_none() && keys.prompt().contains("/login"));
+}
+
+fn unused(_: &str) -> Result<String, Error> { panic!("unexpected decrypt") }
+
+fn main() {
+    let mut file = Fixture::new();
+    marker(&mut file);
+    let clients = || Clients { github: "cd-test".into(), xai: "owned-x".into() };
+    let mut a = Accounts::open(file, scenario(), clients()).unwrap();
+    a.sign_in(X, MARKER).unwrap();
+    let err = a.chat(X.provider, 0, "m", "hello").unwrap_err();
+    assert!(err == Error::Http(401) && !format!("{err:?}").contains(MARKER));
+    a.logout(X).unwrap();
+    assert_eq!(a.chat(X.provider, 0, "m", "hello"), Err(Error::NeedsLogin));
+
+    let gh = a.begin_device(G, 100).unwrap();
+    assert!(gh.user_code == "G-42" && gh.url == "https://github.com/login/device");
+    assert_eq!(a.poll(G, 101, unused), Ok(Progress::WaitUntil(102)));
+    assert_eq!(a.poll(G, 102, unused), Ok(Progress::Ready));
+    assert_eq!(a.chat(G.provider, 199, "gemini-3.5-flash", "hello").unwrap(), "ok");
+    assert_eq!(a.models(G.provider, 200).unwrap(), vec!["fixture-model"]);
+
+    a.sign_in(X, "x-key").unwrap();
+    let x = a.begin_device(Y, 200).unwrap();
+    assert!(x.user_code == "X-42" && x.next_poll == 202);
+    assert_eq!(a.poll(Y, 202, unused), Ok(Progress::Ready));
+    assert_eq!(a.chat(Y.provider, 231, "m", "hello").unwrap(), "ok");
+    assert_eq!(a.models(Y.provider, 232).unwrap(), vec!["fixture-model"]);
+    a.select(X).unwrap();
+    assert_eq!(a.chat(X.provider, 233, "m", "hello").unwrap(), "ok");
+
+    let prompt = a.begin_prime(P, "-----BEGIN PUBLIC KEY-----\nfixture\n-----END PUBLIC KEY-----", 240).unwrap();
+    assert!(prompt.url == "https://app.primeintellect.ai/dashboard/tokens/challenge?code=ok%2B7");
+    assert_eq!(a.poll(P, 240, unused), Ok(Progress::WaitUntil(242)));
+    assert_eq!(a.poll(P, 242, |data| {
+        assert!(data == "c2VhbGVk");
+        Ok("prime-key".into())
+    }), Ok(Progress::Ready));
+    assert_eq!(a.chat(P.provider, 243, "m", "hello").unwrap(), "ok");
+    let view = a.view("/login", 243).unwrap();
+    assert!(view.contains("* xAI #1") && view.contains("xAI #2") && view.contains("Prime Inference"));
+    let (mut store, server) = a.into_parts();
+    let (mode, data) = store.read().unwrap().unwrap();
+    assert!(mode == 0o600 && fs::read_dir(&store.root).unwrap().count() == 1);
+    for long in ["x-key", "x-rotated", "gh-fixture", "prime-key"] {
+        assert!(data.contains(long) && !view.contains(long));
+    }
+    for transient in [MARKER, "gh+/=", "status-fixture", "cp-one", "cp-two", "x-one", "x-two", "x-long", "x-internal"] {
+        assert!(!data.contains(transient) && !view.contains(transient));
+    }
+    let mut a = Accounts::open(store, server, clients()).unwrap();
+    assert_eq!(a.models(P.provider, 244).unwrap(), vec!["fixture-model"]);
+    a.logout(X).unwrap();
+    assert_eq!(a.active(X.provider), Some(Y));
+    for slot in [G, Y, P] {
+        a.logout(slot).unwrap();
+        assert_eq!(a.models(slot.provider, 245), Err(Error::NeedsLogin));
+    }
+    assert!(a.view("/logout", 245).unwrap().is_empty());
+    let (mut store, server) = a.into_parts();
+    assert!(server.script.is_empty() && store.read().unwrap().unwrap().1 == "{}");
+    println!("PASS row14 mock: {} loopback requests, 0600, marker, 401, Copilot, xAI, Prime, refresh, reopen, scoped logout", server.count);
+}
