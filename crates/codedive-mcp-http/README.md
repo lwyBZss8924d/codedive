@@ -73,7 +73,15 @@ and JSON-escaped credential reflections. A snapshot contains only flags.
 
 Run `bazel test //crates/codedive-mcp-http:mcp_http_test` with the pinned
 Rattle toolchain and OpenSSL 3. The hosted targets use `proved = False`.
-Production code calls the sibling HTTP, JSON and TLS libraries. Only the
-test peer binds OpenSSL directly to generate temporary loopback identities.
-The tests use synthetic credentials and ephemeral listeners. No service
-account or public network is needed.
+The TLS crate owns all OpenSSL bindings. The default tests use a scripted
+stream at the HTTP boundary and a real TLS client facing a handshake alert.
+The hosted test target links the TLS dependency transitively.
+
+For full HTTPS verification, set `MCP_TEST_TLS_CONTROL` to a loopback TLS
+relay's control port and `MCP_TEST_CA` to its temporary public CA file.
+The tests send two big-endian 16-bit values, the fixture port and connection
+count. The relay returns its ephemeral TLS port in the same encoding.
+It accepts that many TLS connections with a certificate for 127.0.0.1,
+forwarding each to the loopback fixture only after handshake success.
+This exercises JSON and SSE echo, a truncated stream with recovery and
+untrusted issuer rejection. Test credentials are synthetic.

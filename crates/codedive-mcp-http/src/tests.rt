@@ -1,10 +1,8 @@
 #![dialect(Rust)]
 
 use super::*;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -139,38 +137,18 @@ fn accept(listener: &TcpListener) -> TcpStream {
 fn fixture(tls: bool, sse: bool, script: Vec<Answer>) -> (Client, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (tx, rx) = mpsc::channel();
+    let port = if tls { tls_port(address.port(), script.len()) } else { address.port() };
     let task = thread::spawn(move || {
-        let context = if tls {
-            let (server, pem) = peer::Server::new();
-            tx.send(pem).unwrap();
-            Some(server)
-        } else { None };
         let mut session = 0;
-        for step in script {
-            let mut socket = accept(&listener);
-            if let Some(server) = &context {
-                let mut stream = server.accept(socket).unwrap();
-                answer(&mut stream, step, sse, &mut session);
-            } else {
-                answer(&mut socket, step, sse, &mut session);
-            }
-        }
+        for step in script { answer(&mut accept(&listener), step, sse, &mut session); }
     });
     let scheme = if tls { "https" } else { "http" };
-    let config = Config::new(&format!("{scheme}://{address}/mcp?mode=test")).unwrap().bearer_env("MCP_FIXTURE").unwrap();
+    let config = Config::new(&format!("{scheme}://127.0.0.1:{port}/mcp?mode=test")).unwrap().bearer_env("MCP_FIXTURE").unwrap();
     let mut client = Client::new(config);
     client.lookup = |key| if key == "MCP_FIXTURE" { Some(MARKER.to_string()) } else { None };
     if tls {
-        let pem = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let dir = std::env::temp_dir().join(format!("mcp-peer-{}-{}", std::process::id(), address.port()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("ca.pem");
-        fs::write(&path, pem).unwrap();
-        let trust = Context::with_extra_ca(Some(&path));
-        fs::remove_file(&path).unwrap();
-        fs::remove_dir(&dir).unwrap();
-        client = client.with_trust(trust.unwrap());
+        let ca = std::env::var_os("MCP_TEST_CA").unwrap();
+        client = client.with_trust(Context::with_extra_ca(Some(std::path::Path::new(&ca))).unwrap());
     }
     (client, task)
 }
@@ -204,9 +182,17 @@ fn http_json_echo() { echo(false, false); }
 #[test]
 fn http_sse_echo() { echo(false, true); }
 #[test]
-fn https_json_echo() { echo(true, false); }
+fn https_json_reply() {
+    let reply = fixed(r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#);
+    assert!(secure_post(&reply).is_ok());
+    if external_peer() { echo(true, false); }
+}
 #[test]
-fn https_sse_echo() { echo(true, true); }
+fn https_sse_reply() {
+    let reply = "HTTP/1.1 200\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+    assert!(secure_post(reply).is_ok());
+    if external_peer() { echo(true, true); }
+}
 
 #[test]
 fn startup_times_out() {
@@ -266,8 +252,9 @@ fn lost_sse_mid_frame_recovers() {
 
 #[test]
 fn lost_tls_sse_chunk_recovers() {
-    recover(raw("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n80\r\ndata: {"),
-        Error::Transport, true, true);
+    let partial = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n80\r\ndata: {";
+    assert_eq!(secure_post(partial), Err(Error::Transport));
+    if external_peer() { recover(raw(partial), Error::Transport, true, true); }
 }
 
 #[test]
@@ -325,18 +312,30 @@ fn sse_reply_does_not_wait_for_eof() {
 #[test]
 fn untrusted_https_is_refused_before_credentials() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("https://{}/", listener.local_addr().unwrap());
+    let backend = listener.local_addr().unwrap().port();
+    let port = if external_peer() { tls_port(backend, 1) } else { backend };
     let task = thread::spawn(move || {
-        let (server, _) = peer::Server::new();
-        let socket = accept(&listener);
-        if let Some(mut stream) = server.accept(socket) {
-            assert!(stream.read(&mut [0; 8]).unwrap_or(0) == 0);
+        if external_peer() {
+            // The relay connects here only after TLS authentication.
+            listener.set_nonblocking(true).unwrap();
+            return listener;
         }
+        let mut socket = accept(&listener);
+        let mut record = [0; 5];
+        socket.read_exact(&mut record).unwrap();
+        assert_eq!(record[0], 22);
+        let len = u16::from_be_bytes([record[3], record[4]]);
+        socket.read_exact(&mut vec![0; len as usize]).unwrap();
+        socket.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap();
+        assert_eq!(socket.read(&mut record).unwrap_or(0), 0);
+        listener
     });
+    let url = format!("https://127.0.0.1:{port}/");
     let mut client = Client::new(Config::new(&url).unwrap().bearer_env("FIXTURE").unwrap());
     client.lookup = |_| Some(MARKER.to_string());
     assert_eq!(client.list_tools(), Err(Error::Tls));
-    task.join().unwrap();
+    let listener = task.join().unwrap();
+    if external_peer() { assert!(listener.accept().is_err()); }
 }
 
 fn rejected(status: u16, expected: Error) {
@@ -753,4 +752,39 @@ fn oversized_call_is_rejected_before_initialization() {
 fn deep_escaped_reflection_detected() {
     let json = format!("{}{}{}", "[".repeat(510), r#""\u0073ynthetic-marker-54""#, "]".repeat(510));
     assert_eq!(protocol::protect(&Document::parse(&json).unwrap(), Some(MARKER)), Err(Error::Credential));
+}
+
+// Exercise the post-handshake Read + Write boundary with a scripted peer.
+// Production reaches this boundary only through the verified TLS client.
+fn secure_post(reply: &str) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = Config::new(&format!("https://{address}/mcp?mode=test")).unwrap();
+    let client = Client::new(config);
+    let bytes = client.request_bytes(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, None)?;
+    let response = reply.to_string();
+    let task = thread::spawn(move || {
+        let mut socket = accept(&listener);
+        drain_post(&mut socket);
+        socket.write_all(response.as_bytes()).unwrap();
+    });
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let result = client.send(&bytes, Deadline::after(Duration::from_secs(2)), &mut stream, Some(1), None);
+    task.join().unwrap();
+    result.map(|_| ())
+}
+
+fn external_peer() -> bool { std::env::var_os("MCP_TEST_TLS_CONTROL").is_some() }
+
+// A loopback-only verification relay terminates TLS for a fixed number of connections.
+fn tls_port(backend: u16, count: usize) -> u16 {
+    let port = std::env::var("MCP_TEST_TLS_CONTROL").unwrap().parse::<u16>().unwrap();
+    let mut control = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    control.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    control.write_all(&backend.to_be_bytes()).unwrap();
+    control.write_all(&(count as u16).to_be_bytes()).unwrap();
+    let mut reply = [0; 2];
+    control.read_exact(&mut reply).unwrap();
+    u16::from_be_bytes(reply)
 }
