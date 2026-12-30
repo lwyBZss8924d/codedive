@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+
+use super::{Message, Window, admit, bounds};
+use codedive_message::SessionRow;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+const BLOCK: usize = 16 * 1024;
+const MAX_ROW: usize = 1024 * 1024;
+
+fn damaged() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid v3 session record")
+}
+
+pub(super) struct Reader {
+    file: File,
+    block: Vec<u8>,
+    start: u64,
+    pub data: u64,
+    committed: u64,
+}
+
+impl Reader {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() { return Err(damaged()); }
+        let mut reader = Self { file, block: Vec::new(), start: 0, data: 0, committed: 0 };
+        let (data, header) = reader.next(0, meta.len())?;
+        if header.kind().as_deref() != Some("session") ||
+            header.value().get("version").and_then(|v| v.unsigned()) != Some(3) {
+            return Err(damaged());
+        }
+        reader.data = data;
+        reader.committed = data;
+        Ok(reader)
+    }
+
+    fn fill(&mut self, from: u64, to: u64) -> io::Result<()> {
+        self.block.resize((to - from) as usize, 0);
+        if let Err(e) = self.file.read_exact_at(&mut self.block, from) {
+            self.block.clear();
+            return Err(e);
+        }
+        self.start = from;
+        Ok(())
+    }
+
+    // Align the first read with EOF. Reuse the unused prefix across page boundaries.
+    fn before(&mut self, pos: u64, floor: u64) -> io::Result<&[u8]> {
+        if pos <= self.start || pos > self.start + self.block.len() as u64 {
+            self.fill(pos.saturating_sub(BLOCK as u64).max(floor), pos)?;
+        }
+        Ok(&self.block[(floor.max(self.start) - self.start) as usize..(pos - self.start) as usize])
+    }
+
+    /// Only LF-terminated rows have committed. Never repair the writer's tail.
+    pub fn tail(&mut self) -> io::Result<u64> {
+        let mut pos = self.file.metadata()?.len();
+        if pos < self.committed { return Err(io::Error::other("session was truncated")); }
+        while pos > self.committed {
+            let block = self.before(pos, self.committed)?;
+            if let Some(i) = block.iter().rposition(|&b| b == b'\n') {
+                self.committed = pos - (block.len() - i - 1) as u64;
+                break;
+            }
+            pos -= block.len() as u64;
+        }
+        Ok(self.committed)
+    }
+
+    fn next(&mut self, mut pos: u64, limit: u64) -> io::Result<(u64, SessionRow)> {
+        let mut row = Vec::new();
+        while pos < limit {
+            if pos < self.start || pos >= self.start + self.block.len() as u64 {
+                self.fill(pos, pos.saturating_add(BLOCK as u64).min(limit))?;
+            }
+            let end = limit.min(self.start + self.block.len() as u64);
+            let bytes = &self.block[(pos - self.start) as usize..(end - self.start) as usize];
+            let len = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+            append(&mut row, &bytes[..len])?;
+            pos += len as u64;
+            if len < bytes.len() { return Ok((pos + 1, parse(&row)?)); }
+        }
+        Err(damaged())
+    }
+
+    fn previous(&mut self, end: u64) -> io::Result<(u64, SessionRow)> {
+        let mut pos = end - 1; // Exclude this row's commit marker.
+        let mut row = Vec::new();
+        while pos > self.data {
+            let bytes = self.before(pos, self.data)?;
+            let first = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let old = row.len();
+            append(&mut row, &bytes[first..])?;
+            row[old..].reverse();
+            pos -= (bytes.len() - first) as u64;
+            if first > 0 { break; }
+        }
+        row.reverse();
+        Ok((pos, parse(&row)?))
+    }
+
+    pub fn page(&mut self, boundary: u64, backwards: bool, height: usize) -> io::Result<Window> {
+        if self.file.metadata()?.len() < self.committed {
+            return Err(io::Error::other("session was truncated"));
+        }
+        let mut rows = Vec::new();
+        let mut pos = boundary;
+        let limit = if backwards { self.data } else { self.committed };
+        while pos != limit && admit(rows.len(), height) {
+            let (next, row) = if backwards { self.previous(pos)? } else { self.next(pos, limit)? };
+            let offset = pos.min(next);
+            pos = next;
+            let kind = row.kind().ok_or_else(damaged)?;
+            if kind == "session" { return Err(damaged()); }
+            if kind != "message" { continue; }
+            let message = row.message().ok_or_else(damaged)?;
+            let role = message.value().get("role").and_then(|v| v.text()).ok_or_else(damaged)?;
+            if role.is_empty() || role.len() > 128 { return Err(damaged()); }
+            let text = message.text().ok_or_else(damaged)?;
+            rows.push(Message::new(offset, role, text));
+        }
+        if backwards { rows.reverse(); }
+        let (begin, end) = bounds(backwards, boundary, pos);
+        Ok(Window { begin, end, rows })
+    }
+}
+
+fn append(row: &mut Vec<u8>, part: &[u8]) -> io::Result<()> {
+    if row.len() + part.len() > MAX_ROW {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "session row exceeds 1 MiB"));
+    }
+    row.extend_from_slice(part);
+    Ok(())
+}
+
+fn parse(bytes: &[u8]) -> io::Result<SessionRow> {
+    SessionRow::parse_bytes(bytes).map_err(|_| damaged())
+}

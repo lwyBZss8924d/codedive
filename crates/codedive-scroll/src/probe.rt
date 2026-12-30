@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+//! Generate the log before opening the client. Retain no list of expected messages.
+use codedive_scroll::{Key, Pager};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+const COUNT: usize = 5_000;
+const HEIGHT: usize = 37;
+const TIME: &str = "2026-12-01T00:00:00.000Z";
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
+fn saved_session() -> io::Result<Fixture> {
+    let id = format!("01a00000-0035-7000-8000-{:012x}", std::process::id());
+    let path = std::env::temp_dir().join(format!("{id}.jsonl"));
+    let file = File::create_new(&path)?;
+    let fixture = Fixture(path);
+    let mut out = BufWriter::new(file);
+    writeln!(out, r#"{{"type":"session","version":3,"id":"{id}","timestamp":"{TIME}","cwd":"/project","rlmDepth":0}}"#)?;
+    writeln!(out, r#"{{"type":"model_change","id":"00000001","parentId":null,"timestamp":"{TIME}","provider":"parity","modelId":"fake-1"}}"#)?;
+    writeln!(out, r#"{{"type":"session_info","id":"00000002","parentId":"00000001","timestamp":"{TIME}","name":"scroll"}}"#)?;
+    // Include non-displayed content so retaining all input would exceed the RSS allowance.
+    let thinking = "x".repeat(4096);
+    for n in 0..COUNT {
+        write!(out, r#"{{"type":"message","id":"{:08x}","parentId":"{:08x}","timestamp":"{TIME}","message":{{"#, n + 3, n + 2)?;
+        if n % 2 == 0 {
+            write!(out, r#""role":"user","content":["#)?;
+        } else {
+            write!(out, r#""role":"assistant","api":"openai-completions","provider":"parity","model":"fake-1","stopReason":"stop","usage":{{"input":100,"output":10,"cacheRead":0,"cacheWrite":0,"totalTokens":110,"cost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}},"content":[{{"type":"thinking","thinking":"{thinking}"}},"#)?;
+        }
+        writeln!(out, r#"{{"type":"text","text":"{n}"}}],"timestamp":1764547200000}}}}"#)?;
+    }
+    out.flush()?;
+    Ok(fixture)
+}
+
+fn rss() -> io::Result<u64> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap();
+    let mut fields = line.split_whitespace();
+    let kib = fields.next().unwrap().parse::<u64>().unwrap();
+    assert_eq!(fields.next(), Some("kB"));
+    assert!(kib > 0);
+    Ok(kib)
+}
+
+fn main() -> io::Result<()> {
+    let log = saved_session()?;
+    let bytes = fs::metadata(&log.0)?.len();
+    assert!(bytes > 10 * 1024 * 1024);
+    let mut pager = Pager::open(&log.0, HEIGHT)?;
+    let path = log.0.clone();
+    let (go, start) = mpsc::channel();
+    let (deltas, events) = mpsc::sync_channel(1);
+    let writer = thread::spawn(move || {
+        start.recv_timeout(WAIT).unwrap();
+        for chunk in ["st", "rea", "ming", " answer"] { deltas.send(chunk).unwrap(); }
+        let mut out = OpenOptions::new().append(true).open(path).unwrap();
+        writeln!(out, r#"{{"type":"message","id":"{:08x}","parentId":"{:08x}","timestamp":"{TIME}","message":{{"role":"assistant","content":[{{"type":"text","text":"streaming answer"}}],"timestamp":1764547200000,"api":"openai-completions","provider":"parity","model":"fake-1","stopReason":"stop"}}}}"#, COUNT + 3, COUNT + 2).unwrap();
+    });
+
+    let linux = std::env::consts::OS == "linux";
+    let mut samples = [0u64; 3];
+    let mut expected = COUNT;
+    let mut pages = 0;
+    let mut writer = Some(writer);
+    loop {
+        let view = pager.view();
+        assert!(!view.rows.is_empty() && view.rows.len() <= HEIGHT);
+        if linux && pages == 0 { samples[0] = rss()?; }
+        pages += 1;
+        for row in view.rows.iter().rev() {
+            expected = expected.checked_sub(1).unwrap();
+            assert_eq!(row.text, expected.to_string());
+        }
+        if expected <= COUNT / 2 && writer.is_some() {
+            if linux { samples[1] = rss()?; }
+            let picture = view.text();
+            assert!(pager.pinned());
+            go.send(()).unwrap();
+            for _ in 0..4 {
+                assert!(!pager.stream(events.recv_timeout(WAIT).unwrap()));
+                assert_eq!(pager.view().text(), picture);
+            }
+            writer.take().unwrap().join().unwrap();
+            assert!(!pager.committed()?);
+            assert_eq!(pager.view().text(), picture);
+        }
+        if !pager.key(Key::PageUp)? { break; }
+    }
+    assert_eq!(expected, 0);
+    assert_eq!(pager.view().rows[0].text, "0");
+    if linux {
+        samples[2] = rss()?;
+        let spread = samples.iter().max().unwrap() - samples.iter().min().unwrap();
+        println!("VmRSS KiB end={} middle={} top={} spread={spread}", samples[0], samples[1], samples[2]);
+        assert!(spread < 10 * 1024);
+    } else {
+        println!("VmRSS requires Linux");
+    }
+    pager.key(Key::End)?;
+    assert_eq!(pager.view().rows.last().unwrap().text, "streaming answer");
+    pager.key(Key::Home)?;
+    assert_eq!(pager.view().rows[0].text, "0");
+    println!("{bytes} bytes, {pages} pages, 4999..0 contiguous, pinned during stream and commit, Home=0");
+    drop(pager);
+    let path = log.0.clone();
+    drop(log);
+    assert!(!path.exists());
+    Ok(())
+}
