@@ -171,7 +171,7 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
     let eventLines: string[] = [];
     let skipLeadingLf = false;
     let provisional: RelayCall | undefined;
-    let state: "open" | "billed" | "unbilled" | "done" = "open";
+    let state: "open" | "failing" | "billed" | "unbilled" | "done" = "open";
 
     function dispatch(lines: string[]) {
         const names = lines.filter(line => line === "event" || line.startsWith("event:")).map(line => line.slice(6).replace(/^ /, ""));
@@ -181,7 +181,7 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
         }
         if (data === undefined) return state === "open";
         if (data === "[DONE]") {
-            if (state === "unbilled") {
+            if (state === "failing" || state === "unbilled") {
                 state = "done";
                 return false;
             }
@@ -198,7 +198,8 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
         }
         // Even conflicting event headers can carry a readable overrun.
         const charge = inspect(value, true, names);
-        if (state !== "open") throw new StreamFault("incompatible stream envelope");
+        const followsError = state === "failing" && value.type === "response.failed";
+        if (state !== "open" && !followsError) throw new StreamFault("incompatible stream envelope");
         if (chat) {
             if (value.error != null) {
                 state = "unbilled";
@@ -209,14 +210,15 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
             provisional = charge;
         } else {
             if (value.type === "error") {
-                state = "unbilled";
-                return true; // Forward the error, withhold any DONE and charge Rule G at EOF.
+                // Responses may still send one failure record with final usage.
+                state = "failing";
+                return true;
             }
             const kind = value.type.slice("response.".length);
             if (!terminal.includes(kind)) return true;
             if ((kind === "failed" || kind === "incomplete") && !charge) {
                 state = "unbilled";
-                return false;
+                return followsError;
             }
             if (!charge) throw new Error("missing terminal usage");
             accept(charge);
@@ -228,7 +230,7 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
     function read(chunk?: Uint8Array) {
         if (chunk === undefined) {
             // An interrupted event (including a split UTF-8 character) never supplies a bill.
-            if (state === "open" || state === "unbilled" || (chat && state === "billed")) return;
+            if (state === "open" || state === "failing" || state === "unbilled" || (chat && state === "billed")) return;
             decoder.decode();
             if (currentLine || eventLines.length) throw new Error("incomplete provider stream");
             return;

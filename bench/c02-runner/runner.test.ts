@@ -76,6 +76,8 @@ const wrongRoute = responseEvent("completed", "first", 68_000, 8_001);
 const flatError = { type: "error", code: "server_error", message: "busy", param: null, sequence_number: 3 };
 const nestedError = { type: "error", error: { type: "server_error", code: null, message: "busy", param: null }, sequence_number: 3 };
 const errorEvent = "event: error\n" + frame(flatError);
+const failed = { type: "response.failed", response: { id: "first", status: "failed", usage: null } };
+const failedEvent = "event: response.failed\n" + frame({ ...failed, sequence_number: 4 });
 const overrun = frame(responseEvent("in_progress", "first", 68_000, 8_001));
 type StreamProbe = "responses" | "chat" | "chat-retry" | "responses-json" | "chat-json";
 const streamFaults: [StreamProbe, string, string, number?][] = [
@@ -111,6 +113,7 @@ for (const key of ["usage", "\\u0075sage"]) {
     );
 }
 streamFaults.push(
+    ["responses", errorEvent + failedEvent + frame(responseEvent("failed", "first", 68_000, 8_001)), envelopeFault, 250_010],
     ["responses", overrun + errorEvent + frame(smaller), "contradictory usage counters", 250_010],
     ["responses", "event: error\n" + frame({ ...nestedError, error: { usage: wrongRoute.response.usage } }), envelopeFault, 250_010],
     ["responses", frame(foreignItem) + frame(smaller), envelopeFault, 250_010],
@@ -553,6 +556,60 @@ test("Responses errors reach the client and charge one Rule G reservation before
             }
         }
     }
+});
+
+test("Responses forwards error then response.failed and settles only the terminal usage or Rule G", async () => {
+    const response = { id: "first", status: "in_progress", usage: null };
+    const created = "event: response.created\n" + frame({ type: "response.created", sequence_number: 0, response });
+    const progress = "event: response.in_progress\n" + frame({ type: "response.in_progress", sequence_number: 1, response });
+    for (const error of [flatError, nestedError]) for (const usage of [null, responseUsage, undefined]) {
+        const pair = "event: error\n" + frame({ ...error, sequence_number: 2 }) +
+            "event: response.failed\n" + frame({ ...failed, sequence_number: 3, response: { ...failed.response, usage } });
+        for (const [middle, tail] of [["", ""], [progress, ""], [progress, "data: [DONE]\n\n"]] as const) {
+            const frames = created + middle + pair;
+            let hits = 0;
+            const mock = upstreamMock(() => ++hits === 1 ? eventStream(frames + tail) : sse(completed));
+            const relay = startRelay({ upstream: mock.url.origin, tariff });
+            try {
+                const a = relay.openAttempt();
+                const first = await post(a.rootUrl + "/responses", { stream: true, input: "x".repeat(100) });
+                expect(first.status).toBe(200);
+                expect(await first.text()).toBe(frames + (usage ? tail : ""));
+                const retry = await post(a.childUrl + "/responses", { stream: true });
+                expect(retry.status).toBe(200);
+                expect(await retry.text()).toContain("response.completed");
+                const result = await a.finish();
+                expect(hits).toBe(2);
+                expect(result.violations).toEqual([]);
+                expect(result.relay.calls.map(c => c.estimated ?? false)).toEqual([usage == null, false]);
+                expect(result.relay.calls).toMatchObject([
+                    usage ? { inputTokens: 12, cachedInputTokens: 6, outputTokens: 5, costMicros: 30 }
+                        : { inputTokens: 100, outputTokens: 20, costMicros: 260 },
+                    { scope: "child", costMicros: 30 },
+                ]);
+            } finally {
+                await relay.stop();
+                await mock.stop(true);
+            }
+        }
+    }
+});
+
+test("only one immediate response.failed is legal after a Responses error", async () => {
+    const billed = frame({ ...failed, response: { ...failed.response, usage: responseUsage } });
+    const delta = frame({ type: "response.output_text.delta", delta: "late" });
+    for (const tail of [
+        failedEvent + failedEvent, failedEvent + frame(completed), billed + billed, billed + frame(completed),
+        delta + failedEvent, frame(progress) + failedEvent, errorEvent,
+        frame(completed), frame(responseEvent("incomplete", "first", 1, 1)), frame(responseEvent("cancelled", "first", 1, 1)),
+        "data: [DONE]\n\n" + failedEvent, failedEvent + "data: [DONE]\n\n" + failedEvent,
+    ]) await expectRejectedEnvelope("/responses", eventStream(errorEvent + tail));
+    await expectRejectedEnvelope("/responses", eventStream(errorEvent +
+        frame({ ...failed, response: { status: "completed" } })), statusFault);
+    await expectRejectedEnvelope("/responses", eventStream(frame(interim) + errorEvent +
+        frame(responseEvent("failed", "first", 1, 1))), "contradictory usage counters");
+    await expectRejectedEnvelope("/responses", eventStream(frame(interim) + errorEvent +
+        frame(responseEvent("failed", "other", 1, 1))), "contradictory response identity");
 });
 
 test("Responses errors reject hidden bills, generation, malformed envelopes and conflicting event names", async () => {
@@ -1549,10 +1606,10 @@ async function pilotCLI(plan: RunConfig, shortDeadline = false) {
     return { exit, out, err, last: rows[47] };
 }
 
-test("Responses error and billed retry with echoed configuration keep all 48 CLI pilot slots scoreable", async () => {
+test.each(["", failedEvent])("Responses error and billed retry with echoed configuration keep all 48 CLI pilot slots scoreable (%#)", async tail => {
     let hits = 0;
     const echo = { instructions: [{ metadata: { usage: "note" } }], tool_choice: { choices: ["ask"] } };
-    const mock = upstreamMock(() => ++hits === 45 ? eventStream(errorEvent)
+    const mock = upstreamMock(() => ++hits === 45 ? eventStream(errorEvent + tail)
         : sse({ ...completed, response: { ...completed.response, ...echo } }));
     try {
         const plan = config("diagnostic", mock.url.origin);
