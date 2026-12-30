@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_json::quote;
+use codedive_skills::{Catalog, search::{Https, Provider, websearch}};
+use codedive_tls::{Connector, Origin, Stream, SystemConnector};
+use std::env;
+use std::io;
+use std::net::ToSocketAddrs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+struct SystemHttps;
+
+impl Https for SystemHttps {
+    type Stream = Stream;
+
+    fn connect(&self, host: &str, limit: Duration) -> io::Result<Stream> {
+        let start = Instant::now();
+        let origin = Origin::new(host).map_err(|_| io::Error::other("invalid search origin"))?;
+        for route in (host, 443).to_socket_addrs()? {
+            let Some(left) = limit.checked_sub(start.elapsed()) else { break; };
+            if let Ok(stream) = SystemConnector::new(route).connect_https(&origin, left) {
+                return Ok(stream);
+            }
+        }
+        Err(io::Error::other("HTTPS unavailable"))
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut args = env::args().skip(1);
+    let cmd = args.next().unwrap_or_default();
+    if cmd == "websearch" {
+        let query = args.next().ok_or("websearch requires a query")?;
+        if args.next().is_some() { return Err("expected one query".to_string()); }
+        let (provider, variable) = match env::var("PRIME_AGENT_WEBSEARCH_PROVIDER").unwrap_or_default().as_str() {
+            "" | "serper" => (Provider::Serper, "SERPER_API_KEY"),
+            "eco" => (Provider::You, "YOU_API_KEY"),
+            _ => return Err("expected serper or eco".to_string()),
+        };
+        let key = env::var(variable).unwrap_or_default();
+        let hits = websearch(&SystemHttps, provider, &key, &query)?;
+        let rows: Vec<String> = hits.iter().map(|h| format!("{{\"title\":{},\"url\":{},\"snippet\":{}}}",
+            quote(&h.title), quote(&h.url), quote(&h.snippet))).collect();
+        println!("[{}]", rows.join(","));
+        return Ok(());
+    }
+    let mut cwd = env::current_dir().map_err(|e| e.to_string())?;
+    let mut json = false;
+    let mut text = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cwd" => cwd = PathBuf::from(args.next().ok_or("--cwd requires a directory")?),
+            "--json" if cmd == "skills" => json = true,
+            _ if cmd == "turn" && text.is_none() => text = Some(arg),
+            _ => return Err("expected skills [--json] or turn TEXT, optionally with --cwd DIR".to_string()),
+        }
+    }
+    if cmd != "skills" && cmd != "turn" { return Err("expected skills, turn or websearch".to_string()); }
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is missing")?);
+    let agent = match env::var_os("CODEDIVE_HOME").or_else(|| env::var_os("PRIME_AGENT_CODING_AGENT_DIR")) {
+        Some(dir) => PathBuf::from(dir),
+        None if home.join(".codedive").exists() => home.join(".codedive"),
+        None => home.join(".prime/agent"),
+    };
+    if !agent.is_absolute() || !home.is_absolute() { return Err("expected absolute home paths".to_string()); }
+    let cwd = cwd.canonicalize().map_err(|e| e.to_string())?;
+    if !cwd.is_dir() { return Err("expected a directory".to_string()); }
+    let catalog = Catalog::discover(&agent, &cwd, &home);
+    if cmd == "skills" {
+        print!("{}", catalog.listing(json));
+    } else {
+        for warning in &catalog.diagnostics { eprintln!("{}", warning); }
+        let message = catalog.expand(&text.ok_or("turn requires text")?)?;
+        println!("{{\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
+            quote(&catalog.system_prompt()), quote(&message));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => { eprintln!("{}", message); ExitCode::FAILURE }
+    }
+}
