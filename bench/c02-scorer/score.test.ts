@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, type ManifestTask, type Observation, type ScoreInput } from "./score";
+import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, validatePartialRun, type ManifestTask, type Observation, type ScoreInput } from "./score";
 import { policySha256 } from "./tariff";
 import protocol from "./protocol.json";
 
@@ -436,6 +436,31 @@ test("Rule G verifies ceiling charges even when observation totals match a forge
     row.timeMs = LIMITS.timeMs + 1;
     row.postCutoffWork = false;
     expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
+});
+
+test("unpriced cache writes invalidate settled and estimated calls independently of budget headroom", () => {
+    const input = example();
+    const row = input.observations[0]!;
+    const settled = row.relay.calls[0]!;
+    const reservation = { requestBytes: 90, outputLimit: 10, tariff };
+    const child = { ...settled, scope: "child" as const, callId: "child", estimated: true,
+        inputTokens: 90, outputTokens: 10, reservation };
+    row.tokens = 200;
+    row.costMicros = 50;
+    row.relay.calls = [{ ...settled, ttl_12h_tokens: 0 }, child];
+    expect(scoreEvaluation(input).guards.budgetCompliant).toBe(true);
+    for (const calls of [
+        [{ ...settled, ttl_12h_tokens: 1 }, child],
+        [settled, { ...child, ttl_12h_tokens: 1 }],
+    ]) {
+        row.relay.calls = calls;
+        expect(() => scoreEvaluation(input)).toThrow(/unpriced ttl_12h_tokens/);
+        expect(() => validatePartialRun({ manifest: input.manifest, observations: [row] })).toThrow(/ttl_12h_tokens/);
+    }
+    for (const value of [-1, 0.5, "0", false, null, Number.MAX_SAFE_INTEGER + 1]) {
+        const bad = { ...row, relay: { ...row.relay, calls: [settled, { ...child, ttl_12h_tokens: value }] } };
+        expect(() => validatePartialRun({ manifest: input.manifest, observations: [bad] })).toThrow(/ttl_12h_tokens.*safe integer/);
+    }
 });
 
 test("failed HTTP calls, timeout estimates and cache writes retain exact ledger totals", () => {

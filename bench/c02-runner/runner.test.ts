@@ -2414,13 +2414,58 @@ test("extended or unknown cache retention is refused before admission on both ro
     } finally { await relay.stop(); await mock.stop(true); }
 });
 
+test("structured cache overrides including function output are refused before reservation", async () => {
+    let hits = 0;
+    const mock = upstreamMock(async req => {
+        hits++;
+        const chat = req.url.endsWith("completions");
+        if ((await req.json() as any).stream) return sse(chat ? chatBill : completed);
+        return Response.json(chat ? chatBill : completed.response);
+    });
+    const relay = startRelay({ upstream: mock.url.origin, tariff: capRates });
+    try {
+        const a = relay.openAttempt();
+        const statuses: number[] = [];
+        const defaults = { prompt_cache_options: { mode: "explicit", ttl: "30m" } };
+        for (const url of [a.rootUrl, a.childUrl]) for (const stream of [false, true]) {
+            for (const ttl of ["12h", "12H", " 12H ", "24h", "1d"]) {
+                const part = { type: "input_text", text: "synthetic result", prompt_cache_breakpoint: { mode: "explicit", ttl } };
+                const input = [{ type: "function_call_output", call_id: "call_read", output: [part] }];
+                statuses.push((await post(url + "/responses", { ...defaults, stream, input })).status);
+            }
+            const bad = { prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" } };
+            for (const body of [
+                { instructions: [{ role: "developer", content: [bad] }] },
+                { input: [{ type: "function_call_output", output: [{ content: [bad] }] }] },
+                { input: [{ type: "additional_tools", tools: [{ type: "function", ...bad }] }] },
+                { input: [{ type: "function_call_output", output: [{ prompt_cache_options: { ttl: "12h" } }] }] },
+                { tools: [{ type: "function", name: "lookup", ...bad }] },
+            ]) statuses.push((await post(url + "/responses", { ...defaults, stream, ...body })).status);
+            for (const body of [
+                { messages: [{ role: "tool", content: [{ type: "text", text: "result", ...bad }] }] },
+                { messages: [{ role: "user", prompt_cache_retention: "24h" }] },
+                { tools: [{ type: "function", function: { name: "lookup", ...bad } }] },
+            ]) statuses.push((await post(url + "/chat/completions", { stream, ...body })).status);
+        }
+        expect(hits).toBe(0);
+        expect(new Set(statuses)).toEqual(new Set([400]));
+        // This call needs the entire USD 0.50 ceiling. Any earlier reservation would block it.
+        expect((await post(a.childUrl + "/responses", fullReservation(168_000, false, false))).status).toBe(200);
+        expect(hits).toBe(1);
+        const result = await a.finish();
+        expect(result).toMatchObject({ violations: [], refused: false, relay: { capacityRefusals: 0 } });
+        expect(result.relay.calls).toMatchObject([{ scope: "child", costMicros: 68 }]);
+    } finally { await relay.stop(); await mock.stop(true); }
+});
+
 test("short cache lifetimes pass and user data cannot be mistaken for retention options", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     try {
         const a = relay.openAttempt();
-        const text = 'ttl: 12h, "prompt_cache_retention": "24h"';
-        const properties = { ttl: { type: "string", default: "12h" }, prompt_cache_retention: { type: "string" } };
+        const text = '{"prompt_cache_breakpoint":{"mode":"explicit","ttl":"12h"}}';
+        const properties = { ttl: { type: "string", default: "12h" }, prompt_cache_retention: { type: "string" },
+            prompt_cache_breakpoint: { type: "object", properties: { ttl: { const: "12h" } } } };
         const tools = [{ type: "function", name: "lookup", parameters: { type: "object", properties } }];
         const data = { tools, metadata: { ttl: "12h", prompt_cache_retention: "12h" }, prompt_cache_key: "12h" };
         const input = [{ role: "user", content: [{ type: "input_text", text,
@@ -2432,9 +2477,25 @@ test("short cache lifetimes pass and user data cannot be mistaken for retention 
             expect((await post(a.childUrl + "/chat/completions", { ...data, ...options,
                 messages: [{ role: "user", content: text }] })).status).toBe(200);
         }
+        for (const url of [a.rootUrl, a.childUrl]) for (const stream of [false, true]) {
+            for (const ttl of [undefined, null, "30m", "5m", "in_memory"]) {
+                const part = { type: "input_text", text, prompt_cache_breakpoint: { mode: "explicit", ttl } };
+                const output = ttl === null ? text : [part];
+                const res = await post(url + "/responses", { ...data, stream, instructions: text,
+                    text: { format: { type: "json_schema", schema: { properties } } },
+                    input: [{ type: "function_call_output", call_id: "call_read", output }] });
+                expect(res.status).toBe(200);
+                expect(await res.text()).toContain("usage");
+            }
+            const res = await post(url + "/chat/completions", { ...data, stream,
+                tools: [{ type: "function", function: { name: "lookup", parameters: { properties } } }],
+                messages: [{ role: "tool", content: [{ type: "text", text }] }] });
+            expect(res.status).toBe(200);
+            expect(await res.text()).toContain("usage");
+        }
         const result = await a.finish();
         expect(result.violations).toEqual([]);
-        expect(result.relay.calls).toHaveLength(10);
+        expect(result.relay.calls).toHaveLength(34);
     } finally { await relay.stop(); await mock.stop(true); }
 });
 
@@ -2521,7 +2582,8 @@ for (const chat of [false, true]) for (const stream of [false, true]) {
                 const result = await a.finish();
                 expect(result.violations).toContain(extendedFault);
                 expect(result.violations).toContain("reservation exceeded");
-                expect(result.relay.calls).toMatchObject([{ estimated: true, inputTokens: 128, outputTokens: 1, costMicros: 650 }]);
+                expect(result.relay.calls).toMatchObject([{ estimated: true, inputTokens: 128, outputTokens: 1,
+                    costMicros: 650, ttl_12h_tokens: 128 }]);
             } finally { await relay.stop(); await mock.stop(true); }
         }
     });
@@ -2537,6 +2599,47 @@ for (const chat of [false, true]) for (const stream of [false, true]) {
         }
     });
 }
+
+test("standalone scoring refuses covered 12h cache writes in journal observations without the audit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "c02-cache-"));
+    let hits = 0;
+    const usage = { input_tokens: 2048, output_tokens: 31, cache_write_tokens: 2048,
+        cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 2048 } };
+    const mock = upstreamMock(() => ++hits === 48 ? sse({ ...completed, response: { status: "completed", usage } })
+        : sse(completed));
+    try {
+        const plan = config("diagnostic", mock.url.origin);
+        plan.relay.tariff = primeRates;
+        plan.manifest.relayPolicySha256 = policySha256(primeRates);
+        setPilotProbe(plan, "responses");
+        plan.resumeJournal = join(dir, "slots.jsonl");
+        const { exit, out, last } = await pilotCLI(plan);
+        expect(exit).toBe(2);
+        expect(out).toBe("");
+        expect(last.audit.violations).toContain(extendedFault);
+        expect(last.audit.violations).not.toContain("reservation exceeded");
+        const observations = (await Bun.file(plan.resumeJournal).text()).trimEnd().split("\n")
+            .map(line => JSON.parse(line).observation);
+        expect(observations).toHaveLength(48);
+        const input = { manifest: plan.manifest, observations };
+        expect(() => scoreEvaluation(input)).toThrow(/ttl_12h_tokens/);
+        expect(() => measureThresholds(input)).toThrow(/ttl_12h_tokens/);
+        const scorer = Bun.spawnSync([process.execPath, join(import.meta.dir, "../c02-scorer/score.ts"), "-"],
+            { stdin: Buffer.from(JSON.stringify(input)) });
+        expect(scorer.exitCode).toBe(1);
+        expect(scorer.stdout.length).toBe(0);
+        expect(scorer.stderr.toString()).toContain("ttl_12h_tokens");
+        const call = observations[47].relay.calls[0];
+        expect(call).toMatchObject({ estimated: true, costMicros: 250_000, ttl_12h_tokens: 2048 });
+        delete call.ttl_12h_tokens;
+        expect(scoreEvaluation(input).guards.budgetCompliant).toBe(true);
+        await expect(runMatrix(plan)).rejects.toThrow(/journal/);
+        expect(hits).toBe(48);
+    } finally {
+        await mock.stop(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 25_000);
 
 test("12h cache writes on failures, interrupted streams or contradictory envelopes cannot become free", async () => {
     const usage = { input_tokens: 128, output_tokens: 0, ...extendedWrites };
@@ -2557,7 +2660,7 @@ test("12h cache writes on failures, interrupted streams or contradictory envelop
             await (await post(a.rootUrl + "/responses", { input: "x".repeat(128), stream: true })).text();
             const result = await a.finish();
             expect(result.violations).toContain(extendedFault);
-            expect(result.relay.calls).toMatchObject([{ estimated: true, costMicros: 640 }]);
+            expect(result.relay.calls).toMatchObject([{ estimated: true, costMicros: 640, ttl_12h_tokens: 128 }]);
         } finally { await relay.stop(); await mock.stop(true); }
     }
 });
@@ -2597,7 +2700,8 @@ test("a duplicate usage key cannot erase a nested 12h cache charge", async () =>
         expect((await post(a.rootUrl + "/responses", { input: "x".repeat(128) })).status).toBe(502);
         const result = await a.finish();
         expect(result.violations).toContain(duplicateFault);
-        expect(result.relay.calls).toMatchObject([{ estimated: true, costMicros: 650 }]);
+        expect(result.violations).toContain(extendedFault);
+        expect(result.relay.calls).toMatchObject([{ estimated: true, costMicros: 650, ttl_12h_tokens: 128 }]);
     } finally { await relay.stop(); await mock.stop(true); }
 });
 

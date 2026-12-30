@@ -113,6 +113,7 @@ const externalParts = new Set(["input_image", "image", "image_url", "image_file"
     "video_url", "computer_screenshot"]);
 
 const standardRetention = new Set(["in_memory", "30m", "5m", "ephemeral"]);
+const requestData = new Set(["metadata", "parameters", "arguments", "schema", "json_schema", "input_schema", "output_schema"]);
 
 function standardCacheOptions(options: any) {
     return options == null || (record(options) && Object.entries(options).every(([key, value]) => {
@@ -124,23 +125,23 @@ function standardCacheOptions(options: any) {
 }
 
 function unsupportedCache(body: any) {
-    for (const key of Object.keys(body)) {
-        const value = body[key];
-        if (value == null || !/cache|retention|(?:^|_)ttl(?:_|$)/i.test(key)) continue;
-        if (key === "prompt_cache_key" && typeof value === "string") continue;
-        if (["prompt_cache_retention", "prompt_cache_ttl", "cache_control", "prompt_cache"].includes(key) &&
-            standardRetention.has(value)) continue;
-        if (["prompt_cache_options", "prompt_cache_breakpoint", "cache_control", "prompt_cache"].includes(key) &&
-            standardCacheOptions(value)) continue;
-        return true;
-    }
-    // Explicit breakpoints can override the request TTL. Never search user text or schemas.
-    for (const messages of [body.input, body.messages]) {
-        if (!Array.isArray(messages)) continue;
-        for (const item of messages) {
-            if (!standardCacheOptions(item?.prompt_cache_breakpoint)) return true;
-            if (Array.isArray(item?.content) && item.content.some((part: any) =>
-                !standardCacheOptions(part?.prompt_cache_breakpoint))) return true;
+    // Breakpoints on individual parts (including function_call_output.output) override defaults.
+    const pending = [body];
+    while (pending.length) {
+        const item = pending.pop();
+        for (const key of Object.keys(item)) {
+            const value = item[key];
+            if (value == null || requestData.has(key)) continue;
+            if (!/cache|retention|(?:^|_)ttl(?:_|$)/i.test(key)) {
+                if (typeof value === "object") pending.push(value);
+                continue;
+            }
+            if (key === "prompt_cache_key" && typeof value === "string") continue;
+            if (["prompt_cache_retention", "prompt_cache_ttl", "cache_control", "prompt_cache"].includes(key) &&
+                standardRetention.has(value)) continue;
+            if (["prompt_cache_options", "prompt_cache_breakpoint", "cache_control", "prompt_cache"].includes(key) &&
+                standardCacheOptions(value)) continue;
+            return true;
         }
     }
     return false;
@@ -425,6 +426,12 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             let seenResponseId: string | undefined;
             let seenInProgress = false;
             let seenUsage: ReturnType<typeof receipt> | undefined;
+            let extendedWrites = 0;
+            const recordExtended = (count: number) => {
+                if (!count) return;
+                extendedWrites = Math.max(extendedWrites, count);
+                entry.violate("unpriced ttl_12h_tokens");
+            };
             const floor = { inputTokens: input, outputTokens: output, costMicros: cost };
             const account = (reported: typeof floor) => {
                 floor.inputTokens = Math.max(floor.inputTokens, reported.inputTokens);
@@ -441,12 +448,12 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 const count = (n: number) => Number.isSafeInteger(n) && n >= 0 ? n : 0;
                 let inputTokens = Math.max(count(usage.input_tokens), count(usage.prompt_tokens));
                 const outputTokens = Math.max(count(usage.output_tokens), count(usage.completion_tokens));
-                let extended = ambiguousLifetime ? Math.max(input, inputTokens) : 0;
+                let extended = ambiguousLifetime ? Math.max(input, inputTokens, extendedWrites) : 0;
                 for (const source of cacheSources(usage)) {
                     const split = source.cache_write_tokens_details;
                     if (split === undefined) continue;
                     const long = split?.ttl_12h_tokens;
-                    if (count(long)) entry.violate("unpriced ttl_12h_tokens");
+                    recordExtended(count(long));
                     // If the lifetime cannot be read, assume every input token could be extended.
                     const unknown = !record(split) || (long !== undefined && long !== count(long));
                     extended = Math.max(extended, unknown ? Math.max(input, inputTokens) : count(long));
@@ -473,9 +480,9 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 throw new StreamFault(fault);
             };
             const decode: Decode = (payload, stream, httpError) => {
-                const value = parseJson(payload, usages => {
-                    // The duplicate-key scanner retains direct counters only. A nested lifetime
-                    // might have been overwritten, so price all input at the extended rate.
+                const value = parseJson(payload, (usages, reported) => {
+                    recordExtended(reported);
+                    // Even malformed lifetimes might have been overwritten. Preserve the audit floor.
                     const raw = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
                     const ambiguous = raw.replace(/\\u([a-f0-9]{4})/gi, (_, hex) =>
                         String.fromCharCode(parseInt(hex, 16))).includes("ttl_12h_tokens");
@@ -529,6 +536,8 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                         ...floor };
                 }
                 if (bill) {
+                    // A large reservation can cover the charge without making the tariff valid.
+                    if (extendedWrites) bill.ttl_12h_tokens = extendedWrites;
                     if (floor.inputTokens > input || floor.outputTokens > output || floor.costMicros > cost) {
                         Object.assign(bill, floor);
                     }

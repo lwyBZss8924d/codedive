@@ -261,8 +261,11 @@ Both endpoints return 400 without a charge for extended cache retention
 as well as top-level `prompt_cache_retention`, `prompt_cache_ttl`,
 `cache_control` and `prompt_cache`. Omitted or null settings and the short
 values `30m`, `in_memory`, `5m` and `ephemeral` pass the retention check.
-Message text, tool schemas, metadata and the routing key `prompt_cache_key`
-do not set retention.
+The relay checks structured instructions, messages, tools and content parts,
+including `function_call_output.output[]`, before reserving capacity. A short
+request default cannot override a longer breakpoint on a part. Text strings,
+tool arguments, schemas, metadata and the routing key `prompt_cache_key` do
+not set retention.
 
 All four arms share a 524,288-token, USD 0.50 attempt budget. Before dispatch,
 each call reserves one token per wire byte plus the forwarded output limit
@@ -286,6 +289,11 @@ counts must agree. Any positive `ttl_12h_tokens`, even on an interim or
 failed response, blocks dispatch and scoring. The audit retains at least
 the reservation and prices those tokens at 2.5 times the ordinary input
 rate, counting each once. The protocol v6 tariff stays unchanged.
+For each affected call the journal records the highest reported count in
+`observation.relay.calls[].ttl_12h_tokens`. The standalone scorer rejects
+positive or malformed counts even if the reservation covered the charge.
+Older receipts without this field remain readable. Retain their original
+audits because their cost alone cannot establish the write lifetime.
 
 HTTP 4xx and 5xx replies without generated output or cache writes release capacity and reach
 the client with their original status and body. The receipt records
