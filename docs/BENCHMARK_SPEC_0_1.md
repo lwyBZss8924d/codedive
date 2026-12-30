@@ -4,7 +4,7 @@ This is the pre-trial rule set for Codedive 0.1. The [external scorer](../bench/
 
 ## Reference and workload
 
-Revision 2 fixes the catalog state before any candidate trial. A pilot with one release showed that opening a session on a first offline launch, using a refreshed cache and removing the packaged catalog each measured different work. Keep the first launch and stripped layouts as separate diagnostics. Historical v1 records remain available in Git. They cannot qualify for this gate. All weights and estimators stay unchanged.
+Revision 3 fixes the catalog state for each paired block. The series can run longer than the one-hour freshness window. Both clients must still see the same fresh snapshot in every pair. Keep first-launch and stripped-package layouts as separate diagnostics. Preserve historical observations with the corresponding scorer revision. Weights, sample counts and estimators stay unchanged.
 
 Use the packaged catalog and a valid saved copy in Prime's public cache. Seed both clients from the identical frozen catalog listed in [the protocol](../bench/c01-scorer/protocol.json). In Prime use its public source URL, public scope, fresh millisecond timestamp and parsed payload in the saved snapshot. Verify the payload against the decoded fixture. Record the raw snapshot digest, actual timestamps and evidence of cache use outside each timing window. Check freshness from start to finish. Reject a future snapshot, an age of one hour or more, a missing bundle, any refresh or any fallback. Keep all client processes cold for the cold-start case. A populated model catalog does not imply a warm daemon.
 
@@ -22,7 +22,9 @@ Prepare equivalent logical data from Prime's medium corpus and a 120 by 36 termi
 
 Use 3 recorded warm-up blocks followed by 30 measured paired blocks. Alternate the first client across all 33 blocks. Codedive goes first in odd blocks and Prime in even blocks, including block 4, the first measured block. The two arms never run simultaneously. Save raw observations and failure details. Each scenario has 120 seconds. A timeout, failure, duplicate, missing measurement, nonpositive value, fixture mismatch, budget breach or unpaired result invalidates the performance claim. No retries or data-dependent removals.
 
-The revision 2 validation correction applies the same checks from the first warm-up through the last measurement. Keep one frozen snapshot timestamp per client. In execution order, a trial's start age must equal or exceed that client's previous end age, even across blocks. Preserve earlier reports under their original scorer revision. This correction leaves the measured arm sequence, weights, estimator and acceptance threshold unchanged.
+At the start of each block, including warmups, serialize one snapshot. Both arms must receive the identical bytes, `fetchedAt` and `snapshot_sha256` for all five trials. Check the digest again at trial end. Timestamps must never decrease across blocks. Compute age using wall time minus `fetchedAt` at both trial boundaries. Each age must be in [0, 3,600,000) milliseconds. Within each block and arm, require start ≤ end ≤ next start in chronological order. Use monotonic nanoseconds for performance intervals.
+
+Cold readiness requires a live client attached to a live daemon. A completion must become actionable after the measured keystroke. Monitor all four throughput clients through the shared endpoint, rejecting extra tails. On reconnect, verify the same live daemon job by process ID and start time before detach, during detachment and after reattachment. Verify process cleanup before starting the next trial.
 
 ## Calculation
 
