@@ -1,0 +1,441 @@
+#![dialect(Rust)]
+
+//! Borrowed views of Prime v3 session rows. The original JSON remains
+//! authoritative for replay, including fields this crate does not model.
+
+use codedive_json::{Document, Kind, Value};
+use std::fmt;
+
+#[derive(Debug)]
+pub enum Error {
+    Json(codedive_json::Error),
+    ExpectedObject(usize),
+    LineBreak(usize),
+}
+
+impl Error {
+    pub fn offset(&self) -> usize {
+        match self {
+            Self::Json(error) => error.offset(),
+            Self::ExpectedObject(n) | Self::LineBreak(n) => *n,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(error) => write!(f, "invalid session JSON at byte {}", error.offset()),
+            Self::ExpectedObject(n) => write!(f, "expected a session object at byte {}", n),
+            Self::LineBreak(n) => write!(f, "unexpected line break at byte {}", n),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub struct SessionRow {
+    document: Document,
+}
+
+impl SessionRow {
+    /// Parse one JSONL row without its terminating newline.
+    pub fn parse(source: &str) -> Result<Self, Error> {
+        Self::parse_bytes(source.as_bytes())
+    }
+
+    pub fn parse_bytes(source: &[u8]) -> Result<Self, Error> {
+        let document = Document::parse_bytes(source).map_err(Error::Json)?;
+        if let Some(pos) = source.iter().position(|&b| b == b'\n') {
+            return Err(Error::LineBreak(pos));
+        }
+        if document.root().kind() != Kind::Object {
+            let start = source.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+            return Err(Error::ExpectedObject(start));
+        }
+        Ok(Self { document })
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    pub fn raw(&self) -> &str {
+        self.document.raw()
+    }
+
+    /// Append the original row. JSONL callers supply the line terminator.
+    pub fn write(&self, out: &mut String) {
+        self.document.write(out);
+    }
+
+    pub fn value(&self) -> Value<'_> {
+        self.document.root()
+    }
+
+    pub fn kind(&self) -> Option<String> {
+        field(self.value(), "type")
+    }
+
+    pub fn id(&self) -> Option<String> {
+        field(self.value(), "id")
+    }
+
+    pub fn parent_id(&self) -> Option<String> {
+        field(self.value(), "parentId")
+    }
+
+    /// The row's ISO-8601 timestamp.
+    pub fn timestamp(&self) -> Option<String> {
+        field(self.value(), "timestamp")
+    }
+
+    pub fn message(&self) -> Option<Message<'_>> {
+        if self.kind().as_deref() != Some("message") {
+            return None;
+        }
+        object(self.value(), "message").map(Message)
+    }
+}
+
+fn field(value: Value<'_>, key: &str) -> Option<String> {
+    value.get(key)?.text()
+}
+
+fn object<'a>(value: Value<'a>, key: &str) -> Option<Value<'a>> {
+    let child = value.get(key)?;
+    if child.kind() == Kind::Object { Some(child) } else { None }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    ToolResult,
+    BashExecution,
+    Custom,
+    BranchSummary,
+    CompactionSummary,
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    Stop,
+    Length,
+    ToolUse,
+    Error,
+    Aborted,
+    Other(String),
+}
+
+/// A message object. Each field is checked when accessed so a partial or
+/// future message can still round-trip through its session row.
+#[derive(Clone, Copy)]
+pub struct Message<'a>(Value<'a>);
+
+impl<'a> Message<'a> {
+    pub fn value(self) -> Value<'a> {
+        self.0
+    }
+
+    pub fn role(self) -> Option<Role> {
+        let role = field(self.0, "role")?;
+        Some(match role.as_str() {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "toolResult" => Role::ToolResult,
+            "bashExecution" => Role::BashExecution,
+            "custom" => Role::Custom,
+            "branchSummary" => Role::BranchSummary,
+            "compactionSummary" => Role::CompactionSummary,
+            _ => Role::Other(role),
+        })
+    }
+
+    /// The message's Unix timestamp in milliseconds.
+    pub fn timestamp(self) -> Option<u64> {
+        self.0.get("timestamp")?.unsigned()
+    }
+
+    pub fn content(self) -> Option<Content<'a>> {
+        let value = self.0.get("content")?;
+        match value.kind() {
+            Kind::Array => Some(Content::Blocks(Blocks(value))),
+            Kind::String if !matches!(self.role(), Some(Role::Assistant) | Some(Role::ToolResult)) => {
+                value.text().map(Content::Text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Join typed text blocks in order. Thinking, media and opaque blocks
+    /// stay available through the block view.
+    pub fn text(self) -> Option<String> {
+        match self.content()? {
+            Content::Text(text) => Some(text),
+            Content::Blocks(blocks) => {
+                let mut text = String::new();
+                let mut separate = false;
+                for block in blocks.iter() {
+                    if let Some(part) = block.text() {
+                        if separate {
+                            text.push(' ');
+                        }
+                        text.push_str(&part);
+                        separate = true;
+                    }
+                }
+                Some(text)
+            }
+        }
+    }
+
+    pub fn api(self) -> Option<String> {
+        field(self.0, "api")
+    }
+
+    pub fn provider(self) -> Option<String> {
+        field(self.0, "provider")
+    }
+
+    pub fn model(self) -> Option<String> {
+        field(self.0, "model")
+    }
+
+    pub fn response_model(self) -> Option<String> {
+        field(self.0, "responseModel")
+    }
+
+    pub fn response_id(self) -> Option<String> {
+        field(self.0, "responseId")
+    }
+
+    pub fn usage(self) -> Option<Usage<'a>> {
+        object(self.0, "usage").map(Usage)
+    }
+
+    pub fn stop_reason(self) -> Option<StopReason> {
+        let reason = field(self.0, "stopReason")?;
+        Some(match reason.as_str() {
+            "stop" => StopReason::Stop,
+            "length" => StopReason::Length,
+            "toolUse" | "tool_calls" => StopReason::ToolUse,
+            "error" => StopReason::Error,
+            "aborted" => StopReason::Aborted,
+            _ => StopReason::Other(reason),
+        })
+    }
+
+    pub fn stop_reason_raw(self) -> Option<String> {
+        field(self.0, "stopReasonRaw")
+    }
+
+    pub fn error_message(self) -> Option<String> {
+        field(self.0, "errorMessage")
+    }
+
+    pub fn tool_result(self) -> Option<ToolResult<'a>> {
+        if self.role() == Some(Role::ToolResult) { Some(ToolResult(self.0)) } else { None }
+    }
+}
+
+pub enum Content<'a> {
+    Text(String),
+    Blocks(Blocks<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub struct Blocks<'a>(Value<'a>);
+
+impl<'a> Blocks<'a> {
+    pub fn value(self) -> Value<'a> {
+        self.0
+    }
+
+    pub fn len(self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn at(self, index: usize) -> Option<ContentBlock<'a>> {
+        self.0.at(index).map(ContentBlock)
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = ContentBlock<'a>> + 'a {
+        self.0.items().map(ContentBlock)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Text,
+    Thinking,
+    ToolCall,
+    Image,
+    Video,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+pub struct ContentBlock<'a>(Value<'a>);
+
+impl<'a> ContentBlock<'a> {
+    pub fn value(self) -> Value<'a> {
+        self.0
+    }
+
+    pub fn type_tag(self) -> Option<String> {
+        field(self.0, "type")
+    }
+
+    pub fn kind(self) -> BlockKind {
+        match self.type_tag().as_deref() {
+            Some("text") => BlockKind::Text,
+            Some("thinking") => BlockKind::Thinking,
+            Some("toolCall") => BlockKind::ToolCall,
+            Some("image") => BlockKind::Image,
+            Some("video") => BlockKind::Video,
+            _ => BlockKind::Other,
+        }
+    }
+
+    fn string(self, kind: BlockKind, key: &str) -> Option<String> {
+        if self.kind() != kind {
+            return None;
+        }
+        field(self.0, key)
+    }
+
+    pub fn text(self) -> Option<String> {
+        self.string(BlockKind::Text, "text")
+    }
+
+    pub fn text_signature(self) -> Option<String> {
+        self.string(BlockKind::Text, "textSignature")
+    }
+
+    pub fn thinking(self) -> Option<String> {
+        self.string(BlockKind::Thinking, "thinking")
+    }
+
+    pub fn thinking_signature(self) -> Option<String> {
+        self.string(BlockKind::Thinking, "thinkingSignature")
+    }
+
+    pub fn redacted(self) -> Option<bool> {
+        if self.kind() != BlockKind::Thinking {
+            return None;
+        }
+        self.0.get("redacted")?.boolean()
+    }
+
+    pub fn tool_call(self) -> Option<ToolCall<'a>> {
+        if self.kind() == BlockKind::ToolCall { Some(ToolCall(self.0)) } else { None }
+    }
+
+    pub fn image(self) -> Option<Media<'a>> {
+        if self.kind() == BlockKind::Image { Some(Media(self.0)) } else { None }
+    }
+
+    pub fn video(self) -> Option<Media<'a>> {
+        if self.kind() == BlockKind::Video { Some(Media(self.0)) } else { None }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ToolCall<'a>(Value<'a>);
+
+impl<'a> ToolCall<'a> {
+    pub fn id(self) -> Option<String> {
+        field(self.0, "id")
+    }
+
+    pub fn name(self) -> Option<String> {
+        field(self.0, "name")
+    }
+
+    pub fn arguments(self) -> Option<Value<'a>> {
+        object(self.0, "arguments")
+    }
+
+    pub fn thought_signature(self) -> Option<String> {
+        field(self.0, "thoughtSignature")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ToolResult<'a>(Value<'a>);
+
+impl<'a> ToolResult<'a> {
+    pub fn tool_call_id(self) -> Option<String> {
+        field(self.0, "toolCallId")
+    }
+
+    pub fn tool_name(self) -> Option<String> {
+        field(self.0, "toolName")
+    }
+
+    pub fn is_error(self) -> Option<bool> {
+        self.0.get("isError")?.boolean()
+    }
+
+    pub fn details(self) -> Option<Value<'a>> {
+        self.0.get("details")
+    }
+
+    pub fn content(self) -> Option<Blocks<'a>> {
+        let value = self.0.get("content")?;
+        if value.kind() == Kind::Array { Some(Blocks(value)) } else { None }
+    }
+}
+
+/// The encoded data and MIME type of an image or a video block.
+#[derive(Clone, Copy)]
+pub struct Media<'a>(Value<'a>);
+
+impl Media<'_> {
+    pub fn data(self) -> Option<String> {
+        field(self.0, "data")
+    }
+
+    pub fn mime_type(self) -> Option<String> {
+        field(self.0, "mimeType")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Usage<'a>(Value<'a>);
+
+impl<'a> Usage<'a> {
+    pub fn input(self) -> Option<u64> {
+        self.0.get("input")?.unsigned()
+    }
+
+    pub fn output(self) -> Option<u64> {
+        self.0.get("output")?.unsigned()
+    }
+
+    pub fn cache_read(self) -> Option<u64> {
+        self.0.get("cacheRead")?.unsigned()
+    }
+
+    pub fn cache_write(self) -> Option<u64> {
+        self.0.get("cacheWrite")?.unsigned()
+    }
+
+    pub fn total_tokens(self) -> Option<u64> {
+        self.0.get("totalTokens")?.unsigned()
+    }
+
+    /// Keep decimal cost tokens in their original form.
+    pub fn cost(self) -> Option<Value<'a>> {
+        object(self.0, "cost")
+    }
+}
+
+#[cfg(test)]
+mod tests;
