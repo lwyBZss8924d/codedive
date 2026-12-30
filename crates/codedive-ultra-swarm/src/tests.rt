@@ -180,6 +180,76 @@ fn cancellation_mid_wave_drains_charges_and_discards_late_writers() {
     assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
 }
 
+fn sibling_worker(call: &Call, _: &Permit) -> Receipt {
+    let usage = Usage { ms: 1, tokens: 1, micro_usd: 1 };
+    match call.kind {
+        Kind::Plan => {
+            let items: Vec<_> = call.prompt.split_whitespace().collect();
+            Receipt::split("root", &items, call.reserve, usage)
+        }
+        Kind::Agent if call.prompt == "failed" => Receipt { usage, outcome: Outcome::Failed },
+        Kind::Agent if call.prompt == "cancelled" => Receipt { usage, outcome: Outcome::Cancelled },
+        Kind::Ordinary => Receipt::answer("ordinary", usage),
+        _ => panic!("unexpected sibling call"),
+    }
+}
+
+fn check_siblings(order: &str, expected: Result<&str, Fault>, ordinary: usize, charged: u64) {
+    let reserve = Usage { ms: 1000, tokens: 2, micro_usd: 2 };
+    let t = Task { prompt: order.to_string(), slots: 2, retries: 0, prior: Usage::default(),
+        plan: reserve, ordinary: reserve, ..task() };
+    let r = run(&t, Some("1"), sibling_worker, Cancel::default());
+    assert_eq!(r.result, expected.map(|text| text.to_string()));
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Reserve(c) if c.kind == Kind::Ordinary)).count(), ordinary);
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Fallback(_))).count(), ordinary);
+    assert_eq!(r.events.contains(&Event::Fallback(Fault::Worker)), ordinary == 1);
+    assert_eq!((r.charged.tokens, r.charged.micro_usd), (charged, charged));
+    assert!(r.events.contains(&Event::Abort(1)) && r.events.contains(&Event::Abort(2)));
+    assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+}
+
+#[test]
+fn siblings_failed_failed() {
+    check_siblings("failed failed", Ok("ordinary"), 1, 4);
+}
+
+#[test]
+fn siblings_cancelled_cancelled() {
+    check_siblings("cancelled cancelled", Err(Fault::Cancelled), 0, 3);
+}
+
+#[test]
+fn siblings_cancelled_failed() {
+    check_siblings("cancelled failed", Err(Fault::Cancelled), 0, 3);
+}
+
+#[test]
+fn siblings_failed_cancelled() {
+    check_siblings("failed cancelled", Err(Fault::Cancelled), 0, 3);
+}
+
+fn guarded_sibling(call: &Call, permit: &Permit) -> Receipt {
+    if call.kind == Kind::Plan {
+        let children = vec![Child::agent("source", units(2)), Child::agent("failed", units(2)),
+            Child { after: vec![0], prediction: Some(call.prompt.clone()), ..Child::agent("cancelled", units(2)) }];
+        return Receipt { usage: cost(1), outcome: Outcome::Done("root".to_string(), children) };
+    }
+    if call.kind == Kind::Agent && call.prompt == "source" { return Receipt::answer("actual", cost(1)); }
+    sibling_worker(call, permit)
+}
+
+#[test]
+fn only_a_matching_prediction_can_cancel_after_a_sibling_failure() {
+    for (guess, expected) in [("actual", Err(Fault::Cancelled)), ("stale", Ok("ordinary".to_string()))] {
+        let t = Task { prompt: guess.to_string(), ..task() };
+        let r = run(&t, Some("1"), guarded_sibling, Cancel::default());
+        assert_eq!(r.result, expected);
+        assert!(r.events.contains(&Event::Abort(3)));
+        assert_eq!(r.events.contains(&Event::Fallback(Fault::Worker)), guess == "stale");
+        assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+    }
+}
+
 #[test]
 fn lost_receipt_burns_reservation_and_blocks_fallback() {
     let t = task();

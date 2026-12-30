@@ -63,6 +63,10 @@ retains the reported overrun separately from admitted charges.
 
 A bad plan or exhausted retry can invoke ordinary mode once if it still fits.
 Cancellation, a deadline or an accounting fault prohibits recovery calls.
+The coordinator charges the whole wave and checks every receipt for cancellation
+even after a sibling fails. A cancellation from a speculative call counts only
+if its source published the predicted value. A stale prediction aborts just
+that branch.
 The coordinator stops waiting at a lease deadline and fences late results.
 An in-process callback cannot forcibly interrupt another thread or undo a
 provider charge. Real adapters need enforced provider limits and cancellation.
@@ -79,7 +83,9 @@ digest when the original observations need authentication.
 
 The AnTT policy proves the exact switch, strict ranking of every dependency,
 frontier admission, prediction eligibility, settled guard equality, bounded
-addition and settlement, and fallback eligibility. The strict decrease along
+addition and settlement, and fallback eligibility. It also proves that each
+receipt preserves any prior cancellation and that a discarded receipt leaves
+the wave's cancellation state unchanged. The strict decrease along
 every dependency path excludes a cycle. Loop invariants preserve the predicate
 on each unvisited suffix. Runtime tests cover orchestration and adapter behavior.
 No speed or quality result follows from these checks.
@@ -116,6 +122,10 @@ reject prefix ready 's/if !\*done { return false;/if !*done { return true;/'
 reject duplicate ready 's/^    pending$/    true/'
 reject premature commit 's/^    settled \& expected/    true \& expected/'
 reject guard commit 's/expected.cmp(actual)/actual.cmp(actual)/'
+reject forget_stop wave_cancelled 's/prior | (applicable/false | (applicable/'
+reject ignore_stop wave_cancelled 's/applicable \& cancelled)/applicable \& false)/'
+reject stale_stop wave_cancelled 's/prior | (applicable/prior | (true/'
+reject false_stop wave_cancelled 's/applicable \& cancelled)/applicable \& true)/'
 reject time fits 's/+ dt as u128/+ 0/'
 reject tokens fits 's/+ dn as u128/+ 0/'
 reject usd fits 's/+ du as u128/+ 0/'
