@@ -184,7 +184,8 @@ impl Supervisor {
         }
     }
 
-    /// Call on timer expiry and after worker events. A settled interrupt cannot retire another cell.
+    /// Call on timer expiry and after worker events. A restart error must confirm the old kernel is live.
+    /// If retirement is uncertain, abandon the supervisor and reopen after quiescing the worker.
     pub fn tick(&mut self, now: u64, mut send: impl FnMut(Control) -> io::Result<()>) -> io::Result<()> {
         self.promote_due(now)?;
         for (&id,cell) in &self.active {
@@ -192,20 +193,32 @@ impl Supervisor {
             let outcome = stop(self.state.background.contains(&id),true,now.saturating_sub(sent));
             if outcome==Stop::Restart {
                 let mut next = self.state.clone();
-                for (&other,c) in &self.active {
-                    let output = if disclose_lost(outcome) { "Kernel restarted. Variables lost." } else { "" };
-                    next.notice(other,completion(other,now.saturating_sub(c.start),"restarted",output))?;
-                }
                 next.slot=0;
                 next.checksum=0;
                 next.background.clear();
-                send(Control::Restart)?;
-                self.commit(next)?;
+                // The intent is itself a recovery ledger. Open replays its notices without another write.
+                let mut restart_pending = next.clone();
+                for (&other,c) in &self.active {
+                    let elapsed = now.saturating_sub(c.start);
+                    restart_pending.notice(other,completion(other,elapsed,"restart_unconfirmed",
+                        "Kernel restart unconfirmed. Variables lost."))?;
+                    let output = if disclose_lost(outcome) { "Kernel restarted. Variables lost." } else { "" };
+                    next.notice(other,completion(other,elapsed,"restarted",output))?;
+                }
+                self.failed = true;
+                self.store.commit(&restart_pending)?;
+                if let Err(e) = send(Control::Restart) {
+                    self.store.commit(&self.state)?;
+                    self.failed = false;
+                    return Err(e);
+                }
+                self.state = restart_pending;
                 self.vars.clear();
                 self.active.clear();
                 self.foreground=None;
                 self.dirty=None;
-                return Ok(());
+                self.failed = false;
+                return self.commit(next);
             }
         }
         self.flush(now,false)

@@ -16,8 +16,12 @@ to reconcile an uncertain commit.
 3. Route `stop_cell` to the requested detached ID. Send the interrupt through
    the callback. A settled cell leaves its namespace intact. After 1,000 ms,
    `tick` requests a kernel restart if that ID is still live. Return success
-   only after retiring the old worker. The supervisor then invalidates every
-   active ID and the prior snapshot and reports lost state.
+   only after retiring the old worker. Before sending the restart, the
+   supervisor syncs a ledger with no selected snapshot, no live background
+   IDs and one `restart_unconfirmed` loss notice per active cell. Reopening
+   replays those notices if confirmation never reached disk. Success replaces
+   them with `restarted` notices carrying the same IDs. Return an error only
+   when the worker is known to be intact so the old ledger can be restored.
 4. Feed `pending()` to the session writer. Use the notice ID and session as
    the durable deduplication key and call `ack` after acceptance. Reopening
    retries unacknowledged notices. A sink that commits before the ack must
