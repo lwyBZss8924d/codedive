@@ -5,6 +5,15 @@
 workspace is a trusted directory on a local Unix filesystem. The crate uses
 Rattle's standard library and `codedive_json`. It starts no processes.
 
+Use `ReadLedger::confined(workspace_path)?` to restrict read grants, edits,
+patch sources and destinations, and interrupted-stage cleanup to the canonical
+workspace. Query the policy with `ledger.is_confined()`. The default `new`
+still permits external files. Both modes expand `~/` before checking paths.
+Aliases above or naming the root work. Read and edit allow internal symlink
+targets and parent steps that resolve inside. Patch keeps its stricter rules
+even for new directories. This limits ledger operations only. It does not
+isolate a cell's own filesystem access or prevent concurrent directory moves.
+
 ## Calling the tools
 
 `tool_definitions()` returns a JSON document containing the common tool array.
@@ -51,7 +60,7 @@ and deletes report line counts without reproducing the file.
   symlinks and parent components to the canonical path. Reads permit hard
   links. Patch rejects parent components, final symlinks and symlinks within
   the workspace, but accepts aliases naming the workspace itself. Writes
-  reject multiply linked targets. The caller owns any sandbox restrictions.
+  reject multiply linked targets.
   The macOS checker conservatively folds names for alias checks.
 - Parse and check all paths, source files, permissions and hunks before
   staging. Missing destination directories are created during staging.

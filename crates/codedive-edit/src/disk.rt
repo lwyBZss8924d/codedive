@@ -90,13 +90,23 @@ impl Dir {
 pub(crate) struct Workspace {
     root: PathBuf,
     id: (u64, u64),
+    pub confined: bool,
+}
+
+#[total]
+fn permitted(confined: bool, inside: bool) -> bool
+    ensures exact { result ≡ specs.Permitted confined inside }
+    ensures deny { confined ≡ true → inside ≡ false → result ≡ false }
+    ensures legacy { confined ≡ false → result ≡ true }
+{
+    !confined | inside
 }
 
 impl Workspace {
-    pub fn open(root: &Path) -> io::Result<Self> {
+    pub fn open(root: &Path, confined: bool) -> io::Result<Self> {
         let root = fs::canonicalize(root)?;
         let id = identity(&Dir::open(&root)?.file.metadata()?);
-        Ok(Self { root, id })
+        Ok(Self { root, id, confined })
     }
 
     fn directory(&self) -> io::Result<Dir> {
@@ -127,7 +137,12 @@ impl Workspace {
     }
 
     fn relative(&self, path: &Path) -> io::Result<String> {
-        let value = path.strip_prefix(&self.root).unwrap_or(path);
+        let relative = path.strip_prefix(&self.root);
+        // An expanded home can itself contain parent components.
+        if !permitted(self.confined, relative.is_ok() && !path.iter().any(|part| part == "..")) {
+            return Err(invalid("target outside workspace"));
+        }
+        let value = relative.unwrap_or(path);
         if value.file_name().is_none() { return Err(invalid("missing filename")); }
         value.to_str().map(str::to_string).ok_or_else(|| invalid("invalid filename"))
     }
@@ -176,7 +191,16 @@ impl Workspace {
             if log.read_to_string(&mut record).is_err() { continue; }
             let Some((mark, parent)) = record.split_once('\n') else { continue; };
             if !Path::new(parent).is_absolute() { continue; }
-            let Ok(dir) = Dir::open(Path::new(parent)) else { continue; };
+            // A previous unconfined session may have staged a file elsewhere.
+            let dir = if self.confined {
+                let Ok(real) = fs::canonicalize(parent) else { continue; };
+                let Ok(key) = self.relative(&real.join(format!(".codedive-{id}.tmp"))) else { continue; };
+                let Ok(target) = self.existing(&key, false) else { continue; };
+                target.dir
+            } else {
+                let Ok(dir) = Dir::open(Path::new(parent)) else { continue; };
+                dir
+            };
             let path = dir.path.join(format!(".codedive-{id}.tmp"));
             match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_file() && m.nlink() == 1 && info.uid() == m.uid()
