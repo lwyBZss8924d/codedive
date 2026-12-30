@@ -16,6 +16,9 @@ pub(super) const KILL_SENT: i32 = -3;
 pub(super) const COLLECTING: i32 = -4;
 pub(super) const CANCEL: u8 = 1;
 pub(super) const MODE: &str = "--codedive-process-monitor";
+pub(super) const CHANNEL_MODE: &str = "--with-application-channel";
+const CONTROL_FD: i32 = 3;
+const APPLICATION_FD: i32 = 4;
 const GRACE: Duration = Duration::from_millis(250);
 const FIELD_LIMIT: usize = 131072;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -45,20 +48,19 @@ pub(super) fn peer_pid(fd: i32) -> io::Result<i32> {
     Ok(pid)
 }
 
-fn inherited() -> io::Result<UnixStream> {
+fn inherited(fd: i32) -> io::Result<UnixStream> {
     // Linux SOL_SOCKET options SO_DOMAIN and SO_TYPE.
     // Refuse a manual invocation without the parent's connected socket.
     let mut words = [0u32; 3];
     for option in [39, 3] {
         let mut len: c_uint = 4;
-        let rc = unsafe { getsockopt(3, 1, option, words.as_mut_ptr().cast::<c_void>(), &mut len) };
+        let rc = unsafe { getsockopt(fd, 1, option, words.as_mut_ptr().cast::<c_void>(), &mut len) };
         if rc != 0 || len != 4 || words[0] != 1 { return Err(bad()); }
     }
     let parent = unsafe { getppid() };
-    if parent <= 0 || peer_pid(3).ok() != Some(parent) { return Err(bad()); }
-    // This entry point is called at startup. FD 3 is not owned by
-    // another stream in this process. The target receives only fds 0..2.
-    Ok(unsafe { UnixStream::from_raw_fd(3) })
+    if parent <= 0 || peer_pid(fd).ok() != Some(parent) { return Err(bad()); }
+    // The startup path adopts each inherited descriptor exactly once.
+    Ok(unsafe { UnixStream::from_raw_fd(fd) })
 }
 
 fn field(buffer: &mut Vec<u8>, value: &str) -> io::Result<()> {
@@ -143,8 +145,11 @@ impl Drop for Group {
     }
 }
 
-pub(super) fn run() -> io::Result<()> {
-    let mut channel = inherited()?;
+pub(super) fn run(with_channel: bool) -> io::Result<()> {
+    let mut channel = inherited(CONTROL_FD)?;
+    let application = if with_channel {
+        Some(inherited(APPLICATION_FD)?)
+    } else { None };
     channel.set_read_timeout(Some(Duration::from_secs(10)))?;
     channel.set_write_timeout(Some(Duration::from_secs(2)))?;
     let cmd = receive(&mut channel)?;
@@ -152,7 +157,14 @@ pub(super) fn run() -> io::Result<()> {
     spawn::reset_child_signal()?;
     spawn::subreaper()?;
     let mut notices = spawn::child_notifications();
-    let pid = match spawn::spawn(&cmd.path, &cmd.args, &cmd.cwd, &cmd.env, &[0, 1, 2]) {
+    let mut fds = vec![0, 1, 2];
+    if let Some(socket) = &application {
+        // The application descriptor replaces fd 3 only in the target.
+        fds.push(socket.as_raw_fd());
+    }
+    let launched = spawn::spawn(&cmd.path, &cmd.args, &cmd.cwd, &cmd.env, &fds);
+    drop(application);
+    let pid = match launched {
         Ok(pid) => pid,
         Err(e) => {
             notify(&mut channel, -e.raw_os_error().unwrap_or(22));

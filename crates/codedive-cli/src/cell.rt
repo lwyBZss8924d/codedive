@@ -1,0 +1,280 @@
+//! Per-session v3 cell control. A cell is optional, started on demand
+//! and owned by this session. No program path comes from a socket request.
+
+use crate::{cell_wire::Wire, config, host};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_sys::Program;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const STARTUP: Duration = Duration::from_secs(10);
+const INTERRUPT: Duration = Duration::from_millis(750);
+const EXECUTION: Duration = Duration::from_secs(300);
+
+fn bad() -> io::Error { io::Error::other("invalid cell command") }
+fn settings_error() -> io::Error { io::Error::other("invalid private cell settings") }
+
+fn names(object: Value<'_>, allowed: &[&str]) -> io::Result<()> {
+    if object.kind() != Kind::Object { return Err(bad()); }
+    let mut used = Vec::new();
+    for (key, _) in object.members() {
+        if !allowed.contains(&key.as_str()) || used.contains(&key) { return Err(bad()); }
+        used.push(key);
+    }
+    Ok(())
+}
+
+fn strings(object: Value<'_>, key: &str) -> io::Result<Vec<String>> {
+    let Some(items) = object.get(key) else { return Ok(Vec::new()); };
+    if items.kind() != Kind::Array || items.len() > 1024 { return Err(settings_error()); }
+    items.items().map(|v| v.text().filter(|s| !s.contains('\0')).ok_or_else(settings_error)).collect()
+}
+
+struct Options {
+    program: Program,
+    deny: Vec<String>,
+}
+
+impl Options {
+    fn load(root: &Path) -> io::Result<Self> {
+        let disabled = || io::Error::other("no cell program in private settings.json");
+        // Never inherit a project, remote or compatibility settings file.
+        let file = OpenOptions::new().read(true).custom_flags(0o404000)
+            .open(root.join("settings.json")).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound { disabled() } else { settings_error() }
+            })?;
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o022 != 0 ||
+            m.uid() != fs::metadata("/proc/self")?.uid() || m.len() > config::LIMIT as u64 {
+            return Err(settings_error());
+        }
+        let mut raw = String::new();
+        file.take(config::LIMIT as u64 + 1).read_to_string(&mut raw)?;
+        if raw.len() != m.len() as usize { return Err(settings_error()); }
+        let doc = config::jsonc(&raw)?;
+        let mut matches = doc.root().members().filter(|(key, _)| key == "cell");
+        let (_, spec) = matches.next().ok_or_else(disabled)?;
+        if matches.next().is_some() { return Err(settings_error()); }
+        names(spec, &["program", "args", "deny"]).map_err(|_| settings_error())?;
+        let path = PathBuf::from(spec.get("program").and_then(Value::text)
+            .filter(|s| !s.contains('\0')).ok_or_else(settings_error)?);
+        if !path.is_absolute() { return Err(settings_error()); }
+        let args = strings(spec, "args")?;
+        let deny = strings(spec, "deny")?;
+        if deny.iter().any(|name| !host::known(name)) { return Err(settings_error()); }
+        // The argv is literal. The environment does not inherit the model
+        // profile, tool secrets, search path or interpreter startup options.
+        let env = vec![(String::from("PATH"), String::from("/usr/bin:/bin")),
+                       (String::from("LANG"), String::from("C.UTF-8"))];
+        let program = Program { path, args, env, cwd: std::env::current_dir()?,
+                                timeout: Duration::from_secs(24 * 60 * 60) };
+        Ok(Self { program, deny })
+    }
+}
+
+pub struct Cells {
+    base: PathBuf,
+    options: Option<Options>,
+    runtime: Option<Runtime>,
+    sequence: u64,
+}
+
+struct Request {
+    id: String,
+    payload: Option<String>,
+    deadline: Instant,
+    interrupted: bool,
+}
+
+struct Runtime {
+    wire: Wire,
+    ready: bool,
+    pending: Option<Request>,
+}
+
+impl Cells {
+    pub fn new(journal: &Path) -> Self {
+        Self { base: journal.to_path_buf(), options: None, runtime: None, sequence: 0 }
+    }
+
+    pub fn busy(&self) -> bool { self.runtime.as_ref().is_some_and(|state| state.pending.is_some()) }
+    pub fn current(&self) -> Option<&str> {
+        self.runtime.as_ref()?.pending.as_ref().map(|job| job.id.as_str())
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.runtime.as_ref()?.pending.as_ref().map(|job| job.deadline)
+    }
+
+    pub fn watch(&self, fds: &mut Vec<(i32, bool, bool)>) {
+        if let Some(state) = &self.runtime { state.wire.watch(fds); }
+    }
+
+    fn payload(&self, request: Value<'_>, action: &str, id: &str) -> io::Result<String> {
+        let mut data = format!("{{\"type\":{},\"id\":{}", quote(action), quote(id));
+        match action {
+            "execute" => {
+                names(request, &["type", "action", "code"])?;
+                let code = request.get("code").and_then(Value::text).ok_or_else(bad)?;
+                data.push_str(&format!(",\"code\":{}", quote(&code)));
+            }
+            "snapshot" | "restore" => {
+                names(request, &["type", "action"])?;
+                // The session lease also serializes this pair of files.
+                let path = self.base.with_extension("cell");
+                data.push_str(&format!(",\"path\":{}", quote(path.to_str().ok_or_else(bad)?)));
+                if action == "snapshot" {
+                    let manifest = self.base.with_extension("cell-manifest");
+                    data.push_str(&format!(",\"manifest_path\":{}", quote(manifest.to_str().ok_or_else(bad)?)));
+                }
+                data.push_str(",\"max_bytes\":16777216,\"max_variable_bytes\":4194304");
+            }
+            "list_names" => names(request, &["type", "action"])?,
+            _ => return Err(bad()),
+        }
+        data.push('}');
+        Ok(data)
+    }
+
+    pub fn request(&mut self, req: Value<'_>, secret: &str) -> io::Result<String> {
+        let name = req.get("action").and_then(Value::text).ok_or_else(bad)?;
+        let action = name.as_str();
+        if action == "interrupt" {
+            names(req, &["type", "action", "id"])?;
+            let id = req.get("id").and_then(Value::text).ok_or_else(bad)?;
+            let state = self.runtime.as_mut().ok_or_else(bad)?;
+            let job = state.pending.as_mut().filter(|j| j.id == id).ok_or_else(bad)?;
+            if !job.interrupted {
+                if state.ready {
+                    state.wire.send(format!("{{\"type\":\"interrupt\",\"id\":{}}}", quote(&id)))?;
+                }
+                job.interrupted = true;
+                job.deadline = Instant::now() + INTERRUPT;
+            }
+            return Ok(format!("{{\"type\":\"cellInterrupt\",\"id\":{}}}", quote(&id)));
+        }
+        if self.busy() { return Err(io::Error::other("cell program is busy")); }
+        if !secret.is_empty() && req.get("code").and_then(Value::text).is_some_and(|s| s.contains(secret)) {
+            return Err(io::Error::other("cell content includes a configured credential"));
+        }
+        if self.options.is_none() {
+            self.options = Some(Options::load(&config::session_dir()?)?);
+        }
+        let options = self.options.as_ref().ok_or_else(settings_error)?;
+        if action == "tools" {
+            names(req, &["type", "action"])?;
+            return Ok(format!("{{\"type\":\"tools\",\"tools\":{}}}", host::tools(&options.deny)));
+        }
+        let id = format!("c{}", self.sequence.checked_add(1).ok_or_else(bad)?);
+        let wire = self.payload(req, action, &id)?;
+        if self.runtime.is_none() {
+            self.runtime = Some(Runtime {
+                wire: Wire::start(&options.program)?, ready: false, pending: None,
+            });
+        }
+        let state = self.runtime.as_mut().ok_or_else(bad)?;
+        let (payload, timeout) = if state.ready {
+            state.wire.send(wire)?;
+            (None, EXECUTION)
+        } else { (Some(wire), STARTUP) };
+        state.pending = Some(Request { id: id.clone(), payload,
+            deadline: Instant::now() + timeout, interrupted: false });
+        self.sequence += 1;
+        Ok(format!("{{\"type\":\"cellAccepted\",\"id\":{}}}", quote(&id)))
+    }
+
+    pub fn tick(&mut self) -> Vec<(String, String)> {
+        let mut emitted = Vec::new();
+        let (Some(options), Some(state)) = (&self.options, &mut self.runtime) else { return emitted; };
+        if let Err(e) = state.advance(options, &mut emitted) {
+            if let Some(job) = state.pending.take() {
+                let reason = if job.interrupted { String::from("cell interrupted") } else { e.to_string() };
+                emitted.push((job.id.clone(), format!(
+                    "{{\"event\":\"done\",\"id\":{},\"status\":\"error\",\"reason\":{}}}",
+                    quote(&job.id), quote(&reason))));
+            }
+            // Dropping the monitor connection requests cleanup. A subsequent
+            // execute starts a new generation and never resends the old job.
+            self.runtime = None;
+        }
+        emitted
+    }
+}
+
+fn invalid() -> io::Error { io::Error::other("invalid cell event or request identifier") }
+
+fn string(value: Value<'_>, field: &str) -> io::Result<String> {
+    value.get(field).and_then(Value::text).ok_or_else(invalid)
+}
+
+impl Runtime {
+    fn callback(&mut self, obj: Value<'_>, options: &Options) -> io::Result<()> {
+        let key = string(obj, "id")?;
+        if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
+        let data = obj.get("data").ok_or_else(invalid)?;
+        let name = string(data, "type")?;
+        let reply = match host::call(&options.program.cwd, &options.deny, &name, data) {
+            Ok(value) => format!("\"status\":\"ok\",\"result\":{}", value),
+            Err(e) => format!("\"status\":\"error\",\"error\":{}", quote(&e.to_string())),
+        };
+        self.wire.send(format!("{{\"type\":\"host_reply\",\"id\":{},\"data\":{{{}}}}}", quote(&key), reply))
+    }
+
+    fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>) -> io::Result<()> {
+        if self.pending.as_ref().is_some_and(|job| Instant::now() >= job.deadline) {
+            return Err(io::Error::other("cell request timed out"));
+        }
+        for raw in self.wire.step()? {
+            let doc = Document::parse_bytes(&raw).map_err(|_| invalid())?;
+            let obj = doc.root();
+            let kind = string(obj, "event")?;
+            // Never let a conflicting second id or status reinterpret a frame.
+            for name in ["event", "id", "data", "status", "protocol"] {
+                if obj.members().filter(|(key, _)| key == name).count() > 1 { return Err(invalid()); }
+            }
+            if !self.ready {
+                if kind != "ready" || obj.get("protocol").and_then(Value::unsigned) != Some(3) {
+                    return Err(io::Error::other("expected cell protocol 3"));
+                }
+                let job = self.pending.as_mut().ok_or_else(invalid)?;
+                if job.interrupted { return Err(io::Error::other("cell interrupted before startup")); }
+                self.wire.send(job.payload.take().ok_or_else(invalid)?)?;
+                job.deadline = Instant::now() + EXECUTION;
+                self.ready = true;
+                out.push((job.id.clone(), format!("{{\"event\":\"started\",\"pid\":{}}}", self.wire.pid())));
+                continue;
+            }
+            // Unattributed background output cannot complete or supply a
+            // result to a later request.
+            if matches!(kind.as_str(), "stdout" | "stderr" | "display") &&
+                obj.get("id").is_some_and(|id| id.kind() == Kind::Null) { continue; }
+            let job = self.pending.as_ref().ok_or_else(invalid)?;
+            if kind == "host_request" {
+                if job.interrupted { return Err(io::Error::other("callback after interrupt")); }
+                self.callback(obj, options)?;
+                continue;
+            }
+            if string(obj, "id")? != job.id { return Err(invalid()); }
+            match kind.as_str() {
+                "stdout" | "stderr" | "result" => { string(obj, "text")?; }
+                "display" => {
+                    if !obj.get("data").is_some_and(|data| data.kind() == Kind::Object) { return Err(invalid()); }
+                }
+                "error" => { string(obj, "ename")?; string(obj, "evalue")?; }
+                "done" => {
+                    let status = string(obj, "status")?;
+                    if !matches!(status.as_str(), "ok" | "error") { return Err(invalid()); }
+                    if job.interrupted && status == "ok" {
+                        return Err(io::Error::other("cell completed after interrupt"));
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+            out.push((job.id.clone(), obj.raw().to_string()));
+            if kind == "done" { self.pending = None; }
+        }
+        Ok(())
+    }
+}

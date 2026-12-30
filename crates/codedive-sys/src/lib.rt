@@ -65,8 +65,12 @@ pub enum State { Running, Stopping, Complete(Exit) }
 pub fn monitor_entry() -> io::Result<bool> {
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|s| s == monitor::MODE) {
-        if args.next().is_some() { return Err(invalid()); }
-        monitor::run()?;
+        let with_channel = match args.next() {
+            None => false,
+            Some(mode) if mode == monitor::CHANNEL_MODE && args.next().is_none() => true,
+            Some(_) => return Err(invalid()),
+        };
+        monitor::run(with_channel)?;
         return Ok(true);
     }
     Ok(false)
@@ -143,6 +147,20 @@ impl Child {
     /// Spawn the same executable in monitor mode. It uses posix_spawn to
     /// start the trusted workload after reading the exact bounded request.
     pub fn start(command: &Program) -> io::Result<Self> {
+        Self::start_inner(command, None)
+    }
+
+    /// Start with a private application stream on the target's fd 3.
+    /// Poll the child independently of socket EOF. The owner may set its
+    /// endpoint nonblocking. The target should set FD_CLOEXEC on its
+    /// inherited endpoint before launching another executable.
+    pub fn start_channel(command: &Program) -> io::Result<(Child, UnixStream)> {
+        let (owner, application) = UnixStream::pair()?;
+        let child = Self::start_inner(command, Some(application))?;
+        Ok((child, owner))
+    }
+
+    fn start_inner(command: &Program, application: Option<UnixStream>) -> io::Result<Self> {
         let request = monitor::encode(command)?;
         // Resolve our own executable at spawn even after a package update.
         let image = format!("/proc/{}/exe", std::process::id());
@@ -159,9 +177,15 @@ impl Child {
         // This process is the sole waiter for its monitors. Establish
         // waitable children even when the launcher ignored SIGCHLD.
         spawn::reset_child_signal()?;
-        let pid = spawn::spawn(exe, &[monitor::MODE.to_string()], Path::new("/"), &[],
-            &[source.as_raw_fd(), output.as_raw_fd(), errors.as_raw_fd(), monitor_end.as_raw_fd()])?;
+        let mut args = vec![monitor::MODE.to_string()];
+        let mut fds = vec![source.as_raw_fd(), output.as_raw_fd(), errors.as_raw_fd(), monitor_end.as_raw_fd()];
+        if let Some(stream) = &application {
+            args.push(monitor::CHANNEL_MODE.to_string());
+            fds.push(stream.as_raw_fd());
+        }
+        let pid = spawn::spawn(exe, &args, Path::new("/"), &[], &fds)?;
         let mut control = Monitor { channel, pid, starting: true };
+        drop(application);
         drop(monitor_end);
         drop(source);
         drop(output);

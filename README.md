@@ -124,6 +124,10 @@ The first output line gives the session ID, process ID and local Unix socket. In
 
 The socket serves at most 64 clients and accepts UTF-8 JSON lines up to 128 KiB including the line feed. A partial line expires after 10 seconds from its first byte. Set `--message-timeout-ms` to 1 through 60000 to change that deadline. Keep the directory private. Other processes running as the same user can access this chat.
 
+### Add a cell program
+
+A session can keep a trusted external program alive for successive code requests. Cells are disabled by default. Only your private Codedive settings can select an executable. The session socket supports cell execution, interruption, file reads through host callbacks, snapshots and explicit restore. See [the cell protocol](docs/cells.md) for configuration, the scope of host permissions and a worked sequence. A cell program has your account's privileges.
+
 ## Manage several live chats
 
 Start the session manager in one terminal. This example uses an OpenAI-compatible HTTP server on port 8080. Replace `example-model` with its model ID. Use the same private directory in both terminals.
@@ -186,7 +190,10 @@ bun crates/codedive-cli/probe/typing.ts "$bin" --extended
 bun crates/codedive-cli/probe/guard.ts "$bin" --extended
 bun crates/codedive-cli/probe/scroll.ts "$bin" --extended
 bun crates/codedive-cli/probe/slow.ts "$bin"
+bun tests/cell/cell.ts "$bin"
 ```
+
+The cell test uses a deterministic peer under `tests/cell` and requires `/usr/bin/python3` version 3.10 or newer. It exercises protocol handling and recovery. It never installs the peer or evaluates arbitrary code.
 
 Run the manager crash probes inside a disposable Linux container with an init process, a private PID namespace and read-only `/sys`. Run `bun crates/codedive-cli/probe/door-race.ts "$bin" --early-bind` directly under that init to check delayed socket readiness and response loss. A read-only list retries once if the connection closes without any reply bytes. A partial response or a failed mutation requires explicit reconciliation. Use `bun crates/codedive-cli/probe/door.ts "$bin" --extended` and `bun crates/codedive-cli/probe/restart.ts "$bin"`. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).
 

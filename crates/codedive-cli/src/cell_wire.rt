@@ -1,0 +1,85 @@
+//! Bounded JSON lines over a dedicated application socket. Exit status
+//! and cancellation travel over the process monitor's separate channel.
+use codedive_sys::{Child, Program, State};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+
+const LIMIT: usize = 32 * 1024 * 1024;
+const BACKLOG: usize = 4 * 1024 * 1024;
+
+pub struct Wire {
+    child: Child,
+    socket: UnixStream,
+    partial: Vec<u8>,
+    output: Vec<u8>,
+    sent: usize,
+}
+
+impl Wire {
+    pub fn start(spec: &Program) -> io::Result<Self> {
+        let (mut child, socket) = Child::start_channel(spec)?;
+        child.close_input();
+        socket.set_nonblocking(true)?;
+        Ok(Self { child, socket, partial: Vec::new(), output: Vec::new(), sent: 0 })
+    }
+
+    pub fn pid(&self) -> i32 { self.child.pid() }
+
+    pub fn watch(&self, fds: &mut Vec<(i32, bool, bool)>) {
+        for fd in self.child.readers() { fds.push((fd, true, false)); }
+        fds.push((self.socket.as_raw_fd(), true, self.sent < self.output.len()));
+    }
+
+    pub fn send(&mut self, frame: String) -> io::Result<()> {
+        if frame.contains('\n') || self.output.len() + frame.len() + 1 > BACKLOG {
+            return Err(io::Error::other("cell write limit exceeded"));
+        }
+        self.output.extend_from_slice(frame.as_bytes());
+        self.output.push(b'\n');
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.sent == self.output.len() { return Ok(()); }
+        match self.socket.write(&self.output[self.sent..]) {
+            Ok(0) => return Err(io::Error::other("cell channel closed during write")),
+            Ok(count) => self.sent += count,
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(e) => return Err(e),
+        }
+        if self.sent == self.output.len() {
+            self.output.clear();
+            self.sent = 0;
+        }
+        Ok(())
+    }
+
+    pub fn step(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        // Raw stdout and stderr are not protocol data. Drain both so a
+        // verbose program cannot fill a pipe and block its control path.
+        if let State::Complete(_) = self.child.poll(|_, _| Ok(()))? {
+            return Err(io::Error::other("cell process exited"));
+        }
+        self.flush()?;
+        let mut batch = Vec::new();
+        let mut buffer = [0; 8192];
+        let n = match self.socket.read(&mut buffer) {
+            Ok(0) => return Err(io::Error::other("cell channel closed")),
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => return Ok(batch),
+            Err(e) => return Err(e),
+        };
+        for part in buffer[..n].split_inclusive(|&b| b == b'\n') {
+            if self.partial.len() + part.len() > LIMIT {
+                return Err(io::Error::other("oversized cell event"));
+            }
+            self.partial.extend_from_slice(part);
+            if part.ends_with(b"\n") {
+                self.partial.pop();
+                batch.push(std::mem::take(&mut self.partial));
+            }
+        }
+        Ok(batch)
+    }
+}

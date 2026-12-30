@@ -23,6 +23,7 @@ for unit in json message session tui cli; do
     if [[ $unit == cli && $(uname -s) == Darwin ]]; then
         # Only the external macOS control needs the Darwin open(2) flag.
         sed -i '' -e 's/NONBLOCK: i32 = 0o4000;/NONBLOCK: i32 = 0x04;/' "$scratch/cli/input.rs"
+        sed -i '' -e 's/0o404000/0x104/g' "$scratch/cli/host.rs"
     fi
     name=codedive_$unit
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
@@ -74,4 +75,5 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/typing.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/scroll.ts "$scratch/print-control" --extended
+    bun tests/cell/cell.ts "$scratch/print-control"
 fi
