@@ -8,6 +8,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -72,11 +73,50 @@ pub(crate) fn invalid() -> io::Error {
 
 fn empty() -> Document { Document::parse("{}").unwrap() }
 
+// Mask JSONC syntax without moving any value span, including spans following UTF-8 comments.
 fn parse(path: &Path, bytes: &[u8]) -> Result<Document, Diagnostic> {
-    let doc = Document::parse_bytes(bytes)
-        .map_err(|e| diagnostic(path, bytes, e.offset(), Issue::InvalidJson))?;
+    let error = |at| diagnostic(path, bytes, at, Issue::InvalidJson);
+    std::str::from_utf8(bytes).map_err(|e| error(e.valid_up_to()))?;
+    let mut clean = bytes.to_vec();
+    let mut i = 0;
+    let mut last = None;
+    let mut quoted = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quoted {
+            if b == b'\\' { i += 1; }
+            else if b == b'"' { quoted = false; }
+        } else if b == b'/' && matches!(bytes.get(i+1), Some(b'/' | b'*')) {
+            let start = i;
+            let block = bytes[i+1] == b'*';
+            i += 2;
+            if block {
+                while i + 1 < bytes.len() && &bytes[i..i+2] != b"*/" { i += 1; }
+                if i + 1 >= bytes.len() { return Err(error(start)); }
+                i += 2;
+            } else {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { i += 1; }
+            }
+            for byte in &mut clean[start..i] {
+                if !matches!(*byte, b'\n' | b'\r') { *byte = b' '; }
+            }
+            continue;
+        } else if !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            if matches!(b, b'}' | b']') {
+                if let Some(comma) = last.filter(|&j| bytes[j] == b',') {
+                    if !matches!(clean[..comma].iter().rev().find(|b| !b.is_ascii_whitespace()), Some(b'[' | b'{' | b',')) {
+                        clean[comma] = b' ';
+                    }
+                }
+            }
+            quoted = b == b'"';
+            last = Some(i);
+        }
+        i += 1;
+    }
+    let doc = Document::parse_bytes(&clean).map_err(|e| error(e.offset()))?;
     if doc.root().kind() != Kind::Object {
-        let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+        let start = clean.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
         return Err(diagnostic(path, bytes, start, Issue::ExpectedObject));
     }
     Ok(doc)
@@ -92,7 +132,7 @@ fn open(path: &Path, lock: bool) -> io::Result<File> {
     let file = OpenOptions::new().read(true).write(lock).create(lock)
         .mode(0o600).custom_flags(flags).open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() > 1 { return Err(invalid()); }
+    if !meta.is_file() || lock && meta.nlink() > 1 { return Err(invalid()); }
     Ok(file)
 }
 
@@ -109,16 +149,82 @@ fn read(path: &Path) -> io::Result<Option<(Vec<u8>, u32)>> {
     Ok(Some((bytes, mode)))
 }
 
-fn load(path: &Path, issues: &mut Vec<Diagnostic>) -> Option<Document> {
-    let result = match read(path) {
-        Ok(None) => return None,
-        Ok(Some((bytes, _))) => parse(path, &bytes),
-        Err(_) => Err(diagnostic(path, &[], 0, Issue::Unreadable)),
+fn resolved(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(target) => Ok(target),
+        Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => Ok(path.to_path_buf()),
+        Err(_) => Err(invalid()),
+    }
+}
+
+fn load(path: &Path, project: Option<&Path>, issues: &mut Vec<Diagnostic>) -> Option<Document> {
+    let read_target = || {
+        let target = match fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => {
+                if let (Some(root), Some(dir)) = (project, path.parent()) {
+                    if dir.is_symlink() && !fs::canonicalize(dir)?.starts_with(fs::canonicalize(root)?) {
+                        return Err(invalid());
+                    }
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(root) = project {
+            if !target.starts_with(fs::canonicalize(root)?) { return Err(invalid()); }
+        }
+        read(&target)
     };
-    Some(result.unwrap_or_else(|error| {
-        issues.push(error);
-        empty()
-    }))
+    let (bytes, _) = match read_target() {
+        Ok(None) => return None,
+        Ok(Some(file)) => file,
+        Err(_) => {
+            issues.push(diagnostic(path, &[], 0, Issue::Unreadable));
+            return Some(empty());
+        }
+    };
+    let doc = parse(path, &bytes).unwrap_or_else(|e| { issues.push(e); empty() });
+    if project.is_some() {
+        let mut position = Position::start();
+        for (key, at, _, _) in members(&doc) {
+            if forbidden(&key) {
+                issues.push(position.at(path, &bytes, at, Issue::BlockedProjectKey(key)));
+            }
+        }
+    }
+    Some(doc)
+}
+
+// Kernel locks vanish at process exit. Also recover Prime's abandoned empty lock directories.
+fn acquire(target: &Path) -> io::Result<File> {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".lock");
+    let path = PathBuf::from(name);
+    // Reuse the open descriptor under contention. Never steal a live kernel lock based on its age.
+    let mut handle = None;
+    for _ in 0..200 {
+        if handle.is_none() && path.is_dir() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_symlink() { return Err(invalid()); }
+            if meta.modified()?.elapsed().is_ok_and(|age| age >= Duration::from_secs(10)) {
+                match fs::remove_dir(&path) {
+                    Ok(()) => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            let file = match handle.take() { Some(file) => file, None => open(&path, true)? };
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(fs::TryLockError::WouldBlock) => handle = Some(file),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(io::Error::new(ErrorKind::WouldBlock, "settings lock busy"))
 }
 
 // Walk only the validated outer object's punctuation. Value spans come from the
@@ -140,6 +246,71 @@ fn members(doc: &Document) -> impl Iterator<Item = (String, usize, usize, Value<
         cursor += value.raw().len();
         (key, start, pos, value)
     })
+}
+
+fn object(fields: BTreeMap<String, String>) -> String {
+    let parts = fields.into_iter().map(|(k, v)| format!("{}:{v}", quote(&k))).collect::<Vec<_>>();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn fields(value: Value<'_>) -> BTreeMap<String, String> {
+    value.members().map(|(k,v)| (k, v.raw().to_string())).collect()
+}
+
+// Normalize each scope independently so a legacy project preference can override a modern one.
+fn normalize(root: Value<'_>, project: bool) -> Document {
+    let mut out = fields(root);
+    if let Some(mode) = out.remove("queueMode") {
+        out.entry("steeringMode".into()).or_insert(mode);
+    }
+    if let Some(flag) = out.remove("websockets") {
+        if matches!(flag.as_str(), "true" | "false") {
+            out.entry("transport".into()).or_insert(quote(if flag == "true" { "websocket" } else { "sse" }));
+        }
+    }
+    if let Some(skills) = root.get("skills").filter(|v| v.kind() == Kind::Object) {
+        out.remove("skills");
+        if let Some(flag) = skills.get("enableSkillCommands") {
+            out.entry("enableSkillCommands".into()).or_insert_with(|| flag.raw().into());
+        }
+        if let Some(list) = skills.get("customDirectories").filter(|v| v.kind() == Kind::Array && !v.is_empty()) {
+            out.insert("skills".into(), list.raw().into());
+        }
+    }
+    if let Some(retry) = root.get("retry").filter(|v| v.get("maxDelayMs").is_some()) {
+        let mut settings = fields(retry);
+        settings.remove("maxDelayMs");
+        let provider = retry.get("provider");
+        if let Some(delay) = retry.get("maxDelayMs").filter(|v| v.kind() == Kind::Number) {
+            if provider.is_none_or(|v| v.kind() == Kind::Object) {
+                let mut p = provider.map(fields).unwrap_or_default();
+                p.entry("maxRetryDelayMs".into()).or_insert_with(|| delay.raw().into());
+                settings.insert("provider".into(), object(p));
+            }
+        }
+        out.insert("retry".into(), object(settings));
+    }
+    if root.get("markdown").is_some_and(|v| v.kind() != Kind::Object) { out.remove("markdown"); }
+    if let Some(t) = root.get("telemetry") {
+        out.remove("telemetry");
+        if project {
+            if t.boolean().or_else(|| t.get("enabled")?.boolean()) == Some(false) {
+                out.insert("telemetry".into(), r#"{"enabled":false}"#.into());
+            }
+        } else if let Some(flag) = t.boolean() {
+            out.insert("telemetry".into(), format!(r#"{{"enabled":{flag}}}"#));
+        } else if t.kind() == Kind::Object { out.insert("telemetry".into(), t.raw().into()); }
+    }
+    if project {
+        out.retain(|k, _| !forbidden(k));
+        out.remove("images");
+        if let Some(images) = root.get("images").filter(|v| v.kind() == Kind::Object) {
+            let mut image = fields(images);
+            if images.get("blockImages").and_then(Value::boolean) != Some(true) { image.remove("blockImages"); }
+            out.insert("images".into(), object(image));
+        }
+    }
+    Document::parse(&object(out)).unwrap()
 }
 
 // Only objects merge. Null in the overlay means "leave the inherited value".
@@ -187,27 +358,14 @@ impl Store {
 
     pub fn load(&self) -> Snapshot {
         let mut diagnostics = Vec::new();
-        let user = load(&self.user.join("settings.json"), &mut diagnostics).unwrap_or_else(empty);
+        let raw = load(&self.user.join("settings.json"), None, &mut diagnostics).unwrap_or_else(empty);
+        let user = normalize(raw.root(), false);
         for dir in [".codedive", ".pi"] {
-            let folder = self.project.join(dir);
-            let path = folder.join("settings.json");
-            if folder.is_symlink() {
-                diagnostics.push(diagnostic(&path, &[], 0, Issue::Unreadable));
-                break;
-            }
-            let Some(doc) = load(&path, &mut diagnostics) else { continue };
-            let mut safe = BTreeMap::new();
-            let mut position = Position::start();
-            for (key, at, _, value) in members(&doc) {
-                if forbidden(&key) {
-                    diagnostics.push(position.at(&path, doc.raw().as_bytes(), at,
-                        Issue::BlockedProjectKey(key)));
-                } else {
-                    safe.insert(key, value);
-                }
-            }
+            let path = self.project.join(dir).join("settings.json");
+            let Some(doc) = load(&path, Some(&self.project), &mut diagnostics) else { continue };
+            let project = normalize(doc.root(), true);
             let mut merged = String::new();
-            merge(user.root(), safe, &mut merged);
+            merge(user.root(), project.root().members().collect(), &mut merged);
             return Snapshot { settings: Document::parse(&merged).unwrap(), diagnostics };
         }
         Snapshot { settings: user, diagnostics }
@@ -215,7 +373,7 @@ impl Store {
 
     pub(crate) fn models(&self, issues: &mut Vec<Diagnostic>) -> (PathBuf, Document) {
         let path = self.user.join("models.json");
-        let doc = load(&path, issues).unwrap_or_else(empty);
+        let doc = load(&path, None, issues).unwrap_or_else(empty);
         (path, doc)
     }
 
@@ -227,31 +385,29 @@ impl Store {
     pub(crate) fn transaction<'a>(&self, changes: impl FnOnce(&Document)
         -> io::Result<Vec<(&'a str, String)>>) -> io::Result<()> {
         fs::create_dir_all(&self.user)?;
-        // Keep this inode stable across renames and re-read only under its lock.
-        let lock = open(&self.user.join("settings.json.lock"), true)?;
-        lock.lock()?;
-        let path = self.user.join("settings.json");
+        let path = resolved(&self.user.join("settings.json"))?;
+        let dir = path.parent().ok_or_else(invalid)?;
+        let _lock = acquire(&path)?;
         let (bytes, mode) = read(&path)?.unwrap_or_else(|| (b"{}\n".to_vec(), 0o600));
         let mut doc = parse(&path, &bytes).map_err(|_| invalid())?;
+        let mut text = std::str::from_utf8(&bytes).map_err(|_| invalid())?.to_string();
         for (key, raw) in changes(&doc)? {
-            doc = replace(&doc, key, &raw)?;
+            replace(&mut text, &doc, key, &raw)?;
+            doc = parse(&path, text.as_bytes()).map_err(|_| invalid())?;
         }
-        if bytes != doc.raw().as_bytes() {
-            publish(&self.user, &path, mode, doc.raw().as_bytes())?;
-        }
+        if bytes != text.as_bytes() { publish(dir, &path, mode, text.as_bytes())?; }
         Ok(())
     }
 }
 
-fn replace(doc: &Document, key: &str, raw: &str) -> io::Result<Document> {
+fn replace(text: &mut String, doc: &Document, key: &str, raw: &str) -> io::Result<()> {
     let value = Document::parse(raw).map_err(|_| invalid())?;
-    let mut text = doc.raw().to_string();
     let token = value.root().raw();
     if let Some((_, _, start, old)) = members(doc).filter(|(k, ..)| k == key).last() {
         text.replace_range(start..start + old.raw().len(), token);
     } else {
-        let end = text.rfind('}').ok_or_else(invalid)?;
-        let before = text[..end].trim_end();
+        let end = doc.raw().rfind('}').ok_or_else(invalid)?;
+        let before = doc.raw()[..end].trim_end();
         let sep = if doc.root().is_empty() { "" } else { "," };
         let indent = if text[..end].contains('\n') {
             let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -261,7 +417,7 @@ fn replace(doc: &Document, key: &str, raw: &str) -> io::Result<Document> {
         text.insert_str(before.len(), &format!("{}{}{}: {}", sep, indent, quote(key), token));
     }
     if text.len() as u64 > LIMIT { return Err(invalid()); }
-    Document::parse(&text).map_err(|_| invalid())
+    Ok(())
 }
 
 struct Temp(PathBuf);
