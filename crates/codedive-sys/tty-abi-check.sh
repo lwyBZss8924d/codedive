@@ -36,6 +36,7 @@ _Static_assert(sizeof(struct winsize) == 8 && _Alignof(struct winsize) == 2 &&
                offsetof(struct winsize, ws_row) == 0 && offsetof(struct winsize, ws_col) == 2 &&
                offsetof(struct winsize, ws_xpixel) == 4 && offsetof(struct winsize, ws_ypixel) == 6, "winsize layout");
 _Static_assert(TIOCGWINSZ == 0x5413UL && F_DUPFD_CLOEXEC == 1030, "ioctl and fcntl requests");
+_Static_assert(FIONREAD == 0x541b && sizeof(int) == 4, "pipe byte count");
 _Static_assert(_Generic(&ioctl, int (*)(int, unsigned long, ...): 1, default: 0), "ioctl prototype");
 _Static_assert(_Generic(&fcntl, int (*)(int, int, ...): 1, default: 0), "fcntl prototype");
 _Static_assert(_Generic(&isatty, int (*)(int): 1, default: 0), "isatty prototype");

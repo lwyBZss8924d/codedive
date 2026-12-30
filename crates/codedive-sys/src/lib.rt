@@ -111,6 +111,8 @@ pub struct Child {
     input: Option<UnixStream>,
     out: Option<PipeReader>,
     err: Option<PipeReader>,
+    final_out: Option<usize>,
+    final_err: Option<usize>,
     partial: [u8; 4],
     filled: usize,
     reason: Reason,
@@ -162,6 +164,7 @@ impl Child {
         if leader <= 1 { return Err(invalid()); }
         control.channel.set_nonblocking(true)?;
         Ok(Self { control, leader, input: Some(input), out: Some(out), err: Some(err),
+            final_out: None, final_err: None,
             partial: [0; 4], filled: 0, reason: Reason::Exited, sent: false,
             forced: false, status: None, done: None })
     }
@@ -219,9 +222,17 @@ impl Child {
     /// a child that has received SIGKILL but has not exited.
     pub fn poll(&mut self, mut consume: impl FnMut(Stream, &[u8]) -> io::Result<()>) -> io::Result<State> {
         if let Some(exit) = self.done { return Ok(State::Complete(exit)); }
-        drain(&mut self.out, Stream::Out, &mut consume)?;
-        drain(&mut self.err, Stream::Err, &mut consume)?;
         self.receive()?;
+        // The monitor reports a status only after reaping the whole
+        // group. Snapshot the bytes now available on each pipe once.
+        // A detached writer must neither keep the handle alive forever
+        // nor make us abandon data already queued by the group.
+        if self.status.is_some() {
+            snapshot(&self.out, &mut self.final_out)?;
+            snapshot(&self.err, &mut self.final_err)?;
+        }
+        drain(&mut self.out, &mut self.final_out, Stream::Out, &mut consume)?;
+        drain(&mut self.err, &mut self.final_err, Stream::Err, &mut consume)?;
         if let Some(raw) = self.status {
             if self.control.reaped()? && self.out.is_none() && self.err.is_none() {
                 self.close_input();
@@ -241,26 +252,39 @@ impl Child {
     /// Borrow these descriptors only until the next mutable call.
     pub fn readers(&self) -> Vec<i32> {
         let mut result = Vec::new();
-        if self.status.is_none() { result.push(self.control.channel.as_raw_fd()); }
+        if self.control.pid != 0 { result.push(self.control.channel.as_raw_fd()); }
         if let Some(reader) = &self.out { result.push(reader.as_raw_fd()); }
         if let Some(reader) = &self.err { result.push(reader.as_raw_fd()); }
         result
     }
 }
 
-fn drain(pipe: &mut Option<PipeReader>, stream: Stream,
+fn snapshot(pipe: &Option<PipeReader>, remaining: &mut Option<usize>) -> io::Result<()> {
+    if let Some(reader) = pipe {
+        if remaining.is_none() { *remaining = Some(terminal::buffered(reader.as_raw_fd())?); }
+    }
+    Ok(())
+}
+
+fn drain(pipe: &mut Option<PipeReader>, remaining: &mut Option<usize>, stream: Stream,
          consume: &mut impl FnMut(Stream, &[u8]) -> io::Result<()>) -> io::Result<()> {
     let mut data = [0; 32768];
     if let Some(reader) = pipe.as_mut() {
         for _ in 0..32 {
-            match reader.read(&mut data) {
+            let limit = remaining.unwrap_or(data.len()).min(data.len());
+            if limit == 0 { break; }
+            match reader.read(&mut data[..limit]) {
                 Ok(0) => { *pipe = None; break; }
-                Ok(n) => consume(stream, &data[..n])?,
+                Ok(n) => {
+                    if let Some(left) = remaining { *left -= n; }
+                    consume(stream, &data[..n])?;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
     }
+    if *remaining == Some(0) { *pipe = None; }
     Ok(())
 }
