@@ -42,11 +42,18 @@ const ROWS: &[Row] = &[
     (54, "Retry", "429 heals after about the wait that the server asked for, 400 is asked once, a cut stream gives the final text once", row54),
 ];
 
+fn select(rows: &[u32]) -> Result<Vec<&'static Row>, Vec<u32>> {
+    let missing: Vec<_> = rows.iter().copied().filter(|id| !ROWS.iter().any(|r| r.0 == *id)).collect();
+    if !missing.is_empty() { return Err(missing); }
+    Ok(ROWS.iter().filter(|r| rows.is_empty() || rows.contains(&r.0)).collect())
+}
+
 pub fn run(rows: &[u32]) {
-    for (row, name, expected, check) in ROWS {
-        if !rows.is_empty() && !rows.contains(row) {
-            continue;
-        }
+    let selected = select(rows).unwrap_or_else(|missing| {
+        eprintln!("unregistered row IDs: {missing:?}");
+        std::process::exit(2);
+    });
+    for (row, name, expected, check) in selected {
         let start = Instant::now();
         let result = check();
         let failure = crate::common::take_failure();
@@ -871,6 +878,16 @@ fn row54() -> Seen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_requires_every_requested_row_before_trials() {
+        assert_eq!(select(&[]).unwrap().len(), 29);
+        assert_eq!(select(&[4]).unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), [4]);
+        for rows in [&[1][..], &[1, 4], &[4, 1]] {
+            assert_eq!(select(rows).unwrap_err(), [1]);
+        }
+        assert_eq!(select(&[1, 4, 2]).unwrap_err(), [1, 2]);
+    }
 
     fn response(rule: &str) -> Request {
         let at = Instant::now();
