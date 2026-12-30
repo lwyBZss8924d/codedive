@@ -1,0 +1,330 @@
+#![dialect(Rust)]
+
+use super::{Api, Format, Model, Replay, Reply, Request, Result, call, count, optional, parse, required, string, text, thought};
+use codedive_json::{Kind, Value, quote};
+use codedive_message::{BlockKind, Content, Message, Role, StopReason};
+use std::collections::BTreeMap;
+
+const REASONING: [&str;3] = ["reasoning_content","reasoning","reasoning_text"];
+
+pub struct Options<'a> {
+    pub system: Option<&'a str>,
+    pub tools: Option<Value<'a>>,
+    pub effort: Option<&'a str>,
+    pub max_tokens: Option<u64>,
+    pub stream: bool,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self {system:None, tools:None, effort:None, max_tokens:None, stream:true}
+    }
+}
+
+fn chat_id(model: Model<'_>, id: &str, n: usize) -> String {
+    if model.api() == Api::Mistral {
+        if id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()) { return id.to_string(); }
+        return format!("c{:08}",n);
+    }
+    if let Some((prefix,_)) = id.split_once('|') {
+        return prefix.chars().take(40).map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    }
+    if model.provider == "openai" { id.chars().take(40).collect() } else { id.to_string() }
+}
+
+fn user(m: Message<'_>) -> Result<String> {
+    let mut parts = Vec::new();
+    match m.content().ok_or("user content")? {
+        Content::Text(s) => return Ok(quote(&s)),
+        Content::Blocks(blocks) => for b in blocks.iter() {
+            if let Some(t) = b.text() { parts.push(text(&t)); }
+            else if let Some(image) = b.image() {
+                let mime = image.mime_type().ok_or("mimeType")?;
+                if !mime.starts_with("image/") { return Err("image"); }
+                let url = format!("data:{};base64,{}",mime,image.data().ok_or("image")?);
+                parts.push(format!(r#"{{"type":"image_url","image_url":{{"url":{}}}}}"#,quote(&url)));
+            } else { return Err("user block"); }
+        },
+    }
+    Ok(format!("[{}]",parts.join(",")))
+}
+
+pub(super) fn messages(model: Model<'_>, history: &[Message<'_>], system: Option<&str>) -> Result<Vec<String>> {
+    let mistral = model.api() == Api::Mistral;
+    let mut out = Vec::new();
+    let mut pending = BTreeMap::new();
+    let mut used = std::collections::BTreeSet::new();
+    if let Some(s) = system { out.push(format!(r#"{{"role":"system","content":{}}}"#,quote(s))); }
+    for &m in history {
+        if let Some(result) = m.tool_result() {
+            let id = result.tool_call_id().ok_or("result id")?;
+            let (wire,name): (String,String) = pending.remove(&id).ok_or("orphan result")?;
+            if result.tool_name().is_some_and(|s| s!=name) { return Err("result name"); }
+            let s = m.text().ok_or("result content")?;
+            let body = if mistral { format!(r#"[{}],"name":{}"#,text(&s),quote(&name)) } else { quote(&s) };
+            out.push(format!(r#"{{"role":"tool","tool_call_id":{},"content":{}}}"#,quote(&wire),body));
+            continue;
+        }
+        if !pending.is_empty() { return Err("missing result"); }
+        match m.role() {
+            Some(Role::User) => out.push(format!(r#"{{"role":"user","content":{}}}"#,user(m)?)),
+            Some(Role::Assistant) => {
+                if matches!(m.stop_reason(),Some(StopReason::Error | StopReason::Aborted)) { continue; }
+                let Some(Content::Blocks(blocks)) = m.content() else { return Err("assistant content"); };
+                let mut visible = String::new();
+                let mut reasoning = Vec::new();
+                let mut field = String::new();
+                let mut calls = Vec::new();
+                for b in blocks.iter() {
+                    match b.kind() {
+                        BlockKind::Text => visible.push_str(&b.text().ok_or("text")?),
+                        BlockKind::Thinking => {
+                            let hidden = b.redacted() == Some(true);
+                            let s = b.thinking().unwrap_or_default();
+                            if hidden || s.is_empty() { continue; }
+                            let sig = b.thinking_signature().unwrap_or_default();
+                            if model.identity(m,hidden) == Replay::Original && (mistral || REASONING.contains(&sig.as_str())) {
+                                if field.is_empty() { field = sig; }
+                                reasoning.push(s);
+                            } else { visible.push_str(&s); visible.push_str("\n\n"); }
+                        }
+                        BlockKind::ToolCall => {
+                            let call = b.tool_call().ok_or("call")?;
+                            let id = call.id().ok_or("id")?;
+                            let name = call.name().ok_or("name")?;
+                            let wire = chat_id(model,&id,used.len());
+                            if id.trim().is_empty() || wire.trim().is_empty() || name.trim().is_empty()
+                                || pending.contains_key(&id) || pending.values().any(|(v,_)| v==&wire) {
+                                return Err("ambiguous call");
+                            }
+                            let wire = super::unique_call_id(wire,&mut used);
+                            let args = call.arguments().ok_or("arguments")?;
+                            calls.push(format!(r#"{{"type":"function","id":{},"function":{{"name":{},"arguments":{}}}}}"#,
+                                quote(&wire),quote(&name),quote(args.raw())));
+                            pending.insert(id,(wire,name));
+                        }
+                        _ => return Err("assistant block"),
+                    }
+                }
+                let mut fields = vec![r#""role":"assistant""#.to_string()];
+                if mistral && !reasoning.is_empty() {
+                    let mut parts = vec![format!(r#"{{"type":"thinking","thinking":[{}]}}"#,text(&reasoning.join("\n")))];
+                    if !visible.is_empty() { parts.push(text(&visible)); }
+                    fields.push(format!(r#""content":[{}]"#,parts.join(",")));
+                } else {
+                    if !reasoning.is_empty() { fields.push(format!("{}:{}",quote(&field),quote(&reasoning.join("\n")))); }
+                    fields.push(format!(r#""content":{}"#,quote(&visible)));
+                }
+                if !calls.is_empty() { fields.push(format!(r#""tool_calls":[{}]"#,calls.join(","))); }
+                out.push(format!("{{{}}}",fields.join(",")));
+            }
+            _ => return Err("message role"),
+        }
+    }
+    if !pending.is_empty() { return Err("missing result"); }
+    Ok(out)
+}
+
+pub fn request(model: Model<'_>, history: &[Message<'_>], opts: &Options<'_>, key: &str) -> Result<Request> {
+    let calls = history.iter().any(|m| m.tool_result().is_some());
+    if model.route(opts.stream,opts.effort.is_some(),calls || opts.tools.is_some())? != Format::Chat {
+        return Err("wrong API");
+    }
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) { return Err("credential"); }
+    let items = messages(model,history,opts.system)?;
+    let mut fields = vec![format!(r#""model":{},"messages":[{}],"stream":{},"store":false"#,
+        quote(model.id),items.join(","),opts.stream)];
+    if opts.stream { fields.push(r#""stream_options":{"include_usage":true}"#.to_string()); }
+    if let Some(n) = opts.max_tokens {
+        if n == 0 { return Err("max_tokens"); }
+        fields.push(format!(r#""max_completion_tokens":{}"#,n));
+    }
+    if let Some(effort) = opts.effort {
+        if !matches!(effort,"minimal"|"low"|"medium"|"high"|"xhigh"|"max") { return Err("effort"); }
+        fields.push(format!(r#""reasoning_effort":{}"#,quote(effort)));
+    }
+    let mut tools = Vec::new();
+    if let Some(list) = opts.tools {
+        if list.kind()!=Kind::Array { return Err("tools"); }
+        for t in list.items() {
+            let name = string(t,"name")?;
+            let desc = optional(t,"description")?.unwrap_or_default();
+            let schema = required(t,"parameters")?;
+            if name.trim().is_empty() || schema.kind()!=Kind::Object { return Err("definition"); }
+            tools.push(format!(r#"{{"type":"function","function":{{"name":{},"description":{},"parameters":{}}}}}"#,
+                quote(&name),quote(&desc),schema.raw()));
+        }
+    }
+    if calls || !tools.is_empty() { fields.push(format!(r#""tools":[{}]"#,tools.join(","))); }
+    Ok(Request {
+        path:"/v1/chat/completions".to_string(),
+        headers:vec![("authorization".to_string(),format!("Bearer {}",key)),
+            ("content-type".to_string(),"application/json".to_string()),("user-agent".to_string(),"codedive/0.1.0".to_string())],
+        body:parse(format!("{{{}}}",fields.join(",")).as_bytes())?,
+    })
+}
+
+fn usage(u: Value<'_>) -> Result<Option<[u64;4]>> {
+    if u.get("prompt_tokens").is_none() || u.get("completion_tokens").is_none() { return Ok(None); }
+    let prompt = count(u,"prompt_tokens")?;
+    let details = u.get("prompt_tokens_details");
+    let cached = match details.filter(|v| v.get("cached_tokens").is_some()) {
+        Some(v) => count(v,"cached_tokens")?,
+        None => count(u,"prompt_cache_hit_tokens")?,
+    };
+    let write = match details { Some(v) => count(v,"cache_write_tokens")?, None => 0 };
+    let independent = ["cost","is_byok","cost_details"].iter().any(|k| u.get(k).is_some());
+    let read = if cached < write || (independent && cached.checked_add(write).is_some_and(|n| n<=prompt)) {
+        cached
+    } else { cached - write };
+    let input = prompt.checked_sub(read).and_then(|n| n.checked_sub(write)).ok_or("cache counts")?;
+    Ok(Some([input,count(u,"completion_tokens")?,read,write]))
+}
+
+#[derive(Default)]
+struct Tool {
+    index: u64,
+    id: String,
+    name: String,
+    args: String,
+}
+
+#[derive(Default)]
+struct State {
+    reply: Reply,
+    reason: Option<String>,
+    calls: Vec<Tool>,
+    thinking: String,
+    field: String,
+    visible: String,
+}
+
+impl State {
+    fn chunk(&mut self, v: Value<'_>, streaming: bool, mistral: bool) -> Result<()> {
+        if v.get("error").is_some() { return Err("provider error"); }
+        if let Some(id) = optional(v,"id")? {
+            if self.reply.id.as_ref().is_some_and(|prior| prior!=&id) { return Err("mixed responses"); }
+            self.reply.id = Some(id);
+        }
+        if let Some(model) = optional(v,"model")? { self.reply.model = Some(model); }
+        let choices = required(v,"choices")?;
+        if choices.kind()!=Kind::Array || choices.len()>1 { return Err("one choice required"); }
+        let choice = choices.at(0);
+        if let Some(u) = v.get("usage").filter(|u| u.kind()==Kind::Object).or_else(|| choice?.get("usage")) {
+            self.reply.usage = usage(u)?;
+        }
+        let Some(c) = choice else { return Ok(()); };
+        if self.reason.is_some() || count(c,"index")? != 0 { return Err("unexpected choice"); }
+        self.reason = optional(c,"finish_reason")?;
+        let d = required(c,if streaming { "delta" } else { "message" })?;
+        if d.kind()!=Kind::Object || optional(d,"role")?.is_some_and(|s| s!="assistant") { return Err("role"); }
+        for key in REASONING {
+            if let Some(s) = optional(d,key)?.filter(|s| !s.is_empty()) {
+                if self.field.is_empty() { self.field = key.to_string(); }
+                self.thinking.push_str(&s);
+                break;
+            }
+        }
+        if mistral && d.get("content").is_some_and(|v| v.kind()==Kind::Array) {
+            for b in required(d,"content")?.items() {
+                match string(b,"type")?.as_str() {
+                    "thinking" => for t in required(b,"thinking")?.items() { self.thinking.push_str(&string(t,"text")?); },
+                    "text" => self.visible.push_str(&string(b,"text")?),
+                    _ => return Err("conversation block"),
+                }
+            }
+        } else if let Some(s) = optional(d,"content")? { self.visible.push_str(&s); }
+        if let Some(list) = d.get("tool_calls").filter(|v| v.kind()!=Kind::Null) {
+            if list.kind()!=Kind::Array { return Err("tool_calls"); }
+            for (i,t) in list.items().enumerate() {
+                if optional(t,"type")?.is_some_and(|s| s!="function") { return Err("tool type"); }
+                let id = optional(t,"id")?.unwrap_or_default();
+                let index = if streaming {
+                    if let Some(idx) = t.get("index") { idx.unsigned().ok_or("index")? }
+                    else if !id.is_empty() {
+                        self.calls.iter().find(|p| p.id==id).map(|p| p.index).unwrap_or(self.calls.len() as u64)
+                    } else if self.calls.len()==1 { self.calls[0].index }
+                    else { return Err("ambiguous delta"); }
+                } else { i as u64 };
+                let pos = self.calls.iter().position(|p| p.index==index).unwrap_or(self.calls.len());
+                if pos==self.calls.len() { self.calls.push(Tool { index, ..Tool::default() }); }
+                let slot = &mut self.calls[pos];
+                if !id.is_empty() {
+                    if !slot.id.is_empty() && slot.id!=id { return Err("changed tool id"); }
+                    slot.id=id;
+                }
+                let f = required(t,"function")?;
+                if let Some(name) = optional(f,"name")?.filter(|s| !s.is_empty()) {
+                    if !slot.name.is_empty() && slot.name!=name { return Err("changed tool name"); }
+                    slot.name=name;
+                }
+                if let Some(args) = optional(f,"arguments")? { slot.args.push_str(&args); }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, model: Model<'_>, now: u64) -> Result<codedive_message::SessionRow> {
+        let reason = self.reason.ok_or("truncated completion")?;
+        let stop = match reason.as_str() {
+            "stop" | "end" if self.calls.is_empty() => "stop",
+            "tool_calls" | "function_call" if !self.calls.is_empty() => "toolUse",
+            "length" => "length",
+            _ => "error",
+        };
+        if !self.thinking.is_empty() { self.reply.blocks.push(thought(&self.thinking,&self.field)); }
+        if !self.visible.is_empty() { self.reply.blocks.push(text(&self.visible)); }
+        for t in self.calls {
+            self.reply.blocks.push(call(&t.id,&t.name,&t.args,None,stop!="toolUse")?);
+        }
+        self.reply.finish(model,now,&reason,stop)
+    }
+}
+
+pub(super) fn decode(model: Model<'_>, bytes: &[u8], now: u64) -> Result<codedive_message::SessionRow> {
+    let mut state = State::default();
+    state.chunk(parse(bytes)?.root(),false,model.api()==Api::Mistral)?;
+    state.finish(model,now)
+}
+
+/// Feed arbitrary network chunks. A failed stream cannot yield a usable result.
+#[derive(Default)]
+pub struct Stream {
+    state: State,
+    line: Vec<u8>,
+    event: Vec<u8>,
+    done: bool,
+    failed: bool,
+}
+
+impl Stream {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.failed { return Err("failed stream"); }
+        self.failed = true;
+        for &b in bytes {
+            if b != b'\n' { self.line.push(b); continue; }
+            if self.line.last()==Some(&b'\r') { self.line.pop(); }
+            if self.line.is_empty() {
+                if !self.event.is_empty() {
+                    if self.done { return Err("late data"); }
+                    if self.event==b"[DONE]" { self.done=true; }
+                    else { self.state.chunk(parse(&self.event)?.root(),true,false)?; }
+                    self.event.clear();
+                }
+            } else if let Some(data) = self.line.strip_prefix(b"data:") {
+                if !self.event.is_empty() { self.event.push(b'\n'); }
+                self.event.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+            }
+            self.line.clear();
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    pub fn finish(self, model: Model<'_>, now: u64) -> Result<codedive_message::SessionRow> {
+        if model.api()!=Api::Completions || self.failed || !self.done || !self.line.is_empty() || !self.event.is_empty() {
+            return Err("incomplete stream");
+        }
+        self.state.finish(model,now)
+    }
+}
