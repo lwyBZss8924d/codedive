@@ -147,7 +147,30 @@ try {
     await reject("mixed-json-" + reason, body("application/json",
       JSON.stringify({ choices: [{ message: mixed, finish_reason: reason }] })), /tool/i);
   }
-  console.log("unexpected successes or outputs", refused.length, "of 31");
+  // Legacy function calls can arrive after a visible prefix. No text
+  // commits until every call field in the selected choice has been checked.
+  const legacy = { name: "legacy", arguments: "{}" };
+  const jsonResponse = (message: object, finish_reason: string | null) =>
+    body("application/json", JSON.stringify({ choices: [{ message, finish_reason }] }));
+  for (const reason of ["stop", "length", "end"]) {
+    await reject("legacy-json-" + reason,
+      jsonResponse({ content: "partial answer", function_call: legacy }, reason), /tool/i);
+  }
+  const fragments = event({ function_call: { name:"lega", arguments:"{" } }) +
+    event({ function_call: { name:"cy", arguments:"}" } });
+  for (const reason of ["stop", "length", "end", null]) {
+    const last = reason === null ? "" : finish(reason);
+    const split = fragments.indexOf("function_call") + 5;
+    await reject("legacy-stream-" + reason, headers + chunk(prefix) + chunk(fragments.slice(0, split)) +
+      chunk(fragments.slice(split)) + chunk(event({ function_call:null })) + chunk(last + "data: [DONE]\n"), /tool/i);
+  }
+  for (const value of [{}, false, "", []]) {
+    await reject("legacy-field-" + JSON.stringify(value),
+      jsonResponse({content:"partial answer", function_call:value}, "stop"), /tool/i);
+  }
+  answer(await run(s => { s.end(jsonResponse({content:"answer", function_call:null}, "stop")); }));
+  answer(await run(s => { s.end(headers + ok + chunk(event({function_call:null})) + done); }));
+  console.log("unexpected successes or outputs", refused.length, "of 42, plus 2 benign null calls");
   assert.deepEqual(refused, []);
   const normalEnd = event({ content: "answer" }) + finish("end");
   const normal = [
