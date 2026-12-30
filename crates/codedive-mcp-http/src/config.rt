@@ -1,0 +1,247 @@
+#![dialect(Rust)]
+
+use crate::{Client, Error, McpManager, Result, object};
+use codedive_json::{Document, Kind, Value};
+use codedive_tls::Origin;
+use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
+use std::time::Duration;
+
+pub const STARTUP_MS: u64 = 20_000;
+pub const CALL_MS: u64 = 60_000;
+
+pub struct Endpoint {
+    pub tls: bool,
+    pub origin: Origin,
+    pub port: u16,
+    pub authority: String,
+    pub target: String,
+}
+
+impl Endpoint {
+    pub fn parse(url: &str) -> Result<Self> {
+        if url.len() > 8192 || !url.bytes().all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\') {
+            return Err(Error::Config);
+        }
+        let (scheme, rest) = url.split_once("://").ok_or(Error::Config)?;
+        let tls = match scheme { "https" => true, "http" => false, _ => return Err(Error::Config) };
+        let n = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(n);
+        let target = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let (host, suffix) = if let Some(v) = authority.strip_prefix('[') {
+            let (ip, tail) = v.split_once(']').ok_or(Error::Config)?;
+            ip.parse::<Ipv6Addr>().map_err(|_| Error::Config)?;
+            (ip, tail)
+        } else {
+            authority.split_at(authority.find(':').unwrap_or(authority.len()))
+        };
+        let origin = Origin::new(host).map_err(|_| Error::Config)?;
+        let port = if suffix.is_empty() {
+            if tls { 443 } else { 80 }
+        } else {
+            let digits = suffix.strip_prefix(':').ok_or(Error::Config)?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::Config); }
+            digits.parse::<u16>().ok().filter(|p| *p != 0).ok_or(Error::Config)?
+        };
+        Ok(Self { tls, origin, port, authority: authority.to_string(), target })
+    }
+}
+
+pub(crate) enum HeaderValue {
+    Literal(String),
+    Env(String),
+}
+
+pub struct Config {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) bearer_env: Option<String>,
+    pub(crate) headers: Vec<(String, HeaderValue)>,
+    pub oauth: Option<bool>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub callback_port: Option<u16>,
+    pub scopes: Option<String>,
+    pub(crate) startup: Duration,
+    pub(crate) call: Duration,
+    pub(crate) enabled: bool,
+    allowed: Option<BTreeSet<String>>,
+    denied: BTreeSet<String>,
+}
+
+fn names(v: Value<'_>) -> Result<BTreeSet<String>> {
+    if v.kind() != Kind::Array { return Err(Error::Config); }
+    let mut set = BTreeSet::new();
+    for item in v.items() {
+        set.insert(item.text().filter(|s| !s.trim().is_empty()).ok_or(Error::Config)?);
+    }
+    Ok(set)
+}
+
+fn duration(v: Value<'_>) -> Result<Duration> {
+    let ms = v.unsigned().filter(|v| *v > 0 && *v <= 86_400_000).ok_or(Error::Config)?;
+    Ok(Duration::from_millis(ms))
+}
+
+// As in the CLI reader, replace comments with whitespace so adjacent tokens stay separate.
+fn settings(input: &[u8]) -> Result<Document> {
+    if input.len() > crate::protocol::LIMIT { return Err(Error::Limit); }
+    let text = std::str::from_utf8(input).map_err(|_| Error::Config)?;
+    let mut bytes = text.trim_start_matches('\u{feff}').as_bytes().to_vec();
+    let mut i = 0;
+    let mut quoted = false;
+    let mut previous = 0;
+    let mut comma = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quoted {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'"' { quoted = false; }
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
+            continue;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 >= bytes.len() { return Err(Error::Config); }
+            i += 2;
+            bytes[start..i].fill(b' ');
+            continue;
+        } else if !c.is_ascii_whitespace() {
+            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err(Error::Config); }
+            if let Some(index) = comma {
+                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
+            }
+            comma = if c == b',' { Some(i) } else { None };
+            previous = c;
+            quoted = c == b'"';
+        }
+        i += 1;
+    }
+    let doc = Document::parse_bytes(&bytes).map_err(|_| Error::Config)?;
+    object(doc.root()).map_err(|_| Error::Config)?;
+    Ok(doc)
+}
+
+impl McpManager {
+    /// Load only the HTTP entries in a trusted user settings document. No network I/O.
+    pub fn from_settings_bytes(input: &[u8]) -> Result<Self> {
+        let doc = settings(input)?;
+        let mut manager = Self::default();
+        let Some(servers) = doc.root().get("mcpServers").filter(|v| v.kind() != Kind::Null)
+            else { return Ok(manager); };
+        object(servers).map_err(|_| Error::Config)?;
+        for (name, entry) in servers.members() {
+            object(entry).map_err(|_| Error::Config)?;
+            if entry.get("url").is_none() && entry.get("command").and_then(|v| v.text())
+                .is_some_and(|s| !s.trim().is_empty()) &&
+                entry.get("type").is_none_or(|v| v.text().as_deref() == Some("stdio")) {
+                continue;
+            }
+            manager.register(&name, Client::new(Config::entry(entry)?))?;
+        }
+        Ok(manager)
+    }
+}
+
+fn valid_env(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 256 && key.bytes().enumerate().all(|(i, b)|
+        b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn header_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 &&
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) &&
+        !matches!(name, "host" | "connection" | "content-length" | "transfer-encoding" |
+            "content-type" | "content-encoding" | "accept" | "accept-encoding" | "user-agent" |
+            "mcp-protocol-version" | "mcp-session-id" | "te" | "trailer" | "upgrade" |
+            "proxy-authorization" | "proxy-connection" | "keep-alive" | "expect")
+}
+
+pub(crate) fn valid_value(value: &str) -> bool {
+    // Peers strip surrounding whitespace, so reflection checks need the same bytes.
+    !value.is_empty() && value.len() <= 8192 && value.trim() == value &&
+        value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
+impl Config {
+    pub fn new(url: &str) -> Result<Self> {
+        Ok(Self {
+            endpoint: Endpoint::parse(url)?, bearer_env: None, enabled: true,
+            headers: Vec::new(), oauth: None, client_id: None, client_secret: None,
+            callback_port: None, scopes: None,
+            startup: Duration::from_millis(STARTUP_MS), call: Duration::from_millis(CALL_MS),
+            allowed: None, denied: BTreeSet::new(),
+        })
+    }
+
+    pub fn bearer_env(mut self, key: &str) -> Result<Self> {
+        if self.bearer_env.is_some() || !valid_env(key) { return Err(Error::Config); }
+        self.bearer_env = Some(key.to_string());
+        Ok(self)
+    }
+
+    /// One trusted user entry. Never merge a project URL with a user's credentials.
+    pub fn parse(input: &str) -> Result<Self> {
+        Self::entry(settings(input.as_bytes())?.root())
+    }
+
+    fn entry(root: Value<'_>) -> Result<Self> {
+        let mut config = Self::new(&root.get("url").and_then(|v| v.text()).ok_or(Error::Config)?)?;
+        for (key, v) in root.members() {
+            match key.as_str() {
+                "url" => (),
+                "type" if matches!(v.text().as_deref(), Some("http" | "sse")) => (),
+                "oauth" | "clientId" | "clientSecret" | "callbackPort" | "scopes" | "headers" |
+                "enabled" | "disabled" | "enabledTools" | "disabledTools" | "bearerTokenEnvVar" |
+                "bearer_token_env_var" | "startupTimeoutMs" | "callTimeoutMs" if v.kind() == Kind::Null => (),
+                "enabled" => config.enabled &= v.boolean().ok_or(Error::Config)?,
+                "disabled" => config.enabled &= !v.boolean().ok_or(Error::Config)?,
+                "oauth" => config.oauth = Some(v.boolean().ok_or(Error::Config)?),
+                "clientId" => config.client_id = Some(v.text().ok_or(Error::Config)?),
+                "clientSecret" => config.client_secret = Some(v.text().ok_or(Error::Config)?),
+                "callbackPort" => config.callback_port = Some(v.unsigned()
+                    .and_then(|n| u16::try_from(n).ok()).ok_or(Error::Config)?),
+                "scopes" => config.scopes = Some(v.text().ok_or(Error::Config)?),
+                "startupTimeoutMs" => config.startup = duration(v)?,
+                "callTimeoutMs" => config.call = duration(v)?,
+                "enabledTools" => config.allowed = Some(names(v)?),
+                "disabledTools" => config.denied = names(v)?,
+                "bearerTokenEnv" | "bearerTokenEnvVar" | "bearer_token_env_var" => {
+                    config = config.bearer_env(&v.text().ok_or(Error::Config)?)?;
+                }
+                "headers" => {
+                    object(v).map_err(|_| Error::Config)?;
+                    let mut seen = BTreeSet::new();
+                    for (header, source) in v.members() {
+                        let lower = header.to_ascii_lowercase();
+                        if !header_name(&lower) || !seen.insert(lower) { return Err(Error::Config); }
+                        let value = if source.kind() == Kind::Object && source.len() == 1 {
+                            let key = source.get("env").and_then(|s| s.text())
+                                .filter(|s| valid_env(s)).ok_or(Error::Config)?;
+                            if header.eq_ignore_ascii_case("authorization") {
+                                config = config.bearer_env(&key)?;
+                                continue;
+                            }
+                            HeaderValue::Env(key)
+                        } else {
+                            if header.eq_ignore_ascii_case("authorization") { return Err(Error::Config); }
+                            HeaderValue::Literal(source.text().filter(|s| valid_value(s)).ok_or(Error::Config)?)
+                        };
+                        config.headers.push((header, value));
+                        if config.headers.len() > 64 {
+                            return Err(Error::Limit);
+                        }
+                    }
+                }
+                _ => return Err(Error::Config),
+            }
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn allows(&self, name: &str) -> bool {
+        self.enabled && !self.denied.contains(name) &&
+            self.allowed.as_ref().is_none_or(|set| set.contains(name))
+    }
+}

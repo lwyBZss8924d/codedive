@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+//! Offline command boundary for the session selectors and provider request.
+use codedive_fork::Tree;
+use codedive_json::quote;
+use std::env;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const HELP: &str = "fork_probe --fork SOURCE [--submit TEXT]
+fork_probe --resume SOURCE [/fork [NUMBER] | /clone | /tree [ID]] [--submit TEXT]
+fork_probe --resume SOURCE /tree label ID TEXT
+fork_probe --resume SOURCE /tree clear ID";
+
+fn usage() -> io::Error { io::Error::other(HELP) }
+
+fn source(name: &str) -> io::Result<PathBuf> {
+    if name.is_empty() || name.chars().any(char::is_control) { return Err(usage()); }
+    if name.contains('/') || name.ends_with(".jsonl") {
+        return Ok(env::current_dir()?.join(name));
+    }
+    let agent = env::var_os("CODEDIVE_HOME").or_else(|| env::var_os("CODEDIVE_STATE_DIR"))
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codedive")))
+        .ok_or_else(usage)?;
+    Ok(agent.join("sessions").join(format!("{name}.jsonl")))
+}
+
+fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(1).map(|s| s.into_string().map_err(|_| usage()))
+        .collect::<io::Result<Vec<_>>>()?;
+    if args.len() == 1 && args[0] == "--help" {
+        return writeln!(io::stdout(), "{HELP}");
+    }
+    let submit = if args.len() >= 4 && args[args.len() - 2] == "--submit" {
+        let text = args.pop();
+        args.pop();
+        text
+    } else { None };
+    let [mode, selector, command @ ..] = args.as_slice() else { return Err(usage()); };
+    let path = source(selector)?;
+    let mut tree = match mode.as_str() {
+        "--fork" if command.is_empty() => Tree::shell_fork(&path, path.parent().ok_or_else(usage)?)?,
+        "--resume" => Tree::resume(&path)?,
+        _ => return Err(usage()),
+    };
+    let mut draft = None;
+    let mut extra = String::new();
+    match command {
+        [] => {}
+        [op] if op == "/clone" => tree = tree.clone_chat()?,
+        [op] if op == "/fork" && submit.is_none() => {
+            let mut prompts = Vec::new();
+            for (index, row) in tree.prompts().enumerate() {
+                prompts.push(format!(r#"{{"number":{},"entry":{}}}"#, index + 1, row.raw()));
+            }
+            extra = format!(",\"prompts\":[{}]", prompts.join(","));
+        }
+        [op, number] if op == "/fork" => {
+            let (child, text) = tree.fork(number.parse().map_err(|_| usage())?)?;
+            tree = child;
+            draft = Some(text);
+        }
+        [op] if op == "/tree" && submit.is_none() => {
+            let mut nodes = Vec::new();
+            for (row, label) in tree.entries() {
+                let label = label.map(|s| format!(",\"label\":{}", quote(&s))).unwrap_or_default();
+                nodes.push(format!(r#"{{"entry":{}{}}}"#, row.raw(), label));
+            }
+            extra = format!(",\"flatNodes\":[{}]", nodes.join(","));
+        }
+        [op, target] if op == "/tree" => draft = tree.navigate(target)?,
+        [op, action, target, text] if op == "/tree" && action == "label" && submit.is_none() => {
+            tree.label(target, Some(text))?;
+        }
+        [op, action, target] if op == "/tree" && action == "clear" && submit.is_none() => {
+            tree.label(target, None)?;
+        }
+        _ => return Err(usage()),
+    }
+    if let Some(text) = submit { tree.submit(&text)?; }
+    let context = tree.context()?;
+    let messages = context.trim_end_matches(',');
+    let file = tree.path().to_str().ok_or_else(usage)?;
+    let leaf = tree.leaf().map(quote).unwrap_or_else(|| "null".to_string());
+    let editor = draft.as_deref().map(quote).unwrap_or_else(|| "null".to_string());
+    writeln!(io::stdout(), concat!(r#"{{"file":{},"leafId":{},"editorText":{},"#,
+                                  r#""request":{{"messages":[{}]}}{}}}"#),
+             quote(file), leaf, editor, messages, extra)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("fork_probe: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

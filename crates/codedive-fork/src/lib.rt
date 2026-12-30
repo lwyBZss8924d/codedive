@@ -1,0 +1,832 @@
+#![dialect(Rust)]
+
+//! Append-only v3 sessions. Row zero is the header and stands for a null parent.
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::{Role, SessionRow, StopReason};
+use codedive_session::Session;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const LIMIT: u64 = 256 * 1024 * 1024;
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid v3 session or entry")
+}
+
+fn changed() -> io::Error {
+    io::Error::other("session changed or is busy, reload before writing")
+}
+
+fn missing() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "unknown tree entry or prompt")
+}
+
+fn millis() -> io::Result<u64> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| invalid())?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| invalid())
+}
+
+fn id(ms: u64) -> io::Result<String> {
+    let mut bytes = [0; 10];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut salt = String::new();
+    for byte in bytes { salt.push_str(&format!("{:02x}", byte)); }
+    Ok(format!("{:08x}-{:04x}-7{}-{:x}{}-{}", ms >> 16, ms & 65535,
+               &salt[1..4], 8 + (bytes[0] & 3), &salt[4..7], &salt[7..19]))
+}
+
+fn is_leap_year(year: u64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn timestamp(ms: u64) -> String {
+    // Gregorian leap years repeat every 146,097 days. Skip complete cycles.
+    let days = ms / 86_400_000;
+    let mut year = 1970 + (days / 146_097) * 400;
+    let mut day = days % 146_097;
+    loop {
+        let year_days = if is_leap_year(year) { 366 } else { 365 };
+        if day < year_days {
+            break;
+        }
+        day -= year_days;
+        year += 1;
+    }
+    let february = if is_leap_year(year) { 29 } else { 28 };
+    let mut month = 1;
+    for month_days in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if day < month_days {
+            break;
+        }
+        day -= month_days;
+        month += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day + 1, (ms / 3_600_000) % 24, (ms / 60_000) % 60, (ms / 1_000) % 60, ms % 1_000,
+    )
+}
+
+fn unique(value: Value<'_>) -> io::Result<()> {
+    let mut seen = BTreeSet::new();
+    for (name, _) in value.members() {
+        if !seen.insert(name) { return Err(invalid()); }
+    }
+    Ok(())
+}
+
+fn parse(raw: &str) -> io::Result<SessionRow> {
+    let row = SessionRow::parse(raw).map_err(|_| invalid())?;
+    unique(row.value())?;
+    if row.kind().is_none_or(|s| s.is_empty()) || row.id().is_none_or(|s| s.is_empty()) {
+        return Err(invalid());
+    }
+    Ok(row)
+}
+
+fn field(value: Value<'_>, name: &str) -> io::Result<String> {
+    value.get(name).and_then(Value::text).ok_or_else(invalid)
+}
+
+fn is_prompt(row: &SessionRow) -> bool {
+    row.message().and_then(|message| message.role()) == Some(Role::User)
+}
+
+fn same(a: &Metadata, b: &Metadata) -> bool {
+    a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+    same(a, b) && a.len() == b.len() && a.mtime() == b.mtime() && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
+}
+
+fn path_text(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(invalid)
+}
+
+fn options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    // Reject a replaced symlink or FIFO even between lstat and open.
+    let flags = if std::env::consts::OS == "macos" { 0x100 | 4 } else { 0o400000 | 0o4000 };
+    options.custom_flags(flags);
+    options
+}
+
+struct Node {
+    id: String,
+    parent: usize,
+    row: SessionRow,
+}
+
+/// A read-only snapshot until the first append. Keep the session lease
+/// while this cursor is in use, without mixing two different append cursors.
+pub struct Tree {
+    path: PathBuf,
+    snapshot: Metadata,
+    nodes: Vec<Node>,
+    ids: BTreeMap<String, usize>,
+    labels: BTreeMap<usize, usize>,
+    leaf: usize,
+    lease: Option<Session>,
+}
+
+impl Tree {
+    /// Also works for read-only fork sources. Never open these in repair mode.
+    pub fn resume(path: &Path) -> io::Result<Self> {
+        let before = fs::symlink_metadata(path)?;
+        if !before.is_file() || before.len() > LIMIT { return Err(invalid()); }
+        let file = options().read(true).open(path)?;
+        let path = fs::canonicalize(path)?;
+        if !unchanged(&before, &file.metadata()?) { return Err(changed()); }
+        let mut data = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut data)?;
+        if !unchanged(&before, &fs::symlink_metadata(&path)?) || before.len() != data.len() as u64 {
+            return Err(changed());
+        }
+        if !data.ends_with('\n') { return Err(invalid()); }
+        let mut lines = data.split_terminator('\n');
+        let row = parse(lines.next().ok_or_else(invalid)?)?;
+        let header = row.value();
+        let name = row.id().ok_or_else(invalid)?;
+        if row.kind().as_deref() != Some("session") ||
+            header.get("version").and_then(Value::unsigned) != Some(3) ||
+            matches!(name.as_str(), "." | "..") || name.contains(['/', '\\', ':']) ||
+            field(header, "cwd")?.is_empty() || field(header, "timestamp")?.is_empty() {
+            return Err(invalid());
+        }
+        let mut tree = Self {
+            path, snapshot: before, nodes: vec![Node { id: name, parent: 0, row }],
+            ids: BTreeMap::new(), labels: BTreeMap::new(), leaf: 0, lease: None,
+        };
+        for line in lines {
+            let node = tree.decode(line)?;
+            tree.index(node);
+        }
+        Ok(tree)
+    }
+
+    /// Hand off a live Step 5 writer after its turn has settled.
+    pub fn attach(mut session: Session) -> io::Result<Self> {
+        session.flush()?;
+        let mut tree = Self::resume(session.path())?;
+        tree.lease = Some(session);
+        Ok(tree)
+    }
+
+    pub fn path(&self) -> &Path { &self.path }
+
+    pub fn header(&self) -> &SessionRow { &self.nodes[0].row }
+
+    pub fn leaf(&self) -> Option<&str> {
+        if self.leaf == 0 { None } else { Some(&self.nodes[self.leaf].id) }
+    }
+
+    fn find(&self, target: &str) -> io::Result<usize> {
+        self.ids.get(target).copied().ok_or_else(missing)
+    }
+
+    fn decode(&self, raw: &str) -> io::Result<Node> {
+        let row = parse(raw)?;
+        let id = row.id().ok_or_else(invalid)?;
+        if self.ids.contains_key(&id) { return Err(invalid()); }
+        // Only older rows have positions. This rejects cycles, including self-links.
+        let value = row.value();
+        let parent = match value.get("parentId") {
+            None => 0,
+            Some(v) if v.kind() == Kind::Null => 0,
+            Some(v) => self.find(&v.text().ok_or_else(invalid)?).map_err(|_| invalid())?,
+        };
+        match row.kind().as_deref() {
+            Some("session") => return Err(invalid()),
+            Some("label") => {
+                self.find(&field(value, "targetId")?).map_err(|_| invalid())?;
+                if value.get("label").is_some_and(|v| !matches!(v.kind(), Kind::Null | Kind::String)) {
+                    return Err(invalid());
+                }
+            }
+            Some("message") => {
+                let message = row.message().ok_or_else(invalid)?;
+                unique(message.value())?;
+                if message.role().is_none() { return Err(invalid()); }
+            }
+            _ => {}
+        }
+        Ok(Node { id, parent, row })
+    }
+
+    fn index(&mut self, node: Node) {
+        let pos = self.nodes.len();
+        if node.row.kind().as_deref() == Some("label") {
+            let value = node.row.value();
+            let target = self.ids[&field(value, "targetId").unwrap()];
+            if value.get("label").and_then(Value::text).is_some() {
+                self.labels.insert(target, pos);
+            } else {
+                self.labels.remove(&target);
+            }
+        }
+        self.ids.insert(node.id.clone(), pos);
+        self.nodes.push(node);
+        self.leaf = pos;
+    }
+
+    /// All entries in file order, with the latest label for each target.
+    pub fn entries(&self) -> impl Iterator<Item = (&SessionRow, Option<String>)> {
+        self.nodes.iter().enumerate().skip(1).map(|(i, node)| {
+            let label = self.labels.get(&i).and_then(|&j| self.nodes[j].row.value().get("label")?.text());
+            (&node.row, label)
+        })
+    }
+
+    fn branch(&self, leaf: usize) -> Vec<usize> {
+        let edges: Vec<_> = (1..=leaf).rev().map(|i| (i, self.nodes[i].parent)).collect();
+        let mut path = fork_policy::project(leaf, &edges);
+        path.reverse();
+        path
+    }
+
+    /// Original v3 rows, including all tool and provider metadata, root first.
+    pub fn active(&self) -> impl Iterator<Item = &SessionRow> {
+        self.branch(self.leaf).into_iter().map(|i| &self.nodes[i].row)
+    }
+
+    /// One-based prompt numbers follow the file, including inactive branches.
+    pub fn prompts(&self) -> impl Iterator<Item = &SessionRow> {
+        self.nodes.iter().filter(|n| is_prompt(&n.row)).map(|n| &n.row)
+    }
+
+    fn edit_point(&self, pos: usize) -> io::Result<(usize, Option<String>)> {
+        let node = &self.nodes[pos];
+        let value = if let Some(message) = node.row.message() {
+            if message.role() != Some(Role::User) { return Ok((pos, None)); }
+            message.value()
+        } else if node.row.kind().as_deref() == Some("custom_message") {
+            node.row.value()
+        } else {
+            return Ok((pos, None));
+        };
+        let content = value.get("content").ok_or_else(invalid)?;
+        let draft = match content.kind() {
+            Kind::String => content.text(),
+            Kind::Array => {
+                let mut text = String::new();
+                for part in content.items() {
+                    if part.get("type").and_then(Value::text).as_deref() == Some("text") {
+                        text.push_str(&field(part, "text")?);
+                    }
+                }
+                Some(text)
+            }
+            _ => return Err(invalid()),
+        };
+        Ok((node.parent, draft))
+    }
+
+    /// /tree on a user prompt restores its text for editing. Selecting an
+    /// answer keeps the answer. The next append persists the new branch.
+    pub fn navigate(&mut self, target: &str) -> io::Result<Option<String>> {
+        let pos = self.find(target)?;
+        if pos == self.leaf { return Ok(None); }
+        let (leaf, draft) = self.edit_point(pos)?;
+        self.leaf = leaf;
+        Ok(draft)
+    }
+
+    /// /fork excludes the chosen prompt. Its original text goes to the editor.
+    pub fn fork(&self, number: usize) -> io::Result<(Self, String)> {
+        let prompt = self.prompts().nth(number.checked_sub(1).ok_or_else(missing)?).ok_or_else(missing)?;
+        self.fork_prompt(&prompt.id().ok_or_else(invalid)?)
+    }
+
+    pub fn fork_prompt(&self, target: &str) -> io::Result<(Self, String)> {
+        let pos = self.find(target)?;
+        if !is_prompt(&self.nodes[pos].row) { return Err(invalid()); }
+        let (leaf, draft) = self.edit_point(pos)?;
+        let text = draft.ok_or_else(invalid)?;
+        Ok((self.copy(leaf, None)?, text))
+    }
+
+    /// /clone includes the active leaf, even when another branch is newer.
+    pub fn clone_chat(&self) -> io::Result<Self> {
+        if self.leaf == 0 { return Err(missing()); }
+        self.copy(self.leaf, None)
+    }
+
+    /// --fork reads a source snapshot and uses the target project's cwd.
+    pub fn shell_fork(source: &Path, directory: &Path) -> io::Result<Self> {
+        let tree = Self::resume(source)?;
+        tree.copy(tree.leaf, Some(directory))
+    }
+
+    fn copy(&self, leaf: usize, directory: Option<&Path>) -> io::Result<Self> {
+        let src = path_text(&self.path)?;
+        let header = self.header().value();
+        let now = millis()?;
+        let name = id(now)?;
+        let dest = directory.unwrap_or(self.path.parent().ok_or_else(invalid)?).join(format!("{name}.jsonl"));
+        let cwd = if directory.is_some() { path_text(&std::env::current_dir()?)?.to_string() }
+                  else { field(header, "cwd")? };
+        let mut extra = String::new();
+        if let Some(depth) = header.get("rlmDepth").and_then(Value::unsigned) {
+            extra.push_str(&format!(",\"rlmDepth\":{depth}"));
+        }
+        if directory.is_some() {
+            let origin = header.get("forkOriginLog").and_then(Value::text).unwrap_or_else(|| src.to_string());
+            extra.push_str(&format!(",\"forkOriginLog\":{}", quote(&origin)));
+        }
+        let first = format!(concat!(r#"{{"type":"session","version":3,"id":{},"timestamp":{},"cwd":{},"#,
+                                    r#""parentSession":{}{}}}"#),
+                            quote(&name), quote(&timestamp(now)), quote(&cwd), quote(src), extra);
+        let mut data = format!("{first}\n");
+        let mut parent = 0;
+        let mut carried = Vec::new();
+        for pos in self.branch(leaf) {
+            let node = &self.nodes[pos];
+            let kind = node.row.kind();
+            if kind.as_deref() == Some("label") ||
+                (directory.is_some() && kind.as_deref() == Some("git_state")) { continue; }
+            if node.parent == parent {
+                node.row.write(&mut data);
+            } else {
+                // A removed label may sit between two messages. Reconnect
+                // just this edge in the new file and retain unknown fields.
+                let mut fields = Vec::new();
+                for (key, value) in node.row.value().members() {
+                    if key != "parentId" { fields.push(format!("{}:{}", quote(&key), value.raw())); }
+                }
+                fields.push(format!("\"parentId\":{}", self.parent_json(parent)));
+                data.push_str(&format!("{{{}}}", fields.join(",")));
+            }
+            data.push('\n');
+            if let Some(&label) = self.labels.get(&pos) { carried.push(label); }
+            parent = pos;
+        }
+        let mut previous = self.parent_json(parent);
+        for label in carried {
+            let row = &self.nodes[label].row;
+            let value = row.value();
+            let new_id = id(now)?;
+            let stamp = row.timestamp().unwrap_or_else(|| timestamp(now));
+            data.push_str(&entry("label", &new_id, &previous, &stamp,
+                &label_fields(&field(value, "targetId")?, Some(&field(value, "label")?))));
+            data.push('\n');
+            previous = quote(&new_id);
+        }
+        if data.len() as u64 > LIMIT { return Err(invalid()); }
+        let decoded = parse(&first)?;
+        let correct = field(decoded.value(), "parentSession")? == src;
+        let stage = dest.with_extension("partial");
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage)?;
+        let published = (|| {
+            let meta = file.metadata()?;
+            let fresh = name != self.nodes[0].id && !dest.try_exists()?;
+            if !fork_policy::permit(true, same(&self.snapshot, &meta), fresh, correct,
+                                    self.snapshot.len(), meta.len()) { return Err(invalid()); }
+            file.write_all(data.as_bytes())?;
+            file.sync_all()?;
+            self.check_snapshot()?;
+            // link fails if another writer has claimed the final name.
+            fs::hard_link(&stage, &dest)
+        })();
+        let cleanup = fs::remove_file(&stage);
+        published?;
+        cleanup?;
+        File::open(dest.parent().ok_or_else(invalid)?)?.sync_all()?;
+        Self::resume(&dest)
+    }
+
+    fn parent_json(&self, pos: usize) -> String {
+        if pos == 0 { "null".to_string() } else { quote(&self.nodes[pos].id) }
+    }
+
+    fn check_snapshot(&self) -> io::Result<()> {
+        if !unchanged(&self.snapshot, &fs::symlink_metadata(&self.path)?) { return Err(changed()); }
+        Ok(())
+    }
+
+    fn append(&mut self, kind: &str, fields: &str, ms: u64) -> io::Result<()> {
+        let mut line = entry(kind, &id(ms)?, &self.parent_json(self.leaf), &timestamp(ms), fields);
+        let node = self.decode(&line)?;
+        line.push('\n');
+        if line.len() as u64 > LIMIT - self.snapshot.len() { return Err(invalid()); }
+        self.check_snapshot()?;
+        let dir = self.path.parent().ok_or_else(invalid)?;
+        if self.lease.is_none() && dir.file_name().and_then(|s| s.to_str()) == Some("sessions") {
+            let agent = dir.parent().ok_or_else(invalid)?;
+            self.lease = Some(Session::open(agent, Some(path_text(&self.path)?), false)?);
+        }
+        let mut file = options().append(true).open(&self.path)?;
+        file.try_lock().map_err(|_| changed())?;
+        let meta = file.metadata()?;
+        self.check_snapshot()?;
+        if meta.nlink() != 1 || !fork_policy::permit(false, same(&self.snapshot, &meta), false, false,
+                                                      self.snapshot.len(), meta.len()) {
+            return Err(changed());
+        }
+        file.write_all(line.as_bytes())?;
+        file.sync_all()?;
+        let after = file.metadata()?;
+        if after.len() != meta.len() + line.len() as u64 ||
+            !unchanged(&after, &fs::symlink_metadata(&self.path)?) { return Err(changed()); }
+        self.snapshot = after;
+        self.index(node);
+        Ok(())
+    }
+
+    pub fn label(&mut self, target: &str, label: Option<&str>) -> io::Result<()> {
+        self.find(target)?;
+        self.append("label", &label_fields(target, label), millis()?)
+    }
+
+    /// Append a complete v3 message, never a caller-supplied graph edge.
+    pub fn push_message(&mut self, json: &str) -> io::Result<()> {
+        let doc = Document::parse(json).map_err(|_| invalid())?;
+        let message = doc.root();
+        if message.kind() != Kind::Object ||
+            !matches!(message.get("content").map(Value::kind), Some(Kind::String | Kind::Array)) {
+            return Err(invalid());
+        }
+        self.append("message", &format!("\"message\":{}", message.raw()), millis()?)
+    }
+
+    pub fn submit(&mut self, text: &str) -> io::Result<()> {
+        let ms = millis()?;
+        self.append("message", &format!(r#""message":{{"role":"user","content":{},"timestamp":{}}}"#,
+                                        quote(text), ms), ms)
+    }
+
+    /// Comma-terminated OpenAI chat history as accepted by the print transport.
+    pub fn context(&self) -> io::Result<String> {
+        let mut out = String::new();
+        for row in self.active() {
+            let Some(msg) = row.message() else { continue; };
+            match msg.role() {
+                Some(Role::User) => {
+                    let content = msg.value().get("content").ok_or_else(invalid)?;
+                    out.push_str("{\"role\":\"user\",\"content\":");
+                    match content.kind() {
+                        Kind::String => out.push_str(content.raw()),
+                        Kind::Array if !content.is_empty() => {
+                            let mut parts = Vec::new();
+                            for block in content.items() {
+                                match field(block, "type")?.as_str() {
+                                    "text" => parts.push(format!(r#"{{"type":"text","text":{}}}"#,
+                                                                  quote(&field(block, "text")?))),
+                                    "image" => {
+                                        let url = format!("data:{};base64,{}", field(block, "mimeType")?,
+                                                          field(block, "data")?);
+                                        parts.push(format!(r#"{{"type":"image_url","image_url":{{"url":{}}}}}"#,
+                                                           quote(&url)));
+                                    }
+                                    _ => return Err(invalid()),
+                                }
+                            }
+                            out.push_str(&format!("[{}]", parts.join(",")));
+                        }
+                        _ => return Err(invalid()),
+                    }
+                    out.push_str("},");
+                }
+                Some(Role::Assistant) if matches!(msg.stop_reason(), Some(StopReason::Stop | StopReason::Length)) => {
+                    let text = msg.text().ok_or_else(invalid)?;
+                    if !text.is_empty() {
+                        out.push_str(&format!(r#"{{"role":"assistant","content":{}}},"#, quote(&text)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn entry(kind: &str, id: &str, parent: &str, stamp: &str, fields: &str) -> String {
+    format!(r#"{{"type":{},"id":{},"parentId":{},"timestamp":{},{}}}"#,
+            quote(kind), quote(id), parent, quote(stamp), fields)
+}
+
+fn label_fields(target: &str, label: Option<&str>) -> String {
+    format!("\"targetId\":{},\"label\":{}", quote(target), label.map(quote).unwrap_or_else(|| "null".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    const HEADER: &str = concat!(
+        r#"{"type":"session","version":3,"id":"base","timestamp":"2026-01-01T00:00:00.000Z","#,
+        r#""cwd":"/project","rlmDepth":2}"#, "\n"
+    );
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> io::Result<Self> {
+            let dir = std::env::temp_dir().join(format!("fork-{}", id(millis()?)?));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            Ok(Self(fs::canonicalize(dir)?))
+        }
+
+        fn seed(&self, rows: &str) -> io::Result<Tree> {
+            let path = self.0.join("base.jsonl");
+            fs::write(&path, format!("{HEADER}{rows}"))?;
+            Tree::resume(&path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn answer(tree: &mut Tree, text: &str) -> io::Result<()> {
+        tree.push_message(&format!(concat!(
+            r#"{{"role":"assistant","content":[{{"type":"text","text":{}}}],"#,
+            r#""stopReason":"stop","timestamp":123}}"#), quote(text)))
+    }
+
+    fn conversation(dir: &Folder) -> io::Result<Tree> {
+        let mut tree = dir.seed("")?;
+        for (prompt, reply) in [("first", "one"), ("second", "two"), ("third", "three")] {
+            tree.submit(prompt)?;
+            answer(&mut tree, reply)?;
+        }
+        Ok(tree)
+    }
+
+    fn messages(tree: &Tree) -> io::Result<Vec<String>> {
+        let request = format!("{{\"messages\":[{}]}}", tree.context()?.trim_end_matches(','));
+        let doc = Document::parse(&request).unwrap();
+        doc.root().get("messages").unwrap().items().map(|msg| field(msg, "content")).collect()
+    }
+
+    #[test]
+    fn row40_fork_before_second_prompt_preserves_source() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let tree = conversation(&dir)?;
+        let original = fs::read(tree.path())?;
+        let (mut fork, draft) = tree.fork(2)?;
+        assert_eq!(draft, "second");
+        assert_ne!(fork.path(), tree.path());
+        assert_ne!(fork.header().id(), tree.header().id());
+        assert_eq!(fork.header().value().get("version").unwrap().unsigned(), Some(3));
+        assert_eq!(field(fork.header().value(), "parentSession")?, path_text(tree.path())?);
+        assert_eq!(fork.header().value().get("rlmDepth").unwrap().unsigned(), Some(2));
+        assert_eq!(fork.path().file_stem().unwrap().to_str(), fork.header().id().as_deref());
+        assert_eq!(fs::metadata(fork.path())?.mode() & 0o777, 0o600);
+        fork.submit("instead")?;
+        assert_eq!(messages(&Tree::resume(fork.path())?)?, ["first", "one", "instead"]);
+        assert_eq!(original, fs::read(tree.path())?);
+        Ok(())
+    }
+
+    #[test]
+    fn row40_switch_back_then_resume_label_and_request() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let mut tree = conversation(&dir)?;
+        let initial = fs::read(tree.path())?;
+        let first = tree.active().nth(1).unwrap().id().unwrap();
+        let tip = tree.leaf().unwrap().to_string();
+        assert_eq!(tree.navigate(&first)?, None);
+        assert_eq!(fs::read(tree.path())?, initial);
+        tree.submit("other")?;
+        let sibling = tree.leaf().unwrap().to_string();
+        assert_eq!(messages(&tree)?, ["first", "one", "other"]);
+        assert_eq!(tree.active().last().unwrap().parent_id(), Some(first));
+        tree.label(&sibling, Some("副本 \"A\""))?;
+        let before = fs::read(tree.path())?;
+        assert!(before.starts_with(&initial));
+        tree.navigate(&tip)?;
+        tree.submit("back")?;
+        assert!(fs::read(tree.path())?.starts_with(&before));
+        let reopened = Tree::resume(tree.path())?;
+        assert_eq!(messages(&reopened)?, ["first", "one", "second", "two", "third", "three", "back"]);
+        assert_eq!(reopened.active().last().unwrap().parent_id(), Some(tip));
+        let (_, label) = reopened.entries().find(|(r, _)| r.id().as_deref() == Some(&sibling)).unwrap();
+        assert_eq!(label.as_deref(), Some("副本 \"A\""));
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_selection_uses_row_identity_and_can_restart_at_root() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let mut tree = conversation(&dir)?;
+        let first = tree.prompts().next().unwrap().id().unwrap();
+        let repeated = tree.prompts().nth(1).unwrap().id().unwrap();
+        assert_eq!(tree.navigate(&repeated)?.as_deref(), Some("second"));
+        tree.submit("third")?;
+        let (draft, _) = tree.fork(4)?;
+        assert_eq!(messages(&draft)?, ["first", "one"]);
+        assert_eq!(messages(&tree.fork(3)?.0)?, ["first", "one", "second", "two"]);
+        assert_eq!(tree.navigate(&first)?.as_deref(), Some("first"));
+        assert_eq!(tree.leaf(), None);
+        assert!(tree.context()?.is_empty());
+        let (root, text) = tree.fork(1)?;
+        assert_eq!(text, "first");
+        assert_eq!(root.entries().count(), 0);
+        assert!(root.clone_chat().is_err());
+        tree.submit("fresh")?;
+        assert_eq!(messages(&tree)?, ["fresh"]);
+        assert_eq!(tree.active().next().unwrap().parent_id(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn labels_follow_their_targets_and_rethread_copied_messages() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let mut tree = dir.seed("")?;
+        tree.submit("start")?;
+        let root = tree.leaf().unwrap().to_string();
+        tree.label(&root, Some("early"))?;
+        answer(&mut tree, "kept")?;
+        let kept = tree.leaf().unwrap().to_string();
+        tree.submit("excluded")?;
+        let other = tree.leaf().unwrap().to_string();
+        tree.label(&root, Some("latest"))?;
+        let stamp = tree.active().last().unwrap().timestamp();
+        tree.label(&other, Some("hidden"))?;
+        tree.navigate(&kept)?;
+        let before = fs::read(tree.path())?;
+        let mut child = tree.clone_chat()?;
+        assert_eq!(messages(&child)?, ["start", "kept"]);
+        assert_eq!(child.entries().count(), 3);
+        assert_eq!(child.entries().next().unwrap().1.as_deref(), Some("latest"));
+        assert_eq!(child.active().last().unwrap().timestamp(), stamp);
+        assert_eq!(child.active().nth(1).unwrap().parent_id().as_deref(), Some(root.as_str()));
+        assert!(!fs::read_to_string(child.path())?.contains("hidden"));
+        child.label(&root, None)?;
+        assert_eq!(Tree::resume(child.path())?.entries().next().unwrap().1, None);
+        assert_eq!(fs::read(tree.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn shell_copy_drops_git_state_and_reparents_without_losing_unknown_metadata() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let tree = dir.seed(concat!(
+            "{\"type\":\"git_state\",\"id\":\"g\",\"parentId\":null}\n",
+            "{\"type\":\"custom\",\"id\":\"k\",\"parentId\":\"g\",\"data\":{\"future\":1e5}}\n",
+            "{\"type\":\"message\",\"id\":\"u\",\"parentId\":\"k\",\"message\":{\"role\":\"user\",\"content\":\"q\"}}\n",
+        ))?;
+        let before = fs::read(tree.path())?;
+        let child = Tree::shell_fork(tree.path(), &dir.0)?;
+        assert_eq!(child.entries().count(), 2);
+        assert_eq!(child.active().next().unwrap().parent_id(), None);
+        assert!(child.active().next().unwrap().raw().contains("1e5"));
+        assert_eq!(tree.active().last().unwrap().raw(), child.active().last().unwrap().raw());
+        assert_eq!(field(child.header().value(), "cwd")?, path_text(&std::env::current_dir()?)?);
+        let grandchild = Tree::shell_fork(child.path(), &dir.0)?;
+        assert_eq!(field(grandchild.header().value(), "forkOriginLog")?, path_text(tree.path())?);
+        assert_eq!(field(grandchild.header().value(), "parentSession")?, path_text(child.path())?);
+        assert_eq!(fs::read(tree.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn provider_text_projection_preserves_images_and_omits_failed_answers() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let mut tree = dir.seed("")?;
+        tree.push_message(concat!(
+            r#"{"role":"user","content":[{"type":"text","text":"edit"},"#,
+            r#"{"type":"image","mimeType":"image/png","data":"QQ=="},{"type":"text","text":" me"}]}"#))?;
+        tree.push_message(concat!(
+            r#"{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"partial"}]}"#))?;
+        assert_eq!(tree.context()?, concat!(
+            r#"{"role":"user","content":[{"type":"text","text":"edit"},"#,
+            r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,QQ=="}},{"type":"text","text":" me"}]},"#));
+        assert_eq!(tree.fork(1)?.1, "edit me");
+        assert_eq!(tree.active().count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_rows_never_trigger_a_source_repair() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let file = dir.0.join("bad.jsonl");
+        for row in [
+            "{\"type\":\"custom\",\"id\":\"x\",\"parentId\":\"missing\"}\n",
+            "{\"type\":\"custom\",\"id\":\"x\",\"parentId\":\"x\"}\n",
+            "{\"type\":\"custom\",\"id\":\"x\",\"parentId\":0}\n",
+            "{\"type\":\"custom\",\"id\":\"x\",\"id\":\"y\"}\n",
+            "{\"type\":\"custom\",\"id\":\"x\"}\n{\"type\":\"custom\",\"id\":\"x\"}\n",
+            "{\"type\":\"label\",\"id\":\"x\",\"targetId\":\"absent\",\"label\":\"name\"}\n",
+            "{\"type\":\"message\",\"id\":\"x\",\"message\":",
+        ] {
+            let text = format!("{HEADER}{row}");
+            fs::write(&file, &text)?;
+            assert!(Tree::shell_fork(&file, &dir.0).is_err());
+            assert_eq!(fs::read_to_string(&file)?, text);
+        }
+        for header in ["", "[]\n", "{\"type\":\"session\",\"id\":\"x\",\"version\":2}\n"] {
+            fs::write(&file, header)?;
+            assert!(Tree::resume(&file).is_err());
+        }
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+        assert!(Tree::resume(&dir.0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_commands_and_stale_writers_leave_no_extra_rows() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let mut tree = conversation(&dir)?;
+        let base = fs::read(tree.path())?;
+        let answer = tree.leaf().unwrap().to_string();
+        assert!(tree.fork(0).is_err());
+        assert!(tree.fork(4).is_err());
+        assert!(tree.fork_prompt(&answer).is_err());
+        assert!(tree.navigate("absent").is_err());
+        assert!(tree.label("absent", Some("no")).is_err());
+        assert!(tree.push_message("{}").is_err());
+        assert_eq!(tree.leaf(), Some(answer.as_str()));
+        assert_eq!(fs::read(tree.path())?, base);
+        let mut stale = Tree::resume(tree.path())?;
+        tree.submit("newer")?;
+        let latest = fs::read(tree.path())?;
+        assert!(stale.submit("old").is_err());
+        assert!(stale.clone_chat().is_err());
+        assert_eq!(fs::read(tree.path())?, latest);
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_linked_and_replaced_files_fail_closed() -> io::Result<()> {
+        let dir = Folder::new()?;
+        let mut tree = conversation(&dir)?;
+        let other = dir.0.join("other");
+        let busy = OpenOptions::new().write(true).open(tree.path())?;
+        busy.try_lock().unwrap();
+        assert!(tree.submit("busy").is_err());
+        drop(busy);
+        symlink(tree.path(), &other)?;
+        assert!(Tree::resume(&other).is_err());
+        fs::remove_file(&other)?;
+        fs::hard_link(tree.path(), &other)?;
+        let mut alias = Tree::resume(&other)?;
+        assert!(alias.submit("link").is_err());
+        fs::remove_file(&other)?;
+        let mut current = Tree::resume(tree.path())?;
+        let before = fs::read(tree.path())?;
+        fs::write(&other, &before)?;
+        fs::rename(&other, tree.path())?;
+        assert!(current.submit("replaced").is_err());
+        assert_eq!(fs::read(tree.path())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn projections_match_parent_lookups_for_every_six_row_forest() {
+        for shape in 0..720 {
+            let mut choice = shape;
+            let mut parents = vec![0];
+            for row in 1..=6 {
+                parents.push(choice % row);
+                choice /= row;
+            }
+            let edges: Vec<_> = (1..=6).rev().map(|i| (i, parents[i])).collect();
+            for leaf in 0..=6 {
+                let mut cursor = leaf;
+                let mut expected = Vec::new();
+                while cursor > 0 {
+                    expected.push(cursor);
+                    cursor = parents[cursor];
+                }
+                assert_eq!(fork_policy::project(leaf, &edges), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn active_writer_and_step_five_share_the_linux_lease() -> io::Result<()> {
+        // The session crate's writer identity requires Linux procfs.
+        if std::env::consts::OS != "linux" { return Ok(()); }
+        let dir = Folder::new()?;
+        let mut log = Session::open(&dir.0, None, false)?;
+        log.push_user("\"before\"")?;
+        log.push_answer(&codedive_session::Assistant {
+            provider: "local", model: "test", text: "reply", thinking: "",
+            usage: None, truncated: false, error: None,
+        })?;
+        let mut tree = Tree::attach(log)?;
+        let mut competitor = Tree::resume(tree.path())?;
+        assert!(competitor.submit("concurrent").is_err());
+        tree.submit("after")?;
+        let fork = tree.clone_chat()?;
+        let check = Session::open(&dir.0, Some(path_text(fork.path())?), false)?;
+        assert_eq!(check.context(), tree.context()?);
+        let path = tree.path().to_path_buf();
+        drop(tree);
+        let mut reopened = Tree::resume(&path)?;
+        reopened.submit("finish")?;
+        assert!(Session::open(&dir.0, Some(path_text(&path)?), false).is_err());
+        drop(reopened);
+        assert_eq!(messages(&Tree::resume(&path)?)?, ["before", "reply", "after", "finish"]);
+        Ok(())
+    }
+}

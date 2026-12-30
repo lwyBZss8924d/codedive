@@ -1,0 +1,1221 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Durable door queue. The session inbox must deduplicate by Job::firing_id.
+use codedive_json::{Document, Kind, Value, quote};
+pub use schedule_calendar::{MAX_TIME_MS, iso, parse_iso};
+pub use schedule_policy::{MIN_HEARTBEAT_SECS, advance_due, is_due, valid_interval};
+use std::collections::BTreeSet;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, Error, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const STORE: &str = "schedules.v1.json";
+const TEMP: &str = ".schedules.v1.pending";
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+fn bad(reason: &'static str) -> Error { Error::new(ErrorKind::InvalidInput, reason) }
+fn corrupt() -> Error { Error::new(ErrorKind::InvalidData, "invalid schedules.v1.json") }
+
+pub fn now_ms() -> io::Result<u64> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| bad("clock before epoch"))?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| bad("clock overflow"))
+}
+
+fn session_id(s: &str) -> io::Result<()> {
+    if s.is_empty() || s.len() > 512 || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(bad("expected a session ID"));
+    }
+    Ok(())
+}
+
+fn prompt(s: &str) -> io::Result<()> {
+    if s.trim().is_empty() || s.contains('\0') { return Err(bad("expected a non-empty prompt")); }
+    Ok(())
+}
+
+fn text(v: Value<'_>, key: &str) -> io::Result<String> {
+    v.get(key).and_then(Value::text).ok_or_else(|| bad("missing or invalid string field"))
+}
+
+fn number(v: Value<'_>, key: &str) -> io::Result<u64> {
+    v.get(key).and_then(Value::unsigned).ok_or_else(corrupt)
+}
+
+fn fields(v: Value<'_>, keys: &[&str]) -> bool {
+    v.kind() == Kind::Object && v.len() == keys.len() && keys.iter().all(|key| v.get(key).is_some())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub id: String,
+    pub session_id: String,
+    pub prompt: String,
+    pub next_due_ms: u64,
+    /// Zero for a one-shot.
+    pub interval_ms: u64,
+    pub epoch: u64,
+    pub pending: bool,
+    pub model: bool,
+}
+
+impl Job {
+    pub fn firing_id(&self) -> String { format!("{}:{}", self.id, self.epoch) }
+
+    fn json(&self) -> String {
+        format!(concat!(
+            r#"{{"id":{},"session_id":{},"prompt":{},"next_due_ms":{},"interval_ms":{},"#,
+            r#""epoch":{},"pending":{},"model":{}}}"#
+        ), quote(&self.id), quote(&self.session_id), quote(&self.prompt), self.next_due_ms,
+            self.interval_ms, self.epoch, self.pending, self.model)
+    }
+
+    fn packed(&self) -> String {
+        format!("[{},{},{},{},{},{},{},{}]", quote(&self.id), quote(&self.session_id), quote(&self.prompt),
+            self.next_due_ms, self.interval_ms, self.epoch, self.pending, self.model)
+    }
+
+    fn parse(v: Value<'_>) -> io::Result<Self> {
+        let keys = ["id", "session_id", "prompt", "next_due_ms", "interval_ms", "epoch", "pending", "model"];
+        if v.kind() == Kind::Array {
+            if v.len() != keys.len() { return Err(corrupt()); }
+        } else if !fields(v, &keys) {
+            return Err(corrupt());
+        }
+        let field = |i: usize| if v.kind() == Kind::Array { v.at(i) } else { v.get(keys[i]) };
+        let string = |i| field(i).and_then(Value::text).ok_or_else(corrupt);
+        let integer = |i| field(i).and_then(Value::unsigned).ok_or_else(corrupt);
+        let flag = |i| field(i).and_then(Value::boolean).ok_or_else(corrupt);
+        let job = Self {
+            id: string(0)?, session_id: string(1)?, prompt: string(2)?,
+            next_due_ms: integer(3)?, interval_ms: integer(4)?,
+            epoch: integer(5)?, pending: flag(6)?, model: flag(7)?,
+        };
+        session_id(&job.session_id).map_err(|_| corrupt())?;
+        prompt(&job.prompt).map_err(|_| corrupt())?;
+        if job.next_due_ms > MAX_TIME_MS || job.interval_ms > MAX_TIME_MS
+            || (job.interval_ms != 0 && !valid_interval(job.interval_ms))
+            || (job.pending && job.epoch == 0)
+            || (job.interval_ms == 0 && job.epoch != u64::from(job.pending)) {
+            return Err(corrupt());
+        }
+        Ok(job)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    generation: u64,
+    jobs: Vec<Job>,
+}
+
+fn jobs_json(jobs: &[Job]) -> String {
+    jobs.iter().map(Job::json).collect::<Vec<_>>().join(",")
+}
+
+impl State {
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let doc = Document::parse_bytes(bytes).map_err(|_| corrupt())?;
+        let v = doc.root();
+        let (key, kind) = match number(v, "version")? {
+            1 => ("jobs", Kind::Object),
+            2 => ("rows", Kind::Array),
+            _ => return Err(corrupt()),
+        };
+        if !fields(v, &["version", "generation", key]) { return Err(corrupt()); }
+        let generation = number(v, "generation")?;
+        let list = v.get(key).filter(|x| x.kind() == Kind::Array).ok_or_else(corrupt)?;
+        let mut jobs = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut heartbeats = BTreeSet::new();
+        for entry in list.items() {
+            if entry.kind() != kind { return Err(corrupt()); }
+            let j = Job::parse(entry)?;
+            let n = j.id.strip_prefix('s').and_then(|s| s.parse::<u64>().ok()).ok_or_else(corrupt)?;
+            if n == 0 || n > generation || j.id != format!("s{}", n) || !ids.insert(n)
+                || j.epoch > generation || (j.interval_ms != 0 && !heartbeats.insert((j.session_id.clone(), j.model))) {
+                return Err(corrupt());
+            }
+            jobs.push(j);
+        }
+        jobs.sort_by_key(|j| j.next_due_ms);
+        Ok(Self { generation, jobs })
+    }
+
+    fn next(&self) -> io::Result<u64> {
+        self.generation.checked_add(1).ok_or_else(|| bad("schedule generation exhausted"))
+    }
+}
+
+/// Each operation reopens and locks the directory inode, which survives file replacement.
+pub struct Door {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+struct Transaction<'a> {
+    door: &'a Door,
+    directory: File,
+    state: State,
+}
+
+impl Transaction<'_> {
+    fn commit(&mut self, admitting: bool) -> io::Result<()> {
+        let generation = self.state.next()?;
+        let jobs = &self.state.jobs;
+        let mut bytes = format!(r#"{{"version":1,"generation":{},"jobs":[{}]}}"#, generation, jobs_json(jobs));
+        if admitting && !schedule_policy::admits(bytes.len() as u64, jobs.len() as u64, MAX_BYTES as u64) {
+            return Err(bad("schedule store size limit exceeded"));
+        }
+        // Old full snapshots lack that reserve. Omitting field names frees over 60 bytes per job.
+        if bytes.len() > MAX_BYTES {
+            let rows = jobs.iter().map(Job::packed).collect::<Vec<_>>().join(",");
+            bytes = format!(r#"{{"version":2,"generation":{},"rows":[{}]}}"#, generation, rows);
+        }
+        if bytes.len() > MAX_BYTES { return Err(bad("schedule store size limit exceeded")); }
+        let path = self.door.path.join(TEMP);
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let mut write = || -> io::Result<()> {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            file.write_all(bytes.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&path, self.door.path.join(STORE))
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        self.directory.sync_all()?;
+        self.state.generation = generation;
+        Ok(())
+    }
+}
+
+impl Door {
+    /// The parent directory belongs to the caller. The final component must be private.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 { return Err(bad("expected private 0700 schedule directory")); }
+        let door = Self { path: fs::canonicalize(path)?, identity: (meta.dev(), meta.ino()) };
+        door.transaction()?;
+        Ok(door)
+    }
+
+    fn transaction(&self) -> io::Result<Transaction<'_>> {
+        let directory = File::open(&self.path)?;
+        directory.lock()?;
+        let root = fs::symlink_metadata(&self.path)?;
+        if !root.is_dir() || root.mode() & 0o7777 != 0o700 || (root.dev(), root.ino()) != self.identity {
+            return Err(bad("schedule directory changed"));
+        }
+        let path = self.path.join(STORE);
+        let state = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e),
+            Ok(meta) => {
+                if !meta.is_file() || meta.nlink() != 1 || meta.uid() != root.uid() || meta.mode() & 0o7777 != 0o600 {
+                    return Err(bad("expected private 0600 schedule file"));
+                }
+                let mut bytes = Vec::new();
+                File::open(path)?.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_BYTES { return Err(corrupt()); }
+                State::decode(&bytes)?
+            }
+        };
+        // A killed writer can leave one uncommitted sibling. The locked snapshot wins.
+        match fs::remove_file(self.path.join(TEMP)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        Ok(Transaction { door: self, directory, state })
+    }
+
+    pub fn list(&self) -> io::Result<Vec<Job>> {
+        Ok(self.transaction()?.state.jobs)
+    }
+
+    fn insert(&self, session: &str, message: &str, due: u64, interval: u64, model: bool, now: u64) -> io::Result<Job> {
+        session_id(session)?;
+        prompt(message)?;
+        if due <= now || due > MAX_TIME_MS { return Err(bad("schedule time must be in the future within the ISO date range")); }
+        if interval != 0 && !valid_interval(interval) { return Err(bad("heartbeat requires at least 10 seconds")); }
+        let mut tx = self.transaction()?;
+        let job = Job {
+            id: format!("s{}", tx.state.next()?), session_id: session.to_string(), prompt: message.trim().to_string(),
+            next_due_ms: due, interval_ms: interval, epoch: 0, pending: false, model,
+        };
+        if interval != 0 {
+            tx.state.jobs.retain(|j| j.interval_ms == 0 || j.session_id != session || j.model != model);
+        }
+        tx.state.jobs.push(job.clone());
+        tx.commit(true)?;
+        Ok(job)
+    }
+
+    pub fn add(&self, session: &str, time: &str, message: &str, now: u64) -> io::Result<Job> {
+        self.insert(session, message, absolute(time)?, 0, false, now)
+    }
+
+    pub fn heartbeat(&self, session: &str, duration: &str, message: &str, now: u64) -> io::Result<Job> {
+        self.repeat(session, duration, message, false, now)
+    }
+
+    fn repeat(&self, session: &str, duration: &str, message: &str, model: bool, now: u64) -> io::Result<Job> {
+        let interval = interval_ms(duration)?;
+        let due = now.checked_add(interval).ok_or_else(|| bad("heartbeat time overflow"))?;
+        self.insert(session, message, due, interval, model, now)
+    }
+
+    fn remove(&self, predicate: impl Fn(&Job) -> bool) -> io::Result<usize> {
+        let mut tx = self.transaction()?;
+        let before = tx.state.jobs.len();
+        tx.state.jobs.retain(|j| !predicate(j));
+        let count = before - tx.state.jobs.len();
+        if count > 0 { tx.commit(false)?; }
+        Ok(count)
+    }
+
+    pub fn cancel(&self, id: &str) -> io::Result<()> {
+        if self.remove(|j| j.id == id)? == 0 { return Err(bad("unknown schedule ID")); }
+        Ok(())
+    }
+
+    /// Explicit session stop removes every outstanding instruction, including pending retries.
+    pub fn stop(&self, session: &str) -> io::Result<usize> {
+        session_id(session)?;
+        self.remove(|j| j.session_id == session)
+    }
+
+    /// The callback acknowledges a durable inbox append, never a full model turn.
+    /// Do not reenter the scheduler while holding this delivery lock.
+    pub fn tick(&self, now: u64, enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<usize> {
+        let (sent, failure) = self.dispatch(|| Ok(now), enqueue)?;
+        match failure { Some(e) => Err(e), None => Ok(sent) }
+    }
+
+    fn dispatch(&self, mut clock: impl FnMut() -> io::Result<u64>, mut enqueue: impl FnMut(&Job) -> io::Result<()>)
+        -> io::Result<(usize, Option<Error>)> {
+        let mut tx = self.transaction()?;
+        let mut sent = 0;
+        let mut failure = None;
+        let mut i = 0;
+        while i < tx.state.jobs.len() {
+            let now = clock()?;
+            let j = &tx.state.jobs[i];
+            if !j.pending && !is_due(j.next_due_ms, now, false, false) {
+                i += 1;
+                continue;
+            }
+            if !j.pending {
+                let job = &mut tx.state.jobs[i];
+                job.epoch = job.epoch.checked_add(1).ok_or_else(corrupt)?;
+                job.pending = true;
+                tx.commit(false)?;
+            }
+            if let Err(e) = enqueue(&tx.state.jobs[i]) {
+                failure = Some(e);
+                i += 1;
+                continue;
+            }
+            // The machine may have slept during enqueue. Do not backdate the next tick.
+            let job = &mut tx.state.jobs[i];
+            let next = if job.interval_ms == 0 {
+                None
+            } else {
+                let delivered = clock()?.max(now).max(job.next_due_ms);
+                let (_, due) = advance_due(job.next_due_ms, delivered, job.interval_ms, false, false);
+                // Retire after the last representable ISO deadline.
+                if due > u128::from(MAX_TIME_MS) { None } else { Some(due as u64) }
+            };
+            if let Some(due) = next {
+                job.next_due_ms = due;
+                job.pending = false;
+                i += 1;
+            } else {
+                tx.state.jobs.remove(i);
+            }
+            tx.commit(false)?;
+            sent += 1;
+        }
+        Ok((sent, failure))
+    }
+
+    /// Run on the door's timer thread independently of attached clients.
+    pub fn serve(&self, mut shutdown: impl FnMut() -> bool, mut enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<()> {
+        while !shutdown() {
+            let (_, failure) = self.dispatch(now_ms, &mut enqueue)?;
+            sleep(Duration::from_millis(if failure.is_some() { 1000 } else { 200 }));
+        }
+        Ok(())
+    }
+
+    /// Arguments start at the schedule subcommand.
+    pub fn cli(&self, args: &[&str], now: u64) -> io::Result<String> {
+        match args {
+            ["schedule", "list", "--json"] => Ok(list_json(&self.list()?)),
+            ["schedule", "list"] => table(&self.list()?),
+            ["schedule", "cancel", id] => {
+                self.cancel(id)?;
+                Ok(format!("Cancelled {}", id))
+            }
+            ["schedule", "add", session, rest @ ..] => {
+                let split = rest.iter().position(|s| *s == "--").ok_or_else(usage)?;
+                if split == 0 || split + 1 == rest.len() { return Err(usage()); }
+                let job = self.add(session, &rest[..split].join(" "), &rest[split + 1..].join(" "), now)?;
+                Ok(format!("Scheduled {} next={}", job.id, iso(job.next_due_ms)?))
+            }
+            _ => Err(usage()),
+        }
+    }
+
+    pub fn slash(&self, session: &str, line: &str, now: u64) -> io::Result<String> {
+        session_id(session)?;
+        let (command, args) = word(line.trim());
+        match (command, args) {
+            ("/heartbeats", "") | ("/heartbeat", "" | "status") => {
+                let mut jobs = self.list()?;
+                jobs.retain(|j| j.interval_ms != 0 && (command == "/heartbeats" || j.session_id == session));
+                table(&jobs)
+            }
+            ("/heartbeat", "off" | "cancel" | "stop" | "clear") => {
+                self.remove(|j| j.session_id == session && j.interval_ms != 0 && !j.model)?;
+                Ok("Heartbeat off".to_string())
+            }
+            ("/heartbeat", _) => {
+                let (prefix, rest) = word(args);
+                let (duration, message) = match prefix {
+                    "every" | "--every" => word(rest),
+                    _ => return Err(bad("use /heartbeat every 10s <prompt> or /heartbeat off")),
+                };
+                let job = self.heartbeat(session, duration, message, now)?;
+                Ok(format!("Heartbeat {} next={}", job.id, iso(job.next_due_ms)?))
+            }
+            _ => Err(bad("expected /heartbeat or /heartbeats")),
+        }
+    }
+
+    /// The trusted session binding comes from the host, never from model arguments.
+    pub fn tool(&self, session: &str, name: &str, args: &str, now: u64) -> io::Result<String> {
+        session_id(session)?;
+        let doc = Document::parse(args).map_err(|_| bad("invalid tool JSON"))?;
+        let v = doc.root();
+        let job = match name {
+            "schedule.add" if fields(v, &["time", "prompt"]) =>
+                self.insert(session, &text(v, "prompt")?, absolute(&text(v, "time")?)?, 0, true, now)?,
+            "heartbeat.set" if fields(v, &["interval", "prompt"]) =>
+                self.repeat(session, &text(v, "interval")?, &text(v, "prompt")?, true, now)?,
+            "schedule.list" if fields(v, &[]) => {
+                let mut jobs = self.list()?;
+                jobs.retain(|j| j.session_id == session && j.model);
+                return Ok(list_json(&jobs));
+            }
+            "schedule.cancel" if fields(v, &["id"]) => {
+                let id = text(v, "id")?;
+                if self.remove(|j| j.model && j.session_id == session && j.id == id)? == 0 {
+                    return Err(bad("unknown schedule ID"));
+                }
+                return Ok(format!(r#"{{"cancelled":{}}}"#, quote(&id)));
+            }
+            "heartbeat.clear" if fields(v, &[]) => {
+                let count = self.remove(|j| j.model && j.session_id == session && j.interval_ms != 0)?;
+                return Ok(format!(r#"{{"cleared":{}}}"#, count));
+            }
+            _ => return Err(bad("unknown schedule tool or invalid arguments")),
+        };
+        Ok(format!(r#"{{"job":{}}}"#, job.json()))
+    }
+}
+
+fn absolute(time: &str) -> io::Result<u64> {
+    parse_iso(time.strip_prefix("at ").unwrap_or(time))
+}
+
+fn usage() -> Error {
+    bad("use schedule add <session> <ISO time> -- <prompt>, schedule list [--json] or schedule cancel <id>")
+}
+
+fn word(input: &str) -> (&str, &str) {
+    match input.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim_start()),
+        None => (input, ""),
+    }
+}
+
+pub fn interval_ms(duration: &str) -> io::Result<u64> {
+    let n = duration.bytes().take_while(u8::is_ascii_digit).count();
+    let amount = duration[..n].parse::<u64>().map_err(|_| bad("use an interval such as 10s, 5m or 1h"))?;
+    let scale = match &duration[n..] {
+        "s" => 1000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => return Err(bad("expected unit s, m or h")),
+    };
+    let ms = amount.checked_mul(scale).ok_or_else(|| bad("heartbeat interval overflow"))?;
+    if !valid_interval(ms) { return Err(bad("heartbeat requires at least 10 seconds")); }
+    Ok(ms)
+}
+
+fn list_json(jobs: &[Job]) -> String { format!(r#"{{"jobs":[{}]}}"#, jobs_json(jobs)) }
+
+fn table(jobs: &[Job]) -> io::Result<String> {
+    if jobs.is_empty() { return Ok("No scheduled prompts.".to_string()); }
+    let mut out = String::from("ID\tSESSION\tNEXT (UTC)\tINTERVAL\tPROMPT");
+    for j in jobs {
+        let period = if j.interval_ms == 0 { "once".to_string() } else { format!("{}s", j.interval_ms / 1000) };
+        let preview: String = j.prompt.chars().filter(|c| !c.is_control()).take(80).collect();
+        out.push_str(&format!("\n{}\t{}\t{}\t{}\t{}", j.id, j.session_id, iso(j.next_due_ms)?, period, preview));
+    }
+    Ok(out)
+}
+
+/// Each definition uses the same strict object shape as its handler.
+pub fn tool_definitions() -> String {
+    let specs: [(&str, &str, &[&str]); 5] = [
+        ("schedule.add", "Schedule a prompt at a future ISO 8601 timestamp with a timezone.", &["time", "prompt"]),
+        ("schedule.list", "List this session's model schedules.", &[]),
+        ("schedule.cancel", "Cancel a listed schedule by ID.", &["id"]),
+        ("heartbeat.set", "Repeat a prompt every 10s or longer. Use s, m or h.", &["interval", "prompt"]),
+        ("heartbeat.clear", "Remove this session's model heartbeat.", &[]),
+    ];
+    let mut definitions = Vec::new();
+    for (name, description, args) in specs {
+        let required = args.iter().map(|key| quote(key)).collect::<Vec<_>>().join(",");
+        let properties = args.iter().map(|key| format!(r#"{}:{{"type":"string"}}"#, quote(key)))
+            .collect::<Vec<_>>().join(",");
+        definitions.push(format!(concat!(
+            r#"{{"name":{},"description":{},"parameters":{{"type":"object","properties":{{{}}},"#,
+            r#""required":[{}],"additionalProperties":false}}}}"#
+        ), quote(name), quote(description), properties, required));
+    }
+    format!("[{}]", definitions.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const AT: &str = "1970-01-01T00:00:05Z";
+
+    struct Trial(PathBuf);
+
+    impl Trial {
+        fn new() -> Self {
+            let mut nonce = [0u8; 16];
+            File::open("/dev/urandom").unwrap().read_exact(&mut nonce).unwrap();
+            Self(std::env::temp_dir().join(format!("sched-{:032x}", u128::from_le_bytes(nonce))))
+        }
+        fn open(&self) -> Door { Door::open(&self.0).unwrap() }
+        fn key(&self) -> PathBuf { self.0.join(STORE) }
+        fn bytes(&self) -> Vec<u8> { fs::read(self.key()).unwrap() }
+    }
+
+    impl Drop for Trial {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn fire(door: &Door, now: u64) -> Vec<Job> {
+        let mut out = Vec::new();
+        let sent = door.tick(now, |job| { out.push(job.clone()); Ok(()) }).unwrap();
+        assert_eq!(sent, out.len());
+        out
+    }
+
+    #[test]
+    fn minimum_in_milliseconds() {
+        assert_eq!(MIN_HEARTBEAT_SECS, 10);
+        for n in 0..10_000 { assert!(!valid_interval(n)); }
+        assert!(valid_interval(10_000));
+    }
+
+    #[test]
+    fn due_includes_exact_boundary() {
+        assert!(!is_due(1000, 999, false, false));
+        assert!(is_due(1000, 1000, false, false));
+        assert!(is_due(1000, u64::MAX, false, false));
+    }
+
+    #[test]
+    fn cancellation_and_stop_override_due() {
+        for (cancelled, stopped) in [(true, false), (false, true), (true, true)] {
+            for now in [0, 5, 10, u64::MAX] {
+                assert!(!is_due(5, now, cancelled, stopped));
+                assert_eq!(advance_due(5, now, 10_000, cancelled, stopped), (0, 5));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_interval_or_early_tick_keeps_deadline() {
+        assert_eq!(advance_due(1, 90, 9999, false, false), (0, 1));
+        assert_eq!(advance_due(90, 89, 10_000, false, false), (0, 90));
+    }
+
+    #[test]
+    fn catch_up_once_even_after_one_million_intervals() {
+        for n in [0, 1, 100, 1_000_000] {
+            let now = 123 + 10_000 * n;
+            assert_eq!(advance_due(123, now, 10_000, false, false), (1, u128::from(now) + 10_000));
+        }
+    }
+
+    #[test]
+    fn policy_does_not_wrap_at_u64_max() {
+        assert_eq!(advance_due(0, u64::MAX, u64::MAX, false, false), (1, 2 * u128::from(u64::MAX)));
+    }
+
+    #[test]
+    fn calendar_known_instants() {
+        assert_eq!(parse_iso("1970-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(parse_iso("2000-02-29T12:00:00Z").unwrap(), 951_825_600_000);
+        assert_eq!(parse_iso("2038-01-19T03:14:07Z").unwrap(), 2_147_483_647_000);
+        assert_eq!(parse_iso("9999-12-31T23:59:59.999Z").unwrap(), MAX_TIME_MS);
+    }
+
+    #[test]
+    fn offsets_cross_date_boundaries() {
+        for time in ["1970-01-01T05:30:05+05:30", "1969-12-31T16:00:05-08:00", "1970-01-01t00:00:05z"] {
+            assert_eq!(parse_iso(time).unwrap(), 5000);
+        }
+    }
+
+    #[test]
+    fn fractional_timestamp_never_fires_early() {
+        for (fraction, expected) in [("1", 100), ("02", 20), ("002", 2), ("0020", 2), ("00209", 3), ("9999", 1000)] {
+            let s = format!("1970-01-01T00:00:00.{}Z", fraction);
+            assert_eq!(parse_iso(&s).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn calendar_round_trip() {
+        for ms in [0, 1, 86_399_999, 86_400_000, 951_825_600_000, 4_107_542_400_000, MAX_TIME_MS] {
+            assert_eq!(parse_iso(&iso(ms).unwrap()).unwrap(), ms);
+        }
+        assert!(iso(MAX_TIME_MS + 1).is_err());
+    }
+
+    #[test]
+    fn invalid_days_and_non_leap_centuries() {
+        for date in ["2026-02-29", "2100-02-29", "2000-02-30", "2024-04-31", "2026-00-10", "2026-01-00", "2026-13-10"] {
+            assert!(parse_iso(&format!("{}T00:00:00Z", date)).is_err());
+        }
+    }
+
+    #[test]
+    fn require_complete_time_and_timezone() {
+        for time in ["24:00:00Z", "02:60:00Z", "00:00:61Z", "00:00:00", "00:00Z", "00:00:00.Z",
+            "00:00:00+24:00", "00:00:00+01:60", "00:00:00-0300", "00:00:00Zx", "00:00:00.0aZ"] {
+            assert!(parse_iso(&format!("2030-01-01T{}", time)).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_or_unrepresentable_timestamps() {
+        for t in ["", "in 5s", "now", "1969-12-31T23:59:59Z", "1970-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-01:00", "２０２６-01-02T00:00:00Z", "2030-01-01 00:00:00Z"] {
+            assert!(parse_iso(t).is_err());
+        }
+    }
+
+    #[test]
+    fn interval_units() {
+        for (s, ms) in [("10s", 10_000), ("90s", 90_000), ("5m", 300_000), ("12h", 43_200_000)] {
+            assert_eq!(interval_ms(s).unwrap(), ms);
+        }
+    }
+
+    #[test]
+    fn interval_bounds_and_bad_units() {
+        for s in ["", "m", "9s", "0h", "+10s", "-1m", "2.3m", "10", "1ms", "1月", "18446744073709551615h"] {
+            assert!(interval_ms(s).is_err());
+        }
+    }
+
+    #[test]
+    fn cli_rejects_relative_time_and_diagnoses_it() {
+        let trial = Trial::new();
+        let err = trial.open().cli(&["schedule", "add", "s", "in 5s", "--", "ask60"], 0).unwrap_err();
+        assert!(err.to_string().contains("ISO 8601"));
+        assert!(!trial.key().exists());
+    }
+
+    #[test]
+    fn cli_requires_session_separator_and_message() {
+        let t = Trial::new();
+        for parts in [&["schedule", "add", "s", AT, "abc"][..], &["schedule", "add", "s", AT, "--"],
+            &["schedule", "add", "s", "--", "text"], &["schedule", "cancel"], &["schedule", "list", "--bad"],
+            &["schedule", "add", " ", AT, "--", "text"], &["schedule", "add", "s", AT, "--", "\t"]] {
+            assert!(t.open().cli(parts, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn past_or_present_is_not_a_new_job() {
+        let t = Trial::new();
+        for now in [5000, 5001] { assert!(t.open().add("s", AT, "ask60", now).is_err()); }
+        assert!(t.open().list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cli_one_shot_without_attached_client() {
+        let t = Trial::new();
+        let door = t.open();
+        let reply = door.cli(&["schedule", "add", "session", AT, "--", "ask60"], 0).unwrap();
+        assert_eq!(reply, "Scheduled s1 next=1970-01-01T00:00:05.000Z");
+        assert!(fire(&door, 4999).is_empty());
+        let batch = fire(&door, 5000);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].session_id, "session");
+        assert_eq!(batch[0].prompt, "ask60");
+        assert!(fire(&door, 5000).is_empty());
+        assert!(t.open().list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cli_explicit_at_and_multiword_prompt() {
+        let t = Trial::new();
+        t.open().cli(&["schedule", "add", "s", "at", AT, "--", "a", "--", "b"], 0).unwrap();
+        assert_eq!(fire(&t.open(), 6000)[0].prompt, "a -- b");
+    }
+
+    #[test]
+    fn cli_list_json_quotes_and_sorts() {
+        let t = Trial::new();
+        let door = t.open();
+        door.heartbeat("later", "10s", "later", 0).unwrap();
+        let j = door.add("s", AT, "say \"hello\"\n好", 0).unwrap();
+        let raw = door.cli(&["schedule", "list", "--json"], 0).unwrap();
+        let json = Document::parse(&raw).unwrap();
+        let jobs = json.root().get("jobs").unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(Job::parse(jobs.at(0).unwrap()).unwrap(), j);
+        assert_eq!(Job::parse(jobs.at(1).unwrap()).unwrap().session_id, "later");
+    }
+
+    #[test]
+    fn cli_list_table_and_empty_view() {
+        let t = Trial::new();
+        let door = t.open();
+        assert_eq!(door.cli(&["schedule", "list"], 0).unwrap(), "No scheduled prompts.");
+        door.add("s", AT, "a\nb", 0).unwrap();
+        let data = door.cli(&["schedule", "list"], 0).unwrap();
+        assert!(data.contains("s1\ts\t") && data.contains("once") && data.lines().count() == 2);
+    }
+
+    #[test]
+    fn cli_cancel_survives_restart() {
+        let t = Trial::new();
+        t.open().add("s", AT, "never", 0).unwrap();
+        assert_eq!(t.open().cli(&["schedule", "cancel", "s1"], 1).unwrap(), "Cancelled s1");
+        assert!(fire(&t.open(), 9000).is_empty());
+        assert!(t.open().cancel("s1").is_err());
+    }
+
+    #[test]
+    fn different_sessions_at_same_deadline_each_run_once() {
+        let t = Trial::new();
+        for id in ["a", "b"] { t.open().add(id, AT, "same", 0).unwrap(); }
+        assert_eq!(fire(&t.open(), 5000).len(), 2);
+        assert!(fire(&t.open(), 7000).is_empty());
+    }
+
+    #[test]
+    fn heartbeat_twice_then_explicit_stop() {
+        let t = Trial::new();
+        let door = t.open();
+        door.slash("s", "/heartbeat every 10s tick60", 0).unwrap();
+        assert!(fire(&door, 9999).is_empty());
+        for i in 1..=2 {
+            let batch = fire(&door, 10_000 * i);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].epoch, i);
+            assert_eq!(batch[0].prompt, "tick60");
+        }
+        assert_eq!(door.stop("s").unwrap(), 1);
+        assert!(fire(&t.open(), 80_000).is_empty());
+    }
+
+    #[test]
+    fn heartbeat_clear_aliases() {
+        let t = Trial::new();
+        for cmd in ["off", "cancel", "clear", "stop"] {
+            t.open().heartbeat("s", "1m", "a", 0).unwrap();
+            t.open().slash("s", &format!("/heartbeat {}", cmd), 1).unwrap();
+            assert!(fire(&t.open(), 70_000).is_empty());
+        }
+    }
+
+    #[test]
+    fn status_is_scoped_and_table_excludes_one_shots() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("a", AT, "once", 0).unwrap();
+        d.heartbeat("a", "2h", "first", 0).unwrap();
+        d.heartbeat("b", "2m", "second", 0).unwrap();
+        let text = d.slash("a", "/heartbeat status", 0).unwrap();
+        assert!(text.contains("first") && !text.contains("second"));
+        let all = d.slash("a", "/heartbeats", 0).unwrap();
+        assert!(all.contains("first") && all.contains("second") && !all.contains("once"));
+    }
+
+    #[test]
+    fn replacement_retires_previous_heartbeat() {
+        let t = Trial::new();
+        let d = t.open();
+        d.slash("s", "/heartbeat every 10s old", 0).unwrap();
+        d.slash("s", "/heartbeat every 1m new prompt", 1).unwrap();
+        assert!(fire(&d, 10_000).is_empty());
+        assert_eq!(fire(&d, 60_001)[0].prompt, "new prompt");
+    }
+
+    #[test]
+    fn invalid_replacement_leaves_original_unchanged() {
+        let t = Trial::new();
+        let d = t.open();
+        d.heartbeat("s", "10s", "old", 0).unwrap();
+        let old = t.bytes();
+        for line in ["/heartbeat every 9s too fast", "/heartbeat every 10s", "/heartbeat every 0s no",
+            "/heartbeats extra", "/heartbeatx", "/heartbeat every 1m \t"] {
+            assert!(d.slash("s", line, 0).is_err());
+            assert!(t.bytes() == old);
+        }
+    }
+
+    #[test]
+    fn heartbeat_clock_range_guard() {
+        let t = Trial::new();
+        for now in [MAX_TIME_MS, u64::MAX] {
+            assert!(t.open().heartbeat("s", "10s", "bad", now).is_err());
+        }
+    }
+
+    #[test]
+    fn tool_schema_names_and_parameters_are_consistent() {
+        let doc = Document::parse(&tool_definitions()).unwrap();
+        let names = ["schedule.add", "schedule.list", "schedule.cancel", "heartbeat.set", "heartbeat.clear"];
+        assert_eq!(doc.root().len(), names.len());
+        for (definition, name) in doc.root().items().zip(names) {
+            assert_eq!(text(definition, "name").unwrap(), name);
+            let params = definition.get("parameters").unwrap();
+            assert_eq!(params.get("additionalProperties").unwrap().boolean(), Some(false));
+            let props = params.get("properties").unwrap();
+            let required = params.get("required").unwrap();
+            assert_eq!(props.len(), required.len());
+            for field in required.items() { assert!(props.get(&field.text().unwrap()).is_some()); }
+        }
+    }
+
+    const ADD: &str = r#"{"time":"1970-01-01T00:00:05Z","prompt":"model ask"}"#;
+    const SET: &str = r#"{"interval":"10s","prompt":"model tick"}"#;
+
+    #[test]
+    fn model_add_list_cancel_round_trip() {
+        let t = Trial::new();
+        let reply = t.open().tool("s", "schedule.add", ADD, 0).unwrap();
+        let doc = Document::parse(&reply).unwrap();
+        let job = Job::parse(doc.root().get("job").unwrap()).unwrap();
+        assert_eq!(job.id, "s1");
+        let listed = t.open().tool("s", "schedule.list", "{}", 1).unwrap();
+        assert_eq!(listed, list_json(&[job]));
+        t.open().tool("s", "schedule.cancel", r#"{"id":"s1"}"#, 1).unwrap();
+        assert!(fire(&t.open(), 5500).is_empty());
+    }
+
+    #[test]
+    fn model_job_routes_to_bound_session() {
+        let t = Trial::new();
+        t.open().tool("bound", "schedule.add", ADD, 0).unwrap();
+        let j = fire(&t.open(), 5001).remove(0);
+        assert!(j.model && j.session_id == "bound" && j.prompt == "model ask");
+    }
+
+    #[test]
+    fn model_cannot_take_over_other_sessions() {
+        let t = Trial::new();
+        let d = t.open();
+        d.tool("a", "schedule.add", ADD, 0).unwrap();
+        assert_eq!(d.tool("b", "schedule.list", "{}", 0).unwrap(), r#"{"jobs":[]}"#);
+        assert!(d.tool("b", "schedule.cancel", r#"{"id":"s1"}"#, 1).is_err());
+        assert_eq!(fire(&d, 5000).len(), 1);
+    }
+
+    #[test]
+    fn model_and_user_heartbeats_are_independent() {
+        let t = Trial::new();
+        let d = t.open();
+        d.heartbeat("s", "10s", "user", 0).unwrap();
+        d.tool("s", "heartbeat.set", SET, 0).unwrap();
+        assert!(d.tool("s", "schedule.cancel", r#"{"id":"s1"}"#, 1).is_err());
+        assert_eq!(fire(&d, 10_000).len(), 2);
+        assert_eq!(d.tool("s", "heartbeat.clear", "{}", 11_000).unwrap(), r#"{"cleared":1}"#);
+        let left = fire(&d, 20_000);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].prompt, "user");
+    }
+
+    #[test]
+    fn malformed_arguments_unknown_fields_and_redirects_fail_closed() {
+        let t = Trial::new();
+        let d = t.open();
+        for json in ["{", "[]", "null", "{}", r#"{"interval":10,"prompt":"a"}"#,
+            r#"{"interval":"10s","prompt":"a","session_id":"other"}"#,
+            r#"{"prompt":"a","prompt":"b","interval":"10s"}"#, r#"{"interval":"8s","prompt":"a"}"#] {
+            assert!(d.tool("s", "heartbeat.set", json, 0).is_err());
+        }
+        assert!(d.tool("s", "other", "{}", 0).is_err());
+        assert!(d.tool("s", "schedule.add", &ADD.replace(AT, "in 5s"), 0).is_err());
+        assert!(!t.key().exists());
+    }
+
+    #[test]
+    fn stop_cancels_all_kinds_for_only_one_session() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("a", AT, "once", 0).unwrap();
+        d.heartbeat("a", "10s", "tick", 0).unwrap();
+        d.tool("a", "heartbeat.set", SET, 0).unwrap();
+        d.add("b", AT, "keep", 0).unwrap();
+        assert_eq!(d.stop("a").unwrap(), 3);
+        assert_eq!(d.stop("a").unwrap(), 0);
+        let ready = fire(&t.open(), 900_000);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].session_id, "b");
+    }
+
+    #[test]
+    fn restart_before_due_then_time_passes_offline() {
+        let t = Trial::new();
+        t.open().add("s", AT, "ask60", 0).unwrap();
+        assert!(fire(&t.open(), 4000).is_empty());
+        let ready = fire(&t.open(), 9000);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].firing_id(), "s1:1");
+        assert!(fire(&t.open(), 10_000).is_empty());
+    }
+
+    #[test]
+    fn hundreds_of_missed_heartbeats_coalesce_across_restart() {
+        let t = Trial::new();
+        t.open().heartbeat("s", "10s", "tick", 0).unwrap();
+        let wake = 4_567_890;
+        assert_eq!(fire(&t.open(), wake).len(), 1);
+        assert_eq!(t.open().list().unwrap()[0].next_due_ms, wake + 10_000);
+        assert!(fire(&t.open(), wake + 9999).is_empty());
+        assert_eq!(fire(&t.open(), wake + 10_000)[0].epoch, 2);
+    }
+
+    #[test]
+    fn clock_rollback_cannot_refire_an_acknowledged_turn() {
+        let t = Trial::new();
+        t.open().heartbeat("s", "10s", "tick", 0).unwrap();
+        assert_eq!(fire(&t.open(), 11_000).len(), 1);
+        for n in [4, 10_000, 11_000, 20_000] { assert!(fire(&t.open(), n).is_empty()); }
+    }
+
+    #[test]
+    fn claim_is_on_disk_before_session_launch() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("s", AT, "go", 0).unwrap();
+        let count = d.tick(5000, |j| {
+            let saved = State::decode(&t.bytes())?;
+            assert!(j.pending && j.epoch == 1 && &saved.jobs[0] == j);
+            Ok(())
+        }).unwrap();
+        assert_eq!(count, 1);
+        assert!(d.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn interrupted_handoff_retries_the_same_identity() {
+        let t = Trial::new();
+        t.open().add("s", AT, "durable", 0).unwrap();
+        let mut inbox = BTreeSet::new();
+        let failed = t.open().tick(5000, |j| {
+            assert!(inbox.insert(j.firing_id()));
+            Err(Error::other("ack lost"))
+        });
+        assert!(failed.is_err());
+        t.open().tick(8000, |j| {
+            assert!(!inbox.insert(j.firing_id()));
+            Ok(())
+        }).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(fire(&t.open(), 9000).is_empty());
+    }
+
+    #[test]
+    fn interrupted_heartbeat_restarts_once_without_backlog() {
+        let t = Trial::new();
+        t.open().heartbeat("s", "10s", "tick", 0).unwrap();
+        assert!(t.open().tick(10_000, |_| Err(Error::other("offline"))).is_err());
+        let retry = fire(&t.open(), 3_000_000);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].firing_id(), "s1:1");
+        assert!(fire(&t.open(), 3_000_001).is_empty());
+        assert_eq!(fire(&t.open(), 3_010_000)[0].firing_id(), "s1:2");
+    }
+
+    #[test]
+    fn failed_session_does_not_starve_others() {
+        let t = Trial::new();
+        let d = t.open();
+        for s in ["a", "b"] { d.add(s, AT, "go", 0).unwrap(); }
+        let mut delivered = Vec::new();
+        assert!(d.tick(5000, |j| {
+            if j.session_id == "a" { return Err(Error::other("offline")); }
+            delivered.push(j.session_id.clone());
+            Ok(())
+        }).is_err());
+        assert_eq!(delivered, vec!["b".to_string()]);
+        let pending = t.open().list().unwrap();
+        assert!(pending.len() == 1 && pending[0].pending && pending[0].session_id == "a");
+    }
+
+    #[test]
+    fn stop_or_cancel_suppresses_an_unacknowledged_retry() {
+        for stop in [true, false] {
+            let t = Trial::new();
+            t.open().heartbeat("s", "10s", "tick", 0).unwrap();
+            assert!(t.open().tick(10_000, |_| Err(Error::other("offline"))).is_err());
+            if stop { t.open().stop("s").unwrap(); } else { t.open().cancel("s1").unwrap(); }
+            assert!(fire(&t.open(), 20_000).is_empty());
+        }
+    }
+
+    #[test]
+    fn generation_never_reuses_a_deleted_id() {
+        let t = Trial::new();
+        let first = t.open().add("s", AT, "first", 0).unwrap();
+        t.open().cancel(&first.id).unwrap();
+        let second = t.open().add("s", AT, "second", 0).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(t.open().cancel(&first.id).is_err());
+    }
+
+    #[test]
+    fn a_full_admission_can_grow_deadlines_and_survive_pending_recovery() {
+        let t = Trial::new();
+        let door = t.open();
+        door.heartbeat("a", "10s", "x", 0).unwrap();
+        let size = MAX_BYTES - 60 - t.bytes().len() + 1;
+        let job = door.heartbeat("a", "10s", &"x".repeat(size), 0).unwrap();
+        assert_eq!(t.bytes().len(), MAX_BYTES - 60);
+        assert!(door.heartbeat("a", "10s", &"x".repeat(size + 1), 0).is_err());
+        assert_eq!(fire(&door, 10_000)[0].epoch, 1);
+        let late = 1_999_999_999_999;
+        assert!(door.tick(late, |_| Err(Error::other("offline"))).is_err());
+        assert!(door.list().unwrap()[0].pending);
+        let reopened = t.open();
+        assert_eq!(fire(&reopened, late)[0].epoch, 2);
+        assert_eq!(reopened.list().unwrap()[0].next_due_ms, late + 10_000);
+        reopened.cancel(&job.id).unwrap();
+        assert!(reopened.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pre_reservation_snapshot_at_the_physical_limit_can_still_tick() {
+        let t = Trial::new();
+        let door = t.open();
+        let job = door.heartbeat("a", "10s", "x", 0).unwrap();
+        let raw = fs::read_to_string(t.key()).unwrap();
+        let full = raw.replace("\"x\"", &quote(&"x".repeat(MAX_BYTES - raw.len() + 1)));
+        assert_eq!(full.len(), MAX_BYTES);
+        fs::write(t.key(), full).unwrap();
+        assert_eq!(fire(&door, 100_000)[0].epoch, 1);
+        let restored = t.open().list().unwrap().remove(0);
+        assert_eq!(restored.next_due_ms, 110_000);
+        assert_eq!(restored.prompt.len(), MAX_BYTES - raw.len() + 1);
+        assert_eq!(restored.epoch, 1);
+        assert!(!restored.pending);
+        assert!(t.bytes().len() <= MAX_BYTES);
+        door.cancel(&job.id).unwrap();
+    }
+
+    #[test]
+    fn snapshots_are_private_and_replaced_by_rename() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("s", AT, "first", 0).unwrap();
+        let mut held = File::open(t.key()).unwrap();
+        let before = t.bytes();
+        d.add("s", AT, "second", 0).unwrap();
+        let mut still_old = Vec::new();
+        held.read_to_end(&mut still_old).unwrap();
+        assert_eq!(still_old, before);
+        assert_eq!(fs::metadata(&t.0).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::metadata(t.key()).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(State::decode(&t.bytes()).unwrap().jobs.len(), 2);
+        assert!(!t.0.join(TEMP).exists());
+    }
+
+    #[test]
+    fn crash_before_rename_keeps_the_previous_snapshot() {
+        let t = Trial::new();
+        t.open().add("s", AT, "keep", 0).unwrap();
+        let before = t.bytes();
+        fs::write(t.0.join(TEMP), b"{").unwrap();
+        assert_eq!(t.open().list().unwrap().len(), 1);
+        assert_eq!(t.bytes(), before);
+        assert!(!t.0.join(TEMP).exists());
+    }
+
+    #[test]
+    fn malformed_snapshot_is_never_replaced() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("s", AT, "keep", 0).unwrap();
+        for raw in ["{", "null", "[]", r#"{"version":2,"generation":0,"jobs":[]}"#,
+            r#"{"version":1,"generation":0,"jobs":false}"#, r#"{"version":1,"jobs":[],"jobs":[]}"#] {
+            fs::write(t.key(), raw).unwrap();
+            assert!(d.add("a", AT, "new", 0).is_err());
+            assert!(Door::open(&t.0).is_err());
+            assert!(t.bytes() == raw.as_bytes());
+        }
+    }
+
+    #[test]
+    fn bad_persisted_interval_epoch_or_duplicate_id_is_rejected() {
+        let t = Trial::new();
+        t.open().heartbeat("s", "10s", "test", 0).unwrap();
+        let snapshot = fs::read_to_string(t.key()).unwrap();
+        for mutation in [
+            snapshot.replace("\"interval_ms\":10000", "\"interval_ms\":9000"),
+            snapshot.replace("\"pending\":false", "\"pending\":true"),
+            snapshot.replace("\"generation\":1", "\"generation\":0"),
+            snapshot.replace("\"epoch\":0", "\"epoch\":2"),
+            snapshot.replace("s1", "s01"),
+        ] {
+            assert_ne!(mutation, snapshot);
+            assert!(State::decode(mutation.as_bytes()).is_err());
+        }
+        let job = t.open().list().unwrap()[0].json();
+        let duplicated = snapshot.replace(&job, &format!("{},{}", job, job));
+        assert!(State::decode(duplicated.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn reject_public_directory_and_public_snapshot() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("s", AT, "prompt", 0).unwrap();
+        fs::set_permissions(t.key(), Permissions::from_mode(0o644)).unwrap();
+        assert!(d.list().is_err());
+        fs::set_permissions(t.key(), Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&t.0, Permissions::from_mode(0o755)).unwrap();
+        assert!(Door::open(&t.0).is_err());
+        assert!(d.list().is_err());
+    }
+
+    #[test]
+    fn directory_and_snapshot_links_are_rejected() {
+        let t = Trial::new();
+        let d = t.open();
+        let other = Trial::new();
+        let _source = other.open();
+        let target = other.0.join("keep");
+        fs::write(&target, b"sentinel").unwrap();
+        symlink(&target, t.key()).unwrap();
+        assert!(d.add("s", AT, "oops", 0).is_err());
+        let alias = other.0.join("link");
+        symlink(&t.0, &alias).unwrap();
+        assert!(Door::open(&alias).is_err());
+        assert!(fs::read(target).unwrap() == b"sentinel");
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_every_job() {
+        let t = Trial::new();
+        let d = Arc::new(t.open());
+        let gate = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for n in 0..4 {
+            let (door, barrier) = (d.clone(), gate.clone());
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                door.add("a", AT, &format!("job{}", n), 0).unwrap();
+            }));
+        }
+        for h in handles { let _ = h.join(); }
+        assert_eq!(t.open().list().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn racing_doors_claim_one_firing() {
+        let t = Trial::new();
+        let d = Arc::new(t.open());
+        d.add("a", AT, "job", 0).unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gate = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let (door, barrier, inbox) = (d.clone(), gate.clone(), log.clone());
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                door.tick(5000, |j| { inbox.lock().unwrap().push(j.firing_id()); Ok(()) }).unwrap();
+            }));
+        }
+        for h in handles { let _ = h.join(); }
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(d.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn wake_during_enqueue_leaves_a_full_future_interval() {
+        let t = Trial::new();
+        let d = t.open();
+        d.heartbeat("s", "10s", "tick", 0).unwrap();
+        let mut times = [10_000, 1_010_001].into_iter();
+        let (count, error) = d.dispatch(|| Ok(times.next().unwrap()), |_| Ok(())).unwrap();
+        assert!(error.is_none());
+        assert_eq!(count, 1);
+        assert_eq!(d.list().unwrap()[0].next_due_ms, 1_020_001);
+        assert!(fire(&d, 1_010_201).is_empty());
+    }
+
+    #[test]
+    fn live_door_retries_a_busy_inbox_instead_of_stopping() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("a", AT, "retry", 0).unwrap();
+        let mut cycles = 0;
+        let mut ids = Vec::new();
+        d.serve(|| { cycles += 1; cycles > 2 }, |job| {
+            ids.push(job.firing_id());
+            if ids.len() == 1 { Err(Error::other("busy")) } else { Ok(()) }
+        }).unwrap();
+        assert_eq!(ids, vec!["s1:1".to_string(), "s1:1".to_string()]);
+        assert!(d.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn store_failure_cannot_trigger_delivery() {
+        let t = Trial::new();
+        let d = t.open();
+        d.add("a", AT, "do not run", 0).unwrap();
+        fs::write(t.key(), b"{").unwrap();
+        let mut calls = 0;
+        assert!(d.serve(|| false, |_| { calls += 1; Ok(()) }).is_err());
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn last_iso_instant_cannot_block_other_sessions() {
+        let t = Trial::new();
+        let d = t.open();
+        d.heartbeat("a", "10s", "last beat", MAX_TIME_MS - 10_000).unwrap();
+        d.add("b", &iso(MAX_TIME_MS).unwrap(), "other", 0).unwrap();
+        assert_eq!(fire(&d, MAX_TIME_MS).len(), 2);
+        assert!(d.list().unwrap().is_empty());
+    }
+}
