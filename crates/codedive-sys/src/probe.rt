@@ -228,6 +228,12 @@ fn lifecycle() -> io::Result<()> {
         assert!(!PathBuf::from(format!("/proc/{}", sleeper)).try_exists()?);
         assert!(begin.elapsed() < Duration::from_secs(1));
     }
+    detached_echo()?;
+    println!("PASS signal 11, natural leader exit, inherited pipes and detached echo writer");
+    Ok(())
+}
+
+fn detached_echo() -> io::Result<()> {
     // The new process group echoes stdin and keeps both pipes open.
     // Only completing the handle closes stdin, so waiting for EOF first
     // would deadlock. Nothing is signalled outside the original group.
@@ -254,7 +260,111 @@ fn lifecycle() -> io::Result<()> {
         }
         terminal::wait(&child.readers(), Duration::from_millis(50))?;
     }
-    println!("PASS signal 11, natural leader exit, inherited pipes and detached echo writer");
+    Ok(())
+}
+
+// Observe without consuming statuses. All of these probes run in a
+// dedicated process that owns no other jobs unless stated otherwise.
+unsafe extern "C" {
+    fn __errno_location() -> *mut i32;
+    fn waitid(kind: i32, id: u32, info: *mut u64, options: i32) -> i32;
+    #[link_name = "prctl"]
+    fn probe_prctl(command: i32, value: u64, a: u64, b: u64, c: u64) -> i32;
+}
+
+fn no_children() -> io::Result<bool> {
+    let mut info = [0u64; 16];
+    loop {
+        // P_ALL, WEXITED | WNOHANG | WNOWAIT. Zero also includes a live child.
+        if unsafe { waitid(0, 0, info.as_mut_ptr(), 4 | 1 | 0x01000000) } == 0 { return Ok(false); }
+        let code = unsafe { *__errno_location() };
+        if code == 10 { return Ok(true); }
+        if code != 4 { return Err(io::Error::from_raw_os_error(code)); }
+    }
+}
+
+fn failed_starts(count: usize) -> io::Result<()> {
+    let mut left = 0;
+    for _ in 0..count {
+        assert!(Child::start(&command("/proc/self/missing-program", &[])).is_err());
+        if !no_children()? { left += 1; }
+    }
+    println!("failed starts {} not immediately reaped {}", count, left);
+    assert_eq!(left, 0);
+    Ok(())
+}
+
+// Block TERM before announcing readiness. A signal is then pending even
+// if the caller cancels in the gap between the announcement and the wait.
+// Neither handler launches a program inside the grace interval.
+fn signal_target(role: &str) -> io::Result<()> {
+    unsafe extern "C" {
+        fn sigprocmask(how: i32, set: *const u64, old: *mut u64) -> i32;
+        fn sigtimedwait(set: *const u64, info: *mut u64, time: *const i64) -> i32;
+    }
+    let mut mask = [0u64; 16];
+    mask[0] = 1 << 14;
+    assert_eq!(unsafe { sigprocmask(0, mask.as_ptr(), std::ptr::null_mut()) }, 0);
+    println!("{}", std::process::id());
+    io::stdout().flush()?;
+    let timeout = [10i64, 0];
+    assert_eq!(unsafe { sigtimedwait(mask.as_ptr(), std::ptr::null_mut(), timeout.as_ptr()) }, 15);
+    if role == "term-leader" {
+        std::thread::sleep(Duration::from_millis(15));
+        std::process::exit(42);
+    }
+    std::thread::sleep(Duration::from_millis(if role == "term-gentle" { 80 } else { 3000 }));
+    println!("finished");
+    Ok(())
+}
+
+fn grace(stubborn: bool) -> io::Result<()> {
+    let exe = format!("/proc/{}/exe", std::process::id());
+    let mode = if stubborn { "term-stubborn" } else { "term-gentle" };
+    let cmd = format!("{} {} & exec {} term-leader", exe, mode, exe);
+    let mut passed = 0;
+    for deadline in [false, true] {
+        let mut program = shell(&cmd);
+        if deadline { program.timeout = Duration::from_millis(2000); }
+        let mut child = Child::start(&program)?;
+        let mut ready = Vec::new();
+        let until = Instant::now() + Duration::from_secs(5);
+        while ready.iter().filter(|&&b| b == b'\n').count() < 2 {
+            assert!(Instant::now() < until);
+            terminal::wait(&child.readers(), Duration::from_millis(50))?;
+            let state = child.poll(|stream, bytes| {
+                if stream == Stream::Out { ready.extend_from_slice(bytes); }
+                Ok(())
+            })?;
+            assert_eq!(state, State::Running);
+        }
+        let ids = String::from_utf8(ready).unwrap();
+        let descendant = ids.lines().map(|id| id.parse::<i32>().unwrap()).find(|p| *p != child.pid()).unwrap();
+        let start = Instant::now();
+        if !deadline { child.stop()?; }
+        let (exit, out, _) = collect(child)?;
+        let marker = out == b"finished\n";
+        println!("deadline={} stubborn={} elapsed={}ms forced={} marker={} leader={:?}",
+                 deadline, stubborn, start.elapsed().as_millis(), exit.forced, marker, exit.code);
+        assert_eq!(exit.reason, if deadline { Reason::Deadline } else { Reason::Cancelled });
+        assert_eq!(exit.code, Some(42));
+        assert!(!PathBuf::from(format!("/proc/{}", descendant)).try_exists()?);
+        if marker != stubborn && exit.forced == stubborn { passed += 1; }
+    }
+    assert_eq!(passed, 2);
+    Ok(())
+}
+
+fn adoptees(subreaper: bool) -> io::Result<()> {
+    if subreaper { assert_eq!(unsafe { probe_prctl(36, 1, 0, 0, 0) }, 0); }
+    for _ in 0..3 {
+        detached_echo()?;
+    }
+    let end = Instant::now() + Duration::from_millis(1200);
+    while !no_children()? && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); }
+    let empty = no_children()?;
+    println!("pid1={} subreaper={} three detached children, ECHILD={}", std::process::id() == 1, subreaper, empty);
+    if !empty { return Err(io::Error::other("waitable adopted processes remain")); }
     Ok(())
 }
 
@@ -405,6 +515,13 @@ fn run() -> io::Result<()> {
         Some("tty") => tty(),
         Some("streams") => streams(),
         Some("lifecycle") => lifecycle(),
+        Some(role @ ("term-leader" | "term-gentle" | "term-stubborn")) => signal_target(role),
+        Some("failed-starts") => failed_starts(100),
+        Some("quick-failure") => failed_starts(5),
+        Some("grace") => grace(false),
+        Some("force") => grace(true),
+        Some("adoptees") => adoptees(false),
+        Some("subreaper") => adoptees(true),
         Some("orphan") => orphan(),
         Some("repeat") => repeated(500),
         Some("short") => repeated(10),
