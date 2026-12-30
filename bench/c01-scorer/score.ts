@@ -1,8 +1,8 @@
 import protocol from "./protocol.json";
 
-export const inputSchema = "codedive.c01-observations.v2";
-export const reportSchema = "codedive.c01-report.v2";
-export const metricSchema = "codedive.client-metric.v2";
+export const inputSchema = "codedive.c01-observations.v3";
+export const reportSchema = "codedive.c01-report.v3";
+export const metricSchema = protocol.schema;
 const catalog = protocol.reference.catalog;
 
 export const primeReference = {
@@ -30,6 +30,8 @@ type Trial = Readonly<{
   end: number;
   initialAge: number;
   finalAge: number;
+  fetchedAt: number;
+  snapshot: string;
   elapsed: number;
   cpu: number;
   rss: number;
@@ -80,6 +82,9 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
   const lastFresh = catalog.max_age_ms_exclusive - 1;
   const initialAge = integer(row.catalog_age_ms_at_start, at + ".catalog_age_ms_at_start", 0, lastFresh);
   const finalAge = integer(row.catalog_age_ms_at_end, at + ".catalog_age_ms_at_end", initialAge, lastFresh);
+  const fetchedAt = integer(row.catalog_fetched_at_ms, at + ".catalog_fetched_at_ms", 0);
+  const snapshot = digest(row.snapshot_sha256, 64, at + ".snapshot_sha256");
+  requireObservation(row.snapshot_end_sha256 === snapshot, at + " snapshot changed during trial");
   const start = integer(row.started_ns, at + ".started_ns", 0);
   const elapsed = integer(row.elapsed_ns, at + ".elapsed_ns", 1, deadlineNs);
   const end = integer(start + elapsed, at + ".end_ns", 1);
@@ -93,7 +98,7 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
     requireObservation(successful.every((count) => count === 25), at + " requires 25 verified completions per client");
     requireObservation(row.wrong_session_checks_passed === true, at + " must pass wrong-session checks");
   }
-  return { start, end, initialAge, finalAge, elapsed, cpu, rss };
+  return { start, end, initialAge, finalAge, fetchedAt, snapshot, elapsed, cpu, rss };
 }
 
 function validate(input: unknown): Block[] {
@@ -126,7 +131,7 @@ function validate(input: unknown): Block[] {
   }
 
   const measured: Block[] = [];
-  const lastAge: Record<Arm, number> = { prime: 0, codedive: 0 };
+  let lastFetchedAt = 0;
   let lastEnd = 0;
   for (let number = 1; number <= totalBlocks; number++) {
     const at = "block " + number;
@@ -136,6 +141,7 @@ function validate(input: unknown): Block[] {
     requireObservation(block.phase === (warmup ? "warmup" : "measured"), at + " has the wrong phase");
     const runArms = list(block.arms, arms.length, at + ".arms");
     const byArm: Partial<Block> = {};
+    let snapshot: string | undefined;
     for (const [position, value] of runArms.entries()) {
       const arm = object(value, at + ".arms[" + position + "]");
       const name = arm.arm;
@@ -157,10 +163,17 @@ function validate(input: unknown): Block[] {
         samples[scenario] = trial(row, at + "." + name, scenario);
       }
       const boundaries = Object.values(samples).sort((a, b) => a.start - b.start);
+      let lastAge = 0;
       for (const row of boundaries) {
         requireObservation(row.start >= lastEnd, at + "." + name + " overlaps a previous trial, arm or block");
-        requireObservation(row.initialAge >= lastAge[name], at + "." + name + " catalog age decreased between trials");
-        lastAge[name] = row.finalAge;
+        if (snapshot === undefined) {
+          requireObservation(row.fetchedAt >= lastFetchedAt, at + " catalog timestamp decreased");
+          snapshot = row.snapshot;
+          lastFetchedAt = row.fetchedAt;
+        }
+        requireObservation(row.snapshot === snapshot && row.fetchedAt === lastFetchedAt, at + " snapshot mismatch");
+        requireObservation(row.initialAge >= lastAge, at + "." + name + " catalog age decreased between trials");
+        lastAge = row.finalAge;
         lastEnd = row.end;
       }
       byArm[name] = samples as Samples;
