@@ -1,0 +1,201 @@
+use super::*;
+use super::hash::sha512;
+use super::session::{Turn, turn_dir};
+use std::os::unix::net::UnixStream;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i+2], 16).unwrap()).collect()
+}
+
+#[test]
+fn standard_hashes_and_padding_boundaries() {
+    assert_eq!(sha256(b"abc").as_slice(), hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    assert_eq!(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").as_slice(),
+        hex("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    assert_eq!(sha512(b"abc").as_slice(),
+        hex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"));
+    assert_eq!(sha512(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu").as_slice(),
+        hex("8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"));
+}
+
+#[test]
+fn rfc8032_empty_and_one_octet() {
+    for (key, message, signature) in [
+        ("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+         "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+        ("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+         "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
+    ] {
+        let key = hex(key).try_into().unwrap();
+        let msg = hex(message);
+        let mut sig = hex(signature).try_into().unwrap();
+        assert!(ed25519::verify(&key, &msg, &sig));
+        assert!(!ed25519::verify(&key, b"changed", &sig));
+        sig[11] ^= 1;
+        assert!(!ed25519::verify(&key, &msg, &sig));
+        sig[11] ^= 1;
+        sig[63] |= 0x80;
+        assert!(!ed25519::verify(&key, &msg, &sig));
+    }
+}
+
+#[test]
+fn refuse_invalid_point_and_identity() {
+    for key in [[0xff; 32], [0; 32], { let mut k = [0; 32]; k[0] = 1; k }] {
+        let mut sig = [0; 64];
+        sig[0] = 1;
+        assert!(!ed25519::verify(&key, b"", &sig));
+    }
+}
+
+#[test]
+fn only_authenticated_changes_can_switch() {
+    for n in 0..8 {
+        let (a, b, c) = (n & 1 != 0, n & 2 != 0, n & 4 != 0);
+        assert_eq!(admit(a, b, c), (n == 3 || n == 7, n == 3));
+        let (write, marked) = update_policy::cutoff(a, b, c);
+        assert_eq!(write, n == 3);
+        assert!(!update_policy::cutoff(a, b, marked).0);
+    }
+    for rollback in [false, true] {
+        assert!(launcher(rollback, false) == Target::Current);
+        assert!(launcher(rollback, true) == if rollback { Target::Previous } else { Target::Candidate });
+    }
+}
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = PathBuf::from(format!("/tmp/up-{}-{}", std::process::id(), tick));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Temp(path)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+#[test]
+fn malformed_inputs_do_not_touch_installation() {
+    let root = Temp::new();
+    let source = Temp::new();
+    let file = source.0.join("archive");
+    fs::write(root.0.join("publisher.pub"), [9; 32]).unwrap();
+    for bytes in [b"".as_slice(), b"codedive-update-v1 ../../oops\n", &[0; 256]] {
+        fs::write(&file, bytes).unwrap();
+        assert!(update(&root.0, Source::Archive(&file), false).is_err());
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+    let alias = source.0.join("link");
+    symlink(&file, &alias).unwrap();
+    assert!(read(&alias, LIMIT).is_err());
+    assert!(read(&file, 255).is_err());
+    assert!(update(&root.0, Source::Rollback, false).is_err());
+    symlink("../elsewhere/codedive", root.0.join("codedive")).unwrap();
+    assert!(active(&root.0).is_err());
+    assert!(turn_dir(&root.0, "../escape").is_err());
+}
+
+#[test]
+fn single_writer_resume_and_no_duplicate_answer() {
+    let root = Temp::new();
+    let turn = Turn::open(&root.0, "a", Some(b"hello")).unwrap();
+    assert!(Turn::open(&root.0, "a", Some(b"hello")).is_err());
+    assert!(turn.stop(true).is_err());
+    assert!(Turn::open(&root.0, "a", Some(b"other")).is_err());
+    let again = Turn::open(&root.0, "a", None).unwrap();
+    assert_eq!(again.task().unwrap(), b"hello");
+    assert!(!again.continued().unwrap());
+    again.finish(b"olleh").unwrap();
+    assert!(again.finish(b"duplicate").is_err());
+    assert_eq!(again.answer().unwrap().unwrap(), b"olleh");
+}
+
+#[test]
+fn planned_stop_acknowledges_after_flush_and_marks_once() {
+    let root = Temp::new();
+    let marker = root.0.join("turn-x/cutoff");
+    let mut inode = None;
+    for _ in 0..2 {
+        let mut turn = Turn::open(&root.0, "x", Some(b"pending")).unwrap();
+        let gate = directory(&root.0).unwrap();
+        gate.lock().unwrap();
+        let worker = thread::spawn(move || {
+            for _ in 0..2000 {
+                if turn.requested().unwrap() { return turn.stop(true).unwrap(); }
+                thread::sleep(Duration::from_millis(1));
+            }
+            panic!("missing drain");
+        });
+        session::drain(&root.0).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"to be continued\n");
+        let now = fs::metadata(&marker).unwrap().ino();
+        if let Some(previous) = inode { assert_eq!(previous, now); }
+        inode = Some(now);
+        drop(gate);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn disconnected_owner_cannot_acknowledge() {
+    let root = Temp::new();
+    let mut turn = Turn::open(&root.0, "x", Some(b"in progress")).unwrap();
+    let control = root.0.join("turn-x/control");
+    let client = UnixStream::connect(&control).unwrap();
+    drop(client);
+    assert!(!turn.requested().unwrap());
+    let mut orphan = UnixStream::connect(&control).unwrap();
+    orphan.write_all(b"drain\n").unwrap();
+    assert!(!turn.requested().unwrap());
+    fs::remove_file(&control).unwrap();
+    assert!(session::drain(&root.0).is_err());
+    assert!(!turn.continued().unwrap());
+}
+
+#[test]
+fn staging_preserves_the_launcher_and_rollback_link() {
+    let root = Temp::new();
+    let release = |label: &str| Release {
+        id: release_id(label.as_bytes()), version: label.to_string(),
+        program: label.as_bytes().to_vec(), manifest: label.as_bytes().to_vec(), change: true,
+    };
+    let a = release("a");
+    let b = release("b");
+    let link = root.0.join("codedive");
+    fs::rename(stage(&root.0, &a, None).unwrap(), &link).unwrap();
+    let tmp = stage(&root.0, &b, Some(&a.id)).unwrap();
+    assert_eq!(fs::read(&link).unwrap(), b"a");
+    assert_eq!(fs::read(&tmp).unwrap(), b"b");
+    assert_eq!(previous(&root.0, Some(&b.id)).unwrap(), a.id);
+    fs::rename(tmp, &link).unwrap();
+    assert_eq!(active(&root.0).unwrap(), Some(b.id.clone()));
+    let stale = stage(&root.0, &a, Some(&b.id)).unwrap();
+    assert_eq!(fs::read(&link).unwrap(), b"b");
+    assert_eq!(stage(&root.0, &a, Some(&b.id)).unwrap(), stale);
+    let old = root.0.join(&a.id);
+    publish(&old, "codedive", b"corrupt", 0o500).unwrap();
+    assert!(staged(&old, &a).is_err());
+    assert!(stage(&root.0, &a, Some(&b.id)).is_err());
+    assert_eq!(fs::read(&link).unwrap(), b"b");
+}
+
+#[test]
+fn reject_empty_truncated_and_invalid_executables() {
+    assert!(!native_program(&[]));
+    assert!(!native_program(&[0; 128]));
+    let image = fs::read(std::env::current_exe().unwrap()).unwrap();
+    assert!(native_program(&image));
+    assert!(!native_program(&image[..63]));
+    if std::env::consts::OS == "linux" {
+        assert!(!native_program(&image[..64]));
+        let mut damaged = image;
+        damaged[32..40].fill(255);
+        assert!(!native_program(&damaged));
+    }
+}
