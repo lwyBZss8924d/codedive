@@ -46,8 +46,9 @@ return JSON strings. Cells also accept positional arrays.
 | `mcp.search_plugins` | `{"query":"issues","limit":3}` | `["issues",3]` |
 
 A list refresh returns tools sorted by name. Calls require an advertised
-tool and default to empty arguments. A result favors structured content,
-then newline-joined text, then non-text blocks. An MCP error stays an error.
+tool and default to empty arguments. Structured content takes priority.
+Text-only results join with newlines. When any block is non-text, the
+result preserves the entire array in order. An MCP error stays an error.
 
 Search reads 69 public service records offline. IDs, endpoints, auth hints
 and aliases follow the v2 directory bundled with Prime Agent 0.10.10.
