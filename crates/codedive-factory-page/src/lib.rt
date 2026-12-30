@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+
+//! The session owns the runner and its ordered snapshots. The page owns selection.
+use std::io;
+
+mod render;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase { Idle, Working, Stopped, Finished }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action { Start, Stop, Continue }
+
+/// The second field authorizes exactly one request. Idle denotes a machine row.
+#[total]
+pub fn transition(phase: Phase, action: Action, allowed: bool) -> (Phase, bool)
+    ensures start { ((result.0 ≡ types.Working) × (result.1 ≡ true)) ↔ ((allowed ≡ true) × specs.Starts phase action) }
+    ensures stop { ((result.0 ≡ types.Stopped) × (result.1 ≡ true)) ↔ ((allowed ≡ true) × specs.Stops phase action) }
+    ensures emitted { result.1 ≡ true → ((result.0 ≡ types.Working) ⊎ (result.0 ≡ types.Stopped)) }
+    ensures denied { allowed ≡ false → result.1 ≡ false }
+    ensures unchanged { result.1 ≡ false → result.0 ≡ phase }
+    ensures terminal { phase ≡ types.Finished → result.1 ≡ false }
+{
+    if !allowed { return (phase, false); }
+    match (phase, action) {
+        (Phase::Idle, Action::Start) | (Phase::Stopped, Action::Continue) => (Phase::Working, true),
+        (Phase::Working, Action::Stop) => (Phase::Stopped, true),
+        _ => (phase, false),
+    }
+}
+
+#[total]
+fn settled(phase: Phase, alive: bool) -> bool
+    ensures exact { (result ≡ true) ↔ specs.Settled phase alive }
+    ensures stopped { phase ≡ types.Stopped → result ≡ true → alive ≡ false }
+{
+    match phase {
+        Phase::Idle => false,
+        Phase::Working => true,
+        Phase::Stopped | Phase::Finished => !alive,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Child {
+    pub id: String,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub machine: String,
+    pub owner: String,
+    pub id: String,
+    pub revision: u64,
+    pub phase: Phase,
+    pub state: String,
+    pub children: Vec<Child>,
+    pub cost_micros: u64,
+    pub last_output: String,
+}
+
+/// Return the committed snapshot. A stop must wait for all children to exit.
+/// The session must check its own enablement and the supplied run revision.
+pub trait Runner {
+    fn apply(&mut self, action: Action, machine: &str, run: Option<&Run>) -> io::Result<Run>;
+}
+
+enum Row { Machine(String), Run(Run) }
+
+impl Row {
+    fn machine(&self) -> &str {
+        match self { Self::Machine(name) => name, Self::Run(run) => &run.machine }
+    }
+}
+
+pub struct Page {
+    owner: String,
+    enabled: bool,
+    rows: Vec<Row>,
+    selected: usize,
+    armed: bool,
+    open: bool,
+}
+
+fn invalid() -> io::Error { io::Error::other("invalid factory snapshot") }
+
+impl Page {
+    pub fn open(command: &str, owner: &str, enabled: bool, machines: &[&str]) -> io::Result<Self> {
+        if command.trim() != "/factory" || owner.trim().is_empty() {
+            return Err(io::Error::other("expected /factory and a session owner"));
+        }
+        let mut rows = Vec::new();
+        for (i, name) in machines.iter().enumerate() {
+            if name.trim().is_empty() || machines[..i].contains(name) { return Err(invalid()); }
+            rows.push(Row::Machine(name.to_string()));
+        }
+        Ok(Self { owner: owner.into(), enabled, rows, selected: 0, armed: false, open: true })
+    }
+
+    pub fn is_open(&self) -> bool { self.open }
+
+    pub fn selected_run(&self) -> Option<&Run> {
+        match self.rows.get(self.selected) { Some(Row::Run(run)) => Some(run), _ => None }
+    }
+
+    fn position(&self, owner: &str, id: &str) -> Option<usize> {
+        self.rows.iter().position(|row| {
+            matches!(row, Row::Run(r) if r.owner == owner && r.id == id)
+        })
+    }
+
+    /// Called by the event loop independently of keyboard input. True requests a repaint.
+    pub fn push(&mut self, run: Run) -> io::Result<bool> {
+        if run.id.trim().is_empty() || run.owner.trim().is_empty() || run.revision == 0 ||
+            !settled(run.phase, run.children.iter().any(|child| child.alive)) {
+            return Err(invalid());
+        }
+        if let Some(index) = self.position(&run.owner, &run.id) {
+            let Row::Run(old) = &self.rows[index] else { return Err(invalid()); };
+            if run.revision < old.revision || *old == run { return Ok(false); }
+            if run.revision == old.revision || run.machine != old.machine ||
+                run.cost_micros < old.cost_micros ||
+                (old.phase == Phase::Finished && run.phase != Phase::Finished) {
+                return Err(invalid());
+            }
+            if index == self.selected { self.armed = false; }
+            self.rows[index] = Row::Run(run);
+        } else {
+            let last = self.rows.iter().rposition(|row| row.machine() == run.machine).ok_or_else(invalid)?;
+            self.rows.insert(last + 1, Row::Run(run));
+            if self.selected > last { self.selected += 1; }
+        }
+        Ok(self.open)
+    }
+
+    /// Keys are resolved by the session. Navigation never dispatches a control.
+    pub fn key(&mut self, key: &str, runner: &mut impl Runner) -> io::Result<()> {
+        if !self.open { return Ok(()); }
+        let armed = std::mem::take(&mut self.armed);
+        let action = match key {
+            "esc" | "ctrl+c" => { self.open = false; return Ok(()); }
+            "up" => { self.selected = self.selected.saturating_sub(1); return Ok(()); }
+            "down" => {
+                if self.selected + 1 < self.rows.len() { self.selected += 1; }
+                return Ok(());
+            }
+            "enter" => Action::Start,
+            "ctrl+x" => Action::Stop,
+            "r" => Action::Continue,
+            _ => return Ok(()),
+        };
+        let Some(row) = self.rows.get(self.selected) else { return Ok(()); };
+        let current = self.selected_run();
+        let phase = current.map_or(Phase::Idle, |run| run.phase);
+        let owned = current.is_none_or(|run| run.owner == self.owner);
+        let (next, send) = transition(phase, action, owned && (self.enabled || action == Action::Stop));
+        if !send { return Ok(()); }
+        if action == Action::Stop && !armed {
+            self.armed = true;
+            return Ok(());
+        }
+        let updated = runner.apply(action, row.machine(), current)?;
+        if updated.machine != row.machine() || updated.owner != self.owner || updated.phase != next {
+            return Err(invalid());
+        }
+        if let Some(run) = current {
+            if updated.id != run.id || updated.revision <= run.revision { return Err(invalid()); }
+        } else if self.position(&updated.owner, &updated.id).is_some() {
+            return Err(invalid());
+        }
+        let id = updated.id.clone();
+        self.push(updated)?;
+        self.selected = self.position(&self.owner, &id).ok_or_else(invalid)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
