@@ -1,0 +1,1461 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Private lifecycle logs and local health commands.
+
+//! Local lifecycle accounting. The caller supplies the private state root and UTC clock.
+use codedive_json::{Document, Value, quote};
+pub use log_policy::{permitted_field, plan_append, should_reclaim, telemetry_enabled};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_CAP: u64 = 1_048_576;
+pub const MAX_CAP: u64 = 16 * DEFAULT_CAP;
+const DAY: u64 = 86_400_000;
+const LAST_MS: u64 = 253_402_300_799_999;
+const DOOR: &str = "door.jsonl";
+const SESSION: &str = "session.jsonl";
+const FILES: [&str; 4] = ["door.jsonl.1", DOOR, "session.jsonl.1", SESSION];
+
+fn invalid() -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, "invalid or ambiguous health data")
+}
+
+fn usage() -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput,
+        "expected /logs, status, doctor [--fix], incident [--since ISO|WINDOW] [--until ISO], or telemetry [status|off] with optional --json")
+}
+
+fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
+    match value {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_dir(path: &Path) -> io::Result<bool> {
+    let Some(meta) = optional(fs::symlink_metadata(path))? else { return Ok(false); };
+    if !meta.is_dir() || meta.mode() & 0o777 != 0o700 {
+        return Err(io::Error::other("expected a private 0700 directory"));
+    }
+    Ok(true)
+}
+
+fn regular(meta: &Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1
+}
+
+fn options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    // O_NOFOLLOW and O_NONBLOCK. Darwin is used by the external dialect check.
+    let flags = if std::env::consts::OS == "macos" { 0x100 | 4 } else { 0o400000 | 0o4000 };
+    opts.read(true).mode(0o600).custom_flags(flags);
+    opts
+}
+
+fn bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let check = |m: Metadata| regular(&m) && m.len() <= limit;
+    if !check(fs::symlink_metadata(path)?) { return Err(invalid()); }
+    let file = options().open(path)?;
+    if !check(file.metadata()?) { return Err(invalid()); }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit { return Err(invalid()); }
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    DoorStarted, DoorDied, SessionStarted, SessionStopped, SessionDied,
+    LeaseReclaimed, SocketReclaimed, TurnStarted, ProviderErrorCode,
+}
+
+impl Event {
+    fn name(self) -> &'static str {
+        match self {
+            Self::DoorStarted => "door_started", Self::DoorDied => "door_died",
+            Self::SessionStarted => "session_started", Self::SessionStopped => "session_stopped",
+            Self::SessionDied => "session_died", Self::LeaseReclaimed => "lease_reclaimed",
+            Self::SocketReclaimed => "socket_reclaimed", Self::TurnStarted => "turn_started",
+            Self::ProviderErrorCode => "provider_error_code",
+        }
+    }
+
+    fn file(self) -> &'static str {
+        match self {
+            Self::DoorStarted | Self::DoorDied | Self::SocketReclaimed | Self::LeaseReclaimed => DOOR,
+            _ => SESSION,
+        }
+    }
+}
+
+struct Record {
+    at: u64,
+    event: Event,
+    pid: u32,
+    code: Option<u16>,
+    observed: bool,
+}
+
+impl Record {
+    fn json(&self) -> String {
+        let mut row = format!(r#"{{"ts":"{}","event":"{}","pid":{}"#,
+                              iso(self.at), self.event.name(), self.pid);
+        if let Some(code) = self.code { row.push_str(&format!(r#","code":{}"#, code)); }
+        if self.observed { row.push_str(r#","observed":true"#); }
+        row.push('}');
+        row
+    }
+
+    // Reconstruct from the closed schema. Never echo arbitrary on-disk fields.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let doc = Document::parse_bytes(bytes).ok()?;
+        let row = doc.root();
+        let name = row.get("event")?.text()?;
+        let event = [Event::DoorStarted, Event::DoorDied, Event::SessionStarted, Event::SessionStopped,
+                     Event::SessionDied, Event::LeaseReclaimed, Event::SocketReclaimed,
+                     Event::TurnStarted, Event::ProviderErrorCode]
+            .into_iter().find(|e| e.name() == name)?;
+        let at = parse_time(&row.get("ts")?.text()?, 0)?;
+        let pid = u32::try_from(row.get("pid")?.unsigned()?).ok()?;
+        let code = row.get("code").and_then(Value::unsigned)
+            .filter(|v| *v >= 100 && *v <= 599).map(|v| v as u16);
+        let observed = row.get("observed").and_then(Value::boolean) == Some(true);
+        let entry = Self { at, event, pid, code, observed };
+        if entry.json().as_bytes() == bytes { Some(entry) } else { None }
+    }
+}
+
+/// Only the fixed event vocabulary, UTC time, PID and a validated HTTP status can reach disk.
+pub struct Logs {
+    root: PathBuf,
+    dir: PathBuf,
+    cap: u64,
+    markers: Vec<String>,
+}
+
+impl Logs {
+    /// Does not create files or directories. Supply the same cap to all cooperating writers.
+    pub fn new(root: &Path, cap: u64) -> io::Result<Self> {
+        if cap == 0 || cap > MAX_CAP || !check_dir(root)? { return Err(invalid()); }
+        let root = fs::canonicalize(root)?;
+        Ok(Self { dir: root.join("logs"), root, cap, markers: Vec::new() })
+    }
+
+    pub fn protect(&mut self, secret: &str) {
+        if !secret.is_empty() { self.markers.push(secret.to_string()); }
+    }
+
+    fn sensitive(&self, field: &str) -> bool {
+        let lower = field.to_ascii_lowercase();
+        ["authorization", "bearer ", "sk-", "api_key", "api-key", "prompt", "password", "token"]
+            .iter().any(|tag| lower.contains(*tag))
+            || self.markers.iter().any(|m| field.contains(m.as_str()))
+    }
+
+    /// Free-form fields, including error bodies, are discarded. No fallback text formatter.
+    pub fn record(&self, at: u64, event: Event, pid: u32, fields: &[(&str, &str)]) -> io::Result<()> {
+        let mut code = None;
+        if event == Event::ProviderErrorCode {
+            for &(key, value) in fields {
+                if key != "code" || value.len() != 3 { continue; }
+                if permitted_field(value.bytes().all(|b| b.is_ascii_digit()), self.sensitive(value)) {
+                    code = value.parse::<u16>().ok().filter(|v| *v >= 100 && *v <= 599);
+                }
+            }
+        }
+        self.append(Record { at, event, pid, code, observed: false })
+    }
+
+    fn size(&self, name: &str) -> io::Result<Option<u64>> {
+        let Some(m) = optional(fs::symlink_metadata(self.dir.join(name)))? else { return Ok(None); };
+        if !regular(&m) || m.mode() & 0o077 != 0 || m.len() > self.cap { return Err(invalid()); }
+        Ok(Some(m.len()))
+    }
+
+    fn append(&self, entry: Record) -> io::Result<()> {
+        if entry.at > LAST_MS { return Err(invalid()); }
+        let mut line = entry.json();
+        line.push('\n');
+        let bytes = line.len() as u64;
+        if bytes > self.cap || self.sensitive(&line) {
+            return Err(io::Error::other("record exceeds log policy"));
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&self.dir) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        if !check_dir(&self.dir)? { return Err(invalid()); }
+        // A stable lock spans both file generations and every writer.
+        let lock = options().write(true).create(true).open(self.dir.join(".lock"))?;
+        if !regular(&lock.metadata()?) { return Err(invalid()); }
+        lock.lock()?;
+        let name = entry.event.file();
+        let path = self.dir.join(name);
+        let current = self.size(name)?.unwrap_or(0);
+        let planned = plan_append(current, bytes, self.cap);
+        if planned == 0 { return Err(invalid()); }
+        if planned == bytes && current > 0 {
+            let archive = format!("{}.1", name);
+            self.size(&archive)?;
+            fs::rename(&path, self.dir.join(archive))?;
+        }
+        let mut file = options().append(true).create(true).open(&path)?;
+        let meta = file.metadata()?;
+        if !regular(&meta) || meta.mode() & 0o077 != 0 || meta.len() != planned - bytes {
+            return Err(invalid());
+        }
+        file.write_all(line.as_bytes())
+    }
+
+    pub fn locator(&self, json: bool) -> io::Result<String> {
+        let path = self.dir.to_str().ok_or_else(invalid)?;
+        let mut rows = Vec::new();
+        if check_dir(&self.dir)? {
+            for name in FILES {
+                if let Some(bytes) = self.size(name)? {
+                    rows.push(if json { format!(r#"{{"file":"{}","bytes":{}}}"#, name, bytes) }
+                              else { format!("{} ({} bytes)", name, bytes) });
+                }
+            }
+        }
+        if json { return Ok(format!(r#"{{"directory":{},"files":[{}]}}"#, quote(path), rows.join(","))); }
+        if rows.is_empty() { rows.push("No logs written yet.".to_string()); }
+        Ok(format!("{}\n{}", path, rows.join("\n")))
+    }
+}
+
+fn days_before(year: u64) -> u64 {
+    let y = year - 1;
+    365 * y + y / 4 - y / 100 + y / 400
+}
+
+fn months(year: u64) -> [u64; 12] {
+    let leap = days_before(year + 1) - days_before(year) == 366;
+    [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+}
+
+fn iso(ms: u64) -> String {
+    let date = ms / DAY + days_before(1970);
+    let mut year = date * 400 / 146097 + 1;
+    while days_before(year) > date { year -= 1; }
+    while days_before(year + 1) <= date { year += 1; }
+    let mut day = date - days_before(year);
+    let mut month = 1;
+    for count in months(year) {
+        if day < count { break; }
+        month += 1;
+        day -= count;
+    }
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", year, month, day + 1,
+            ms / 3_600_000 % 24, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+fn digits(s: &str) -> Option<u64> {
+    if !s.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    s.parse().ok()
+}
+
+fn hhmm(s: &str, colon: bool) -> Option<u64> {
+    let hour = digits(s.get(..2)?)?;
+    let tail = if colon { s.get(2..)?.strip_prefix(':')? } else { s.get(2..)? };
+    let minute = digits(tail)?;
+    if hour > 23 || minute > 59 || tail.len() != 2 { return None; }
+    Some((hour * 60 + minute) * 60_000)
+}
+
+fn parse_time(s: &str, now: u64) -> Option<u64> {
+    if !s.is_ascii() { return None; }
+    if s.len() == 5 { return (now / DAY * DAY).checked_add(hhmm(s, true)?); }
+    let year = digits(s.get(..4)?)?;
+    if year < 1970 || s.get(4..5)? != "-" || s.get(7..8)? != "-" { return None; }
+    let month = digits(s.get(5..7)?)? as usize;
+    let day = digits(s.get(8..10)?)?;
+    let calendar = months(year);
+    if month == 0 || month > 12 || day == 0 || day > calendar[month - 1] { return None; }
+    let mut days = days_before(year) - days_before(1970) + day - 1;
+    for n in &calendar[..month - 1] { days += *n; }
+    let mut ms = days * DAY;
+    let mut rest = &s[10..];
+    if rest.starts_with('T') || rest.starts_with(' ') {
+        ms += hhmm(rest.get(1..6)?, true)?;
+        rest = &rest[6..];
+        if rest.starts_with(':') {
+            let seconds = digits(rest.get(1..3)?)?;
+            if seconds > 59 { return None; }
+            ms += seconds * 1000;
+            rest = &rest[3..];
+            if let Some(raw) = rest.strip_prefix('.') {
+                let n = raw.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if n == 0 || n > 3 { return None; }
+                ms += digits(&raw[..n])? * [0, 100, 10, 1][n];
+                rest = &raw[n..];
+            }
+        }
+    }
+    if rest.is_empty() || rest == "Z" { return Some(ms); }
+    let zone = rest.get(1..)?;
+    let offset = if zone.len() == 2 { hhmm(&format!("{}00", zone), false)? }
+                 else { hhmm(zone, zone.len() == 5)? };
+    if rest.starts_with('+') { ms.checked_sub(offset) }
+    else if rest.starts_with('-') && ms + offset <= LAST_MS { Some(ms + offset) }
+    else { None }
+}
+
+fn since(s: &str, now: u64) -> Option<u64> {
+    for (suffix, unit) in [("ms", 1), ("s", 1000), ("m", 60_000), ("h", 3_600_000), ("d", DAY)] {
+        if let Some(raw) = s.strip_suffix(suffix) {
+            return Some(now.saturating_sub(digits(raw)?.checked_mul(unit)?));
+        }
+    }
+    parse_time(s, now)
+}
+
+impl Logs {
+    pub fn incident(&self, start: u64, end: u64, json: bool) -> io::Result<String> {
+        if start >= end || end > LAST_MS { return Err(usage()); }
+        // Release the writer lock as soon as the bounded snapshot is complete.
+        let mut snapshot = Vec::new();
+        if check_dir(&self.dir)? {
+            let lock = optional(options().open(self.dir.join(".lock")))?;
+            if let Some(file) = &lock {
+                if !regular(&file.metadata()?) { return Err(invalid()); }
+                file.lock_shared()?;
+            }
+            for name in FILES {
+                if self.size(name)?.is_none() { continue; }
+                snapshot.push(bounded(&self.dir.join(name), self.cap)?);
+            }
+        }
+        let mut entries = Vec::new();
+        let mut damaged = 0u64;
+        for data in snapshot {
+            for raw in data.split(|b| *b == b'\n') {
+                if raw.is_empty() { continue; }
+                let parsed = if raw.len() <= 160 { Record::parse(raw) } else { None };
+                let Some(rec) = parsed else { damaged += 1; continue; };
+                if rec.at >= start && rec.at <= end { entries.push(rec); }
+            }
+        }
+        entries.sort_by_key(|e| e.at);
+        let mut rows = Vec::new();
+        let (mut deaths, mut restarts, mut repairs) = (0u64, 0u64, 0u64);
+        let mut door_down = false;
+        for r in entries {
+            match r.event {
+                Event::DoorDied => {
+                    if !door_down { deaths += 1; }
+                    door_down = true;
+                }
+                Event::DoorStarted if door_down => { restarts += 1; door_down = false; }
+                Event::SessionDied => deaths += 1,
+                Event::SocketReclaimed | Event::LeaseReclaimed => repairs += 1,
+                _ => {}
+            }
+            if json { rows.push(r.json()); }
+            else {
+                let note = if r.observed { " (detected)" } else { "" };
+                let code = r.code.map(|v| format!(" code={}", v)).unwrap_or_default();
+                rows.push(format!("{} {}{} pid={}{}", iso(r.at), r.event.name(), note, r.pid, code));
+            }
+        }
+        if json {
+            Ok(format!(r#"{{"since":"{}","until":"{}","deaths":{},"doorRestarts":{},"reclaimed":{},"skipped":{},"events":[{}]}}"#,
+                       iso(start), iso(end), deaths, restarts, repairs, damaged, rows.join(",")))
+        } else {
+            if rows.is_empty() { rows.push("No events in this window.".to_string()); }
+            else { rows.push(format!("Deaths {} · Door restarts {} · Reclaimed {}", deaths, restarts, repairs)); }
+            if damaged > 0 { rows.push(format!("Skipped {} invalid records.", damaged)); }
+            Ok(rows.join("\n"))
+        }
+    }
+}
+
+/// Errors mean indeterminate ownership and prevent all repairs of the affected resource.
+pub trait LivenessProbe {
+    fn process_alive(&self, pid: u32, start: Option<u64>) -> io::Result<bool>;
+    fn socket_alive(&self, path: &Path) -> io::Result<bool>;
+}
+
+pub struct Local;
+
+fn matches_process(stat: &str, pid: u32, start: Option<u64>) -> io::Result<bool> {
+    let (id, rest) = stat.split_once(" (").ok_or_else(invalid)?;
+    if id.parse::<u32>().ok() != Some(pid) { return Err(invalid()); }
+    let (_, tail) = rest.rsplit_once(')').ok_or_else(invalid)?;
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next().ok_or_else(invalid)?;
+    let ticks = fields.nth(18).and_then(digits).ok_or_else(invalid)?;
+    Ok(state != "Z" && start.is_none_or(|value| value == ticks))
+}
+
+impl LivenessProbe for Local {
+    fn process_alive(&self, pid: u32, start: Option<u64>) -> io::Result<bool> {
+        if pid == 0 { return Err(invalid()); }
+        let dir = PathBuf::from(format!("/proc/{}", pid));
+        if let Some(content) = optional(fs::read_to_string(dir.join("stat")))? {
+            return matches_process(&content, pid, start);
+        }
+        matches_process(&fs::read_to_string("/proc/self/stat")?, std::process::id(), None)?;
+        if optional(fs::symlink_metadata(&dir))?.is_none() { Ok(false) } else { Err(invalid()) }
+    }
+
+    fn socket_alive(&self, path: &Path) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+        let address = path.to_str().ok_or_else(invalid)?;
+        // Avoid connecting to busy listeners. Long socket names may use a procfs alias.
+        if std::env::consts::OS == "linux" {
+            let table = fs::read("/proc/net/unix")?;
+            for raw in table.split(|b| *b == b'\n') {
+                let Ok(line) = std::str::from_utf8(raw) else { continue; };
+                // Established connections retain the same address after the listener closes.
+                let mut fields = line.splitn(8, ' ');
+                if fields.nth(3) != Some("00010000") || fields.next() != Some("0001") { continue; }
+                let Some(bound) = fields.nth(2) else { continue; };
+                if bound == address || (bound.starts_with("/proc/") && bound.ends_with(name)
+                    && fs::canonicalize(bound).ok().as_deref() == Some(path)) {
+                    return Ok(true);
+                }
+            }
+        }
+        let dir = File::open(path.parent().ok_or_else(invalid)?)?;
+        let short = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), name);
+        match UnixStream::connect(if address.len() < 108 { address } else { &short }) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+type Identity = (u64, u64);
+
+fn identity(meta: &Metadata) -> Identity { (meta.dev(), meta.ino()) }
+
+fn same(path: &Path, id: Identity) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| identity(&m) == id)
+}
+
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn session_socket(name: &str) -> bool {
+    let Some(base) = name.strip_suffix(".sock") else { return false; };
+    if let Some(key) = base.strip_prefix("chat-").or_else(|| base.strip_prefix("ctl-")) {
+        return hex(key, 64);
+    }
+    if let Some((a, b)) = base.strip_prefix("worker-").and_then(|v| v.split_once('-')) {
+        return hex(a, 12) && hex(b, 12);
+    }
+    false
+}
+
+// The version-1 session lease is shared with Prime. Never log the token or follow sessionPath.
+fn owner(raw: &[u8]) -> Option<(u32, Option<u64>)> {
+    let doc = Document::parse_bytes(raw).ok()?;
+    let v = doc.root();
+    let mut keys = std::collections::BTreeSet::new();
+    for (name, _) in v.members() {
+        if !keys.insert(name) { return None; }
+    }
+    if v.get("version")?.unsigned()? != 1 || v.get("token")?.text()?.is_empty()
+        || !v.get("sessionPath")?.text()?.starts_with('/') || v.get("createdAt")?.text()?.is_empty() {
+        return None;
+    }
+    let pid = u32::try_from(v.get("pid")?.unsigned()?).ok()?;
+    if pid == 0 { return None; }
+    let start = match v.get("processStartId") {
+        None => None,
+        Some(val) if val.raw() == "null" => None,
+        Some(val) => Some(digits(val.text()?.strip_prefix("proc:")?)?),
+    };
+    Some((pid, start))
+}
+
+struct Guard {
+    path: PathBuf,
+    id: Identity,
+    entered: std::time::Instant,
+}
+
+impl Guard {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let path = dir.with_extension("lock.guard");
+        let entered = std::time::Instant::now();
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let id = identity(&fs::symlink_metadata(&path)?);
+        Ok(Self { path, id, entered })
+    }
+
+    fn current(&self) -> bool {
+        // Session writers can retire an abandoned guard after five seconds.
+        same(&self.path, self.id) && self.entered.elapsed().as_secs() < 5
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if same(&self.path, self.id) { let _ = fs::remove_dir(&self.path); }
+    }
+}
+
+struct Finding {
+    name: String,
+    pid: u32,
+    state: &'static str,
+}
+
+impl Finding {
+    fn new(name: &str, pid: u32, state: &'static str) -> Self {
+        Self { name: name.to_string(), pid, state }
+    }
+
+    fn format(&self, json: bool) -> String {
+        if json {
+            format!(r#"{{"name":{},"pid":{},"state":"{}"}}"#, quote(&self.name), self.pid, self.state)
+        } else {
+            let pid = if self.pid == 0 { String::new() } else { format!(" pid={}", self.pid) };
+            format!("{} {}{}", self.name, self.state, pid)
+        }
+    }
+}
+
+fn door_pid(path: &Path) -> io::Result<Option<u32>> {
+    let Some(bytes) = optional(bounded(&path.with_extension("pid"), 32))? else { return Ok(None); };
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let pid = digits(text.trim()).and_then(|v| u32::try_from(v).ok()).filter(|v| *v != 0);
+    Ok(Some(pid.ok_or_else(invalid)?))
+}
+
+fn owner_lock(path: &Path) -> io::Result<Option<File>> {
+    let path = path.with_extension("sock.owner");
+    let Some(meta) = optional(fs::symlink_metadata(&path))? else { return Ok(None); };
+    if !regular(&meta) { return Err(invalid()); }
+    let file = options().write(true).open(&path)?;
+    if !same(&path, identity(&file.metadata()?)) { return Err(invalid()); }
+    Ok(Some(file))
+}
+
+impl Logs {
+    fn socket(&self, name: &str, door: bool, fix: bool, now: u64, probe: &impl LivenessProbe)
+        -> io::Result<Finding>
+    {
+        let path = self.root.join(name);
+        let pid = if door { door_pid(&path)? } else { None };
+        let report = |state| Finding::new(name, pid.unwrap_or(0), state);
+        let meta = optional(fs::symlink_metadata(&path))?;
+        let Some(m) = meta else {
+            if let Some(id) = pid {
+                if probe.process_alive(id, None)? { return Ok(report("missing_socket")); }
+            }
+            return Ok(report("gone"));
+        };
+        if m.mode() & 0o170000 != 0o140000 || m.nlink() != 1 { return Err(invalid()); }
+        let alive = || -> io::Result<bool> {
+            if let Some(id) = pid {
+                if probe.process_alive(id, None)? { return Ok(true); }
+            }
+            probe.socket_alive(&path)
+        };
+        if !should_reclaim(true, alive()?) { return Ok(report("running")); }
+        let lock = owner_lock(&path)?;
+        if let Some(file) = &lock {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(report("running")),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        if !fix { return Ok(report("stale_socket")); }
+        if door && door_pid(&path)? != pid { return Err(invalid()); }
+        if !should_reclaim(same(&path, identity(&m)), alive()?) { return Err(invalid()); }
+        let owner_path = path.with_extension("sock.owner");
+        if let Some(file) = lock.as_ref() {
+            if !same(&owner_path, identity(&file.metadata()?)) { return Err(invalid()); }
+        } else if optional(fs::symlink_metadata(owner_path))?.is_some() { return Err(invalid()); }
+        if !same(&path, identity(&m)) { return Err(invalid()); }
+        fs::remove_file(&path)?;
+        drop(lock);
+        let id = pid.unwrap_or(0);
+        let death = Record { at: now, event: Event::DoorDied, pid: id, code: None, observed: true };
+        let logged = !door || self.append(death).is_ok();
+        if self.record(now, Event::SocketReclaimed, id, &[]).is_err() || !logged {
+            return Ok(report("socket_reclaimed_audit_failed"));
+        }
+        Ok(report("socket_reclaimed"))
+    }
+
+    fn lease(&self, path: &Path, name: &str, fix: bool, now: u64, probe: &impl LivenessProbe)
+        -> io::Result<Finding>
+    {
+        let m = fs::symlink_metadata(path)?;
+        if !m.is_dir() { return Err(invalid()); }
+        let file = path.join("owner.json");
+        let owner_id = identity(&fs::symlink_metadata(&file)?);
+        let raw = bounded(&file, 32_768)?;
+        let (pid, start) = owner(&raw).ok_or_else(invalid)?;
+        let report = |state| Finding::new(name, pid, state);
+        if !should_reclaim(true, probe.process_alive(pid, start)?) { return Ok(report("running")); }
+        if !fix { return Ok(report("stale_lease")); }
+        let guard = Guard::acquire(path)?;
+        if !same(path, identity(&m)) || bounded(&file, 32_768)? != raw { return Err(invalid()); }
+        let mut files = Vec::new();
+        for item in fs::read_dir(path)? {
+            let p = item?.path();
+            let known = matches!(p.file_name().and_then(|s| s.to_str()),
+                                 Some("owner.json" | "codedive-header.new" | "codedive-answer.partial"));
+            let meta = fs::symlink_metadata(&p)?;
+            if !known || !regular(&meta) { return Err(invalid()); }
+            if p != file { files.push((p, identity(&meta))); }
+        }
+        let current = || same(path, identity(&m)) && same(&file, owner_id) && guard.current();
+        if !should_reclaim(same(path, identity(&m)), probe.process_alive(pid, start)?)
+            || !current() || bounded(&file, 32_768)? != raw { return Err(invalid()); }
+        for (p, id) in files {
+            if !same(&p, id) || !current() { return Err(invalid()); }
+            fs::remove_file(p)?;
+        }
+        if !current() { return Err(invalid()); }
+        fs::remove_file(&file)?;
+        if !same(path, identity(&m)) || !guard.current() { return Err(invalid()); }
+        fs::remove_dir(path)?;
+        drop(guard);
+        if self.record(now, Event::LeaseReclaimed, pid, &[]).is_err() {
+            return Ok(report("lease_reclaimed_audit_failed"));
+        }
+        Ok(report("lease_reclaimed"))
+    }
+
+    fn health(&self, doctor: bool, fix: bool, now: u64, json: bool, probe: &impl LivenessProbe)
+        -> io::Result<String>
+    {
+        let mut findings = Vec::new();
+        let mut door = "gone";
+        for name in ["door.sock", "daemon.sock"] {
+            let item = self.socket(name, true, fix, now, probe)
+                .unwrap_or_else(|_| Finding::new(name, 0, "unknown"));
+            if item.state == "running" { door = "running"; }
+            else if matches!(item.state, "unknown" | "missing_socket") && door != "running" {
+                door = "unknown";
+            }
+            if item.state != "gone" { findings.push(item); }
+        }
+        for item in fs::read_dir(&self.root)? {
+            let item = item?;
+            if let Some(name) = item.file_name().to_str().filter(|s| session_socket(s)) {
+                findings.push(self.socket(name, false, fix, now, probe)
+                    .unwrap_or_else(|_| Finding::new(name, 0, "unknown")));
+            }
+        }
+        let leases = self.root.join("session-leases");
+        if let Some(meta) = optional(fs::symlink_metadata(&leases))? {
+            if !meta.is_dir() { return Err(invalid()); }
+            for item in fs::read_dir(&leases)? {
+                let item = item?;
+                if let Some(name) = item.file_name().to_str() {
+                    if name.strip_suffix(".lock").is_some_and(|s| hex(s, 64)) {
+                        findings.push(self.lease(&item.path(), name, fix, now, probe)
+                            .unwrap_or_else(|_| Finding::new(name, 0, "unknown")));
+                    }
+                }
+            }
+        }
+        findings.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut rows = Vec::new();
+        for item in findings {
+            if !doctor || item.state != "running" { rows.push(item.format(json)); }
+        }
+        if json {
+            Ok(format!(r#"{{"door":"{}","{}":[{}]}}"#, door,
+                       if doctor { "findings" } else { "resources" }, rows.join(",")))
+        } else {
+            if doctor && rows.is_empty() { rows.push("No stale resources.".to_string()); }
+            Ok(format!("door {}\n{}", door, rows.join("\n")).trim_end().to_string())
+        }
+    }
+
+    /// Pass arguments without the executable name. All options are checked before repair.
+    pub fn run(&self, args: &[&str], now: u64, probe: &impl LivenessProbe) -> io::Result<String> {
+        if now > LAST_MS { return Err(usage()); }
+        let (command, rest) = args.split_first().ok_or_else(usage)?;
+        let mut json = false;
+        let mut fix = false;
+        let mut start = None;
+        let mut end = None;
+        let mut choice = None;
+        let mut words = rest.iter().copied();
+        while let Some(arg) = words.next() {
+            match arg {
+                "--json" if !json => json = true,
+                "--fix" if *command == "doctor" && !fix => fix = true,
+                "--since" if *command == "incident" && start.is_none() => {
+                    start = Some(since(words.next().ok_or_else(usage)?, now).ok_or_else(usage)?);
+                }
+                "--until" if *command == "incident" && end.is_none() => {
+                    end = Some(parse_time(words.next().ok_or_else(usage)?, now).ok_or_else(usage)?);
+                }
+                "status" | "off" if *command == "telemetry" && choice.is_none() => choice = Some(arg),
+                _ => return Err(usage()),
+            }
+        }
+        match *command {
+            "/logs" => self.locator(json),
+            "status" | "doctor" => self.health(*command == "doctor", fix, now, json, probe),
+            "incident" => self.incident(start.unwrap_or(now.saturating_sub(DAY)), end.unwrap_or(now), json),
+            "telemetry" if json => Ok(format!(r#"{{"telemetry":"off","enabled":{}}}"#, telemetry_enabled())),
+            "telemetry" => Ok("telemetry off".to_string()),
+            _ => Err(usage()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    const NOW: u64 = 1_704_067_200_123;
+    const MARK: &str = "synthetic-marker-71";
+    const PROMPT: &str = "Explain this private sentence — ä中文";
+
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new(name: &str) -> Self {
+            // Keep sun_path short even for the digest-based session endpoints.
+            let path = PathBuf::from(format!("/tmp/lg{}-{}", std::process::id(), name));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(fs::canonicalize(&path).unwrap())
+        }
+
+        fn logs(&self) -> Logs { Logs::new(&self.0, DEFAULT_CAP).unwrap() }
+
+        fn socket(&self, name: &str) -> UnixListener { UnixListener::bind(self.0.join(name)).unwrap() }
+
+        fn lease(&self, pid: u32) -> PathBuf {
+            let leases = self.0.join("session-leases");
+            fs::create_dir(&leases).unwrap();
+            let dir = leases.join(format!("{}.lock", "c".repeat(64)));
+            fs::create_dir(&dir).unwrap();
+            let raw = format!(r#"{{"version":1,"pid":{},"token":"{}","sessionPath":"/sessions/a.jsonl","createdAt":"{}"}}"#,
+                              pid, MARK, iso(NOW));
+            fs::write(dir.join("owner.json"), raw.as_bytes()).unwrap();
+            dir
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+    }
+
+    struct Probe;
+
+    impl LivenessProbe for Probe {
+        fn process_alive(&self, pid: u32, _start: Option<u64>) -> io::Result<bool> {
+            if pid == 3 { return Err(invalid()); }
+            Ok(pid == 1)
+        }
+
+        fn socket_alive(&self, path: &Path) -> io::Result<bool> { Local.socket_alive(path) }
+    }
+
+    fn run(logs: &Logs, args: &[&str]) -> String {
+        let result = logs.run(args, NOW, &Probe).unwrap();
+        if args.contains(&"--json") { Document::parse(&result).unwrap(); }
+        result
+    }
+
+    #[test]
+    fn append_boundary_is_inclusive() {
+        assert_eq!(plan_append(10, 9, 19), 19);
+        assert_eq!(plan_append(10, 10, 19), 10);
+        assert_eq!(plan_append(0, 19, 19), 19);
+    }
+
+    #[test]
+    fn cap_never_wraps() {
+        for n in [0, 1, 10, u64::MAX - 1, u64::MAX] {
+            assert_eq!(plan_append(u64::MAX, n, u64::MAX), if n == 0 { u64::MAX } else { n });
+            assert_eq!(plan_append(u64::MAX - n, n, u64::MAX), u64::MAX);
+        }
+    }
+
+    #[test]
+    fn append_matches_wide_arithmetic() {
+        for cap in 1..32 {
+            for entry in 1..35 {
+                for old in 0..35 {
+                    let next = plan_append(old, entry, cap);
+                    assert!(next <= cap);
+                    assert_eq!(next, if entry > cap { 0 } else if old + entry <= cap { old + entry } else { entry });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_dead_or_live_confusion() {
+        for exists in [false, true] {
+            for live in [false, true] {
+                assert_eq!(should_reclaim(exists, live), exists && !live);
+            }
+        }
+    }
+
+    #[test]
+    fn allowlist_and_scrubber_are_both_required() {
+        for known in [false, true] {
+            for private in [false, true] {
+                assert_eq!(permitted_field(known, private), known && !private);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_caps_cannot_open() {
+        let home = Home::new("caps");
+        assert!(Logs::new(&home.0, 0).is_err());
+        assert!(Logs::new(&home.0, MAX_CAP + 1).is_err());
+    }
+
+    #[test]
+    fn too_large_does_not_rotate_or_append() {
+        let home = Home::new("big");
+        let logs = Logs::new(&home.0, 72).unwrap();
+        logs.record(NOW, Event::DoorDied, 2, &[]).unwrap();
+        let path = logs.dir.join(DOOR);
+        let bytes = fs::read(&path).unwrap();
+        assert!(logs.record(NOW, Event::SocketReclaimed, u32::MAX, &[]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!logs.dir.join(FILES[0]).exists());
+    }
+
+    #[test]
+    fn ten_thousand_appends_check_both_files_every_time() {
+        let home = Home::new("cap");
+        let logs = Logs::new(&home.0, 280).unwrap();
+        for i in 1..=10_000 {
+            logs.record(NOW, Event::TurnStarted, i, &[]).unwrap();
+            assert!(logs.size(SESSION).unwrap().unwrap() <= 280);
+            assert!(logs.size(FILES[2]).unwrap().unwrap_or(0) <= 280);
+        }
+        let rows = run(&logs, &["incident"]);
+        assert!(rows.contains("pid=10000"));
+        assert!(!rows.contains("pid=1\n"));
+        assert!(logs.size(FILES[2]).unwrap().unwrap() > 0);
+    }
+
+    #[test]
+    fn multiple_writers_share_rotation() {
+        let home = Home::new("share");
+        let mut workers = Vec::new();
+        for i in 0..4 {
+            let path = home.0.clone();
+            workers.push(std::thread::spawn(move || {
+                let logs = Logs::new(&path, 512).unwrap();
+                for _ in 0..50 { logs.record(NOW, Event::DoorStarted, i, &[]).unwrap(); }
+            }));
+        }
+        for worker in workers { worker.join().unwrap(); }
+        let logs = Logs::new(&home.0, 512).unwrap();
+        for file in [DOOR, FILES[0]] {
+            let content = fs::read_to_string(logs.dir.join(file)).unwrap();
+            assert!(!content.is_empty() && content.len() <= 512);
+            for line in content.lines() { assert!(Record::parse(line.as_bytes()).is_some()); }
+        }
+    }
+
+    #[test]
+    fn lifecycle_fields_never_reach_active_or_archived_files() {
+        let home = Home::new("redact");
+        let mut logs = Logs::new(&home.0, 200).unwrap();
+        logs.protect(MARK);
+        let bearer = format!("Bearer {}", MARK);
+        for _ in 0..4 {
+            for e in [Event::DoorStarted, Event::DoorDied, Event::TurnStarted, Event::SessionStarted,
+                      Event::SessionDied, Event::SessionStopped, Event::LeaseReclaimed,
+                      Event::SocketReclaimed, Event::ProviderErrorCode] {
+                logs.record(NOW, e, 42, &[("Authorization", &bearer), ("api_key", MARK),
+                    ("code", MARK), ("details", PROMPT), ("prompt", PROMPT), (PROMPT, MARK)]).unwrap();
+            }
+        }
+        for name in FILES {
+            let text = fs::read_to_string(logs.dir.join(name)).unwrap();
+            assert!(!text.is_empty());
+            for word in [MARK, PROMPT, "Bearer", "Authorization", "api_key", "prompt"] {
+                assert!(!text.contains(word));
+            }
+        }
+    }
+
+    #[test]
+    fn scrubber_catches_common_secret_forms_and_registered_values() {
+        let home = Home::new("scrub");
+        let mut logs = home.logs();
+        logs.protect(MARK);
+        for raw in ["authORIzation", "bEaRer z", "prefix sk-x", "API_KEY", "api-key", MARK, "prompt"] {
+            assert!(logs.sensitive(raw));
+        }
+        logs.protect("429");
+        logs.record(NOW, Event::ProviderErrorCode, 1, &[("code", "429")]).unwrap();
+        assert!(!run(&logs, &["incident"]).contains("429"));
+    }
+
+    #[test]
+    fn preserves_only_valid_error_code() {
+        let home = Home::new("code");
+        let logs = home.logs();
+        for value in ["600", "099", "+23", "4010", "5xx", "429"] {
+            logs.record(NOW, Event::ProviderErrorCode, 1, &[("code", value)]).unwrap();
+        }
+        logs.record(NOW, Event::SessionStopped, 1, &[("code", "401")]).unwrap();
+        let out = run(&logs, &["incident"]);
+        assert_eq!(out.matches("code=").count(), 1);
+        assert!(out.contains("code=429"));
+    }
+
+    #[test]
+    fn log_files_and_directory_are_private() {
+        let home = Home::new("mode");
+        let logs = home.logs();
+        logs.record(NOW, Event::SessionDied, 7, &[]).unwrap();
+        assert_eq!(fs::metadata(&logs.dir).unwrap().mode() & 0o777, 0o700);
+        for file in [".lock", SESSION] {
+            assert_eq!(fs::metadata(logs.dir.join(file)).unwrap().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn locator_has_canonical_path_and_size() {
+        let home = Home::new("where");
+        let logs = home.logs();
+        assert!(run(&logs, &["/logs"]).contains("No logs"));
+        assert!(!logs.dir.exists());
+        logs.record(NOW, Event::DoorStarted, 4, &[]).unwrap();
+        let n = fs::metadata(logs.dir.join(DOOR)).unwrap().len();
+        let text = run(&logs, &["/logs"]);
+        assert!(text.contains(logs.dir.to_str().unwrap()));
+        assert!(text.contains(&format!("door.jsonl ({} bytes)", n)));
+        let data = run(&logs, &["/logs", "--json"]);
+        assert!(data.contains(&format!(r#""bytes":{}"#, n)));
+    }
+
+    #[test]
+    fn public_root_is_refused() {
+        let home = Home::new("pub");
+        fs::set_permissions(&home.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Logs::new(&home.0, 512).is_err());
+    }
+
+    #[test]
+    fn symlinked_directory_does_not_redirect_output() {
+        let home = Home::new("sym");
+        let logs = home.logs();
+        symlink(&home.0, &logs.dir).unwrap();
+        assert!(logs.record(NOW, Event::DoorStarted, 4, &[]).is_err());
+        assert!(!home.0.join(DOOR).exists());
+    }
+
+    #[test]
+    fn linked_log_file_is_not_overwritten() {
+        let home = Home::new("links");
+        let logs = home.logs();
+        logs.record(NOW, Event::DoorStarted, 2, &[]).unwrap();
+        let path = logs.dir.join(DOOR);
+        let old = fs::read(&path).unwrap();
+        fs::hard_link(&path, logs.dir.join(SESSION)).unwrap();
+        assert!(logs.record(NOW, Event::SessionDied, 99, &[]).is_err());
+        fs::remove_file(logs.dir.join(SESSION)).unwrap();
+        symlink(&path, logs.dir.join(SESSION)).unwrap();
+        assert!(logs.record(NOW, Event::SessionDied, 99, &[]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn row67_gone_door_does_not_abort_held_answer() {
+        let home = Home::new("hold");
+        let logs = home.logs();
+        let name = format!("chat-{}.sock", "b".repeat(64));
+        let service = home.socket(&name);
+        let mut client = UnixStream::connect(home.0.join(&name)).unwrap();
+        let (mut held, _) = service.accept().unwrap();
+        let lease = home.lease(1).join("owner.json");
+        let original = fs::read(&lease).unwrap();
+        logs.record(NOW - 10, Event::DoorStarted, 2, &[]).unwrap();
+        drop(home.socket("door.sock"));
+        let status = run(&logs, &["status"]);
+        assert!(status.contains("door gone") && status.contains("stale_socket"));
+        assert!(status.contains(&format!("{} running", name)));
+        assert!(status.contains("running pid=1") && !status.contains(MARK));
+        let fix = run(&logs, &["doctor", "--fix", "--json"]);
+        assert!(fix.contains("socket_reclaimed"));
+        assert!(!home.0.join("door.sock").exists());
+        assert_eq!(fs::read(lease).unwrap(), original);
+        assert!(home.0.join(name).exists());
+        held.write_all(b"answer").unwrap();
+        let mut reply = [0; 6];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"answer");
+        let timeline = run(&logs, &["incident", "--since", "1h"]);
+        assert!(timeline.contains("2024-01-01T00:00:00.123Z door_died (detected)"));
+        assert!(timeline.contains("socket_reclaimed"));
+        assert!(run(&logs, &["doctor", "--fix"]).contains("No stale"));
+    }
+
+    #[test]
+    fn read_only_commands_never_create_state() {
+        let home = Home::new("ro");
+        let logs = home.logs();
+        assert!(run(&logs, &["status", "--json"]).contains(r#""door":"gone""#));
+        assert!(run(&logs, &["doctor", "--json"]).contains(r#""findings":[]"#));
+        assert!(run(&logs, &["incident"]).contains("No events"));
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn doctor_without_fix_never_mutates_stale_artifacts() {
+        let home = Home::new("dry");
+        drop(home.socket("door.sock"));
+        let dir = home.lease(2);
+        let before = fs::read(dir.join("owner.json")).unwrap();
+        let result = run(&home.logs(), &["doctor", "--json"]);
+        assert!(result.contains("stale_lease") && result.contains("stale_socket"));
+        assert_eq!(fs::read(dir.join("owner.json")).unwrap(), before);
+        assert!(home.0.join("door.sock").exists());
+        assert!(!home.0.join("logs").exists());
+    }
+
+    #[test]
+    fn connected_peer_does_not_make_dead_listener_live() {
+        let home = Home::new("peer");
+        let path = home.0.join("door.sock");
+        let listener = home.socket("door.sock");
+        let _client = UnixStream::connect(&path).unwrap();
+        let _peer = listener.accept().unwrap();
+        drop(listener);
+        assert!(!Local.socket_alive(&path).unwrap());
+        assert!(run(&home.logs(), &["doctor", "--fix"]).contains("socket_reclaimed"));
+    }
+
+    #[test]
+    fn failed_audit_does_not_hide_a_repair() {
+        let home = Home::new("audit");
+        drop(home.socket("door.sock"));
+        let path = home.lease(2);
+        let logs = Logs::new(&home.0, 1).unwrap();
+        let out = run(&logs, &["doctor", "--fix", "--json"]);
+        assert!(out.contains("socket_reclaimed_audit_failed"));
+        assert!(out.contains("lease_reclaimed_audit_failed"));
+        assert!(!path.exists() && !home.0.join("door.sock").exists());
+    }
+
+    #[test]
+    fn replaced_guard_is_neither_owned_nor_unlinked() {
+        let home = Home::new("guard");
+        let path = home.lease(2);
+        let guard = Guard::acquire(&path).unwrap();
+        assert!(guard.current());
+        let name = guard.path.clone();
+        fs::rename(&name, home.0.join("previous")).unwrap();
+        fs::create_dir(&name).unwrap();
+        assert!(!guard.current());
+        drop(guard);
+        assert!(name.exists());
+    }
+
+    #[test]
+    fn active_door_survives_fix() {
+        let home = Home::new("live");
+        let _listener = home.socket("door.sock");
+        assert!(run(&home.logs(), &["status"]).contains("door running"));
+        assert!(run(&home.logs(), &["doctor", "--fix"]).contains("No stale"));
+        assert!(UnixStream::connect(home.0.join("door.sock")).is_ok());
+    }
+
+    #[test]
+    fn lifetime_lock_protects_door_during_bind() {
+        let home = Home::new("lock");
+        drop(home.socket("door.sock"));
+        let file = File::create(home.0.join("door.sock.owner")).unwrap();
+        file.lock().unwrap();
+        run(&home.logs(), &["doctor", "--fix"]);
+        assert!(home.0.join("door.sock").exists());
+        drop(file);
+        run(&home.logs(), &["doctor", "--fix"]);
+        assert!(!home.0.join("door.sock").exists());
+        assert!(home.0.join("door.sock.owner").exists());
+    }
+
+    #[test]
+    fn pid_file_with_live_holder_is_not_stale() {
+        let home = Home::new("pid");
+        drop(home.socket("door.sock"));
+        fs::write(home.0.join("door.pid"), b"1\n").unwrap();
+        assert!(run(&home.logs(), &["status"]).contains("running pid=1"));
+        run(&home.logs(), &["doctor", "--fix"]);
+        assert!(home.0.join("door.sock").exists());
+    }
+
+    #[test]
+    fn dead_pid_cannot_override_live_socket() {
+        let home = Home::new("old");
+        let _active = home.socket("door.sock");
+        fs::write(home.0.join("door.pid"), b"2").unwrap();
+        run(&home.logs(), &["doctor", "--fix"]);
+        assert!(home.0.join("door.sock").exists());
+    }
+
+    #[test]
+    fn missing_socket_for_live_process_is_reported() {
+        let home = Home::new("none");
+        fs::write(home.0.join("door.pid"), b"1").unwrap();
+        assert!(run(&home.logs(), &["doctor"]).contains("missing_socket"));
+    }
+
+    #[test]
+    fn corrupt_pid_blocks_reclamation() {
+        let home = Home::new("badpid");
+        drop(home.socket("door.sock"));
+        fs::write(home.0.join("door.pid"), MARK.as_bytes()).unwrap();
+        let out = run(&home.logs(), &["doctor", "--fix"]);
+        assert!(out.contains("unknown") && !out.contains(MARK));
+        assert!(home.0.join("door.sock").exists());
+    }
+
+    #[test]
+    fn cleaned_door_includes_pid_and_time() {
+        let home = Home::new("dead");
+        drop(home.socket("daemon.sock"));
+        fs::write(home.0.join("daemon.pid"), b"2").unwrap();
+        run(&home.logs(), &["doctor", "--fix"]);
+        let out = run(&home.logs(), &["incident", "--json"]);
+        assert!(out.contains(r#""event":"door_died","pid":2,"observed":true"#));
+        assert!(!home.0.join("daemon.sock").exists());
+    }
+
+    #[test]
+    fn dead_session_sockets_are_reclaimed_independently() {
+        let home = Home::new("sock");
+        for name in [format!("chat-{}.sock", "d".repeat(64)), format!("ctl-{}.sock", "a".repeat(64)),
+                     "worker-aaaaaaaaaaaa-bbbbbbbbbbbb.sock".to_string()] {
+            drop(home.socket(&name));
+            let out = run(&home.logs(), &["doctor", "--fix"]);
+            assert!(out.contains("socket_reclaimed"));
+            assert!(!home.0.join(&name).exists());
+        }
+        assert!(!run(&home.logs(), &["incident"]).contains("door_died"));
+    }
+
+    #[test]
+    fn unexpected_filenames_are_left_alone() {
+        let home = Home::new("ignore");
+        for name in ["unrelated.sock", "chat-bad.sock", "ctl-.sock", "worker-a-b.sock"] {
+            drop(home.socket(name));
+            run(&home.logs(), &["doctor", "--fix"]);
+            assert!(home.0.join(name).exists());
+        }
+    }
+
+    #[test]
+    fn regular_file_and_link_are_not_socket_candidates() {
+        let home = Home::new("fake");
+        let path = home.0.join("door.sock");
+        fs::write(&path, b"mine").unwrap();
+        symlink(&path, home.0.join("daemon.sock")).unwrap();
+        assert_eq!(run(&home.logs(), &["doctor", "--fix"]).matches(".sock unknown").count(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        assert!(home.0.join("daemon.sock").is_symlink());
+    }
+
+    #[test]
+    fn live_lease_needs_no_socket() {
+        let home = Home::new("lease");
+        let lease = home.lease(1);
+        assert!(run(&home.logs(), &["status", "--json"]).contains(r#""pid":1,"state":"running""#));
+        run(&home.logs(), &["doctor", "--fix"]);
+        assert!(lease.join("owner.json").exists());
+    }
+
+    #[test]
+    fn dead_lease_and_known_scratch_are_reclaimed() {
+        let home = Home::new("stale");
+        let lease = home.lease(2);
+        for name in ["codedive-header.new", "codedive-answer.partial"] {
+            fs::write(lease.join(name), PROMPT.as_bytes()).unwrap();
+        }
+        let out = run(&home.logs(), &["doctor", "--fix"]);
+        assert!(out.contains("lease_reclaimed"));
+        assert!(!lease.exists() && !lease.with_extension("lock.guard").exists());
+        let timeline = run(&home.logs(), &["incident"]);
+        assert!(timeline.contains("lease_reclaimed pid=2"));
+        assert!(!timeline.contains(PROMPT) && !timeline.contains(MARK));
+    }
+
+    #[test]
+    fn inaccessible_owner_is_preserved() {
+        let home = Home::new("denied");
+        let lease = home.lease(3);
+        assert!(run(&home.logs(), &["doctor", "--fix"]).contains("unknown"));
+        assert!(lease.join("owner.json").exists());
+    }
+
+    #[test]
+    fn contended_guard_skips_cleanup() {
+        let home = Home::new("busy");
+        let lease = home.lease(2);
+        let guard = lease.with_extension("lock.guard");
+        fs::create_dir(&guard).unwrap();
+        assert!(run(&home.logs(), &["doctor", "--fix"]).contains("unknown"));
+        assert!(lease.join("owner.json").exists() && guard.exists());
+    }
+
+    #[test]
+    fn unknown_lease_file_blocks_all_removals() {
+        let home = Home::new("extra");
+        let lease = home.lease(2);
+        fs::write(lease.join("note"), b"keep").unwrap();
+        run(&home.logs(), &["doctor", "--fix"]);
+        assert!(lease.join("note").exists() && lease.join("owner.json").exists());
+        assert!(!lease.with_extension("lock.guard").exists());
+    }
+
+    #[test]
+    fn corrupt_lease_does_not_disclose_contents() {
+        let home = Home::new("parse");
+        let file = home.lease(2).join("owner.json");
+        for raw in [MARK.to_string(), "x".repeat(32_769), r#"{"pid":2}"#.to_string()] {
+            fs::write(&file, raw.as_bytes()).unwrap();
+            let report = run(&home.logs(), &["doctor", "--fix", "--json"]);
+            assert!(report.contains("unknown") && !report.contains(MARK));
+            assert!(file.exists());
+        }
+    }
+
+    #[test]
+    fn duplicate_owner_fields_block_cleanup() {
+        let home = Home::new("dupe");
+        let file = home.lease(1).join("owner.json");
+        let raw = fs::read_to_string(&file).unwrap().replace(r#""pid":1"#, r#""pid":1,"\u0070id":2"#);
+        assert!(owner(raw.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn symlinked_owner_never_follows_the_target() {
+        let home = Home::new("link");
+        let file = home.lease(2).join("owner.json");
+        let target = home.0.join("other");
+        fs::rename(&file, &target).unwrap();
+        symlink(&target, &file).unwrap();
+        run(&home.logs(), &["doctor", "--fix"]);
+        assert!(target.exists() && file.is_symlink());
+    }
+
+    #[test]
+    fn lease_table_symlink_is_refused() {
+        let home = Home::new("table");
+        symlink(&home.0, home.0.join("session-leases")).unwrap();
+        assert!(home.logs().run(&["doctor", "--fix"], NOW, &Probe).is_err());
+    }
+
+    #[test]
+    fn owner_start_ticks_are_preserved() {
+        let home = Home::new("start");
+        let file = home.lease(1).join("owner.json");
+        let raw = fs::read_to_string(file).unwrap().replace("{", r#"{"processStartId":"proc:543","#);
+        assert_eq!(owner(raw.as_bytes()), Some((1, Some(543))));
+        assert!(owner(raw.replace("543", "-1").as_bytes()).is_none());
+    }
+
+    #[test]
+    fn process_names_can_contain_closing_parentheses() {
+        let stat = format!("111 (odd ) name) S {}456 789", "0 ".repeat(18));
+        assert!(matches_process(&stat, 111, Some(456)).unwrap());
+        assert!(!matches_process(&stat, 111, Some(457)).unwrap());
+        assert!(!matches_process(&stat.replace(" S ", " Z "), 111, None).unwrap());
+        assert!(matches_process(&stat, 222, None).is_err());
+        assert!(matches_process("111 (bad) S", 111, None).is_err());
+    }
+
+    #[test]
+    fn system_probe_checks_identity_or_fails_closed() {
+        let result = Local.process_alive(std::process::id(), None);
+        if std::env::consts::OS == "linux" {
+            assert!(result.unwrap());
+            assert!(!Local.process_alive(u32::MAX, None).unwrap());
+        } else { assert!(result.is_err()); }
+    }
+
+    struct Revived(std::cell::Cell<bool>);
+
+    impl LivenessProbe for Revived {
+        fn process_alive(&self, _pid: u32, _start: Option<u64>) -> io::Result<bool> {
+            Ok(self.0.replace(true))
+        }
+        fn socket_alive(&self, _path: &Path) -> io::Result<bool> { Ok(self.0.replace(true)) }
+    }
+
+    #[test]
+    fn second_socket_check_can_veto_removal() {
+        let home = Home::new("veto");
+        drop(home.socket("door.sock"));
+        let probe = Revived(std::cell::Cell::new(false));
+        home.logs().run(&["doctor", "--fix"], NOW, &probe).unwrap();
+        assert!(home.0.join("door.sock").exists());
+    }
+
+    #[test]
+    fn second_pid_check_can_veto_removal() {
+        let home = Home::new("renew");
+        let lease = home.lease(2);
+        let probe = Revived(std::cell::Cell::new(false));
+        home.logs().run(&["doctor", "--fix"], NOW, &probe).unwrap();
+        assert!(lease.join("owner.json").exists());
+    }
+
+    #[test]
+    fn iso_round_trips_boundaries() {
+        for ms in [0, 999, DAY, NOW, LAST_MS] {
+            assert_eq!(parse_time(&iso(ms), NOW), Some(ms));
+        }
+        assert_eq!(iso(LAST_MS), "9999-12-31T23:59:59.999Z");
+        assert_eq!(iso(NOW), "2024-01-01T00:00:00.123Z");
+    }
+
+    #[test]
+    fn iso_offsets_and_short_bounds() {
+        for s in ["2024-01-01T00:00:00.123Z", "2023-12-31T19:00:00.123-05",
+                  "2024-01-01 02:30:00.123+0230", "2024-01-01T01:00:00.123+01:00"] {
+            assert_eq!(parse_time(s, 0), Some(NOW));
+        }
+        assert_eq!(parse_time("2024-01-01", NOW), Some(NOW - 123));
+        assert_eq!(parse_time("00:00", NOW), Some(NOW - 123));
+    }
+
+    #[test]
+    fn calendar_and_invalid_boundaries() {
+        assert!(parse_time("2000-02-29", 0).is_some());
+        for text in ["bad", "2024-ü1-01", "2100-02-29", "2001-01-32", "2077-00-00",
+                     "2023-11-31", "2024-01-01T24:00Z", "23:60", "1970-01-01T00:00+02:00",
+                     "2024-01-01T01:01:60Z", "2024-01-01T00:00:00.11abc"] {
+            assert_eq!(parse_time(text, NOW), None);
+        }
+    }
+
+    #[test]
+    fn windows_are_bounded() {
+        for (s, span) in [("1ms", 1), ("2s", 2000), ("120m", 7_200_000), ("1h", 3_600_000), ("2d", DAY * 2)] {
+            assert_eq!(since(s, NOW), Some(NOW - span));
+        }
+        assert_eq!(since("99999999999999999999d", NOW), None);
+        assert_eq!(since("1d", 15), Some(0));
+        assert_eq!(since("-5s", NOW), None);
+    }
+
+    #[test]
+    fn incident_includes_both_endpoints_and_sorts_by_time() {
+        let home = Home::new("range");
+        let logs = home.logs();
+        logs.record(NOW, Event::DoorDied, 4, &[]).unwrap();
+        logs.record(NOW - 1, Event::SessionDied, 1, &[]).unwrap();
+        logs.record(NOW - 2, Event::DoorStarted, 4, &[]).unwrap();
+        let json = run(&logs, &["incident", "--since", "1ms", "--json", "--until", &iso(NOW)]);
+        let doc = Document::parse(&json).unwrap();
+        let events = doc.root().get("events").unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.at(0).unwrap().raw().contains("session_died"));
+        assert!(events.at(1).unwrap().raw().contains("door_died"));
+    }
+
+    #[test]
+    fn default_day_and_explicit_start() {
+        let home = Home::new("daily");
+        let logs = home.logs();
+        logs.record(NOW - DAY - 1, Event::DoorDied, 8, &[]).unwrap();
+        assert!(!run(&logs, &["incident"]).contains("door_died"));
+        assert!(run(&logs, &["incident", "--since", "2023-12-30"]).contains("door_died"));
+    }
+
+    #[test]
+    fn restart_and_previous_generation_visible() {
+        let home = Home::new("roll");
+        let logs = Logs::new(&home.0, 100).unwrap();
+        logs.record(NOW - 4, Event::DoorStarted, 12, &[]).unwrap();
+        logs.record(NOW - 3, Event::DoorDied, 12, &[]).unwrap();
+        logs.record(NOW - 2, Event::DoorStarted, 13, &[]).unwrap();
+        logs.record(NOW - 1, Event::SessionStarted, 3, &[]).unwrap();
+        logs.record(NOW, Event::SessionStopped, 3, &[]).unwrap();
+        let out = run(&logs, &["incident"]);
+        assert_eq!(out.lines().count(), 5);
+        assert!(out.contains("Deaths 1 · Door restarts 1 · Reclaimed 0"));
+        assert!(out.contains("door_died pid=12") && out.contains("door_started pid=13"));
+        assert!(out.contains("session_started") && out.contains("session_stopped"));
+    }
+
+    #[test]
+    fn incident_ignores_untrusted_log_data() {
+        let home = Home::new("damage");
+        let logs = home.logs();
+        logs.record(NOW, Event::TurnStarted, 3, &[]).unwrap();
+        let mut file = options().append(true).open(logs.dir.join(SESSION)).unwrap();
+        writeln!(file, r#"{{"ts":"{}","pid":2,"event":"door_died","prompt":"{}"}}"#, iso(NOW), PROMPT).unwrap();
+        file.write_all(&[255, 254]).unwrap();
+        let out = run(&logs, &["incident", "--json"]);
+        assert!(out.contains("turn_started") && out.contains(r#""skipped":2"#));
+        assert!(!out.contains(PROMPT) && !out.contains("door_died"));
+    }
+
+    #[test]
+    fn refuses_inverted_and_empty_time_windows() {
+        let home = Home::new("time");
+        let logs = home.logs();
+        assert!(logs.incident(NOW, NOW, false).is_err());
+        assert!(logs.incident(NOW, NOW - 1, false).is_err());
+        assert!(logs.run(&["incident", "--since", "5s", "--until", "2020-01-01"], NOW, &Probe).is_err());
+        assert!(logs.record(u64::MAX, Event::SessionDied, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn bad_flags_cannot_trigger_repairs() {
+        let home = Home::new("flags");
+        drop(home.socket("door.sock"));
+        let logs = home.logs();
+        for args in [&["doctor", "--fix", "--now"][..], &["doctor", "--fix", "--fix"],
+                     &["status", "--fix"], &["incident", "--since"], &["doctor", "--since", "5m"],
+                     &["/logs", "--json", "--json"], &["status", MARK], &[]] {
+            let error = logs.run(args, NOW, &Probe).unwrap_err();
+            assert!(!error.to_string().contains(MARK));
+        }
+        assert!(home.0.join("door.sock").exists() && !logs.dir.exists());
+    }
+
+    #[test]
+    fn telemetry_is_permanently_off() {
+        let home = Home::new("off");
+        let logs = home.logs();
+        assert!(!telemetry_enabled());
+        for args in [&["telemetry"][..], &["telemetry", "off"], &["telemetry", "status"]] {
+            assert_eq!(run(&logs, args), "telemetry off");
+        }
+        assert!(logs.run(&["telemetry", "on"], NOW, &Probe).is_err());
+        assert!(logs.run(&["telemetry", "off", "status"], NOW, &Probe).is_err());
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn telemetry_json_is_stable() {
+        let home = Home::new("json");
+        let logs = home.logs();
+        let json = run(&logs, &["telemetry", "off", "--json"]);
+        assert_eq!(run(&logs, &["telemetry", "--json", "status"]), json);
+        let doc = Document::parse(&json).unwrap();
+        assert_eq!(doc.root().get("enabled").unwrap().boolean(), Some(false));
+        assert_eq!(doc.root().get("telemetry").unwrap().text().unwrap(), "off");
+    }
+}
