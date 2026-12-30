@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+
+//! Run one foreground chat completion without a daemon or persistent state.
+
+mod answer;
+mod config;
+mod http;
+mod input;
+mod transport;
+
+use std::io::{self, IsTerminal, Read, Write};
+use std::process::ExitCode;
+
+const HELP: &str = "Codedive 0.1.0-dev
+
+Start a chat turn with codedive -p 'What does this function do?' @file
+Pipe text to codedive or combine stdin, @files and a prompt.
+
+Usage
+  codedive [-p | --print] [OPTIONS] [PROMPT ...] [@FILE ...]
+  codedive help [COMMAND]
+  codedive -v | --version
+
+Options
+  --provider NAME        Select the entry in models.json
+  --model ID             Select the chat completions model
+  --base-url URL         Set a trusted HTTP API root, for example http://127.0.0.1:8080/v1
+  --api-key-env NAME     Read the bearer credential from a single environment variable
+  --api-key VALUE        Set the bearer credential for this request
+  --thinking LEVEL       off, minimal, low, medium, high, xhigh or max
+  --system-prompt TEXT   Set the system message
+  --offline              Allow only loopback connections
+  --no-session           Run without saving a session (currently the default)
+  -h, --help             Display this help
+
+Use @@ to start a literal word with @. Use -- before prompt words that look
+like flags. Only the answer goes to stdout. This build uses HTTP without TLS.
+Use a local server, avoid sensitive inputs and keep credentials out of shell history.
+";
+
+fn help(topic: &str) -> io::Result<()> {
+    let mut out = io::stdout();
+    match topic {
+        "" | "help" | "print" | "-p" | "--print" => out.write_all(HELP.as_bytes()),
+        "list" => writeln!(out, "codedive list will show saved sessions. This build has foreground print mode only."),
+        _ => Err(io::Error::other("unknown help topic, see codedive --help")),
+    }
+}
+
+fn print(reply: answer::Answer, key: &str) -> io::Result<()> {
+    if reply.text.is_empty() {
+        let why = if reply.stop == "length" {
+            "the model reached its token limit before any answer"
+        } else if !reply.tools.is_empty() {
+            "the provider requested a tool, no tools ran in print mode"
+        } else if !reply.thinking.is_empty() {
+            "the model returned thinking but no answer"
+        } else { "the model returned no answer" };
+        return Err(io::Error::other(why));
+    }
+    if reply.stop == "length" {
+        writeln!(io::stderr(), "codedive: answer cut short at the token limit")?;
+    }
+    let mut out = io::stdout().lock();
+    let text = transport::redact(&reply.text, key);
+    out.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') { out.write_all(b"\n")?; }
+    out.flush()?;
+    if !reply.tools.is_empty() {
+        return Err(io::Error::other("the provider requested a tool, no tools ran in print mode"));
+    }
+    Ok(())
+}
+
+fn run() -> io::Result<()> {
+    let args = std::env::args_os().skip(1).map(|arg| {
+        arg.into_string().map_err(|_| io::Error::other("expected UTF-8 arguments"))
+    }).collect::<io::Result<Vec<String>>>()?;
+    match args.as_slice() {
+        [arg] if matches!(arg.as_str(), "--version" | "-v") =>
+            return writeln!(io::stdout(), "codedive 0.1.0-dev"),
+        [arg] if matches!(arg.as_str(), "--help" | "-h" | "help") => return help(""),
+        [name, sub] if name == "help" => return help(sub),
+        [name, sub] if sub == "--help" || sub == "-h" => return help(name),
+        _ => {}
+    }
+    let options = config::Options::parse(&args)?;
+    let mut piped = String::new();
+    if !io::stdin().is_terminal() {
+        io::stdin().lock().take(config::LIMIT as u64 + 1).read_to_string(&mut piped)?;
+        if piped.len() > config::LIMIT { return Err(io::Error::other("stdin exceeds 64 MiB")); }
+    }
+    if piped.trim().is_empty() && options.words.iter().all(|word| word.trim().is_empty()) {
+        if !options.print { return help(""); }
+        return Err(io::Error::other("supply a prompt, a file or piped text"));
+    }
+    let content = input::content(&options.words, &piped)?;
+    if content == "\"\"" { return Err(io::Error::other("empty prompt")); }
+    let cfg = config::load(options)?;
+    let reply = transport::exchange(&cfg, &content).map_err(|e| {
+        if e.kind() == io::ErrorKind::BrokenPipe { io::Error::other("provider disconnected") } else { e }
+    })?;
+    print(reply, &cfg.key)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "codedive: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}

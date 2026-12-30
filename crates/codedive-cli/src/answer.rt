@@ -1,0 +1,218 @@
+//! Chat completions, with or without server-sent events. A finish reason
+//! describes the choice. [DONE] ends the response, even on a live socket.
+
+use codedive_json::{Document, Kind, Value};
+use std::io;
+
+fn invalid() -> io::Error { io::Error::other("invalid chat completion") }
+
+#[derive(Default)]
+pub struct Tool {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Default)]
+pub struct Answer {
+    pub text: String,
+    pub thinking: String,
+    pub stop: String,
+    pub tools: Vec<Tool>,
+    pub usage: Option<String>,
+    pub error: Option<String>,
+}
+
+fn append(delta: Value<'_>, name: &str, out: &mut String) {
+    if let Some(value) = delta.get(name).and_then(|v| v.text()) { out.push_str(&value); }
+}
+
+fn index(object: Value<'_>, default: usize) -> io::Result<usize> {
+    match object.get("index") {
+        Some(n) if n.kind() != Kind::Null =>
+            usize::try_from(n.unsigned().ok_or_else(invalid)?).map_err(|_| invalid()),
+        _ => Ok(default),
+    }
+}
+
+pub fn error_message(raw: Value<'_>) -> Option<String> {
+    let error = raw.get("error")?;
+    error.get("message").and_then(|v| v.text()).or_else(|| error.text())
+}
+
+impl Answer {
+    fn accept(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let doc = Document::parse_bytes(bytes).map_err(|_| invalid())?;
+        let root = doc.root();
+        if root.kind() != Kind::Object { return Err(invalid()); }
+        if root.get("error").is_some_and(|v| v.kind() != Kind::Null) {
+            self.error = Some(error_message(root).unwrap_or_else(|| String::from("model request failed")));
+            return Ok(());
+        }
+        if let Some(usage) = root.get("usage") {
+            if usage.kind() == Kind::Object { self.usage = Some(usage.raw().to_string()); }
+        }
+        let Some(choices) = root.get("choices") else { return Ok(()); };
+        if choices.kind() == Kind::Null { return Ok(()); }
+        if choices.kind() != Kind::Array { return Err(invalid()); }
+        for (pos, choice) in choices.items().enumerate() {
+            if choice.kind() != Kind::Object { return Err(invalid()); }
+            if index(choice, pos)? != 0 { continue; }
+            if let Some(reason) = choice.get("finish_reason").and_then(|v| v.text()) {
+                if !reason.is_empty() { self.stop = reason; }
+            }
+            let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else { continue; };
+            if delta.kind() == Kind::Null { continue; }
+            if delta.kind() != Kind::Object { return Err(invalid()); }
+            if let Some(refusal) = delta.get("refusal").and_then(|v| v.text()) {
+                if !refusal.is_empty() { self.error = Some(refusal); return Ok(()); }
+            }
+            append(delta, "content", &mut self.text);
+            for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+                if let Some(piece) = delta.get(field).and_then(|v| v.text()) {
+                    if !piece.is_empty() { self.thinking.push_str(&piece); break; }
+                }
+            }
+            if let Some(calls) = delta.get("tool_calls") {
+                if calls.kind() == Kind::Null { continue; }
+                if calls.kind() != Kind::Array { return Err(invalid()); }
+                for (position, call) in calls.items().enumerate() {
+                    if call.kind() != Kind::Object { return Err(invalid()); }
+                    let n = index(call, position)?;
+                    if n == self.tools.len() { self.tools.push(Tool::default()); }
+                    let tool = self.tools.get_mut(n).ok_or_else(invalid)?;
+                    append(call, "id", &mut tool.id);
+                    if let Some(function) = call.get("function") {
+                        append(function, "name", &mut tool.name);
+                        append(function, "arguments", &mut tool.arguments);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Events {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    cr: bool,
+    first: bool,
+    ping: bool,
+    done: bool,
+    answer: Answer,
+}
+
+impl Events {
+    fn deliver(&mut self) -> io::Result<()> {
+        if !self.data.is_empty() && !self.ping {
+            self.answer.accept(&self.data)?;
+            if self.answer.error.is_some() { self.done = true; }
+        }
+        self.data.clear();
+        self.ping = false;
+        Ok(())
+    }
+
+    fn line(&mut self) -> io::Result<()> {
+        let mut line = self.line.as_slice();
+        if !self.first {
+            self.first = true;
+            line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        }
+        if line.is_empty() { return self.deliver(); }
+        if let Some(bytes) = line.strip_prefix(b"data:") {
+            let value = bytes.strip_prefix(b" ").unwrap_or(bytes);
+            if value.trim_ascii() == b"[DONE]" {
+                self.deliver()?;
+                self.done = true;
+                return Ok(());
+            }
+            if !self.data.is_empty() { self.data.push(b'\n'); }
+            self.data.extend_from_slice(value);
+        } else if let Some(event) = line.strip_prefix(b"event:") {
+            self.ping = matches!(event.trim_ascii(), b"ping" | b"keepalive");
+        }
+        Ok(())
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> io::Result<bool> {
+        if self.done { return Ok(true); }
+        let mut start = 0;
+        for (i, &byte) in bytes.iter().enumerate() {
+            let follows_cr = self.cr;
+            self.cr = byte == b'\r';
+            if !matches!(byte, b'\n' | b'\r') { continue; }
+            if !follows_cr || byte != b'\n' {
+                self.line.extend_from_slice(&bytes[start..i]);
+                self.line()?;
+                self.line.clear();
+                if self.done { return Ok(true); }
+            }
+            start = i + 1;
+        }
+        self.line.extend_from_slice(&bytes[start..]);
+        Ok(false)
+    }
+
+    pub fn finish(mut self) -> io::Result<Answer> {
+        if !self.line.is_empty() { self.line()?; }
+        if !self.done { self.deliver()?; }
+        if !self.done && self.answer.stop.is_empty() {
+            return Err(io::Error::other("incomplete event stream"));
+        }
+        Ok(self.answer)
+    }
+}
+
+pub fn complete(data: &[u8]) -> io::Result<Answer> {
+    let mut reply = Answer::default();
+    reply.accept(data)?;
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_every_split_and_does_not_wait_for_http_eof() {
+        let fixture = concat!(
+            "\u{feff}event: ping\r\ndata: not JSON\r\n\r\n",
+            "data: {\"choices\":[\r\ndata: {\"delta\":{\"content\":\"文字\"}}]}\r\n\r\n",
+            "data: {\"choices\":[{\"index\":null,\"delta\":{\"reasoning\":false,\"content\":\"!\"}}]}\n\n",
+            "data: [DONE] \n");
+        for i in 0..=fixture.len() {
+            let mut parser = Events::default();
+            parser.push(&fixture.as_bytes()[..i]).unwrap();
+            assert!(parser.push(&fixture.as_bytes()[i..]).unwrap());
+            assert!(parser.push(b"data: broken\n\n").unwrap());
+            assert_eq!(parser.finish().unwrap().text, "文字!");
+        }
+    }
+
+    #[test]
+    fn function_arguments_are_data() {
+        let mut parser = Events::default();
+        for event in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup-x","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            r#"{"choices":[],"usage":{"total_tokens":12}}"#,
+        ] {
+            parser.push(format!("data: {}\n\n", event).as_bytes()).unwrap();
+        }
+        let reply = parser.finish().unwrap();
+        assert_eq!(reply.tools.len(), 1);
+        assert_eq!(reply.tools[0].name, "lookup-x");
+        assert_eq!(reply.tools[0].arguments, "{}");
+        assert_eq!(reply.usage.as_deref(), Some(r#"{"total_tokens":12}"#));
+    }
+
+    #[test]
+    fn a_lost_stream_cannot_become_success() {
+        let mut events = Events::default();
+        events.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n").unwrap();
+        assert!(events.finish().is_err());
+    }
+}
