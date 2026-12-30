@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+
+use super::{API, Envelope, Error, Model, Stream, document, name, object, retry::provider_error, string, text_block};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::SessionRow;
+
+/// The only argument of a call whose arguments were not one valid JSON object.
+pub const INVALID_JSON: &str = "INVALID_JSON";
+
+// Such a call must not run. The model gets its own text back.
+fn invalid(text: &str) -> String {
+    format!(r#"{{"{}":{}}}"#, INVALID_JSON, quote(text))
+}
+
+/// Context retained across a response. Never needs the API key itself.
+#[derive(Clone, Copy)]
+pub struct Decoder<'a> {
+    pub(super) model: &'a Model,
+    pub(super) timestamp: u64,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(model: &'a Model, timestamp: u64) -> Self {
+        Self { model, timestamp }
+    }
+
+    pub fn stream(self) -> Stream<'a> {
+        Stream::new(self)
+    }
+
+    pub fn decode(self, body: &[u8]) -> Result<SessionRow, Error> {
+        let envelope = document(body)?;
+        let value = envelope.doc.root();
+        if string(value, "type")? == "error" {
+            return Err(provider_error(value));
+        }
+        let mut message = MessageState::begin(value, false)?;
+        let content = value.get("content").ok_or(Error::Invalid("content"))?;
+        for (i, block) in content.items().enumerate() {
+            message.add(self.block(block, &envelope, false)?, i + 1 == content.len())?;
+        }
+        message.finish(self, &name(value, "stop_reason")?)
+    }
+
+    pub(super) fn block(
+        self, value: Value<'_>, envelope: &Envelope, streaming: bool,
+    ) -> Result<Block, Error> {
+        match string(value, "type")?.as_str() {
+            "text" => Ok(Block::Text(string(value, "text")?)),
+            "thinking" => {
+                let signature = if value.get("signature").is_some() {
+                    string(value, "signature")?
+                } else {
+                    String::new()
+                };
+                Ok(Block::Thinking(string(value, "thinking")?, signature))
+            }
+            "redacted_thinking" => Ok(Block::Redacted(name(value, "data")?)),
+            "tool_use" => {
+                let label = name(value, "name")?;
+                // Anthropic starts with an empty object. llama.cpp can omit input entirely.
+                let initial = match value.get("input") {
+                    None if streaming => String::new(),
+                    Some(v) if streaming && matches!(v.raw(), "null" | "\"\"") => String::new(),
+                    Some(v) if v.kind() == Kind::Object && v.is_empty() && (streaming || !envelope.recovered()) => String::new(),
+                    input => envelope.original(input.ok_or(Error::Invalid("input"))?)?,
+                };
+                Ok(Block::Tool {
+                    id: name(value, "id")?, label, initial, partial: String::new(),
+                    damaged: envelope.recovered(),
+                })
+            }
+            _ => Ok(Block::Skipped),
+        }
+    }
+}
+
+pub(super) enum Block {
+    Text(String),
+    Thinking(String, String),
+    Redacted(String),
+    Tool { id: String, label: String, initial: String, partial: String, damaged: bool },
+    /// A block type that is newer than this client.
+    Skipped,
+}
+
+pub(super) struct MessageState {
+    id: Option<String>,
+    model: Option<String>,
+    usage: [Option<u64>; 4],
+    pub blocks: Vec<String>,
+    calls: Vec<String>,
+    /// Empty calls can overlap. Keep their output positions until the stop reason arrives.
+    cutoffs: Vec<(usize, String)>,
+}
+
+impl MessageState {
+    pub fn begin(message: Value<'_>, streaming: bool) -> Result<Self, Error> {
+        if (!streaming || message.get("role").is_some()) && string(message, "role")? != "assistant" {
+            return Err(Error::Invalid("role"));
+        }
+        if (!streaming || message.get("type").is_some()) && string(message, "type")? != "message" {
+            return Err(Error::Invalid("message type"));
+        }
+        if !streaming || message.get("content").is_some() {
+            let content = message.get("content").ok_or(Error::Invalid("content"))?;
+            if content.kind() != Kind::Array || (streaming && !content.is_empty()) {
+                return Err(Error::Invalid("content"));
+            }
+        }
+        let model = if message.get("model").is_some() { Some(name(message, "model")?) } else { None };
+        let id = message.get("id").and_then(|v| v.text());
+        let mut result = Self { id, model, usage: [None; 4], blocks: Vec::new(), calls: Vec::new(), cutoffs: Vec::new() };
+        if let Ok(usage) = object(message, "usage") {
+            result.update(usage)?;
+        }
+        Ok(result)
+    }
+
+    // Counters are cumulative. An output-only delta leaves all startup input counts intact.
+    pub fn update(&mut self, usage: Value<'_>) -> Result<(), Error> {
+        let keys =
+            ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+        for (i, key) in keys.iter().enumerate() {
+            // The API allows null for the cache counters.
+            if let Some(value) = usage.get(key).filter(|v| v.kind() != Kind::Null) {
+                self.usage[i] = Some(value.unsigned().ok_or(Error::Invalid("token count"))?);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add(&mut self, block: Block, may_be_cut: bool) -> Result<(), Error> {
+        let content = match block {
+            Block::Text(text) => text_block(&text),
+            Block::Thinking(text, signature) => format!(
+                r#"{{"type":"thinking","thinking":{},"thinkingSignature":{}}}"#,
+                quote(&text),
+                quote(&signature)
+            ),
+            Block::Redacted(data) => format!(
+                r#"{{"type":"thinking","thinking":"[Reasoning redacted]","redacted":true,"thinkingSignature":{}}}"#,
+                quote(&data)
+            ),
+            Block::Tool { id, label, initial, partial, damaged } => {
+                if self.calls.contains(&id) {
+                    return Err(Error::Invalid("duplicate tool id"));
+                }
+                let encode = |args: &str| format!(
+                    r#"{{"type":"toolCall","id":{},"name":{},"arguments":{}}}"#,
+                    quote(&id), quote(&label), args
+                );
+                let args = if initial.is_empty() { &partial } else { &initial };
+                let compact = if damaged {
+                    invalid(args)
+                } else if args.is_empty() {
+                    if may_be_cut { self.cutoffs.push((self.blocks.len(), encode(&invalid("")))); }
+                    "{}".to_string()
+                } else {
+                    match Document::parse(args) {
+                        // Outside strings, JSON whitespace must not split a session row.
+                        Ok(input) if input.root().kind() == Kind::Object =>
+                            input.root().raw().replace('\n', " ").replace('\r', " "),
+                        _ => invalid(args),
+                    }
+                };
+                let encoded = encode(&compact);
+                self.calls.push(id);
+                encoded
+            }
+            Block::Skipped => return Ok(()),
+        };
+        self.blocks.push(content);
+        Ok(())
+    }
+
+    pub fn finish(mut self, decoder: Decoder<'_>, reason: &str) -> Result<SessionRow, Error> {
+        let stop = match reason {
+            "end_turn" | "stop_sequence" | "pause_turn" => "stop",
+            "max_tokens" | "model_context_window_exceeded" => "length",
+            "tool_use" => "toolUse",
+            "refusal" | "sensitive" => "error",
+            _ => return Err(Error::Invalid("stop_reason")),
+        };
+        if stop == "length" {
+            for (index, cut) in self.cutoffs { self.blocks[index] = cut; }
+        }
+        let known = self.usage[0].is_some() && self.usage[1].is_some();
+        let [input, output, read, write] = self.usage.map(|count| count.unwrap_or(0));
+        let total = input
+            .checked_add(output)
+            .and_then(|v| v.checked_add(read))
+            .and_then(|v| v.checked_add(write))
+            .ok_or(Error::Invalid("token overflow"))?;
+        // The common session format requires numeric cost slots. Only the pricing layer knows rates.
+        let cost = r#"{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}"#;
+        let usage = format!(
+            r#"{{"input":{},"output":{},"cacheRead":{},"cacheWrite":{},"totalTokens":{},"cost":{}}}"#,
+            input, output, read, write, total, cost
+        );
+        let mut row = format!(
+            r#"{{"type":"message","message":{{"role":"assistant","api":{},"provider":{},"model":{},"timestamp":{}"#,
+            quote(API),
+            quote(&decoder.model.provider),
+            quote(&decoder.model.id),
+            decoder.timestamp
+        );
+        if let Some(model) = self.model {
+            row.push_str(&format!(r#","responseModel":{}"#, quote(&model)));
+        }
+        if let Some(id) = self.id {
+            row.push_str(&format!(r#","responseId":{}"#, quote(&id)));
+        }
+        row.push_str(&format!(
+            r#","content":[{}],"stopReason":{},"stopReasonRaw":{},"usage":{}"#,
+            self.blocks.join(","),
+            quote(stop),
+            quote(reason),
+            usage
+        ));
+        row.push_str(&format!(r#","usageKnown":{},"costKnown":false}}}}"#, known));
+        SessionRow::parse(&row).map_err(|_| Error::Invalid("message row"))
+    }
+}

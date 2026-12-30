@@ -1,0 +1,730 @@
+#![dialect(Rust)]
+
+//! Recorded loopback fixture. All prompts, reasoning, signatures and IDs are synthetic.
+
+use super::*;
+
+const RECORDED: &str = r#"event: message_start
+data: {"type":"message_start","message":{"type":"message","id":"msg_fixture","model":"claude-replay","role":"assistant","usage":{"input_tokens":25,"output_tokens":1,"cache_read_input_tokens":100,"cache_creation_input_tokens":200},"content":[],"stop_reason":null}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"考え\n"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step: α "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"part\\one "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"/β=="}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: ping
+data: {"type":"ping"}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"masked+data/=="}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"a\n"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"🌱"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"t1","name":"lookup","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"print('a')\",\"n\":1e+02,\"padding\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":15}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+const COMPLETE: &str = r#"{"type":"message","id":"msg_fixture","model":"claude-replay","role":"assistant","usage":{"input_tokens":25,"output_tokens":15,"cache_read_input_tokens":100,"cache_creation_input_tokens":200},"stop_reason":"tool_use","content":[{"type":"thinking","thinking":"考え\nstep: α ","signature":"part\\one /β=="},{"type":"redacted_thinking","data":"masked+data/=="},{"type":"text","text":"a\n🌱"},{"type":"tool_use","id":"t1","name":"lookup","input":{"code":"print('a')","n":1e+02,"padding":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}}]}"#;
+
+use codedive_message::{Content, Role, SessionRow, StopReason};
+
+fn model() -> Model {
+    Model::new("anthropic", "claude-replay")
+}
+
+fn message(raw: &str) -> SessionRow {
+    SessionRow::parse(&format!(r#"{{"type":"message","message":{}}}"#, raw)).unwrap()
+}
+
+fn run(input: &[u8]) -> Result<SessionRow, Error> {
+    let model = model();
+    let mut stream = Decoder::new(&model, 123).stream();
+    stream.push(input)?;
+    stream.finish()
+}
+
+#[test]
+fn recorded_exchange_matches_the_complete_response() {
+    let row = run(RECORDED.as_bytes()).unwrap();
+    let full = Decoder::new(&model(), 123).decode(COMPLETE.as_bytes()).unwrap();
+    assert_eq!(row.raw(), full.raw());
+    let m = row.message().unwrap();
+    assert_eq!(m.role(), Some(Role::Assistant));
+    assert_eq!(m.api().as_deref(), Some(API));
+    assert_eq!(m.provider().as_deref(), Some("anthropic"));
+    assert_eq!(m.response_id().as_deref(), Some("msg_fixture"));
+    assert_eq!(m.response_model().as_deref(), Some("claude-replay"));
+    assert_eq!(m.timestamp(), Some(123));
+    assert_eq!(m.text().as_deref(), Some("a\n🌱"));
+    assert_eq!(m.stop_reason(), Some(StopReason::ToolUse));
+    let u = m.usage().unwrap();
+    assert_eq!(u.input(), Some(25));
+    assert_eq!(u.output(), Some(15));
+    assert_eq!(u.cache_read(), Some(100));
+    assert_eq!(u.cache_write(), Some(200));
+    assert_eq!(u.total_tokens(), Some(340));
+    let Content::Blocks(blocks) = m.content().unwrap() else {
+        panic!("no blocks");
+    };
+    let tool = blocks.at(3).unwrap().tool_call().unwrap();
+    assert_eq!(tool.name().as_deref(), Some("lookup"));
+    assert_eq!(tool.id().as_deref(), Some("t1"));
+    let args = tool.arguments().unwrap();
+    assert_eq!(args.get("code").unwrap().text().as_deref(), Some("print('a')"));
+    assert_eq!(args.get("n").unwrap().raw(), "1e+02");
+    let wire = Document::parse(COMPLETE).unwrap();
+    assert_eq!(args.raw(), wire.root().get("content").unwrap().at(3).unwrap().get("input").unwrap().raw());
+}
+
+#[test]
+fn second_request_preserves_signed_and_redacted_bytes() {
+    let model = model();
+    let user = message(r#"{"role":"user","content":"print('a')"}"#);
+    let reply = run(RECORDED.as_bytes()).unwrap();
+    let tool =
+        message(r#"{"role":"toolResult","toolCallId":"t1","content":[{"type":"text","text":"done"}]}"#);
+    let history = [user.message().unwrap(), reply.message().unwrap(), tool.message().unwrap()];
+    let next = request(&model, &history, &Options::default(), "test").unwrap();
+    let turns = next.body.root().get("messages").unwrap();
+    let replay = turns.at(1).unwrap().get("content").unwrap();
+    let wire = Document::parse(COMPLETE).unwrap();
+    let original = wire.root().get("content").unwrap();
+    for (at, field) in [(0, "thinking"), (0, "signature"), (1, "data"), (2, "text"), (3, "input")] {
+        let actual = replay.at(at).unwrap().get(field).unwrap();
+        let expected = original.at(at).unwrap().get(field).unwrap();
+        assert_eq!(actual.raw().as_bytes(), expected.raw().as_bytes());
+    }
+    assert_eq!(string(replay.at(1).unwrap(), "type").unwrap(), "redacted_thinking");
+    let result = turns.at(2).unwrap().get("content").unwrap().at(0).unwrap();
+    assert_eq!(string(result, "tool_use_id").unwrap(), "t1");
+    assert_eq!(string(result, "content").unwrap(), "done");
+    assert_eq!(object(result, "cache_control").unwrap().get("type").unwrap().raw(), r#""ephemeral""#);
+}
+
+#[test]
+fn hundred_argument_events_and_single_byte_network_chunks() {
+    let full = Document::parse(COMPLETE).unwrap();
+    let args = full.root().get("content").unwrap().at(3).unwrap().get("input").unwrap().raw();
+    assert_eq!(args.len(), 100);
+    let start = RECORDED.find(r#"data: {"type":"content_block_delta","index":3"#).unwrap();
+    let end = start + RECORDED[start..].find("\n\n").unwrap();
+    let mut frames = Vec::new();
+    for c in args.chars() {
+        frames.push(format!(r#"data: {{"type":"content_block_delta","index":3,"delta":{{"type":"input_json_delta","partial_json":{}}}}}"#,
+                            quote(&c.to_string())));
+    }
+    let wire = format!(
+        "{}{}{}",
+        &RECORDED[..start],
+        frames.join("\n\nevent: content_block_delta\n"),
+        &RECORDED[end..]
+    );
+    let model = model();
+    let mut stream = Decoder::new(&model, 123).stream();
+    let mut seen = Vec::new();
+    for byte in wire.replace('\n', "\r\n").bytes() {
+        seen.extend(stream.push(&[byte]).unwrap());
+    }
+    assert_eq!(seen.first(), Some(&Delta::Start));
+    assert_eq!(seen.last(), Some(&Delta::Done));
+    let mut received = String::new();
+    let mut count = 0;
+    for event in seen {
+        if let Delta::InputJson(3, part) = event {
+            received.push_str(&part);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 100);
+    assert_eq!(received, args);
+    let actual = stream.finish().unwrap();
+    assert_eq!(actual.raw(), run(RECORDED.as_bytes()).unwrap().raw());
+}
+
+#[test]
+fn deltas_preserve_order_inside_fragmented_utf8() {
+    let model = model();
+    let mut stream = Decoder::new(&model, 123).stream();
+    let mut seen = Vec::new();
+    for chunk in RECORDED.as_bytes().chunks(3) {
+        seen.extend(stream.push(chunk).unwrap());
+    }
+    assert_eq!(seen[2], Delta::Thinking(0, "考え\n".to_string()));
+    assert_eq!(seen[4], Delta::Signature(0, "part\\one ".to_string()));
+    assert_eq!(seen[5], Delta::Signature(0, "/β==".to_string()));
+    assert_eq!(seen[7], Delta::Redacted(1, "masked+data/==".to_string()));
+    assert_eq!(seen[11], Delta::Text(2, "🌱".to_string()));
+    assert_eq!(seen[13], Delta::ToolStart { index: 3, id: "t1".to_string(), name: "lookup".to_string() });
+    assert_eq!(seen[16], Delta::Stop("tool_use".to_string()));
+    assert_eq!(stream.finish().unwrap().raw(), run(RECORDED.as_bytes()).unwrap().raw());
+}
+
+#[test]
+fn comments_ping_cr_and_multiline_data_are_framed_before_json() {
+    let wire = RECORDED
+        .replace("event: message_start", ": comment\n\nid: 12\nevent: message_start")
+        .replace(r#""message":{"type""#, "\"message\":\ndata: {\"type\"")
+        .replace('\n', "\r");
+    assert_eq!(run(wire.trim_end().as_bytes()).unwrap().raw(), run(RECORDED.as_bytes()).unwrap().raw());
+}
+
+#[test]
+fn stop_reasons_match_for_sse_and_json() {
+    for (wire, normalized) in [
+        ("end_turn", StopReason::Stop),
+        ("pause_turn", StopReason::Stop),
+        ("stop_sequence", StopReason::Stop),
+        ("max_tokens", StopReason::Length),
+        ("model_context_window_exceeded", StopReason::Length),
+        ("refusal", StopReason::Error),
+        ("sensitive", StopReason::Error),
+    ] {
+        let old = r#""stop_reason":"tool_use""#;
+        let replacement = format!(r#""stop_reason":"{}""#, wire);
+        let row = run(RECORDED.replace(old, &replacement).as_bytes()).unwrap();
+        let body = COMPLETE.replace(old, &replacement);
+        assert_eq!(row.raw(), Decoder::new(&model(), 123).decode(body.as_bytes()).unwrap().raw());
+        let m = row.message().unwrap();
+        assert_eq!(m.stop_reason(), Some(normalized));
+        assert_eq!(m.stop_reason_raw().as_deref(), Some(wire));
+    }
+}
+
+#[test]
+fn optional_counters_replace_and_do_not_accumulate() {
+    let wire = RECORDED.replace(
+        r#""output_tokens":15"#,
+        r#""output_tokens":0,"input_tokens":1,"cache_read_input_tokens":2,"cache_creation_input_tokens":3"#,
+    );
+    let row = run(wire.as_bytes()).unwrap();
+    let usage = row.message().unwrap().usage().unwrap();
+    assert_eq!(usage.output(), Some(0));
+    assert_eq!(usage.total_tokens(), Some(6));
+}
+
+#[test]
+fn token_counts_reject_overflow_negative_and_wrong_types() {
+    for bad in ["18446744073709551615", "1.1", "-2", "true"] {
+        let wire = RECORDED.replace(r#""input_tokens":25"#, &format!(r#""input_tokens":{}"#, bad));
+        assert!(run(wire.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn a_complete_initial_tool_object_is_retained() {
+    let begin = RECORDED
+        .find("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3")
+        .unwrap();
+    let tail = RECORDED
+        .find("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3")
+        .unwrap();
+    let wire = format!("{}{}", &RECORDED[..begin], &RECORDED[tail..])
+        .replace(r#""input":{}"#, "\"input\":{\n  \"x\":true}".replace('\n', "\ndata: ").as_str());
+    let target = model();
+    let mut decoder = Decoder::new(&target, 1).stream();
+    let events = decoder.push(wire.as_bytes()).unwrap();
+    assert!(events.contains(&Delta::InputJson(3, "{\n  \"x\":true}".to_string())));
+    let row = decoder.finish().unwrap();
+    assert!(!row.raw().contains('\n'));
+    let Content::Blocks(blocks) = row.message().unwrap().content().unwrap() else {
+        panic!("no blocks");
+    };
+    let args = blocks.at(3).unwrap().tool_call().unwrap().arguments().unwrap();
+    assert_eq!(args.get("x").unwrap().boolean(), Some(true));
+}
+
+const MALFORMED: [&str; 4] = [
+    r#"{"path":"a\q"}"#,
+    r#"{"path":"x\u12"}"#,
+    "{\"path\":\"a\nb\"}",
+    "{\"path\":\"a\tb\"}",
+];
+
+fn input_event(part: &str, reason: &str) -> String {
+    let start = RECORDED.find(r#""partial_json":"#).unwrap();
+    let end = start + RECORDED[start..].find("\n\n").unwrap();
+    format!("{}\"partial_json\":{}}}}}{}", &RECORDED[..start], quote(part), &RECORDED[end..])
+        .replace(r#""stop_reason":"tool_use""#, &format!(r#""stop_reason":"{}""#, reason))
+}
+
+fn body_with_input(input: &str, reason: &str) -> String {
+    let begin = COMPLETE.find(r#"{"code":"print"#).unwrap();
+    format!("{}{}}}]}}", &COMPLETE[..begin], input)
+        .replace(r#""stop_reason":"tool_use""#, &format!(r#""stop_reason":"{}""#, reason))
+}
+
+fn arguments(row: &SessionRow, index: usize) -> Value<'_> {
+    let Content::Blocks(blocks) = row.message().unwrap().content().unwrap() else {
+        panic!("no blocks");
+    };
+    blocks.at(index).unwrap().tool_call().unwrap().arguments().unwrap()
+}
+
+fn assert_invalid(row: &SessionRow, raw: &str, stop: &StopReason) {
+    let m = row.message().unwrap();
+    assert_eq!(m.text().as_deref(), Some("a\n🌱"));
+    assert_eq!(m.stop_reason().as_ref(), Some(stop));
+    let args = arguments(row, 3);
+    assert_eq!(args.len(), 1);
+    assert_eq!(args.get(INVALID_JSON).and_then(|v| v.text()).as_deref(), Some(raw));
+}
+
+#[test]
+fn a_cut_or_broken_call_keeps_the_answer_and_carries_its_own_text() {
+    for (reason, stop) in [("max_tokens", StopReason::Length), ("tool_use", StopReason::ToolUse)] {
+        for part in MALFORMED.into_iter().chain([r#"{"code":"print(1"#, "null", "[]", "[1]", "{}garbage"]) {
+            for eol in ["\n", "\r\n", "\r"] {
+                let wire = input_event(part, reason).replace('\n', eol);
+                assert_invalid(&run(wire.as_bytes()).unwrap(), part, &stop);
+            }
+        }
+    }
+}
+
+#[test]
+fn split_escapes_are_validated_only_after_the_last_argument_fragment() {
+    for part in MALFORMED.into_iter().chain([r#"{"path":"x\u1234"}"#, r#"{"path":"a\\q"}"#]) {
+        let marker = r#""partial_json":"placeholder""#;
+        let wire = input_event("placeholder", "tool_use");
+        let pieces: Vec<_> = part.chars().map(|c| {
+            format!("\"partial_json\":{}", quote(&c.to_string()))
+        }).collect();
+        let split = concat!(
+            "}}\n\nevent: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","#,
+        );
+        let wire = wire.replace(marker, &pieces.join(split));
+        let target = model();
+        let mut stream = Decoder::new(&target, 123).stream();
+        let mut fragments = 0;
+        for byte in wire.bytes() {
+            for event in stream.push(&[byte]).unwrap() {
+                if let Delta::InputJson(3, _) = event { fragments += 1; }
+            }
+        }
+        assert_eq!(fragments, part.chars().count());
+        let row = stream.finish().unwrap();
+        if MALFORMED.contains(&part) {
+            assert_invalid(&row, part, &StopReason::ToolUse);
+        } else {
+            assert_eq!(arguments(&row, 3).raw(), part);
+        }
+    }
+}
+
+#[test]
+fn complete_responses_retain_the_original_input_even_after_envelope_recovery() {
+    for (reason, stop) in [("max_tokens", StopReason::Length), ("tool_use", StopReason::ToolUse)] {
+        for part in MALFORMED.into_iter().chain(["null", "[1]", "false"]) {
+            let body = body_with_input(part, reason);
+            let row = Decoder::new(&model(), 1).decode(body.as_bytes()).unwrap();
+            assert_invalid(&row, part, &stop);
+        }
+    }
+}
+
+#[test]
+fn empty_fragment_at_the_output_limit_is_not_an_explicit_object() {
+    for eol in ["\n", "\r\n", "\r"] {
+        for (part, reason) in [("", "max_tokens"), ("", "tool_use"), ("{}", "max_tokens")] {
+            let wire = input_event(part, reason).replace('\n', eol);
+            let row = run(wire.as_bytes()).unwrap();
+            if part.is_empty() && reason == "max_tokens" {
+                assert_invalid(&row, "", &StopReason::Length);
+            } else {
+                assert_eq!(arguments(&row, 3).raw(), "{}");
+            }
+        }
+    }
+    let body = body_with_input("{}", "tool_use");
+    let row = Decoder::new(&model(), 1).decode(body.as_bytes()).unwrap();
+    assert_eq!(arguments(&row, 3).raw(), "{}");
+}
+
+#[test]
+fn overlapping_empty_calls_keep_their_arguments_on_replay() {
+    let frames = [
+        r#"data: {"type":"message_start","message":{}}"#,
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"lookup"INPUT}}"#,
+        r#"data: {"type":"content_block_start","index":1,"content_block":SIBLING}"#,
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}"#,
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"STOP"}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ].join("\n\n");
+    for reason in ["max_tokens", "model_context_window_exceeded", "end_turn", "tool_use"] {
+        let empty = if matches!(reason, "end_turn" | "tool_use") { "{}" } else { r#"{"INVALID_JSON":""}"# };
+        for (sibling, second) in [
+            (r#"{"type":"future"}"#, None), (r#"{"type":"text","text":"ok"}"#, None),
+            (r#"{"type":"tool_use","id":"b","name":"lookup","input":{"n":1}}"#, Some(r#"{"n":1}"#)),
+            (r#"{"type":"tool_use","id":"b","name":"lookup"}"#, Some(empty)),
+        ] {
+            for input in ["", r#","input":{}"#] {
+                let wire = frames.replace("INPUT", input).replace("SIBLING", sibling).replace("STOP", reason);
+                let row = run(wire.as_bytes()).unwrap();
+                let next = request(&model(), &[row.message().unwrap()], &Options::default(), "test").unwrap().body;
+                let blocks = next.root().get("messages").unwrap().at(0).unwrap().get("content").unwrap();
+                for (i, expected) in [Some(empty), second].into_iter().enumerate() {
+                    if let Some(args) = expected {
+                        assert_eq!(arguments(&row, i).raw(), args);
+                        assert_eq!(blocks.at(i).unwrap().get("input").unwrap().raw(), args);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_last_complete_json_block_can_be_cut_off() {
+    let target = model();
+    let decoder = Decoder::new(&target, 1);
+    for reason in ["max_tokens", "model_context_window_exceeded"] {
+        let body = body_with_input("{}", reason);
+        assert_invalid(&decoder.decode(body.as_bytes()).unwrap(), "", &StopReason::Length);
+        let earlier = body.replace("}]}", r#"},{"type":"later"}]}"#);
+        let row = decoder.decode(earlier.as_bytes()).unwrap();
+        assert_eq!(arguments(&row, 3).raw(), "{}");
+    }
+}
+
+#[test]
+fn escaped_backslashes_are_valid_and_malformed_input_cannot_turn_valid_on_replay() {
+    let valid = r#"{"path":"a\\q"}"#;
+    let body = body_with_input(valid, "tool_use");
+    let complete = Decoder::new(&model(), 123).decode(body.as_bytes()).unwrap();
+    let stream = run(input_event(valid, "tool_use").as_bytes()).unwrap();
+    assert_eq!(complete.raw(), stream.raw());
+    assert_eq!(arguments(&stream, 3).raw(), valid);
+
+    let row = run(input_event(MALFORMED[0], "tool_use").as_bytes()).unwrap();
+    let user = message(r#"{"role":"user","content":"look up"}"#);
+    let target = model();
+    let messages = [user.message().unwrap(), row.message().unwrap()];
+    let next = request(&target, &messages, &Options::default(), "test").unwrap();
+    let turns = next.body.root().get("messages").unwrap();
+    let input = turns.at(1).unwrap().get("content").unwrap().at(3).unwrap().get("input").unwrap();
+    assert_eq!(input.get(INVALID_JSON).unwrap().text().as_deref(), Some(MALFORMED[0]));
+}
+
+#[test]
+fn a_recovered_envelope_preserves_distinct_inputs_at_their_original_offsets() {
+    let valid = r#"{"path":"a\\q"}"#;
+    let body = body_with_input(valid, "tool_use")
+        .replace("🌱", "🌱\t")
+        .replace("}]}", r#"},{"type":"tool_use","name":"lookup","id":"t2","input":{"path":"a\q"}}]}"#);
+    let row = Decoder::new(&model(), 1).decode(body.as_bytes()).unwrap();
+    for (index, raw) in [(3, valid), (4, MALFORMED[0])] {
+        let args = arguments(&row, index);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args.get(INVALID_JSON).unwrap().text().as_deref(), Some(raw));
+    }
+}
+
+#[test]
+fn a_repaired_tool_start_cannot_be_overwritten_by_a_later_delta() {
+    let head = RECORDED.find("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3").unwrap();
+    let tail = RECORDED.find("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3").unwrap();
+    let wire = format!("{}{}", &RECORDED[..head], &RECORDED[tail..])
+        .replace(r#""input":{}"#, &format!(r#""input":{}"#, MALFORMED[0]));
+    assert_invalid(&run(wire.as_bytes()).unwrap(), MALFORMED[0], &StopReason::ToolUse);
+    let more = input_event("{}", "tool_use")
+        .replace(r#""input":{}"#, &format!(r#""input":{}"#, MALFORMED[0]));
+    assert_invalid(&run(more.as_bytes()).unwrap(), MALFORMED[0], &StopReason::ToolUse);
+}
+
+#[test]
+fn a_recovered_start_placeholder_does_not_hide_later_argument_text() {
+    for raw in [MALFORMED[0], r#"{"path":"valid"}"#] {
+        let wire = input_event(raw, "tool_use")
+            .replace(r#""input":{}"#, "\"extra\":\"\t\",\"input\":{}");
+        assert_invalid(&run(wire.as_bytes()).unwrap(), raw, &StopReason::ToolUse);
+    }
+}
+
+#[test]
+fn even_a_recovered_delta_with_valid_looking_inner_json_stays_invalid() {
+    let wire = input_event("{}", "tool_use")
+        .replace(r#""partial_json":"{}""#, "\"partial_json\":\"\t{}\"");
+    assert_invalid(&run(wire.as_bytes()).unwrap(), "\t{}", &StopReason::ToolUse);
+}
+
+#[test]
+fn new_empty_and_extra_parts_do_not_cost_the_answer() {
+    let ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+    let usage = r#""usage":{"output_tokens":15"#;
+    let emoji = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"🌱";
+    let later = concat!(
+        "event: later\ndata: {\"type\":\"later\"}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":9,\"content_block\":{\"type\":\"later\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":9,\"delta\":{\"type\":\"later_delta\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":9}\n\n",
+    );
+    let citation = "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"citations_delta\",\"citation\":{}}}\n\n";
+    let nulls = r#","input_tokens":null,"cache_read_input_tokens":null,"cache_creation_input_tokens":null"#;
+    let expected = run(RECORDED.as_bytes()).unwrap();
+    for wire in [
+        RECORDED.replace(ping, later),
+        RECORDED.replace(emoji, &format!("{}{}", citation, emoji)),
+        RECORDED.replace(usage, &format!("{}{}", usage, nulls)),
+        RECORDED.replace("event: message_start", "later: 1\nflag\nevent: message_start"),
+        format!("{}data: [DONE]\n\n", RECORDED),
+        format!("{}event: data\ndata: [DONE]\n\n{}", RECORDED, RECORDED),
+    ] {
+        assert_ne!(wire, RECORDED);
+        assert_eq!(run(wire.as_bytes()).unwrap().raw(), expected.raw());
+    }
+    let bare = RECORDED.replace(r#""id":"msg_fixture","#, "").replace(r#""usage":"#, r#""other":"#);
+    let row = run(bare.as_bytes()).unwrap();
+    let m = row.message().unwrap();
+    assert_eq!(m.text().as_deref(), Some("a\n🌱"));
+    assert!(m.response_id().is_none());
+    assert_eq!(m.value().get("usageKnown").unwrap().boolean(), Some(false));
+}
+
+/// llama.cpp starts a call without input, leaves every block open and stops all of them at the end.
+fn side_by_side() -> String {
+    let (mut wire, mut stops) = (String::new(), String::new());
+    for event in RECORDED.split_inclusive("\n\n") {
+        if event.starts_with("event: content_block_stop") {
+            stops.push_str(event);
+        } else {
+            if event.starts_with("event: message_delta") {
+                wire.push_str(&stops);
+            }
+            wire.push_str(event);
+        }
+    }
+    wire.replace(r#","input":{}"#, "")
+}
+
+#[test]
+fn blocks_can_stay_open_side_by_side() {
+    let expected = run(RECORDED.as_bytes()).unwrap();
+    let wire = side_by_side();
+    let half = |part: &str| wire.find(part).unwrap();
+    let (first, second) = (half("event: content_block_stop"), half("event: message_delta"));
+    let mut backwards: Vec<&str> = wire[first..second].split_inclusive("\n\n").collect();
+    backwards.reverse();
+    let low = "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\udf31\"}}\n\n";
+    for wire in [
+        wire.clone(),
+        format!("{}{}{}", &wire[..first], backwards.concat(), &wire[second..]),
+        // One character in two halves, with a piece of the call between them.
+        format!("{}{}{}", wire[..first].replace("🌱", r#"\ud83c"#), low, &wire[first..]),
+    ] {
+        assert_eq!(run(wire.as_bytes()).unwrap().raw(), expected.raw());
+    }
+    let target = model();
+    let events = Decoder::new(&target, 1).stream().push(wire.as_bytes()).unwrap();
+    assert!(events.iter().any(|event| matches!(event, Delta::InputJson(3, _))));
+    assert!(events.contains(&Delta::BlockStop(3)));
+    let twice = wire.replace(r#""index":1,"content_block":"#, r#""index":0,"content_block":"#);
+    assert!(run(twice.as_bytes()).is_err());
+    let reused = RECORDED.replace(r#""index":1"#, r#""index":0"#);
+    assert!(run(reused.as_bytes()).is_err());
+}
+
+#[test]
+fn the_deltas_of_a_call_replace_the_input_of_its_start() {
+    let expected = run(RECORDED.as_bytes()).unwrap();
+    for start in [r#""input":null"#, r#""input":"""#, r#""input":{"other":1}"#] {
+        let target = model();
+        let mut stream = Decoder::new(&target, 123).stream();
+        let events = stream.push(RECORDED.replace(r#""input":{}"#, start).as_bytes()).unwrap();
+        let mut emitted = String::new();
+        for event in events {
+            if let Delta::InputJson(3, part) = event { emitted.push_str(&part); }
+        }
+        assert_eq!(emitted, arguments(&expected, 3).raw());
+        assert_eq!(stream.finish().unwrap().raw(), expected.raw());
+        let cut = input_event("", "max_tokens").replace(r#""input":{}"#, start);
+        assert_invalid(&run(cut.as_bytes()).unwrap(), "", &StopReason::Length);
+        let bad = input_event("{}", "tool_use").replace(r#""input":{}"#, start)
+            .replace(r#""partial_json":"{}""#, "\"partial_json\":\"\t{}\"");
+        assert_invalid(&run(bad.as_bytes()).unwrap(), "\t{}", &StopReason::ToolUse);
+    }
+    let wire = side_by_side();
+    let delta = wire.find("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3").unwrap();
+    let rest = delta + wire[delta..].find("\n\n").unwrap() + 2;
+    let row = run(format!("{}{}", &wire[..delta], &wire[rest..]).as_bytes()).unwrap();
+    assert_eq!(arguments(&row, 3).raw(), "{}");
+}
+
+#[test]
+fn truncated_and_empty_streams_cannot_publish_a_message() {
+    for end in [0, 23, RECORDED.find("event: message_stop").unwrap()] {
+        assert!(run(&RECORDED.as_bytes()[..end]).is_err());
+    }
+    assert_eq!(
+        run(&RECORDED.as_bytes()[..RECORDED.find("event: message_stop").unwrap()]).err(),
+        Some(Error::Truncated)
+    );
+}
+
+#[test]
+fn reject_invalid_json_invalid_utf8_and_mislabeled_events() {
+    for bytes in [
+        b"event: ping\ndata: \xff\n\n".as_slice(),
+        b"data: bad\n\n",
+        b"event: ping\ndata: {}\n\n",
+        b"event: error\ndata: {\"type\":\"ping\"}\n\n",
+        b"event: ping\nevent: message_stop\ndata: {\"type\":\"ping\"}\n\n",
+    ] {
+        assert!(matches!(run(bytes), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
+fn malformed_transitions_fail_even_if_followed_by_a_valid_stop() {
+    for (from, to) in [
+        (r#""content_block_delta","index":0"#, r#""content_block_delta","index":7"#),
+        ("thinking_delta", "text_delta"),
+        ("signature_delta", "input_json_delta"),
+        ("tool_use", "unsupported"),
+        ("event: content_block_stop", "event: content_block_start"),
+        (r#""stop_reason":"tool_use""#, r#""stop_reason":"unknown""#),
+        ("event: ping\ndata: {\"type\":\"ping\"}", "data: {\"type\":\"message_stop\"}"),
+    ] {
+        assert!(run(RECORDED.replace(from, to).as_bytes()).is_err());
+    }
+    assert!(run(b"data: {\"type\":\"message_stop\"}\n\n").is_err());
+}
+
+#[test]
+fn provider_errors_are_sticky_and_keep_their_message() {
+    let model = model();
+    let mut stream = Decoder::new(&model, 1).stream();
+    let err = r#"{"type":"error","error":{"type":"overloaded_error","message":"try again later"}}"#;
+    let error = stream.push(format!("event: error\ndata: {}\n\n", err).as_bytes()).unwrap_err();
+    assert!(error.retryable());
+    assert!(error.to_string().contains("try again later"));
+    assert_eq!(stream.push(RECORDED.as_bytes()).err(), Some(error.clone()));
+    assert_eq!(stream.finish().err(), Some(error.clone()));
+    assert_eq!(Decoder::new(&model, 1).decode(err.as_bytes()).err(), Some(error));
+}
+
+#[test]
+fn invalid_complete_responses_are_rejected() {
+    for (from, to) in [
+        ("assistant", "user"),
+        ("tool_use", "unknown"),
+        (r#""input":{"#, r#""wrong":{"#),
+        (r#""data":"#, r#""wrong":"#),
+        (r#""text":"#, r#""text":false,"wrong":"#),
+    ] {
+        assert!(Decoder::new(&model(), 1).decode(COMPLETE.replace(from, to).as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn terminal_validation_precedes_done() {
+    let target = model();
+    for wire in [
+        RECORDED.replace(r#""stop_reason":"tool_use""#, r#""stop_reason":"unknown""#),
+        RECORDED.replace(r#""input_tokens":25"#, r#""input_tokens":18446744073709551615"#),
+    ] {
+        let mut stream = Decoder::new(&target, 1).stream();
+        let error = stream.push(wire.as_bytes()).unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)));
+        assert_eq!(stream.finish().err(), Some(error));
+    }
+}
+
+#[test]
+fn surrogate_pairs_across_events_keep_one_scalar_and_literal_escapes() {
+    let wire = RECORDED
+        .replace(r#""a\n""#, r#""a\n\ud83c""#)
+        .replace("🌱", r#"\udf31"#)
+        .replace(r#"考え\n"#, r#"考え\n\ud83c"#)
+        .replace("step: α", r#"\udf31step: α"#);
+    let target = model();
+    let mut stream = Decoder::new(&target, 123).stream();
+    let events = stream.push(wire.as_bytes()).unwrap();
+    assert!(events.contains(&Delta::Text(2, "🌱".to_string())));
+    assert!(events.contains(&Delta::Thinking(0, "🌱step: α ".to_string())));
+    let expected = COMPLETE.replace("step: α", "🌱step: α");
+    assert_eq!(
+        stream.finish().unwrap().raw(),
+        Decoder::new(&target, 123).decode(expected.as_bytes()).unwrap().raw()
+    );
+    assert!(run(wire.replace(r#"\udf31"#, "x").as_bytes()).is_err());
+    let literal = RECORDED.replace("🌱", r#"\\ud83c"#);
+    assert_eq!(run(literal.as_bytes()).unwrap().message().unwrap().text().as_deref(), Some("a\n\\ud83c"));
+}
+
+#[test]
+fn retry_after_cut_keeps_partial_output_out_of_the_next_turn() {
+    let target = model();
+    let user = message(r#"{"role":"user","content":"run"}"#);
+    let history = [user.message().unwrap()];
+    let original = request(&target, &history, &Options::default(), "test").unwrap();
+    let mut cut = original.decoder(1).stream();
+    let end = RECORDED.find(r#"event: message_delta"#).unwrap();
+    let partial = RECORDED[..end].replace("🌱", "lost-half");
+    let events = cut.push(partial.as_bytes()).unwrap();
+    assert!(events.contains(&Delta::Text(2, "lost-half".to_string())));
+    assert!(!events.contains(&Delta::Done));
+    let failure = cut.finish().err().unwrap();
+    assert!(failure.retryable());
+    let retry = request(&target, &history, &Options::default(), "test").unwrap();
+    assert_eq!(original.body.raw(), retry.body.raw());
+    let mut fresh = retry.decoder(2).stream();
+    fresh.push(RECORDED.replace("🌱", "whole").as_bytes()).unwrap();
+    let row = fresh.finish().unwrap();
+    assert_eq!(row.message().unwrap().text().as_deref(), Some("a\nwhole"));
+    assert!(!row.raw().contains("lost-half"));
+}
+
+#[test]
+fn missing_counters_and_unpriced_usage_are_explicit() {
+    for (wire, known) in
+        [(COMPLETE.to_string(), true), (COMPLETE.replace(r#""input_tokens":25,"#, ""), false)]
+    {
+        let row = Decoder::new(&model(), 1).decode(wire.as_bytes()).unwrap();
+        let msg = row.message().unwrap();
+        assert_eq!(msg.value().get("usageKnown").unwrap().boolean(), Some(known));
+        assert_eq!(msg.value().get("costKnown").unwrap().boolean(), Some(false));
+        assert_eq!(msg.usage().unwrap().cost().unwrap().get("total").unwrap().unsigned(), Some(0));
+    }
+}
