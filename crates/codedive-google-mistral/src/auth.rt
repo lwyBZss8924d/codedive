@@ -1,0 +1,447 @@
+#![dialect(Rust)]
+
+//! Service account assertions. The caller supplies HTTPS and the current Unix time.
+use super::{Error, credential, document, name, quote};
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr::null_mut;
+use std::sync::Mutex;
+
+type Handle = *mut c_void;
+type Password = unsafe extern "C" fn(*mut c_char, c_int, c_int, Handle) -> c_int;
+unsafe extern "C" {
+    fn BIO_new_mem_buf(buf: *const c_void, len: c_int) -> Handle;
+    fn BIO_free(bio: Handle) -> c_int;
+    fn PEM_read_bio_PrivateKey(bio: Handle, key: *mut Handle, cb: Password, data: Handle) -> Handle;
+    fn EVP_PKEY_is_a(key: Handle, name: *const c_char) -> c_int;
+    fn EVP_PKEY_get_bits(key: Handle) -> c_int;
+    fn EVP_PKEY_free(key: Handle);
+    fn EVP_MD_CTX_new() -> Handle;
+    fn EVP_MD_CTX_free(ctx: Handle);
+    fn EVP_sha256() -> *const c_void;
+    fn EVP_DigestSignInit(ctx: Handle, pctx: *mut Handle, md: *const c_void, engine: Handle, key: Handle) -> c_int;
+    fn EVP_DigestSign(ctx: Handle, signature: *mut u8, len: *mut usize, data: *const u8, size: usize) -> c_int;
+    fn EVP_EncodeBlock(out: *mut u8, input: *const u8, len: c_int) -> c_int;
+}
+
+// Encrypted or invalid credentials must never trigger a terminal prompt.
+unsafe extern "C" fn reject_password(_: *mut c_char, _: c_int, _: c_int, _: Handle) -> c_int {
+    -1
+}
+
+struct Key(Handle);
+impl Drop for Key {
+    fn drop(&mut self) {
+        unsafe {
+            EVP_PKEY_free(self.0);
+        }
+    }
+}
+struct Digest(Handle);
+impl Drop for Digest {
+    fn drop(&mut self) {
+        unsafe {
+            EVP_MD_CTX_free(self.0);
+        }
+    }
+}
+
+fn sign(pem: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+    let size = c_int::try_from(pem.len()).map_err(|_| Error::Signing)?;
+    // The memory BIO borrows pem until the parse completes. The returned key owns its data.
+    unsafe {
+        let bio = BIO_new_mem_buf(pem.as_ptr().cast(), size);
+        if bio.is_null() {
+            return Err(Error::Signing);
+        }
+        let key = Key(PEM_read_bio_PrivateKey(bio, null_mut(), reject_password, null_mut()));
+        BIO_free(bio);
+        if key.0.is_null() || EVP_PKEY_is_a(key.0, b"RSA\0".as_ptr().cast()) != 1 || EVP_PKEY_get_bits(key.0) < 2048 {
+            return Err(Error::Signing);
+        }
+        let ctx = Digest(EVP_MD_CTX_new());
+        let mut len = 0;
+        if ctx.0.is_null()
+            || EVP_DigestSignInit(ctx.0, null_mut(), EVP_sha256(), null_mut(), key.0) != 1
+            || EVP_DigestSign(ctx.0, null_mut(), &mut len, data.as_ptr(), data.len()) != 1
+        {
+            return Err(Error::Signing);
+        }
+        let mut out = vec![0; len];
+        if EVP_DigestSign(ctx.0, out.as_mut_ptr(), &mut len, data.as_ptr(), data.len()) != 1 {
+            return Err(Error::Signing);
+        }
+        out.truncate(len);
+        Ok(out)
+    }
+}
+
+fn url64(data: &[u8]) -> Result<String, Error> {
+    if data.len() > (c_int::MAX as usize / 4) * 3 {
+        return Err(Error::Signing);
+    }
+    // EVP_EncodeBlock writes four bytes per triple plus a NUL.
+    let mut encoded = vec![0; 4 * data.len().div_ceil(3) + 1];
+    let n = unsafe { EVP_EncodeBlock(encoded.as_mut_ptr(), data.as_ptr(), data.len() as c_int) };
+    if n < 0 {
+        return Err(Error::Signing);
+    }
+    encoded.truncate(n as usize);
+    Ok(String::from_utf8(encoded)
+        .map_err(|_| Error::Signing)?
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_"))
+}
+
+const GRANT: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=";
+const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+
+// Keep credentials and bearer tokens out of Debug and out of session rows.
+pub struct ServiceAccount {
+    pub project_id: Option<String>,
+    email: String,
+    key: String,
+    uri: String,
+    cached: Mutex<Option<(u64, String)>>,
+}
+
+impl ServiceAccount {
+    pub fn from_file(path: &std::path::Path) -> Result<Self, Error> {
+        let bytes = std::fs::read(path).map_err(|_| Error::Invalid("account file"))?;
+        Self::from_json(&bytes)
+    }
+
+    pub fn from_json(bytes: &[u8]) -> Result<Self, Error> {
+        let config = document(bytes)?;
+        let root = config.root();
+        for field in ["type", "client_email", "private_key", "token_uri", "project_id"] {
+            if root.members().filter(|(k, _)| k == field).count() > 1 {
+                return Err(Error::Invalid(field));
+            }
+        }
+        if root.get("type").is_some() && name(root, "type")? != "service_account" {
+            return Err(Error::Invalid("account type"));
+        }
+        let uri = name(root, "token_uri")?;
+        let local = uri
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.split_once('/'))
+            .is_some_and(|(port, _)| port.parse::<u16>().is_ok_and(|n| n > 0));
+        let https = uri.strip_prefix("https://").and_then(|s| s.split(['/', '?']).next()).is_some_and(|authority| {
+            let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
+            !host.is_empty()
+                && host.split('.').all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+                && port.parse::<u16>().is_ok_and(|n| n > 0)
+        });
+        if !credential(&uri) || uri.contains(['#', '@', '\\']) || !(local || https) {
+            return Err(Error::Invalid("token_uri"));
+        }
+        Ok(Self {
+            project_id: root.get("project_id").map(|_| name(root, "project_id")).transpose()?,
+            email: name(root, "client_email")?,
+            key: name(root, "private_key")?,
+            uri,
+            cached: Mutex::new(None),
+        })
+    }
+
+    fn assertion(&self, now: u64) -> Result<String, Error> {
+        let exp = now.checked_add(3600).ok_or(Error::Invalid("clock"))?;
+        let header = url64(br#"{"alg":"RS256","typ":"JWT"}"#)?;
+        let claims = format!(
+            r#"{{"iss":{},"scope":{},"aud":{},"iat":{},"exp":{}}}"#,
+            quote(&self.email),
+            quote(SCOPE),
+            quote(&self.uri),
+            now,
+            exp
+        );
+        let input = format!("{}.{}", header, url64(claims.as_bytes())?);
+        let signed = sign(self.key.as_bytes(), input.as_bytes())?;
+        Ok(format!("{}.{}", input, url64(&signed)?))
+    }
+
+    /// POST (URI, content type, body). Return only a successful response body.
+    pub fn access_token(
+        &self,
+        now: u64,
+        post: impl FnOnce(&str, &str, &str) -> Result<Vec<u8>, Error>,
+    ) -> Result<String, Error> {
+        // The refresh, including the exchange, has a single owner. Waiters recheck the cache.
+        let mut cached = self.cached.lock().map_err(|_| Error::Exchange)?;
+        if let Some((refresh, token)) = &*cached {
+            if now < *refresh {
+                return Ok(token.clone());
+            }
+        }
+        let form = format!("{GRANT}{}", self.assertion(now)?);
+        let bytes = post(&self.uri, "application/x-www-form-urlencoded", &form)?;
+        let body = document(&bytes)?;
+        let root = body.root();
+        if root.get("error").is_some()
+            || (root.get("token_type").is_some() && !name(root, "token_type")?.eq_ignore_ascii_case("bearer"))
+        {
+            return Err(Error::Exchange);
+        }
+        for key in ["access_token", "token_type", "expires_in"] {
+            if root.members().filter(|(field, _)| field == key).count() > 1 {
+                return Err(Error::Exchange);
+            }
+        }
+        let token = name(root, "access_token")?;
+        if !credential(&token) {
+            return Err(Error::Exchange);
+        }
+        let ttl = root.get("expires_in").and_then(|v| v.unsigned()).filter(|n| *n > 0).ok_or(Error::Exchange)?;
+        let expiry = now.checked_add(ttl).ok_or(Error::Exchange)?;
+        *cached = Some((expiry - 60.min(ttl / 2), token.clone()));
+        Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    unsafe extern "C" {
+        fn EVP_PKEY_CTX_new_id(id: c_int, engine: Handle) -> Handle;
+        fn EVP_PKEY_keygen_init(ctx: Handle) -> c_int;
+        fn EVP_PKEY_CTX_set_rsa_keygen_bits(ctx: Handle, bits: c_int) -> c_int;
+        fn EVP_PKEY_keygen(ctx: Handle, key: *mut Handle) -> c_int;
+        fn EVP_PKEY_CTX_free(ctx: Handle);
+        fn BIO_s_mem() -> *const c_void;
+        fn BIO_new(method: *const c_void) -> Handle;
+        fn BIO_read(bio: Handle, data: Handle, len: c_int) -> c_int;
+        fn PEM_write_bio_PrivateKey(
+            bio: Handle,
+            key: Handle,
+            cipher: Handle,
+            bytes: Handle,
+            len: c_int,
+            cb: Password,
+            data: Handle,
+        ) -> c_int;
+        fn PEM_write_bio_PUBKEY(bio: Handle, key: Handle) -> c_int;
+        fn PEM_read_bio_PUBKEY(bio: Handle, key: *mut Handle, cb: Password, data: Handle) -> Handle;
+        fn EVP_DigestVerifyInit(
+            ctx: Handle,
+            pctx: *mut Handle,
+            md: *const c_void,
+            engine: Handle,
+            key: Handle,
+        ) -> c_int;
+        fn EVP_DigestVerify(ctx: Handle, sig: *const u8, len: usize, data: *const u8, size: usize) -> c_int;
+        fn EVP_DecodeBlock(out: *mut u8, input: *const u8, len: c_int) -> c_int;
+    }
+
+    fn keys() -> (String, String) {
+        // EVP_RSA_gen is a variadic macro. Use the equivalent fixed-signature EVP calls.
+        unsafe {
+            let ctx = EVP_PKEY_CTX_new_id(6, null_mut());
+            assert!(!ctx.is_null());
+            assert_eq!(EVP_PKEY_keygen_init(ctx), 1);
+            assert_eq!(EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048), 1);
+            let mut raw = null_mut();
+            assert_eq!(EVP_PKEY_keygen(ctx, &mut raw), 1);
+            EVP_PKEY_CTX_free(ctx);
+            let key = Key(raw);
+            let export = |public| {
+                let bio = BIO_new(BIO_s_mem());
+                assert!(!bio.is_null());
+                let ok = if public {
+                    PEM_write_bio_PUBKEY(bio, key.0)
+                } else {
+                    PEM_write_bio_PrivateKey(bio, key.0, null_mut(), null_mut(), 0, reject_password, null_mut())
+                };
+                assert_eq!(ok, 1);
+                let mut data = vec![0u8; 4096];
+                let len = BIO_read(bio, data.as_mut_ptr().cast(), 4096);
+                BIO_free(bio);
+                assert!(len > 0 && len < 4096);
+                data.truncate(len as usize);
+                String::from_utf8(data).unwrap()
+            };
+            (export(false), export(true))
+        }
+    }
+
+    fn decode64(value: &str) -> Vec<u8> {
+        assert!(value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        let mut padded = value.replace('-', "+").replace('_', "/");
+        while padded.len() % 4 != 0 {
+            padded.push('=');
+        }
+        let mut bytes = vec![0; padded.len()];
+        let n = unsafe { EVP_DecodeBlock(bytes.as_mut_ptr(), padded.as_ptr(), padded.len() as c_int) };
+        assert!(n > 0);
+        bytes.truncate(n as usize - (padded.len() - value.len()));
+        bytes
+    }
+
+    fn verified(public: &str, input: &[u8], sig: &[u8]) -> bool {
+        unsafe {
+            let bio = BIO_new_mem_buf(public.as_ptr().cast(), public.len() as c_int);
+            assert!(!bio.is_null());
+            let key = Key(PEM_read_bio_PUBKEY(bio, null_mut(), reject_password, null_mut()));
+            BIO_free(bio);
+            let ctx = Digest(EVP_MD_CTX_new());
+            assert!(!key.0.is_null() && !ctx.0.is_null());
+            assert_eq!(EVP_DigestVerifyInit(ctx.0, null_mut(), EVP_sha256(), null_mut(), key.0), 1);
+            EVP_DigestVerify(ctx.0, sig.as_ptr(), sig.len(), input.as_ptr(), input.len()) == 1
+        }
+    }
+
+    fn fixture(key: &str, uri: &str) -> String {
+        format!(
+            r#"{{"project_id":"project","private_key":{},"client_email":"test@example.invalid","token_uri":{}}}"#,
+            quote(key),
+            quote(uri)
+        )
+    }
+
+    fn token(public: &str, n: usize) -> String {
+        format!("test-{}-{n}", public.lines().nth(2).unwrap())
+    }
+
+    fn serve(listener: TcpListener, public: String, url: String) {
+        for (count, now) in [1000, 4540, 9000].iter().enumerate() {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+                assert!(header.len() < 4096);
+            }
+            let head = String::from_utf8(header).unwrap();
+            assert!(head.starts_with("POST /token HTTP/1.1\r\n"));
+            assert!(head.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+            let n = head.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
+            let mut body = vec![0; n];
+            socket.read_exact(&mut body).unwrap();
+            let form = String::from_utf8(body).unwrap().replace("%3A", ":");
+            let jwt = form.strip_prefix("grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=").unwrap();
+            let (input, signature) = jwt.rsplit_once('.').unwrap();
+            let sig = decode64(signature);
+            assert_eq!(sig.len(), 256);
+            assert!(verified(&public, input.as_bytes(), &sig));
+            assert!(!verified(&public, b"wrong", &sig));
+            let (header, claims) = input.split_once('.').unwrap();
+            let h = document(&decode64(header)).unwrap();
+            assert_eq!(name(h.root(), "alg").unwrap(), "RS256");
+            assert_eq!(name(h.root(), "typ").unwrap(), "JWT");
+            let claims = document(&decode64(claims)).unwrap();
+            let c = claims.root();
+            assert_eq!(name(c, "iss").unwrap(), "test@example.invalid");
+            assert_eq!(name(c, "aud").unwrap(), url);
+            assert_eq!(name(c, "scope").unwrap(), "https://www.googleapis.com/auth/cloud-platform");
+            assert_eq!(c.get("iat").unwrap().unsigned(), Some(*now));
+            assert_eq!(c.get("exp").unwrap().unsigned(), Some(now + 3600));
+            let body = format!(
+                r#"{{"token_type":"Bearer","access_token":{},"expires_in":3600}}"#,
+                quote(&token(&public, count))
+            );
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
+                .unwrap();
+        }
+    }
+
+    fn fetch(account: &ServiceAccount, addr: SocketAddr, now: u64) -> String {
+        account
+            .access_token(now, |uri, mime, form| {
+                assert_eq!(uri, format!("http://{addr}/token"));
+                let mut socket = TcpStream::connect(addr).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                write!(
+                    socket,
+                    "POST /token HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n{form}",
+                    form.len()
+                )
+                .unwrap();
+                let mut reply = String::new();
+                socket.read_to_string(&mut reply).unwrap();
+                Ok(reply.split_once("\r\n\r\n").unwrap().1.as_bytes().to_vec())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn loopback_checks_public_key_and_one_refresh_at_each_boundary() {
+        let (private, public) = keys();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/token");
+        let account = Arc::new(ServiceAccount::from_json(fixture(&private, &url).as_bytes()).unwrap());
+        assert_eq!(account.project_id.as_deref(), Some("project"));
+        let expected = [token(&public, 0), token(&public, 1), token(&public, 2)];
+        let server = thread::spawn(move || serve(listener, public, url));
+        assert!(fetch(&account, addr, 1000) == expected[0]);
+        assert!(account.access_token(4539, |_, _, _| panic!("warm hit")).unwrap() == expected[0]);
+        for (now, want) in [(4540, &expected[1]), (9000, &expected[2])] {
+            let start = Arc::new(Barrier::new(6));
+            let mut clients = vec![];
+            for _ in 0..6 {
+                let (a, s) = (account.clone(), start.clone());
+                clients.push(thread::spawn(move || {
+                    s.wait();
+                    fetch(&a, addr, now)
+                }));
+            }
+            for client in clients {
+                assert!(&client.join().unwrap() == want);
+            }
+        }
+        server.join().unwrap();
+        let token = account.access_token(9001, |_, _, _| panic!("unexpected renewal")).unwrap();
+        assert!(token == expected[2]);
+        let model = crate::tests::model(crate::Api::Vertex);
+        let opts = crate::Options { project: account.project_id.as_deref(), ..crate::Options::default() };
+        let req = crate::request(&model, &[], &opts, &token).unwrap();
+        assert!(req.headers.contains(&("Authorization".into(), format!("Bearer {token}"))));
+        assert!(!req.body.raw().contains(&token) && !req.path.contains(&token));
+    }
+
+    #[test]
+    fn rejects_incomplete_or_insecure_account_configuration() {
+        for wire in [
+            "{}".to_string(),
+            fixture("key", "http://remote.invalid/token"),
+            fixture("key", "https://?bad"),
+            fixture("key", "https://:443/token"),
+            fixture("key", "http://127.0.0.1:8@remote.invalid/token"),
+            fixture("", "https://example.invalid/token"),
+            fixture("key", "https://example.invalid/token").replace("{", r#"{"client_email":"duplicate","#),
+        ] {
+            assert!(ServiceAccount::from_json(wire.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_key_never_reaches_transport() {
+        let account = ServiceAccount::from_json(fixture("broken", "https://example.invalid/token").as_bytes()).unwrap();
+        assert_eq!(account.access_token(45, |_, _, _| panic!("sent")), Err(Error::Signing));
+    }
+
+    #[test]
+    fn failed_exchange_does_not_cache_or_reuse_expired_tokens() {
+        let (key, _) = keys();
+        let a = ServiceAccount::from_json(fixture(&key, "https://example.invalid/token").as_bytes()).unwrap();
+        let ok = |_: &str, _: &str, _: &str| Ok(br#"{"access_token":"ok","expires_in":30}"#.to_vec());
+        assert!(a.access_token(1, ok).is_ok());
+        for bad in [
+            r#"{"access_token":"bad","expires_in":0}"#,
+            r#"{"access_token":"bad\nx","expires_in":3}"#,
+            r#"{"error":"denied"}"#,
+        ] {
+            assert!(a.access_token(50, |_, _, _| Ok(bad.as_bytes().to_vec())).is_err());
+        }
+        assert!(a.access_token(50, ok).is_ok());
+    }
+}

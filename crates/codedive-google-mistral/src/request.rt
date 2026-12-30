@@ -1,0 +1,369 @@
+#![dialect(Rust)]
+
+use super::{Decoder, Document, Error, Kind, Value, credential, field, history, json, name, optional, quote};
+use codedive_message::Message;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    Gemini,
+    Vertex,
+    Mistral,
+}
+
+impl Api {
+    pub fn parse(api: &str) -> Result<Self, Error> {
+        match api {
+            "google-generative-ai" => Ok(Self::Gemini),
+            "google-vertex" => Ok(Self::Vertex),
+            "mistral-conversations" => Ok(Self::Mistral),
+            _ => Err(Error::UnsupportedApi),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gemini => "google-generative-ai",
+            Self::Vertex => "google-vertex",
+            Self::Mistral => "mistral-conversations",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Model {
+    pub api: Api,
+    pub provider: String,
+    pub id: String,
+    pub reasoning: bool,
+    pub images: bool,
+    pub max_tokens: u64,
+    levels: BTreeMap<String, String>,
+}
+
+impl Model {
+    pub fn new(api: Api, provider: &str, id: &str) -> Self {
+        Self {
+            api,
+            provider: provider.into(),
+            id: id.into(),
+            reasoning: true,
+            images: true,
+            max_tokens: 16384,
+            levels: BTreeMap::new(),
+        }
+    }
+
+    pub fn select(root: Value<'_>, provider: &str, id: &str) -> Result<Self, Error> {
+        let entry = field(root, "providers", Kind::Object)?.get(provider).ok_or(Error::Invalid("provider"))?;
+        let m = field(entry, "models", Kind::Array)?
+            .items()
+            .find(|m| m.get("id").and_then(|s| s.text()).as_deref() == Some(id))
+            .ok_or(Error::Invalid("model"))?;
+        let api = m.get("api").or_else(|| entry.get("api")).and_then(|v| v.text()).ok_or(Error::UnsupportedApi)?;
+        let mut model = Self::new(Api::parse(&api)?, provider, id);
+        model.reasoning =
+            m.get("reasoning").map(|v| v.boolean().ok_or(Error::Invalid("reasoning"))).transpose()?.unwrap_or(false);
+        model.images = m.get("input").is_some()
+            && field(m, "input", Kind::Array)?.items().any(|x| x.text().as_deref() == Some("image"));
+        if let Some(n) = m.get("maxTokens") {
+            model.max_tokens = n.unsigned().filter(|&x| x > 0).ok_or(Error::Invalid("maxTokens"))?;
+        }
+        if let Some(map) = m.get("thinkingLevelMap") {
+            for (k, v) in map.members() {
+                if let Some(level) = v.text() {
+                    model.levels.insert(k, level.to_ascii_uppercase());
+                }
+            }
+        }
+        Ok(model)
+    }
+
+    pub(super) fn mistral(&self) -> bool {
+        self.api == Api::Mistral
+    }
+    pub(super) fn call_ids(&self) -> bool {
+        self.id.starts_with("claude-") || self.id.starts_with("gpt-oss-")
+    }
+    pub(super) fn budget_model(&self) -> bool {
+        let id = self.id.to_ascii_lowercase();
+        id.split_once("gemini-").is_some_and(|(_, v)| matches!(v.split(['.', '-']).next(), Some("1" | "2")))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Budget(i64),
+}
+
+#[derive(Clone, Copy)]
+pub enum ToolChoice<'a> {
+    Auto,
+    None,
+    Any,
+    Required,
+    Tool(&'a str),
+}
+
+pub struct Options<'a> {
+    pub system: Option<&'a str>,
+    pub tools: Option<Value<'a>>,
+    pub tool_choice: Option<ToolChoice<'a>>,
+    pub max_tokens: Option<u64>,
+    pub temperature: Option<f64>,
+    pub stream: bool,
+    pub thinking: Option<Thinking>,
+    pub project: Option<&'a str>,
+    pub location: &'a str,
+    pub affinity: Option<&'a str>,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self {
+            system: None,
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            stream: true,
+            thinking: None,
+            project: None,
+            location: "global",
+            affinity: None,
+        }
+    }
+}
+
+// Auth values are only passed to the transport. No Debug projection of headers.
+pub struct Request<'a> {
+    pub method: &'static str,
+    pub origin: &'static str,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Document,
+    model: &'a Model,
+}
+
+impl<'a> Request<'a> {
+    pub fn decoder(&self, timestamp_ms: u64) -> Decoder<'a> {
+        Decoder::new(self.model, timestamp_ms)
+    }
+}
+
+fn segment(s: &str) -> Result<&str, Error> {
+    if matches!(s, "" | "." | "..") || !s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)) {
+        return Err(Error::Invalid("path segment"));
+    }
+    Ok(s)
+}
+
+fn endpoint(model: &Model, opts: &Options<'_>) -> Result<(&'static str, String), Error> {
+    let op = if opts.stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
+    if model.id.trim().is_empty() || model.provider.trim().is_empty() {
+        return Err(Error::Invalid("model"));
+    }
+    if model.mistral() {
+        return Ok(("https://api.mistral.ai", "/v1/chat/completions".into()));
+    }
+    let id = segment(&model.id)?;
+    if model.api == Api::Vertex {
+        let project = segment(opts.project.ok_or(Error::Invalid("project"))?)?;
+        let location = segment(opts.location)?;
+        Ok((
+            "https://aiplatform.googleapis.com",
+            format!("/v1/projects/{project}/locations/{location}/publishers/google/models/{id}:{op}"),
+        ))
+    } else {
+        Ok(("https://generativelanguage.googleapis.com", format!("/v1beta/models/{id}:{op}")))
+    }
+}
+
+fn reasoning(model: &Model, t: Thinking) -> Result<Option<String>, Error> {
+    use Thinking::*;
+    let level = match t {
+        Off => "off",
+        Minimal => "minimal",
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+        Xhigh => "xhigh",
+        Budget(_) => "budget",
+    };
+    let mapped = model.levels.get(level).map(String::as_str);
+    if model.mistral() {
+        if t == Off {
+            return Ok(None);
+        }
+        if matches!(model.id.as_str(), "mistral-small-2603" | "mistral-small-latest" | "mistral-medium-3.5") {
+            let effort = if mapped == Some("NONE") { "none" } else { "high" };
+            return Ok(Some(format!(r#""reasoning_effort":"{effort}""#)));
+        }
+        return Ok(Some(r#""prompt_mode":"reasoning""#.into()));
+    }
+    let id = model.id.to_ascii_lowercase();
+    let field = if model.budget_model() {
+        let budget = match t {
+            Off => 0,
+            Budget(n) if n >= -1 => n,
+            Budget(_) => return Err(Error::Invalid("thinking budget")),
+            _ if !id.contains("2.5-pro") && !id.contains("2.5-flash") => -1,
+            Minimal if id.contains("flash-lite") => 512,
+            Minimal => 128,
+            Low => 2048,
+            Medium => 8192,
+            _ if id.contains("2.5-pro") => 32768,
+            _ => 24576,
+        };
+        format!(r#""thinkingBudget":{budget}"#)
+    } else {
+        let gemma = id.contains("gemma-4") || id.contains("gemma4");
+        let default = match t {
+            Budget(_) => return Err(Error::Invalid("thinking level")),
+            Off | Low | Minimal if gemma => "MINIMAL",
+            Off | Low | Minimal => "LOW",
+            Medium if !gemma && !(id.contains("gemini-3") && id.contains("-pro")) => "MEDIUM",
+            _ => "HIGH",
+        };
+        let target = if t == Off {
+            ["minimal", "low", "medium", "high"].iter().find_map(|k| model.levels.get(*k).map(String::as_str))
+        } else {
+            mapped
+        };
+        let chosen =
+            target.filter(|s| matches!(*s, "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH")).unwrap_or(default);
+        format!(r#""thinkingLevel":"{chosen}""#)
+    };
+    let include = if t == Off { "" } else { r#""includeThoughts":true,"# };
+    Ok(Some(format!(r#""thinkingConfig":{{{include}{field}}}"#)))
+}
+
+fn tools(body: &mut Vec<String>, mistral: bool, opts: &Options<'_>) -> Result<(), Error> {
+    let Some(tools) = opts.tools else {
+        return Ok(());
+    };
+    if tools.kind() != Kind::Array {
+        return Err(Error::Invalid("tools"));
+    }
+    if tools.is_empty() {
+        return Ok(());
+    }
+    let mut defs = Vec::new();
+    for tool in tools.items() {
+        let label = quote(&name(tool, "name")?);
+        let desc = quote(&optional(tool, "description")?.unwrap_or_default());
+        let schema = field(tool, "parameters", Kind::Object)?.raw();
+        defs.push(if mistral {
+            format!(r#"{{"type":"function","function":{{"name":{label},"description":{desc},"parameters":{schema},"strict":false}}}}"#)
+        } else {
+            format!(r#"{{"name":{label},"description":{desc},"parametersJsonSchema":{schema}}}"#)
+        });
+    }
+    let defs = defs.join(",");
+    body.push(if mistral {
+        format!(r#""tools":[{defs}]"#)
+    } else {
+        format!(r#""tools":[{{"functionDeclarations":[{defs}]}}]"#)
+    });
+    use ToolChoice::*;
+    if let Some(choice) = opts.tool_choice {
+        let mode = match choice {
+            Auto => "auto",
+            None => "none",
+            Required if mistral => "required",
+            _ => "any",
+        };
+        let mut extra = String::new();
+        if let Tool(label) = choice {
+            if label.trim().is_empty() {
+                return Err(Error::Invalid("tool name"));
+            }
+            if mistral {
+                body.push(format!(r#""tool_choice":{{"type":"function","function":{{"name":{}}}}}"#, quote(label)));
+                return Ok(());
+            }
+            extra = format!(r#","allowedFunctionNames":[{}]"#, quote(label));
+        }
+        body.push(if mistral {
+            format!(r#""tool_choice":"{mode}""#)
+        } else {
+            format!(r#""toolConfig":{{"functionCallingConfig":{{"mode":"{}"{extra}}}}}"#, mode.to_ascii_uppercase())
+        });
+    }
+    Ok(())
+}
+
+pub fn request<'a>(
+    model: &'a Model,
+    history: &[Message<'_>],
+    opts: &Options<'_>,
+    secret: &str,
+) -> Result<Request<'a>, Error> {
+    let (origin, path) = endpoint(model, opts)?;
+    if !credential(secret) {
+        return Err(Error::Invalid("credential"));
+    }
+    let mistral = model.mistral();
+    let mut headers = vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("Accept".into(), if opts.stream { "text/event-stream" } else { "application/json" }.into()),
+    ];
+    if model.api == Api::Gemini {
+        headers.push(("x-goog-api-key".into(), secret.into()));
+    } else {
+        headers.push(("Authorization".into(), format!("Bearer {secret}")));
+    }
+    if let Some(id) = opts.affinity {
+        if !credential(id) {
+            return Err(Error::Invalid("affinity"));
+        }
+        if mistral {
+            headers.push(("x-affinity".into(), id.into()));
+        }
+    }
+    let chat = history::convert(model, history, opts.system)?;
+    let mut body = if mistral {
+        vec![format!(r#""model":{},"messages":[{}],"stream":{}"#, quote(&model.id), chat, opts.stream)]
+    } else {
+        vec![format!(r#""contents":[{chat}]"#)]
+    };
+    if !mistral {
+        if let Some(sys) = opts.system {
+            body.push(format!(r#""systemInstruction":{{"parts":[{{"text":{}}}]}}"#, quote(sys)));
+        }
+    }
+    let mut params = Vec::new();
+    if let Some(t) = opts.temperature {
+        if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+            return Err(Error::Invalid("temperature"));
+        }
+        params.push(format!(r#""temperature":{t}"#));
+    }
+    if let Some(n) = opts.max_tokens {
+        if n == 0 {
+            return Err(Error::Invalid("max tokens"));
+        }
+        let field = if mistral { "max_tokens" } else { "maxOutputTokens" };
+        params.push(format!(r#""{field}":{n}"#));
+    }
+    if let Some(t) = opts.thinking {
+        if model.reasoning {
+            if let Some(value) = reasoning(model, t)? {
+                params.push(value);
+            }
+        }
+    }
+    if mistral {
+        body.extend(params);
+    } else if !params.is_empty() {
+        body.push(format!(r#""generationConfig":{{{}}}"#, params.join(",")));
+    }
+    tools(&mut body, mistral, opts)?;
+    Ok(Request { method: "POST", origin, path, headers, body: json(&format!("{{{}}}", body.join(",")))?, model })
+}

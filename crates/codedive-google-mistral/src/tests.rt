@@ -1,0 +1,396 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_message::{Message, SessionRow};
+use std::collections::BTreeSet;
+
+pub fn model(api: Api) -> Model {
+    match api {
+        Api::Gemini => Model::new(api, "google", "gemini-2.5-pro"),
+        Api::Vertex => Model::new(api, "vertex", "gemini-3-pro"),
+        Api::Mistral => Model::new(api, "mistral", "mistral-small-2603"),
+    }
+}
+pub fn row(m: &str) -> SessionRow {
+    SessionRow::parse(&format!(r#"{{"type":"message","message":{m}}}"#)).unwrap()
+}
+pub fn user(text: &str) -> SessionRow {
+    row(&format!(r#"{{"role":"user","content":{}}}"#, quote(text)))
+}
+pub fn result(id: &str, text: &str, err: bool) -> SessionRow {
+    row(&format!(
+        r#"{{"role":"toolResult","toolCallId":{},"isError":{err},"content":[{{"type":"text","text":{}}}]}}"#,
+        quote(id),
+        quote(text)
+    ))
+}
+fn options() -> Options<'static> {
+    Options { project: Some("project"), ..Options::default() }
+}
+pub fn messages(rows: &[SessionRow]) -> Vec<Message<'_>> {
+    rows.iter().map(|r| r.message().unwrap()).collect()
+}
+pub fn body(model: &Model, rows: &[SessionRow]) -> Document {
+    request(model, &messages(rows), &options(), "fixture").unwrap().body
+}
+fn configured(model: &Model, opts: &Options<'_>) -> Document {
+    request(model, &messages(&[user("hi")]), opts, "fixture").unwrap().body
+}
+fn calls() -> SessionRow {
+    row(concat!(
+        r#"{"role":"assistant","api":"openai-completions","content":["#,
+        r#"{"type":"toolCall","id":"a:b","name":"one","arguments":{"n":1},"thoughtSignature":"drop"},"#,
+        r#"{"type":"toolCall","id":"a-b","name":"two","arguments":{"n":2}}]}"#
+    ))
+}
+fn tools() -> Document {
+    json(r#"[{"name":"lookup","description":"find it","parameters":{"type":"object","properties":{"x":{"type":"number"}},"required":["x"],"additionalProperties":false}}]"#).unwrap()
+}
+
+#[test]
+fn selector_honors_model_overrides_and_exact_api_names() {
+    let config = json(concat!(
+        r#"{"providers":{"x":{"api":"google-generative-ai","models":["#,
+        r#"{"id":"a"},{"id":"b","api":"google-vertex","input":["image"],"maxTokens":123},"#,
+        r#"{"id":"c","api":"mistral-conversations"},{"id":"d","api":"mistral"}]}}}"#
+    ))
+    .unwrap();
+    for (id, api) in [("a", Api::Gemini), ("b", Api::Vertex), ("c", Api::Mistral)] {
+        let m = Model::select(config.root(), "x", id).unwrap();
+        assert_eq!(m.api, api);
+        assert_eq!(m.images, id == "b");
+        assert_eq!(m.max_tokens, if id == "b" { 123 } else { 16384 });
+    }
+    assert_eq!(Model::select(config.root(), "x", "d").unwrap_err(), Error::UnsupportedApi);
+    assert!(Model::select(config.root(), "unknown", "a").is_err());
+}
+
+#[test]
+fn generate_and_stream_routes_keep_credentials_out_of_urls() {
+    for api in [Api::Gemini, Api::Vertex, Api::Mistral] {
+        let m = model(api);
+        for stream in [true, false] {
+            let opts = Options { stream, ..options() };
+            let req = request(&m, &[], &opts, "private-marker").unwrap();
+            assert_eq!(req.method, "POST");
+            let op = if stream { ":streamGenerateContent?alt=sse" } else { ":generateContent" };
+            let expected = match api {
+                Api::Gemini => format!("/v1beta/models/gemini-2.5-pro{op}"),
+                Api::Vertex => {
+                    format!("/v1/projects/project/locations/global/publishers/google/models/gemini-3-pro{op}")
+                }
+                Api::Mistral => "/v1/chat/completions".into(),
+            };
+            assert_eq!(req.path, expected);
+            let pair = if api == Api::Gemini {
+                ("x-goog-api-key", "private-marker")
+            } else {
+                ("Authorization", "Bearer private-marker")
+            };
+            assert!(req.headers.iter().any(|(k, v)| k == pair.0 && v == pair.1));
+            assert!(!format!("{}{}{}", req.origin, req.path, req.body.raw()).contains("private-marker"));
+        }
+    }
+}
+
+#[test]
+fn rejects_unsafe_segments_and_header_injection() {
+    let m = model(Api::Vertex);
+    for project in ["", "..", "a/b", "x?url"] {
+        assert!(request(&m, &[], &Options { project: Some(project), ..options() }, "key").is_err());
+    }
+    for key in ["", "key\r\nx", "token\n", "key\0"] {
+        assert!(request(&m, &[], &options(), key).is_err());
+    }
+    assert!(request(&m, &[], &Options::default(), "key").is_err());
+}
+
+#[test]
+fn google_generation_controls_and_schema() {
+    for api in [Api::Gemini, Api::Vertex] {
+        let defs = tools();
+        let opts = Options {
+            system: Some("sys"),
+            tools: Some(defs.root()),
+            tool_choice: Some(ToolChoice::Tool("lookup")),
+            max_tokens: Some(1024),
+            temperature: Some(0.75),
+            thinking: Some(Thinking::Medium),
+            ..options()
+        };
+        let doc = configured(&model(api), &opts);
+        let r = doc.root();
+        let sys = r.get("systemInstruction").unwrap().get("parts").unwrap().at(0).unwrap();
+        assert_eq!(string(sys, "text").unwrap(), "sys");
+        let decl = r.get("tools").unwrap().at(0).unwrap().get("functionDeclarations").unwrap().at(0).unwrap();
+        assert_eq!(
+            decl.get("parametersJsonSchema").unwrap().raw(),
+            defs.root().at(0).unwrap().get("parameters").unwrap().raw()
+        );
+        let cfg = r.get("generationConfig").unwrap();
+        assert_eq!(cfg.get("temperature").unwrap().raw(), "0.75");
+        assert_eq!(cfg.get("maxOutputTokens").unwrap().unsigned(), Some(1024));
+        let fc = r.get("toolConfig").unwrap().get("functionCallingConfig").unwrap();
+        assert_eq!(string(fc, "mode").unwrap(), "ANY");
+        assert_eq!(fc.get("allowedFunctionNames").unwrap().raw(), r#"["lookup"]"#);
+    }
+}
+
+#[test]
+fn level_and_budget_models_use_distinct_thinking_controls() {
+    use Thinking::*;
+    for (id, level, expected) in [
+        ("gemini-2.5-pro", High, r#""thinkingBudget":32768"#),
+        ("gemini-2.5-flash-lite", Minimal, r#""thinkingBudget":512"#),
+        ("gemini-2.5-flash", Budget(2048), r#""thinkingBudget":2048"#),
+        ("gemini-2.5-pro", Off, r#""thinkingBudget":0"#),
+        ("gemini-3.1-pro", Medium, r#""thinkingLevel":"HIGH""#),
+        ("gemini-3-flash", Medium, r#""thinkingLevel":"MEDIUM""#),
+        ("gemma-4", Low, r#""thinkingLevel":"MINIMAL""#),
+        ("gemini-4", Off, r#""thinkingLevel":"LOW""#),
+    ] {
+        let doc = configured(&Model::new(Api::Gemini, "g", id), &Options { thinking: Some(level), ..options() });
+        assert!(doc.raw().contains(expected));
+        assert_eq!(doc.raw().contains("includeThoughts"), level != Off);
+    }
+}
+
+#[test]
+fn catalog_level_overrides_do_not_move_25_to_levels() {
+    let cfg=json(r#"{"providers":{"g":{"api":"google-vertex","models":[{"id":"gemini-4","reasoning":true,"thinkingLevelMap":{"xhigh":"xhigh"}},{"id":"gemini-2.5-pro","reasoning":true,"thinkingLevelMap":{"xhigh":"xhigh"}}]}}}"#).unwrap();
+    for (id, expected) in [("gemini-4", "XHIGH"), ("gemini-2.5-pro", "32768")] {
+        let m = Model::select(cfg.root(), "g", id).unwrap();
+        assert!(configured(&m, &Options { thinking: Some(Thinking::Xhigh), ..options() }).raw().contains(expected));
+    }
+}
+
+#[test]
+fn mistral_chat_options_and_tool_choice() {
+    let defs = tools();
+    for (choice, wire) in [
+        (ToolChoice::Any, "any"),
+        (ToolChoice::Auto, "auto"),
+        (ToolChoice::Required, "required"),
+        (ToolChoice::None, "none"),
+    ] {
+        let opts = Options {
+            system: Some("sys"),
+            stream: false,
+            tools: Some(defs.root()),
+            tool_choice: Some(choice),
+            max_tokens: Some(15),
+            thinking: Some(Thinking::High),
+            affinity: Some("reuse"),
+            ..options()
+        };
+        let m = model(Api::Mistral);
+        let req = request(&m, &[], &opts, "test").unwrap();
+        assert!(req.headers.contains(&("x-affinity".into(), "reuse".into())));
+        let r = req.body.root();
+        assert_eq!(string(r, "tool_choice").unwrap(), wire);
+        assert_eq!(string(r, "reasoning_effort").unwrap(), "high");
+        assert_eq!(r.get("stream").unwrap().boolean(), Some(false));
+        assert_eq!(r.get("max_tokens").unwrap().unsigned(), Some(15));
+        assert_eq!(string(r.get("messages").unwrap().at(0).unwrap(), "role").unwrap(), "system");
+        let tool = r.get("tools").unwrap().at(0).unwrap().get("function").unwrap();
+        assert_eq!(tool.get("strict").unwrap().boolean(), Some(false));
+        assert_eq!(tool.get("parameters").unwrap().raw(), defs.root().at(0).unwrap().get("parameters").unwrap().raw());
+    }
+    let doc = configured(
+        &Model::new(Api::Mistral, "m", "magistral"),
+        &Options {
+            thinking: Some(Thinking::Low),
+            tools: Some(defs.root()),
+            tool_choice: Some(ToolChoice::Tool("lookup")),
+            ..options()
+        },
+    );
+    assert_eq!(string(doc.root(), "prompt_mode").unwrap(), "reasoning");
+    assert_eq!(string(doc.root().get("tool_choice").unwrap().get("function").unwrap(), "name").unwrap(), "lookup");
+}
+
+#[test]
+fn malformed_settings_fail_before_dispatch() {
+    let m = model(Api::Gemini);
+    let invalid = json(r#"[{"name":"tool","parameters":[]}]"#).unwrap();
+    for opts in [
+        Options { tools: Some(invalid.root()), ..options() },
+        Options { max_tokens: Some(0), ..options() },
+        Options { temperature: Some(f64::NAN), ..options() },
+        Options { thinking: Some(Thinking::Budget(-2)), ..options() },
+    ] {
+        assert!(request(&m, &[], &opts, "test").is_err());
+    }
+}
+
+#[test]
+fn mistral_ids_follow_prime_vectors_and_collisions() {
+    let mut ids = BTreeSet::new();
+    for (raw, want) in [
+        ("toolcall:0", "toolcall0"),
+        ("abc", "y0biex7f9"),
+        ("call_123|item_456", "plyjf0gtc"),
+        ("a:b", "m1bnh312f"),
+        ("a-b", "1dmybcf1g"),
+    ] {
+        assert_eq!(history::mistral_id(raw, &mut ids), want);
+    }
+    for raw in ["💭", "", "very-long:call_001", "💡"] {
+        let id = history::mistral_id(raw, &mut ids);
+        assert_eq!(id.len(), 9);
+        assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
+}
+
+#[test]
+fn mistral_call_ids_pair_with_out_of_order_results() {
+    let doc =
+        body(&model(Api::Mistral), &[user("go"), calls(), result("a-b", "bad", true), result("a:b", "ok", false)]);
+    let turns = doc.root().get("messages").unwrap();
+    let tools = turns.at(1).unwrap().get("tool_calls").unwrap();
+    assert!(!doc.raw().contains("drop"));
+    for (i, want) in [(0, "ok"), (1, "[tool error] bad")] {
+        let result = turns.at(i + 2).unwrap();
+        assert_eq!(string(tools.at(i).unwrap(), "id").unwrap(), string(result, "tool_call_id").unwrap());
+        assert_eq!(string(result.get("content").unwrap().at(0).unwrap(), "text").unwrap(), want);
+    }
+}
+
+#[test]
+fn parallel_google_results_share_a_user_turn_and_match_ids_when_required() {
+    for id in ["gemini-3-pro", "claude-special", "gpt-oss-20b"] {
+        let m = Model::new(Api::Vertex, "g", id);
+        let doc = body(&m, &[user("go"), calls(), result("a-b", "two", true), result("a:b", "one", false)]);
+        let turns = doc.root().get("contents").unwrap();
+        assert_eq!(turns.len(), 3);
+        let calls = turns.at(1).unwrap().get("parts").unwrap();
+        let results = turns.at(2).unwrap().get("parts").unwrap();
+        assert_eq!(results.len(), 2);
+        for i in 0..2 {
+            let c = calls.at(i).unwrap().get("functionCall").unwrap();
+            let r = results.at(i).unwrap().get("functionResponse").unwrap();
+            assert_eq!(string(c, "name").unwrap(), string(r, "name").unwrap());
+            assert_eq!(c.get("id").is_some(), !id.starts_with("gemini"));
+            assert_eq!(optional(c, "id").unwrap(), optional(r, "id").unwrap());
+        }
+        assert!(results.raw().contains(r#""error":"two""#));
+    }
+}
+
+#[test]
+fn orphaned_and_missing_results_cannot_cross_turn_boundaries() {
+    for api in [Api::Gemini, Api::Vertex, Api::Mistral] {
+        let doc = body(
+            &model(api),
+            &[
+                user("hi"),
+                result("a:b", "orphan", false),
+                calls(),
+                result("a:b", "once", false),
+                result("a:b", "duplicate", false),
+                user("more"),
+                result("a-b", "late", false),
+            ],
+        );
+        assert_eq!(doc.raw().matches("No result provided").count(), 1);
+        assert_eq!(doc.raw().matches("once").count(), 1);
+        for s in ["orphan", "duplicate", "late"] {
+            assert!(!doc.raw().contains(s));
+        }
+    }
+}
+
+#[test]
+fn media_respects_input_capability() {
+    let rows = [row(
+        r#"{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","mimeType":"image/png","data":"AQ=="}]}"#,
+    )];
+    for api in [Api::Gemini, Api::Vertex, Api::Mistral] {
+        let mut m = model(api);
+        assert!(body(&m, &rows).raw().contains(if m.mistral() { "data:image/png;base64,AQ==" } else { "inlineData" }));
+        m.images = false;
+        let doc = body(&m, &rows);
+        assert!(!doc.raw().contains("AQ=="));
+        assert!(doc.raw().contains("look"));
+    }
+}
+
+#[test]
+fn failed_turns_and_foreign_redactions_stay_out_of_requests() {
+    let rows = [
+        user("go"),
+        row(r#"{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"partial"}]}"#),
+        row(
+            r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hidden","redacted":true,"thinkingSignature":"private"},{"type":"text","text":"ok"}]}"#,
+        ),
+    ];
+    for api in [Api::Gemini, Api::Vertex, Api::Mistral] {
+        let doc = body(&model(api), &rows);
+        for s in ["hidden", "private", "partial"] {
+            assert!(!doc.raw().contains(s));
+        }
+        assert!(doc.raw().contains("ok"));
+    }
+}
+
+#[test]
+fn retryable_http_and_server_delay() {
+    for code in [408, 429, 500, 502, 503, 529, 599] {
+        assert!(Error::Provider(code).retryable());
+    }
+    for code in [400, 401, 403, 404, 422] {
+        assert!(!Error::Provider(code).retryable());
+    }
+    for (raw, want) in [("1", 1000), ("5", 5000), ("0.1251", 126)] {
+        assert_eq!(retry_after_ms(&[("ReTrY-AfTeR", raw)], 0), Some(want));
+    }
+    assert_eq!(retry_after_ms(&[("Retry-After", "2"), ("retry-after-ms", "7")], 0), Some(7));
+    assert_eq!(retry_after_ms(&[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")], 784111776000), Some(1000));
+    assert_eq!(retry_after_ms(&[("Retry-After", "-1")], 0), None);
+}
+
+#[test]
+fn repeated_foreign_id_has_one_spelling_across_turns() {
+    let doc = body(
+        &model(Api::Mistral),
+        &[user("one"), calls(), result("a:b", "ok", false), user("two"), calls(), result("a:b", "done", false)],
+    );
+    for label in ["m1bnh312f", "1dmybcf1g"] {
+        assert_eq!(doc.raw().matches(label).count(), 4);
+    }
+}
+
+#[test]
+fn google_rejects_foreign_signature_metadata_without_losing_text() {
+    let raw = row(concat!(
+        r#"{"role":"assistant","provider":"google","model":"gemini-2.5-pro","api":"google-generative-ai","content":["#,
+        r#"{"type":"thinking","thinking":"readable","thinkingSignature":"not a signature"},"#,
+        r#"{"type":"text","text":"hi","textSignature":"bad?"}]}"#
+    ));
+    let doc = body(&model(Api::Gemini), &[user("hello"), raw]);
+    assert!(!doc.raw().contains("Signature"));
+    assert!(doc.raw().contains("readable") && doc.raw().contains("hi"));
+}
+
+#[test]
+fn tool_image_is_nested_on_newer_google_models() {
+    let rows = [
+        user("one"),
+        calls(),
+        row(
+            r#"{"role":"toolResult","toolCallId":"a:b","content":[{"type":"image","mimeType":"image/png","data":"AQ=="}]}"#,
+        ),
+    ];
+    for api in [Api::Gemini, Api::Vertex, Api::Mistral] {
+        let doc = body(&model(api), &rows);
+        assert!(doc.raw().contains("AQ=="));
+        if api == Api::Mistral {
+            assert!(doc.raw().contains("image_url"));
+            continue;
+        }
+        let contents = doc.root().get("contents").unwrap();
+        let result = contents.at(2).unwrap().get("parts").unwrap().at(0).unwrap().get("functionResponse").unwrap();
+        assert_eq!(result.get("parts").is_some(), api == Api::Vertex);
+        assert_eq!(contents.len(), if api == Api::Vertex { 3 } else { 4 });
+    }
+}

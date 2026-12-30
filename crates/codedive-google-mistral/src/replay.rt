@@ -1,0 +1,522 @@
+#![dialect(Rust)]
+
+//! Synthetic JSON and SSE exchanges recorded on a loopback HTTP server.
+use super::*;
+use codedive_message::{Content, SessionRow, StopReason};
+
+const GEMINI_JSON: &str = r#"{"modelVersion":"gemini-2.5-pro","responseId":"m-GEMINI","candidates":[{"content":{"role":"model","parts":[{"text":"plan α\n","thought":true,"thoughtSignature":"QUFB+/8="},{"text":"tool says a","thoughtSignature":"c2lnQQ=="},{"functionCall":{"name":"lookup","args":{"code":"print('a')","count":42,"tag":"🌱"}},"thoughtSignature":"Y2FsbA=="}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":33,"cachedContentTokenCount":8,"toolUsePromptTokenCount":2,"candidatesTokenCount":10,"thoughtsTokenCount":6,"totalTokenCount":51}}"#;
+
+const GEMINI_SSE: &str = r#"data: {"modelVersion":"gemini-2.5-pro","responseId":"m-GEMINI","candidates":[{"content":{"role":"model","parts":[{"text":"plan α\n","thought":true,"thoughtSignature":"QUFB+/8="}]}}]}
+
+data: {"modelVersion":"gemini-2.5-pro","responseId":"m-GEMINI","candidates":[{"content":{"role":"model","parts":[{"text":"tool says a","thoughtSignature":"c2lnQQ=="}]}}]}
+
+data: {"modelVersion":"gemini-2.5-pro","responseId":"m-GEMINI","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"code":"print('a')","count":42,"tag":"🌱"}},"thoughtSignature":"Y2FsbA=="}]}}]}
+
+data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":33,"cachedContentTokenCount":8,"toolUsePromptTokenCount":2,"candidatesTokenCount":10,"thoughtsTokenCount":6,"totalTokenCount":51}}
+
+"#;
+
+const VERTEX_JSON: &str = r#"{"modelVersion":"gemini-3-pro","responseId":"m-VERTEX","candidates":[{"content":{"role":"model","parts":[{"text":"plan α\n","thought":true,"thoughtSignature":"QkJC+/8="},{"text":"tool says a","thoughtSignature":"c2lnQQ=="},{"functionCall":{"name":"lookup","args":{"code":"print('a')","count":42,"tag":"🌱"}},"thoughtSignature":"Y2FsbA=="}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":33,"cachedContentTokenCount":8,"toolUsePromptTokenCount":2,"candidatesTokenCount":10,"thoughtsTokenCount":6,"totalTokenCount":51}}"#;
+
+const VERTEX_SSE: &str = r#"data: {"modelVersion":"gemini-3-pro","responseId":"m-VERTEX","candidates":[{"content":{"role":"model","parts":[{"text":"plan α\n","thought":true,"thoughtSignature":"QkJC+/8="}]}}]}
+
+data: {"modelVersion":"gemini-3-pro","responseId":"m-VERTEX","candidates":[{"content":{"role":"model","parts":[{"text":"tool says a","thoughtSignature":"c2lnQQ=="}]}}]}
+
+data: {"modelVersion":"gemini-3-pro","responseId":"m-VERTEX","candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"code":"print('a')","count":42,"tag":"🌱"}},"thoughtSignature":"Y2FsbA=="}]}}]}
+
+data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":33,"cachedContentTokenCount":8,"toolUsePromptTokenCount":2,"candidatesTokenCount":10,"thoughtsTokenCount":6,"totalTokenCount":51}}
+
+"#;
+
+const MISTRAL_JSON: &str = r#"{"model":"mistral-small-2603","id":"m-MISTRAL","choices":[{"message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"plan α\n"}]},{"type":"text","text":"tool says a"}],"tool_calls":[{"index":0,"type":"function","id":"lookup123","function":{"name":"lookup","arguments":"{\"code\":\"print('a')\",\"count\":42,\"tag\":\"🌱\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":35,"completion_tokens":16,"prompt_tokens_details":{"cached_tokens":8},"total_tokens":51}}"#;
+
+const MISTRAL_SSE: &str = r#"data: {"model":"mistral-small-2603","id":"m-MISTRAL","choices":[{"index":0,"delta":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"plan α\n"}]}]},"finish_reason":null}]}
+
+data: {"model":"mistral-small-2603","id":"m-MISTRAL","choices":[{"index":0,"delta":{"content":"tool says a"},"finish_reason":null}]}
+
+data: {"model":"mistral-small-2603","id":"m-MISTRAL","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","id":"lookup123","function":{"name":"lookup","arguments":"{\"code\":\"print('a')\",\"count\":42,\"tag\":\"🌱\"}"}}]},"finish_reason":null}]}
+
+data: {"model":"mistral-small-2603","id":"m-MISTRAL","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":35,"completion_tokens":16,"prompt_tokens_details":{"cached_tokens":8},"total_tokens":51}}
+
+data: [DONE]
+
+"#;
+
+fn run(api: Api, raw: &str, wire: &str) -> SessionRow {
+    let model = crate::tests::model(api);
+    let decoder = Decoder::new(&model, 123);
+    let row = decoder.decode(raw.as_bytes()).unwrap();
+    let (events, streamed) = read(&model, wire).unwrap();
+    assert_eq!(streamed.raw(), row.raw());
+    assert!(events.contains(&Delta::Thought(0, "plan α\n".into())));
+    assert!(events.contains(&Delta::Text(1, "tool says a".into())));
+    let m = row.message().unwrap();
+    assert_eq!(m.api().as_deref(), Some(api.name()));
+    assert_eq!(m.stop_reason(), Some(StopReason::ToolUse));
+    assert_eq!(m.text().unwrap(), "tool says a");
+    assert_eq!(m.timestamp(), Some(123));
+    let usage = m.usage().unwrap();
+    assert_eq!(
+        (usage.input(), usage.output(), usage.cache_read(), usage.cache_write(), usage.total_tokens()),
+        (Some(27), Some(16), Some(8), Some(0), Some(51))
+    );
+    let Content::Blocks(blocks) = m.content().unwrap() else { panic!("blocks") };
+    assert_eq!(blocks.at(0).unwrap().thinking().unwrap(), "plan α\n");
+    let call = blocks.at(2).unwrap().tool_call().unwrap();
+    assert_eq!(call.name().unwrap(), "lookup");
+    let args = call.arguments().unwrap();
+    assert_eq!(args.len(), 3);
+    assert_eq!(args.get("count").unwrap().unsigned(), Some(42));
+    assert_eq!(string(args, "code").unwrap(), "print('a')");
+    assert_eq!(string(args, "tag").unwrap(), "🌱");
+    row
+}
+
+fn read(model: &Model, s: &str) -> Result<(Vec<Delta>, SessionRow), Error> {
+    let mut stream = Decoder::new(model, 123).stream();
+    let mut out = vec![];
+    for byte in s.replace('\n', "\r\n").bytes() {
+        out.extend(stream.push(&[byte])?);
+    }
+    Ok((out, stream.finish()?))
+}
+
+#[test]
+fn gemini_replay() {
+    run(Api::Gemini, GEMINI_JSON, GEMINI_SSE);
+}
+#[test]
+fn vertex_replay() {
+    run(Api::Vertex, VERTEX_JSON, VERTEX_SSE);
+}
+#[test]
+fn mistral_replay() {
+    run(Api::Mistral, MISTRAL_JSON, MISTRAL_SSE);
+}
+
+fn second(api: Api, raw: &str, wire: &str) -> Document {
+    let model = crate::tests::model(api);
+    let row = run(api, raw, wire);
+    let Content::Blocks(blocks) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
+    let id = blocks.at(2).unwrap().tool_call().unwrap().id().unwrap();
+    let history = [crate::tests::user("print('a')"), row, crate::tests::result(&id, "done", false)];
+    crate::tests::body(&model, &history)
+}
+
+fn verify_signed(api: Api, raw: &str, wire: &str) {
+    let doc = second(api, raw, wire);
+    let contents = doc.root().get("contents").unwrap();
+    let blocks = contents.at(1).unwrap().get("parts").unwrap();
+    let source = json(raw).unwrap();
+    let original =
+        source.root().get("candidates").unwrap().at(0).unwrap().get("content").unwrap().get("parts").unwrap();
+    assert_eq!(blocks.len(), 3);
+    for (i, (from, to)) in original.items().zip(blocks.items()).enumerate() {
+        assert_eq!(
+            string(from, "thoughtSignature").unwrap().as_bytes(),
+            string(to, "thoughtSignature").unwrap().as_bytes()
+        );
+        if i < 2 {
+            assert_eq!(string(from, "text").unwrap(), string(to, "text").unwrap());
+        }
+    }
+    assert_eq!(blocks.at(0).unwrap().get("thought").unwrap().boolean(), Some(true));
+    assert!(blocks.at(1).unwrap().get("thought").is_none());
+    let call = blocks.at(2).unwrap().get("functionCall").unwrap();
+    assert!(call.get("id").is_none());
+    assert_eq!(string(call.get("args").unwrap(), "code").unwrap(), "print('a')");
+    let reply = contents.at(2).unwrap().get("parts").unwrap().at(0).unwrap().get("functionResponse").unwrap();
+    assert_eq!(string(reply.get("response").unwrap(), "output").unwrap(), "done");
+    assert!(reply.get("id").is_none());
+}
+#[test]
+fn gemini_returns_signed_thought_text_and_call() {
+    verify_signed(Api::Gemini, GEMINI_JSON, GEMINI_SSE);
+}
+#[test]
+fn vertex_returns_signed_thought_text_and_call() {
+    verify_signed(Api::Vertex, VERTEX_JSON, VERTEX_SSE);
+}
+#[test]
+fn mistral_replays_thinking_call_and_result() {
+    let doc = second(Api::Mistral, MISTRAL_JSON, MISTRAL_SSE);
+    let msgs = doc.root().get("messages").unwrap();
+    let a = msgs.at(1).unwrap();
+    let thinking = a.get("content").unwrap().at(0).unwrap().get("thinking").unwrap();
+    assert_eq!(string(thinking.at(0).unwrap(), "text").unwrap(), "plan α\n");
+    let f = a.get("tool_calls").unwrap().at(0).unwrap().get("function").unwrap();
+    let args = json(&string(f, "arguments").unwrap()).unwrap();
+    assert_eq!(string(args.root(), "code").unwrap(), "print('a')");
+    assert_eq!(string(msgs.at(2).unwrap(), "tool_call_id").unwrap(), "lookup123");
+}
+
+#[test]
+fn hundred_fragments_reconstruct_the_same_object() {
+    let model = crate::tests::model(Api::Mistral);
+    let original = json(MISTRAL_JSON).unwrap();
+    let func = original
+        .root()
+        .get("choices")
+        .unwrap()
+        .at(0)
+        .unwrap()
+        .get("message")
+        .unwrap()
+        .get("tool_calls")
+        .unwrap()
+        .at(0)
+        .unwrap()
+        .get("function")
+        .unwrap();
+    let args = string(func, "arguments").unwrap();
+    let tag = format!("🌱{}", "a".repeat(100 - args.chars().count()));
+    let expanded = args.replace("🌱", &tag);
+    let complete = MISTRAL_JSON.replace("🌱", &tag);
+    let mut wire = String::new();
+    for line in MISTRAL_SSE.lines().filter(|s| !s.is_empty()) {
+        if line.contains(r#""tool_calls":["#) {
+            for (i, c) in expanded.chars().enumerate() {
+                let id = if i == 0 { r#""id":"lookup123","# } else { "" };
+                let label = if i == 50 { r#""name":"lookup","# } else { "" };
+                let call = format!(r#"{{"index":0,{id}"function":{{{label}"arguments":{}}}}}"#, quote(&c.to_string()));
+                wire.push_str(&call_event(&call));
+            }
+        } else {
+            wire.push_str(line);
+            wire.push_str("\n\n");
+        }
+    }
+    let (deltas, row) = read(&model, &wire).unwrap();
+    assert_eq!(deltas.iter().filter(|d| matches!(d, Delta::Tool { .. })).count(), 100);
+    assert_eq!(deltas.last(), Some(&Delta::Done));
+    assert_eq!(row.raw(), Decoder::new(&model, 123).decode(complete.as_bytes()).unwrap().raw());
+}
+
+fn call_event(call: &str) -> String {
+    format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{call}]}}}}]}}\n\n")
+}
+
+fn calls(items: &[&str]) -> Result<SessionRow, Error> {
+    let mut s = items.iter().map(|it| call_event(it)).collect::<String>();
+    s.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+    read(&crate::tests::model(Api::Mistral), &s).map(|p| p.1)
+}
+
+#[test]
+fn interleaved_calls_keep_late_names_and_ignore_unnamed_phantoms() {
+    let row = calls(&[
+        r#"{"index":0,"function":{"arguments":"{\"x\":"}}"#,
+        r#"{"index":1,"id":"other1234","function":{"name":"edit","arguments":"{\"path\":"}}"#,
+        r#"{"index":2,"function":{"arguments":"{}"}}"#,
+        r#"{"index":0,"id":"python123","function":{"name":"run","arguments":"42}"}}"#,
+        r#"{"index":1,"function":{"arguments":"\"file\"}"}}"#,
+    ])
+    .unwrap();
+    let Content::Blocks(parts) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
+    assert_eq!(parts.len(), 2);
+    for (i, id, args) in [(0, "python123", r#"{"x":42}"#), (1, "other1234", r#"{"path":"file"}"#)] {
+        let tool = parts.at(i).unwrap().tool_call().unwrap();
+        assert_eq!(tool.id().unwrap(), id);
+        assert_eq!(tool.arguments().unwrap().raw(), args);
+    }
+}
+
+#[test]
+fn mistral_unknown_call_and_null_id_have_stable_fallbacks() {
+    let row = calls(&[r#"{"id":"null","function":{"arguments":{"number":7}}}"#]).unwrap();
+    let Content::Blocks(b) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
+    let call = b.at(0).unwrap().tool_call().unwrap();
+    assert_eq!(call.id().unwrap(), "toolcall0");
+    assert_eq!(call.name().unwrap(), "unknown_tool");
+}
+
+#[test]
+fn malformed_arguments_and_conflicting_ids_fail() {
+    for call in [
+        r#"{"function":{"name":"a","arguments":"{"}}"#,
+        r#"{"function":{"name":"a","arguments":"null"}}"#,
+        r#"{"function":{"name":"a","arguments":"[]"}}"#,
+        r#"{"index":-1,"function":{"name":"a"}}"#,
+    ] {
+        assert!(calls(&[call]).is_err());
+    }
+    assert!(
+        calls(&[r#"{"id":"first","function":{"name":"a"}}"#, r#"{"id":"second","function":{"arguments":"{}"}}"#])
+            .is_err()
+    );
+}
+
+#[test]
+fn google_signed_and_empty_boundaries_survive_while_unsigned_runs_join() {
+    let wire = r#"{"candidates":[{"content":{"parts":[{"text":"one","thoughtSignature":"c2lnQQ=="},{"text":"two","thoughtSignature":"c2lnQg=="},{"text":"a"},{"text":"b"},{"text":"","thoughtSignature":"c2lnQw=="},{"thought":true,"text":"","thoughtSignature":"c2lnRA=="}]},"finishReason":"STOP"}]}"#;
+    for api in [Api::Gemini, Api::Vertex] {
+        let model = crate::tests::model(api);
+        let reply = Decoder::new(&model, 3).decode(wire.as_bytes()).unwrap();
+        let next = crate::tests::body(&model, &[crate::tests::user("go"), reply]);
+        let parts = next.root().get("contents").unwrap().at(1).unwrap().get("parts").unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(string(parts.at(2).unwrap(), "text").unwrap(), "ab");
+        for (i, sig) in [(0, "c2lnQQ=="), (1, "c2lnQg=="), (3, "c2lnQw=="), (4, "c2lnRA==")] {
+            assert_eq!(string(parts.at(i).unwrap(), "thoughtSignature").unwrap(), sig);
+        }
+    }
+}
+
+#[test]
+fn google_finish_reasons_and_blocked_prompts() {
+    for api in [Api::Gemini, Api::Vertex] {
+        let model = crate::tests::model(api);
+        let decoder = Decoder::new(&model, 3);
+        for reason in
+            ["STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "BLOCKLIST", "MALFORMED_FUNCTION_CALL", "PROHIBITED_CONTENT"]
+        {
+            let wire = format!(r#"{{"candidates":[{{"finishReason":"{reason}"}}]}}"#);
+            let row = decoder.decode(wire.as_bytes()).unwrap();
+            let msg = row.message().unwrap();
+            let stop = match reason {
+                "STOP" => StopReason::Stop,
+                "MAX_TOKENS" => StopReason::Length,
+                _ => StopReason::Error,
+            };
+            assert_eq!(msg.stop_reason(), Some(stop));
+            assert_eq!(msg.stop_reason_raw().unwrap(), reason);
+        }
+        let blocked = decoder.decode(br#"{"promptFeedback":{"blockReason":"SAFETY"}}"#).unwrap();
+        assert_eq!(blocked.message().unwrap().stop_reason(), Some(StopReason::Error));
+    }
+}
+
+#[test]
+fn mistral_usage_fallback_and_text_stop_reasons() {
+    let model = crate::tests::model(Api::Mistral);
+    for (wire, stop) in [
+        ("stop", StopReason::Stop),
+        ("length", StopReason::Length),
+        ("model_length", StopReason::Length),
+        ("error", StopReason::Error),
+    ] {
+        let s = format!(
+            r#"{{"choices":[{{"message":{{"content":"ok"}},"finish_reason":"{wire}"}}],"usage":{{"prompt_tokens":1029,"prompt_tokens_details":{{"cached_tokens":1024}},"completion_tokens":87,"total_tokens":0}}}}"#
+        );
+        let row = Decoder::new(&model, 1).decode(s.as_bytes()).unwrap();
+        let m = row.message().unwrap();
+        assert_eq!(m.stop_reason(), Some(stop));
+        let u = m.usage().unwrap();
+        assert_eq!((u.input(), u.output(), u.total_tokens()), (Some(5), Some(87), Some(1116)));
+    }
+}
+
+#[test]
+fn broken_streams_fail_without_a_publishable_row() {
+    let model = crate::tests::model(Api::Mistral);
+    for input in [
+        "",
+        "data: {}\n\n",
+        "data: [DONE]\n\n",
+        "data: invalid\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"lost\"}}]}\n\n",
+        &format!("{MISTRAL_SSE}data: [DONE]\n\n"),
+        &format!("{MISTRAL_SSE}data: {{}}\n\n"),
+    ] {
+        assert!(read(&model, input).is_err());
+    }
+    let mut s = Decoder::new(&model, 1).stream();
+    assert!(s.push(b"data: \xff\n\n").is_err());
+    assert!(s.push(MISTRAL_SSE.as_bytes()).is_err());
+    assert!(s.finish().is_err());
+}
+
+#[test]
+fn comments_multiline_events_and_unterminated_last_line() {
+    let model = crate::tests::model(Api::Gemini);
+    let wire = format!(": comment\nid: 2\nevent: message\ndata: {{\ndata: {}", &GEMINI_JSON[1..]);
+    assert_eq!(read(&model, &wire).unwrap().1.raw(), read(&model, GEMINI_SSE).unwrap().1.raw());
+}
+
+#[test]
+fn provider_errors_are_classified_without_echoing_payloads() {
+    let model = crate::tests::model(Api::Vertex);
+    let e = read(&model, "data: {\"error\":{\"code\":503,\"message\":\"marker\"}}\n\n").err().unwrap();
+    assert!(e.retryable());
+    assert!(!e.to_string().contains("marker"));
+}
+
+#[test]
+fn malformed_google_payloads_fail() {
+    for (from, to) in [
+        (r#""args":{"#, r#""args":0,"other":{"#),
+        ("STOP", "NEW_REASON"),
+        ("functionCall", "unknown"),
+        (r#""promptTokenCount":33"#, r#""promptTokenCount":-1"#),
+    ] {
+        assert!(read(&crate::tests::model(Api::Gemini), &GEMINI_SSE.replace(from, to)).is_err());
+    }
+}
+
+#[test]
+fn finish_only_and_id_only_frames() {
+    let gemini = crate::tests::model(Api::Gemini);
+    let blocked = Decoder::new(&gemini, 0)
+        .decode(br#"{"candidates":[{"content":{"role":"model"},"finishReason":"SAFETY"}]}"#)
+        .unwrap();
+    assert_eq!(blocked.message().unwrap().stop_reason(), Some(StopReason::Error));
+    let mut stream = call_event(r#"{"index":1,"id":"provider-id"}"#);
+    stream.push_str(&call_event(r#"{"index":1,"function":{"name":"run","arguments":"{}"}}"#));
+    stream.push_str("data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+    let (deltas, row) = read(&crate::tests::model(Api::Mistral), &stream).unwrap();
+    assert!(matches!(&deltas[0],Delta::Tool{id:Some(id),..} if id=="provider-id"));
+    let Content::Blocks(b) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
+    assert_eq!(b.at(0).unwrap().tool_call().unwrap().id().unwrap(), "provider-id");
+}
+
+#[test]
+fn separate_utf16_escape_halves_across_interleaved_calls() {
+    let a = r#"{"index":0,"function":{"name":"first","arguments":"{\"tag\":\"\ud83c"}}"#;
+    let b = r#"{"index":1,"function":{"name":"second","arguments":"{\"tag\":\"\ud83d"}}"#;
+    let c = r#"{"index":0,"function":{"arguments":"\udf31\"}"}}"#;
+    let d = r#"{"index":1,"function":{"arguments":"\ude00\"}"}}"#;
+    let answer = calls(&[a, b, c, d]).unwrap();
+    assert!(answer.raw().contains("🌱") && answer.raw().contains("😀"));
+    assert!(calls(&[a]).is_err());
+    let s = "data: {\"choices\":[{\"delta\":{\"content\":\"\\ud83c\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\\udf31\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let row = read(&crate::tests::model(Api::Mistral), s).unwrap().1;
+    assert_eq!(row.message().unwrap().text().unwrap(), "🌱");
+}
+
+#[test]
+fn mistral_new_usage_supersedes_startup_total() {
+    let first =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\n";
+    let s = format!("{first}{}", MISTRAL_SSE.replace(",\"total_tokens\":51", ""));
+    let row = read(&crate::tests::model(Api::Mistral), &s).unwrap().1;
+    assert_eq!(row.message().unwrap().usage().unwrap().total_tokens(), Some(51));
+}
+
+#[test]
+fn every_format_preserves_the_chat_when_resuming_and_switching_back() {
+    for (api, raw) in [(Api::Gemini, GEMINI_JSON), (Api::Vertex, VERTEX_JSON), (Api::Mistral, MISTRAL_JSON)] {
+        let model = crate::tests::model(api);
+        let mut rows = vec![
+            crate::tests::user("print('a')"),
+            crate::tests::row(
+                r#"{"role":"assistant","api":"openai-completions","provider":"other","content":[{"type":"thinking","thinking":"plan one"},{"type":"text","text":"answer one"}]}"#,
+            ),
+            crate::tests::user("continue here"),
+            crate::tests::row(
+                r#"{"role":"assistant","api":"anthropic-messages","provider":"other","content":[{"type":"thinking","thinking":"plan two","thinkingSignature":"c2ln"},{"type":"text","text":"answer two"}]}"#,
+            ),
+            crate::tests::user("use lookup"),
+        ];
+        let req = crate::tests::body(&model, &rows);
+        let key = if model.mistral() { "messages" } else { "contents" };
+        let history = req.root().get(key).unwrap();
+        assert_eq!(history.len(), 5);
+        for (i, expected) in
+            ["print('a')", "answer one", "continue here", "answer two", "use lookup"].iter().enumerate()
+        {
+            assert!(history.at(i).unwrap().raw().contains(expected));
+        }
+        for expected in ["plan one", "plan two"] {
+            assert!(req.raw().contains(expected));
+        }
+        for hidden in ["c2ln", "thinking", "thoughtSignature"] {
+            assert!(!req.raw().contains(hidden));
+        }
+        let reply = Decoder::new(&model, 123).decode(raw.as_bytes()).unwrap();
+        let Content::Blocks(b) = reply.message().unwrap().content().unwrap() else { panic!("blocks") };
+        let id = b.at(2).unwrap().tool_call().unwrap().id().unwrap();
+        rows.push(SessionRow::parse(reply.raw()).unwrap());
+        rows.push(crate::tests::result(&id, "lookup result", false));
+        rows.push(crate::tests::user("back again"));
+        // Test-only Chat Completions view over the saved rows.
+        let chat = crate::tests::messages(&rows)
+            .iter()
+            .map(|m| {
+                let (role, extra) = match m.role().unwrap() {
+                    codedive_message::Role::Assistant => {
+                        let Content::Blocks(parts) = m.content().unwrap() else { panic!("blocks") };
+                        let mut calls = vec![];
+                        for tool in parts.iter().filter_map(|b| b.tool_call()) {
+                            calls.push(format!(
+                                r#"{{"id":{},"type":"function","function":{{"name":{},"arguments":{}}}}}"#,
+                                quote(&tool.id().unwrap()),
+                                quote(&tool.name().unwrap()),
+                                quote(tool.arguments().unwrap().raw())
+                            ));
+                        }
+                        (
+                            "assistant",
+                            if calls.is_empty() {
+                                String::new()
+                            } else {
+                                format!(r#","tool_calls":[{}]"#, calls.join(","))
+                            },
+                        )
+                    }
+                    codedive_message::Role::ToolResult => (
+                        "tool",
+                        format!(r#","tool_call_id":{}"#, quote(&m.tool_result().unwrap().tool_call_id().unwrap())),
+                    ),
+                    _ => ("user", String::new()),
+                };
+                format!(r#"{{"role":"{role}","content":{}{extra}}}"#, quote(&m.text().unwrap()))
+            })
+            .collect::<Vec<_>>();
+        let back = json(&format!(r#"{{"messages":[{}]}}"#, chat.join(","))).unwrap();
+        let list = back.root().get("messages").unwrap();
+        assert_eq!(list.len(), 8);
+        for (i, s) in [
+            "print('a')",
+            "answer one",
+            "continue here",
+            "answer two",
+            "use lookup",
+            "tool says a",
+            "lookup result",
+            "back again",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(string(list.at(i).unwrap(), "content").unwrap(), *s);
+        }
+        assert_eq!(string(list.at(5).unwrap().get("tool_calls").unwrap().at(0).unwrap(), "id").unwrap(), id);
+        assert_eq!(string(list.at(6).unwrap(), "tool_call_id").unwrap(), id);
+        assert!(!back.raw().contains("Signature"));
+        assert_eq!(reply.raw(), rows[5].raw());
+    }
+}
+
+#[test]
+fn switching_google_endpoints_strips_signatures_even_for_identical_model_ids() {
+    let source = crate::tests::model(Api::Gemini);
+    let target = Model::new(Api::Vertex, &source.provider, &source.id);
+    let row = Decoder::new(&source, 1).decode(GEMINI_JSON.as_bytes()).unwrap();
+    let doc = crate::tests::body(&target, &[crate::tests::user("again"), row]);
+    for absent in ["thoughtSignature", r#""thought":true"#, "Y2FsbA=="] {
+        assert!(!doc.raw().contains(absent));
+    }
+    assert!(doc.raw().contains("plan α") && doc.raw().contains("tool says a"));
+}
+
+#[test]
+fn generated_google_call_ids_are_unique_in_one_turn() {
+    let wire=br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"run","id":"old"}},{"functionCall":{"name":"run","id":"old"}},{"functionCall":{"name":"run"}}]},"finishReason":"STOP"}]}"#;
+    let model = crate::tests::model(Api::Gemini);
+    let row = Decoder::new(&model, 42).decode(wire).unwrap();
+    let Content::Blocks(b) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
+    let ids: Vec<_> = b.iter().map(|x| x.tool_call().unwrap().id().unwrap()).collect();
+    assert_eq!(ids, ["old", "run_42_1", "run_42_2"]);
+}
+
+#[test]
+fn complete_mistral_calls_use_array_position_instead_of_shared_zero_index() {
+    let wire=br#"{"choices":[{"message":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":{}}},{"index":0,"id":"b","function":{"name":"two","arguments":{}}}]},"finish_reason":"tool_calls"}]}"#;
+    let model = crate::tests::model(Api::Mistral);
+    let row = Decoder::new(&model, 42).decode(wire).unwrap();
+    let Content::Blocks(b) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
+    assert_eq!(b.len(), 2);
+    assert_eq!(b.at(1).unwrap().tool_call().unwrap().name().unwrap(), "two");
+}
