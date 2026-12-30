@@ -392,6 +392,19 @@ fn matches_process(stat: &str, pid: u32, start: Option<u64>) -> io::Result<bool>
     Ok(state != "Z" && start.is_none_or(|value| value == ticks))
 }
 
+fn listener_path(mut line: &str) -> Option<&str> {
+    // Only the seven procfs columns are padded. Spaces in the address are data.
+    for column in 0..7 {
+        let (field, rest) = line.trim_start_matches(' ').split_once(' ')?;
+        // Established peers retain the address after the listener closes.
+        if (column == 3 && field != "00010000") || (column == 4 && field != "0001") {
+            return None;
+        }
+        line = rest;
+    }
+    Some(line)
+}
+
 impl LivenessProbe for Local {
     fn process_alive(&self, pid: u32, start: Option<u64>) -> io::Result<bool> {
         if pid == 0 { return Err(invalid()); }
@@ -413,10 +426,7 @@ impl LivenessProbe for Local {
             let table = fs::read("/proc/net/unix")?;
             for raw in table.split(|b| *b == b'\n') {
                 let Ok(line) = std::str::from_utf8(raw) else { continue; };
-                // Established connections retain the same address after the listener closes.
-                let mut fields = line.splitn(8, ' ');
-                if fields.nth(3) != Some("00010000") || fields.next() != Some("0001") { continue; }
-                let Some(bound) = fields.nth(2) else { continue; };
+                let Some(bound) = listener_path(line) else { continue; };
                 if bound == address || (bound.starts_with("/proc/") && bound.ends_with(name)
                     && fs::canonicalize(bound).ok().as_deref() == Some(path)) {
                     return Ok(true);
@@ -1033,6 +1043,18 @@ mod tests {
     }
 
     #[test]
+    fn padded_listener_columns_preserve_the_entire_path() {
+        let row = "0000: 00000002 00000000 00010000 0001 01  4566 /path/door.sock";
+        assert_eq!(listener_path(row), Some("/path/door.sock"));
+        let spaced = "0000:   00000002  00000000 00010000   0001 01     7 /a  b/door name.sock ";
+        assert_eq!(listener_path(spaced), Some("/a  b/door name.sock "));
+        assert_eq!(listener_path("0000: 2 0 00010000 0001 01 12345 /door.sock"), Some("/door.sock"));
+        assert_eq!(listener_path("0000: 2 0 00000000 0001 03  4566 /door.sock"), None);
+        assert_eq!(listener_path("0000: 2 0 00010000 0002 01  4566 /door.sock"), None);
+        assert_eq!(listener_path("0000: 2 0 00010000 0001 01  4566"), None);
+    }
+
+    #[test]
     fn connected_peer_does_not_make_dead_listener_live() {
         let home = Home::new("peer");
         let path = home.0.join("door.sock");
@@ -1072,10 +1094,14 @@ mod tests {
 
     #[test]
     fn active_door_survives_fix() {
-        let home = Home::new("live");
-        let _listener = home.socket("door.sock");
+        let home = Home::new("live  door");
+        let listener = home.socket("door.sock");
         assert!(run(&home.logs(), &["status"]).contains("door running"));
         assert!(run(&home.logs(), &["doctor", "--fix"]).contains("No stale"));
+        if std::env::consts::OS == "linux" {
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        }
         assert!(UnixStream::connect(home.0.join("door.sock")).is_ok());
     }
 
