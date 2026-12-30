@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+
+//! Offline integration test. Only this executable needs child supervision.
+use codedive_oauth::{Client, Error, Profile};
+use codedive_sys::{Child, Program, State};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn random() -> String {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom").unwrap().read_exact(&mut bytes).unwrap();
+    format!("{:032x}", u128::from_le_bytes(bytes))
+}
+
+struct Trial(PathBuf);
+impl Drop for Trial {
+    fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+}
+
+fn client<'a>(base: &'a str, token: &'a str, device: &'a str, dir: &Path) -> Client<'a> {
+    Client::new(Profile {
+        client_id: "loopback-test", scope: "read", authorization_endpoint: None,
+        device_authorization_endpoint: Some(device), token_endpoint: token, resource_origin: base,
+    }, dir).unwrap()
+}
+
+fn worker(base: &str, denied: bool) {
+    assert!(std::env::vars_os().next().is_none());
+    let token = format!("{}/token", base);
+    let device = format!("{}/device", base);
+    let client = client(base, &token, &device, Path::new("."));
+    io::stdout().write_all(b"R").unwrap();
+    io::stdout().flush().unwrap();
+    io::stdin().read_exact(&mut [0]).unwrap();
+    if denied {
+        let error = client.get("/resource").err().unwrap();
+        assert!(error == Error::SignInRequired);
+        eprintln!("{}", error);
+    } else {
+        let reply = client.get("/resource").unwrap();
+        assert!(reply.status == 200 && reply.body == b"ok");
+    }
+}
+
+fn receive(listener: &TcpListener) -> (TcpStream, String, String) {
+    let start = Instant::now();
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && start.elapsed().as_secs() < 45 =>
+                thread::sleep(Duration::from_millis(2)),
+            _ => panic!("probe server timed out"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8];
+        socket.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+        assert!(bytes.len() < 8192);
+    }
+    let head = String::from_utf8(bytes).unwrap();
+    assert!(head.contains("\r\nUser-Agent: codedive/0.1.0\r\n"));
+    let n = head.lines().find_map(|s| s.strip_prefix("Content-Length: "))
+        .unwrap_or("0").parse::<usize>().unwrap();
+    assert!(n < 8192);
+    let mut body = vec![0u8; n];
+    socket.read_exact(&mut body).unwrap();
+    (socket, head, String::from_utf8(body).unwrap())
+}
+
+fn respond(mut socket: TcpStream, status: u16, body: &str) {
+    write!(socket, "HTTP/1.1 {} Test\r\nContent-Length: {}\r\n\r\n{}", status, body.len(), body).unwrap();
+}
+
+fn grant(access: &str, refresh: &str, lifetime: u64) -> String {
+    format!(r#"{{"token_type":"Bearer","access_token":"{}","refresh_token":"{}","expires_in":{}}}"#,
+        access, refresh, lifetime)
+}
+
+fn gather(child: &mut Child, ready: bool) -> Vec<u8> {
+    let start = Instant::now();
+    let mut bytes = Vec::new();
+    loop {
+        let state = child.poll(|_, part| { bytes.extend_from_slice(part); Ok(()) }).unwrap();
+        if let State::Complete(exit) = state {
+            assert!(!ready && exit.code == Some(0));
+            return bytes;
+        }
+        if ready && bytes == b"R" { return bytes; }
+        assert!(start.elapsed().as_secs() < 60);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn race(denied: bool) {
+    let count = if denied { 1 } else { 10 };
+    let trial = Trial(std::env::temp_dir().join(format!("oauth-{}", random())));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let token = format!("{}/token", base);
+    let device = format!("{}/device", base);
+    let account = client(&base, &token, &device, &trial.0);
+    let old = random();
+    let refresh = random();
+    let fresh = random();
+    let rotated = random();
+    let initial = grant(&old, &refresh, 3);
+    let first = listener.try_clone().unwrap();
+    let issuer = thread::spawn(move || {
+        let (socket, head, _) = receive(&first);
+        assert!(head.starts_with("POST /device "));
+        respond(socket, 200, r#"{"device_code":"pending-device","user_code":"USER-TEST","verification_uri":"https://example.invalid/device","expires_in":30,"interval":1}"#);
+        let (socket, head, body) = receive(&first);
+        assert!(head.starts_with("POST /token ") && body.contains("device_code=pending-device"));
+        respond(socket, 200, &initial);
+    });
+    account.device().unwrap().poll(Duration::from_secs(20)).unwrap();
+    let _ = issuer.join();
+    let issued = Instant::now();
+    let key = trial.0.join("credentials.json");
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+    assert!(mode(&trial.0) == 0o700 && mode(&key) == 0o600);
+    let mut children = Vec::new();
+    for _ in 0..count {
+        let command = Program {
+            path: PathBuf::from("/proc/self/exe"), cwd: trial.0.clone(),
+            args: vec![if denied { "denied" } else { "worker" }.to_string(), base.clone()],
+            env: Vec::new(), timeout: Duration::from_secs(90),
+        };
+        children.push(Child::start(&command).unwrap());
+    }
+    // Every process has opened the account before a single one may request a token.
+    for child in &mut children {
+        assert!(gather(child, true) == b"R");
+        let env = fs::read(format!("/proc/{}/environ", child.pid())).unwrap();
+        assert!(env.is_empty());
+    }
+    thread::sleep(Duration::from_secs(3).saturating_sub(issued.elapsed()));
+    for child in &mut children {
+        assert_eq!(child.write(b"!").unwrap(), 1);
+        child.close_input();
+    }
+
+    let mut renewals = 0;
+    let mut authorized = 0;
+    while authorized < count {
+        let (socket, head, body) = receive(&listener);
+        let request_line = head.lines().next().unwrap();
+        for secret in [&old, &refresh, &fresh, &rotated] {
+            assert!(!request_line.contains(secret.as_str()));
+        }
+        if head.starts_with("POST /token ") {
+            renewals += 1;
+            assert_eq!(renewals, 1);
+            assert!(body == format!("grant_type=refresh_token&refresh_token={}&client_id=loopback-test", refresh));
+            thread::sleep(Duration::from_millis(150));
+            if denied {
+                respond(socket, 400, &format!(r#"{{"error":"invalid_grant","error_description":"{}"}}"#, refresh));
+                break;
+            }
+            respond(socket, 200, &grant(&fresh, &rotated, 3600));
+        } else {
+            assert!(head.starts_with("GET /resource HTTP/1.1\r\n") && body.is_empty());
+            assert!(head.contains(&format!("Authorization: Bearer {}\r\n", fresh)));
+            assert!(!head.contains(&old) && !head.contains(&refresh) && !head.contains(&rotated));
+            authorized += 1;
+            respond(socket, 200, "ok");
+        }
+    }
+    assert_eq!(renewals, 1);
+    for child in &mut children {
+        let output = gather(child, false);
+        if denied { assert!(output == b"Please sign in again\n"); } else { assert!(output.is_empty()); }
+    }
+    assert!(listener.accept().is_err());
+    if denied {
+        assert!(!key.exists());
+        assert!(account.get("/resource").err() == Some(Error::SignInRequired));
+    } else {
+        assert_eq!(authorized, 10);
+        assert_eq!(mode(&key), 0o600);
+        let content = fs::read_to_string(&key).unwrap();
+        assert!(content.contains(&fresh) && content.contains(&rotated));
+        assert!(!content.contains(&old) && !content.contains(&refresh));
+    }
+    for entry in fs::read_dir(&trial.0).unwrap() {
+        let path = entry.unwrap().path();
+        if path != key {
+            assert!(path == trial.0.join("refresh.lock") && fs::read(path).unwrap().is_empty());
+        }
+    }
+    println!("PASS workers={} renewal_posts={} authenticated={} reauth={} isolation=ok",
+        count, renewals, authorized, denied);
+}
+
+fn main() {
+    if codedive_sys::monitor_entry().unwrap() { return; }
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("worker") => worker(&args.next().unwrap(), false),
+        Some("denied") => worker(&args.next().unwrap(), true),
+        None => { race(false); race(true); }
+        _ => panic!("unexpected probe arguments"),
+    }
+}

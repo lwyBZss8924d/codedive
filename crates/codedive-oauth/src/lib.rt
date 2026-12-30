@@ -1,0 +1,1356 @@
+#![dialect(Rust)]
+
+//! OAuth. Configure one trusted profile per private directory.
+//! The sign-in UI gets only the browser URL or the user-facing device instructions.
+//! Access and refresh tokens stay inside the store and transport.
+//! Choose a trusted existing parent on a local filesystem
+//! that supports file locking. Use browser().finish(timeout) or device().poll(timeout)
+//! before get(path). Reopening the same profile and directory reuses the grant.
+//! Endpoints use HTTP/1.1 over system-trusted TLS or explicit loopback HTTP.
+use codedive_json::{Document, Kind, Value, quote};
+use oauth_pkce::{base64url, challenge};
+use oauth_policy::{needs_refresh, valid_state};
+use oauth_wire::Endpoint;
+pub use oauth_wire::Reply;
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const REQUEST: Duration = Duration::from_secs(15);
+const SKEW: u64 = 60;
+const MAX_FILE: u64 = 128 * 1024;
+const MAX_HEAD: usize = 8192;
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Never attach a remote response, callback URL, request body or token to an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Configuration, Random, Callback, State, Denied, Expired, Timeout, Transport,
+    InvalidResponse, Storage, Busy, SignInRequired,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Configuration => "Invalid OAuth configuration",
+            Self::Random => "Secure randomness unavailable",
+            Self::Callback => "Invalid sign-in callback",
+            Self::State => "Sign-in state missing or mismatched",
+            Self::Denied => "Sign-in denied",
+            Self::Expired => "Device code expired",
+            Self::Timeout => "Sign-in timed out",
+            Self::Transport => "Account service unavailable",
+            Self::InvalidResponse => "Invalid account service response",
+            Self::Storage => "Cannot access private credential store",
+            Self::Busy => "Credential store busy",
+            Self::SignInRequired => "Please sign in again",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub struct Profile<'a> {
+    pub client_id: &'a str,
+    pub scope: &'a str,
+    pub authorization_endpoint: Option<&'a str>,
+    pub device_authorization_endpoint: Option<&'a str>,
+    pub token_endpoint: &'a str,
+    pub resource_origin: &'a str,
+}
+
+pub struct PkceConfig<'a> {
+    pub callback_port: Option<u16>,
+    pub callback_host: &'a str,
+    pub callback_path: &'a str,
+}
+
+impl Default for PkceConfig<'_> {
+    fn default() -> Self {
+        Self { callback_port: None, callback_host: "127.0.0.1", callback_path: "/callback" }
+    }
+}
+
+/// Applied only to the token endpoint, never the authorization URL or the store.
+#[derive(Default)]
+pub struct TokenOptions<'a> {
+    pub json: bool,
+    pub client_secret: Option<&'a str>,
+    pub headers: &'a [(&'a str, &'a str)],
+}
+
+pub struct Client<'a> {
+    profile: Profile<'a>,
+    token: Endpoint,
+    resource: Endpoint,
+    store: Store,
+    options: TokenOptions<'a>,
+}
+
+fn random() -> Result<[u8; 43]> {
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(|_| Error::Random)?;
+    Ok(base64url(&bytes))
+}
+
+fn ascii(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| Error::InvalidResponse)
+}
+
+fn form(fields: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for &(key, value) in fields {
+        if !out.is_empty() { out.push('&'); }
+        out.push_str(key);
+        out.push('=');
+        for b in value.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                out.push(b as char);
+            } else if b == b' ' {
+                out.push('+');
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+fn decode(value: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut input = value.bytes();
+    while let Some(b) = input.next() {
+        bytes.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let mut hex = || input.next().and_then(|c| (c as char).to_digit(16)).ok_or(Error::Callback);
+                (hex()? * 16 + hex()?) as u8
+            }
+            _ => b,
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| Error::Callback)?;
+    if text.chars().any(char::is_control) { return Err(Error::Callback); }
+    Ok(text)
+}
+
+fn object(bytes: &[u8]) -> Result<Document> {
+    let doc = Document::parse_bytes(bytes).map_err(|_| Error::InvalidResponse)?;
+    let root = doc.root();
+    let mut names = std::collections::BTreeSet::new();
+    if root.kind() != Kind::Object || root.members().any(|(name, _)| !names.insert(name)) {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(doc)
+}
+
+fn text(v: Value<'_>, key: &str) -> Result<String> {
+    v.get(key).and_then(Value::text)
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .ok_or(Error::InvalidResponse)
+}
+
+fn optional(v: Value<'_>, key: &str) -> Result<Option<String>> {
+    if v.get(key).is_none() { Ok(None) } else { text(v, key).map(Some) }
+}
+
+fn seconds(v: Value<'_>, key: &str) -> Result<u64> {
+    v.get(key).and_then(Value::unsigned).filter(|n| *n > 0).ok_or(Error::InvalidResponse)
+}
+
+fn now() -> Result<u64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).map_err(|_| Error::Storage)
+}
+
+fn exchange(endpoint: &Endpoint, fields: &[(&str, &str)], limit: Duration) -> Result<Reply> {
+    endpoint.post(&form(fields), REQUEST.min(limit)).map_err(|_| Error::Transport)
+}
+
+impl<'a> Client<'a> {
+    pub fn new(profile: Profile<'a>, directory: &Path) -> Result<Self> {
+        let p = &profile;
+        if p.client_id.trim().is_empty() || p.client_id.chars().any(char::is_control)
+            || p.scope.chars().any(char::is_control)
+            || p.authorization_endpoint.is_none() && p.device_authorization_endpoint.is_none() {
+            return Err(Error::Configuration);
+        }
+        for url in [p.authorization_endpoint, p.device_authorization_endpoint].into_iter().flatten() {
+            if url.contains('?') || Endpoint::parse(url).is_none() { return Err(Error::Configuration); }
+        }
+        let token = Endpoint::parse(p.token_endpoint).ok_or(Error::Configuration)?;
+        let resource = Endpoint::parse(p.resource_origin).ok_or(Error::Configuration)?;
+        if p.resource_origin.split_once("://").ok_or(Error::Configuration)?.1.contains(['/', '?']) {
+            return Err(Error::Configuration);
+        }
+        let binding = [p.client_id, p.token_endpoint, p.resource_origin, p.scope,
+            p.authorization_endpoint.unwrap_or(""), p.device_authorization_endpoint.unwrap_or("")].join("\n");
+        let store = Store::open(directory, binding)?;
+        Ok(Self { profile, token, resource, store, options: TokenOptions::default() })
+    }
+
+    pub fn with_token_options(mut self, options: TokenOptions<'a>) -> Result<Self> {
+        if options.client_secret.is_some_and(|s| s.is_empty() || s.chars().any(char::is_control))
+            || !oauth_wire::valid_headers(options.headers) { return Err(Error::Configuration); }
+        self.options = options;
+        Ok(self)
+    }
+
+    fn token_request(&self, fields: &[(&str, &str)], limit: Duration) -> Result<Reply> {
+        let mut params = fields.to_vec();
+        if let Some(secret) = self.options.client_secret { params.push(("client_secret", secret)); }
+        let body = if self.options.json {
+            let pairs = params.iter().map(|(k, v)| format!("{}:{}", quote(k), quote(v)));
+            format!("{{{}}}", pairs.collect::<Vec<_>>().join(","))
+        } else {
+            form(&params)
+        };
+        self.token.post_with(&body, self.options.json, self.options.headers, REQUEST.min(limit))
+            .map_err(|_| Error::Transport)
+    }
+
+    pub fn browser(&self) -> Result<Browser<'_>> {
+        self.browser_with(PkceConfig::default())
+    }
+
+    pub fn browser_with(&self, config: PkceConfig<'_>) -> Result<Browser<'_>> {
+        self.begin(config, true)
+    }
+
+    /// A remote browser can redirect to a fixed loopback URI without a local listener.
+    pub fn manual(&self, config: PkceConfig<'_>) -> Result<Browser<'_>> {
+        self.begin(config, false)
+    }
+
+    fn begin(&self, config: PkceConfig<'_>, listen: bool) -> Result<Browser<'_>> {
+        let url = self.profile.authorization_endpoint.ok_or(Error::Configuration)?;
+        let PkceConfig { callback_host: host, callback_port, callback_path: path } = config;
+        let ip = match host {
+            "localhost" | "127.0.0.1" => "127.0.0.1",
+            "[::1]" => "[::1]",
+            _ => return Err(Error::Configuration),
+        };
+        if !path.starts_with('/') || path.starts_with("//") || path.split('/').any(|x| x == "." || x == "..")
+            || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-~.".contains(&b)) {
+            return Err(Error::Configuration);
+        }
+        let mut port = callback_port.unwrap_or(0);
+        let listener = if listen {
+            let socket = TcpListener::bind(format!("{ip}:{port}")).map_err(|_| Error::Callback)?;
+            socket.set_nonblocking(true).map_err(|_| Error::Callback)?;
+            port = socket.local_addr().map_err(|_| Error::Callback)?.port();
+            Some(socket)
+        } else {
+            if port == 0 { return Err(Error::Configuration); }
+            None
+        };
+        let authority = format!("{host}:{port}");
+        let redirect = format!("http://{authority}{path}");
+
+        let state = ascii(&random()?)?.to_string();
+        let verifier = random()?;
+        let query = form(&[
+            ("response_type", "code"), ("client_id", self.profile.client_id),
+            ("redirect_uri", &redirect), ("code_challenge", ascii(&challenge(&verifier))?),
+            ("code_challenge_method", "S256"), ("state", &state), ("scope", self.profile.scope),
+        ]);
+        Ok(Browser { client: self, listener, authority, path: path.to_string(), redirect, verifier, state,
+            authorization_url: format!("{}?{}", url, query) })
+    }
+
+    pub fn device(&self) -> Result<Device<'_>> {
+        let url = self.profile.device_authorization_endpoint.ok_or(Error::Configuration)?;
+        let endpoint = Endpoint::parse(url).ok_or(Error::Configuration)?;
+        let started = Instant::now();
+        let reply = exchange(&endpoint, &[("client_id", self.profile.client_id), ("scope", self.profile.scope)], REQUEST)?;
+        if reply.status != 200 { return Err(Error::Denied); }
+        let doc = object(&reply.body)?;
+        let v = doc.root();
+        if v.get("error").is_some() { return Err(Error::Denied); }
+        let code = text(v, "device_code")?;
+        let user_code = text(v, "user_code")?;
+        let uri = text(v, "verification_uri")?;
+        let complete = optional(v, "verification_uri_complete")?;
+        for target in std::iter::once(&uri).chain(complete.iter()) {
+            if Endpoint::parse(target).is_none() || target.contains(&code)
+                || decode(target).map_err(|_| Error::InvalidResponse)?.contains(&code) {
+                return Err(Error::InvalidResponse);
+            }
+        }
+        if user_code.contains(&code) { return Err(Error::InvalidResponse); }
+        let interval = if v.get("interval").is_some() { seconds(v, "interval")? } else { 5 };
+        Ok(Device { client: self, started, code, user_code, verification_uri: uri,
+            verification_uri_complete: complete, interval,
+            lifetime: Duration::from_secs(seconds(v, "expires_in")?) })
+    }
+
+    /// The resource host is fixed by the profile, even when a caller supplies the path.
+    pub fn get(&self, path: &str) -> Result<Reply> {
+        let grant = self.current()?;
+        if now()? >= grant.expires { return Err(Error::SignInRequired); }
+        self.resource.get(path, &grant.access, grant.expires, REQUEST)
+            .map_err(|_| Error::Transport)
+    }
+}
+
+
+/// One authorization session. Consuming it also closes its listener on every error.
+pub struct Browser<'a> {
+    client: &'a Client<'a>,
+    listener: Option<TcpListener>,
+    authority: String,
+    path: String,
+    redirect: String,
+    state: String,
+    verifier: [u8; 43],
+    pub authorization_url: String,
+}
+
+fn callback(head: &str, authority: &str, route: &str, expected: &str) -> Result<String> {
+    let mut lines = head.split("\r\n");
+    let line = lines.next().ok_or(Error::Callback)?;
+    let path = line.strip_prefix("GET ").and_then(|s| s.strip_suffix(" HTTP/1.1"))
+        .filter(|s| s.bytes().all(|b| b.is_ascii_graphic()) && !s.contains('#'))
+        .ok_or(Error::Callback)?;
+    let query = path.strip_prefix(route).and_then(|s| s.strip_prefix('?')).ok_or(Error::Callback)?;
+    let mut host = None;
+    for line in lines {
+        if line.is_empty() { break; }
+        let (key, value) = line.split_once(':').ok_or(Error::Callback)?;
+        if key.trim() != key || key.is_empty() || value.contains(['\n', '\r']) {
+            return Err(Error::Callback);
+        }
+        if key.eq_ignore_ascii_case("host") && host.replace(value.trim()).is_some() {
+            return Err(Error::Callback);
+        }
+    }
+    if host != Some(authority) { return Err(Error::Callback); }
+    parse_query(query, expected)
+}
+
+fn parse_query(query: &str, expected: &str) -> Result<String> {
+    if query.contains('#') { return Err(Error::Callback); }
+    let mut params = std::collections::BTreeMap::new();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').ok_or(Error::Callback)?;
+        if params.insert(decode(key)?, decode(value)?).is_some() { return Err(Error::Callback); }
+    }
+    let state = params.remove("state").ok_or(Error::State)?;
+    if !valid_state(expected, &state) { return Err(Error::State); }
+    if params.contains_key("error") { return Err(Error::Denied); }
+    params.remove("code").filter(|s| !s.trim().is_empty()).ok_or(Error::Callback)
+}
+
+fn receive(stream: &mut TcpStream, start: Instant, limit: Duration) -> Result<String> {
+    stream.set_nonblocking(false).map_err(|_| Error::Callback)?;
+    let mut bytes = Vec::new();
+    let mut buf = [0; 1024];
+    while bytes.len() < MAX_HEAD {
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() { return Err(Error::Timeout); }
+        stream.set_read_timeout(Some(left)).map_err(|_| Error::Callback)?;
+        let n = stream.read(&mut buf).map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+            _ => Error::Callback,
+        })?;
+        if n == 0 { break; }
+        bytes.extend_from_slice(&buf[..n]);
+        if bytes.len() <= MAX_HEAD && bytes.ends_with(b"\r\n\r\n") {
+            return String::from_utf8(bytes).map_err(|_| Error::Callback);
+        }
+    }
+    Err(Error::Callback)
+}
+
+impl Browser<'_> {
+    /// Only explicit manual input accepts a bare code. URL and form pastes require state.
+    pub fn parse_redirect_input(&self, input: &str) -> Result<String> {
+        let value = input.trim();
+        if value.is_empty() || value.len() > MAX_HEAD || value.chars().any(char::is_control) {
+            return Err(Error::Callback);
+        }
+        if let Some(query) = value.strip_prefix(&self.redirect).and_then(|s| s.strip_prefix('?')) {
+            return parse_query(query, &self.state);
+        }
+        if value.contains("://") || value.contains('?') { return Err(Error::Callback); }
+        if value.contains('&') || value.starts_with("code=") || value.starts_with("error=") || value.starts_with("state=") {
+            return parse_query(value, &self.state);
+        }
+        if let Some((code, state)) = value.split_once('#') {
+            if !valid_state(&self.state, state) { return Err(Error::State); }
+            if code.trim().is_empty() { return Err(Error::Callback); }
+            return Ok(code.to_string());
+        }
+        if value.chars().any(char::is_whitespace) { return Err(Error::Callback); }
+        Ok(value.to_string())
+    }
+
+    pub fn finish_input(self, input: &str) -> Result<()> {
+        let code = self.parse_redirect_input(input)?;
+        self.redeem(&code)
+    }
+
+    fn redeem(&self, code: &str) -> Result<()> {
+        let issued = now()?;
+        let mut fields = vec![
+            ("grant_type", "authorization_code"), ("code", code),
+            ("client_id", self.client.profile.client_id), ("redirect_uri", self.redirect.as_str()),
+            ("code_verifier", ascii(&self.verifier)?),
+        ];
+        if self.client.options.json { fields.push(("state", &self.state)); }
+        let reply = self.client.token_request(&fields, REQUEST)?;
+        if reply.status != 200 { return Err(Error::Denied); }
+        self.client.save_login(&reply, issued)
+    }
+
+    pub fn finish(mut self, timeout: Duration) -> Result<()> {
+        let listener = self.listener.take().ok_or(Error::Callback)?;
+        let start = Instant::now();
+        let mut stream = loop {
+            if start.elapsed() >= timeout { return Err(Error::Timeout); }
+            match listener.accept() {
+                Ok((stream, peer)) if peer.ip().is_loopback() => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => sleep(Duration::from_millis(5)),
+                _ => return Err(Error::Callback),
+            }
+        };
+        drop(listener);
+        let code = receive(&mut stream, start, timeout).and_then(|head| callback(&head, &self.authority, &self.path, &self.state));
+        let status = if code.is_ok() { "200 OK" } else { "400 Bad Request" };
+        if stream.set_write_timeout(Some(Duration::from_secs(1))).is_ok() {
+            let _ = write!(stream, "HTTP/1.1 {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status);
+        }
+        drop(stream);
+        self.redeem(&code?)
+    }
+}
+
+pub struct Device<'a> {
+    client: &'a Client<'a>,
+    code: String,
+    started: Instant,
+    lifetime: Duration,
+    interval: u64,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+}
+
+impl Device<'_> {
+    /// A caller deadline limits both the number of requests and time at a silent peer.
+    pub fn poll(self, timeout: Duration) -> Result<()> {
+        let start = Instant::now();
+        let lifetime = self.lifetime.saturating_sub(self.started.elapsed());
+        let expired = if lifetime <= timeout { Error::Expired } else { Error::Timeout };
+        let limit = timeout.min(lifetime);
+        let left = || limit.saturating_sub(start.elapsed());
+        let mut interval = self.interval;
+        loop {
+            let wait = Duration::from_secs(interval);
+            if wait >= left() { return Err(expired); }
+            sleep(wait);
+            let remaining = left();
+            if remaining.is_zero() { return Err(expired); }
+            let issued = now()?;
+            let reply = self.client.token_request(&[
+                ("grant_type", DEVICE_GRANT), ("device_code", &self.code),
+                ("client_id", self.client.profile.client_id),
+            ], remaining)?;
+            if left().is_zero() { return Err(expired); }
+            if !matches!(reply.status, 200 | 400) { return Err(Error::Denied); }
+            let doc = object(&reply.body)?;
+            let v = doc.root();
+            match optional(v, "error")?.as_deref() {
+                None if reply.status == 200 => return self.client.save_login(&reply, issued),
+                Some("authorization_pending") => {}
+                Some("slow_down") => interval = interval.checked_add(5).ok_or(Error::Expired)?,
+                Some("expired_token") => return Err(Error::Expired),
+                _ => return Err(Error::Denied),
+            }
+        }
+    }
+}
+
+
+// A token never implements Display or Debug. Refresh responses may omit a new
+// refresh token or scope, in which case the previous grant still supplies it.
+struct Grant {
+    access: String,
+    refresh: Option<String>,
+    scope: String,
+    issued: u64,
+    expires: u64,
+}
+
+fn token_fields(v: Value<'_>) -> Result<(String, Option<String>)> {
+    if v.get("error").is_some() || !text(v, "token_type")?.eq_ignore_ascii_case("Bearer") {
+        return Err(Error::InvalidResponse);
+    }
+    let access = text(v, "access_token")?;
+    let value = access.trim_end_matches('=');
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b)) {
+        return Err(Error::InvalidResponse);
+    }
+    Ok((access, optional(v, "refresh_token")?))
+}
+
+impl Grant {
+    fn issued(v: Value<'_>, issued: u64, old: Option<String>, scope: &str) -> Result<Self> {
+        let (access, refresh) = token_fields(v)?;
+        let scope = optional(v, "scope")?.unwrap_or_else(|| scope.to_string());
+        let lifetime = if v.get("expires_in").is_none() { 3600 } else { seconds(v, "expires_in")? };
+        let expires = issued.checked_add(lifetime).ok_or(Error::InvalidResponse)?;
+        if expires <= now()? { return Err(Error::InvalidResponse); }
+        Ok(Self { access, refresh: refresh.or(old), scope, issued, expires })
+    }
+
+    fn encode(&self, binding: &str) -> String {
+        let refresh = match &self.refresh {
+            Some(value) => format!(r#","refresh_token":{}"#, quote(value)),
+            None => String::new(),
+        };
+        format!(concat!(
+            r#"{{"profile":{},"access_token":{},"token_type":"Bearer","scope":{},"#,
+            r#""issued_at":{},"expires_at":{}{}}}"#
+        ), quote(binding), quote(&self.access), quote(&self.scope), self.issued, self.expires, refresh)
+    }
+
+    fn stored(bytes: &[u8], binding: &str) -> Result<Self> {
+        let doc = object(bytes)?;
+        let v = doc.root();
+        if v.get("profile").and_then(Value::text).as_deref() != Some(binding) { return Err(Error::SignInRequired); }
+        let (access, refresh) = token_fields(v)?;
+        let issued = v.get("issued_at").and_then(Value::unsigned).ok_or(Error::Storage)?;
+        let expires = seconds(v, "expires_at")?;
+        if expires <= issued { return Err(Error::Storage); }
+        let scope = v.get("scope").and_then(Value::text).ok_or(Error::Storage)?;
+        Ok(Self { access, refresh, scope, issued, expires })
+    }
+}
+
+struct Store {
+    dir: File,
+    root: PathBuf,
+    binding: String,
+}
+
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
+fn storage<T>(result: io::Result<T>) -> Result<T> { result.map_err(|_| Error::Storage) }
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+impl Store {
+    /// The parent must be trusted and stable. Resolve its aliases once.
+    fn open(path: &Path, binding: String) -> Result<Self> {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(Error::Storage),
+        }
+        let meta = storage(fs::symlink_metadata(path))?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 { return Err(Error::Storage); }
+        let root = storage(fs::canonicalize(path))?;
+        let dir = storage(File::open(&root))?;
+        if !same_file(&meta, &storage(dir.metadata())?) { return Err(Error::Storage); }
+        // A new private file records the effective filesystem owner on both hosts.
+        let name = root.join(format!(".owner-{}", ascii(&random()?)?));
+        let probe = storage(OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name))?;
+        let _cleanup = Temporary(name);
+        if meta.uid() != storage(probe.metadata())?.uid() { return Err(Error::Storage); }
+        Ok(Self { dir, root, binding })
+    }
+
+    fn path(&self, leaf: &str) -> Result<PathBuf> {
+        let root = storage(fs::symlink_metadata(&self.root))?;
+        if !root.is_dir() || root.mode() & 0o7777 != 0o700
+            || !same_file(&root, &storage(self.dir.metadata())?)
+            || storage(fs::canonicalize(&self.root))? != self.root {
+            return Err(Error::Storage);
+        }
+        let path = self.root.join(leaf);
+        if path.parent() != Some(self.root.as_path()) { return Err(Error::Storage); }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.uid() == root.uid() && m.nlink() == 1 &&
+                m.mode() & 0o7777 == 0o600 && storage(fs::canonicalize(&path))? == path => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(Error::Storage),
+        }
+        Ok(path)
+    }
+
+    fn verify(&self, file: &File, name: &str) -> Result<()> {
+        let named = storage(fs::symlink_metadata(self.path(name)?))?;
+        if !same_file(&named, &storage(file.metadata())?) { return Err(Error::Storage); }
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<File> {
+        let file = storage(OpenOptions::new().read(true).write(true).create(true)
+            .mode(0o600).open(self.path("refresh.lock")?))?;
+        self.verify(&file, "refresh.lock")?;
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    self.verify(&file, "refresh.lock")?;
+                    return Ok(file);
+                }
+                Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(30) =>
+                    sleep(Duration::from_millis(10)),
+                Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+                Err(_) => return Err(Error::Storage),
+            }
+        }
+    }
+
+    fn read(&self) -> Result<Grant> {
+        let file = match File::open(self.path("credentials.json")?) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::SignInRequired),
+            Err(_) => return Err(Error::Storage),
+        };
+        self.verify(&file, "credentials.json")?;
+        let mut bytes = Vec::new();
+        storage(file.take(MAX_FILE + 1).read_to_end(&mut bytes))?;
+        if bytes.len() as u64 > MAX_FILE { return Err(Error::Storage); }
+        Grant::stored(&bytes, &self.binding)
+    }
+
+    fn save(&self, grant: &Grant) -> Result<()> {
+        let bytes = grant.encode(&self.binding);
+        if bytes.len() as u64 > MAX_FILE { return Err(Error::InvalidResponse); }
+        let name = format!(".pending-{}", ascii(&random()?)?);
+        let path = self.path(&name)?;
+        let mut file = storage(OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path))?;
+        let temp = Temporary(path);
+        storage(file.set_permissions(Permissions::from_mode(0o600)))?;
+        self.verify(&file, &name)?;
+        storage(file.write_all(bytes.as_bytes()))?;
+        storage(file.sync_all())?;
+        self.verify(&file, &name)?;
+        storage(fs::rename(&temp.0, self.path("credentials.json")?))?;
+        storage(self.dir.sync_all())
+    }
+
+    fn revoke(&self) -> Result<()> {
+        storage(fs::remove_file(self.path("credentials.json")?))?;
+        storage(self.dir.sync_all())
+    }
+}
+
+impl Client<'_> {
+    fn save_login(&self, reply: &Reply, issued: u64) -> Result<()> {
+        let doc = object(&reply.body)?;
+        let _guard = self.store.lock()?;
+        let grant = Grant::issued(doc.root(), issued, None, self.profile.scope)?;
+        self.store.save(&grant)
+    }
+
+    fn current(&self) -> Result<Grant> {
+        // Re-read the grant and clock under the lock, including on a cache hit.
+        let _guard = self.store.lock()?;
+        let old = self.store.read()?;
+        let at = now()?;
+        // Short-lived grants must have a usable interval after renewal.
+        let skew = if old.refresh.is_some() { SKEW.min((old.expires - old.issued) / 2) } else { 0 };
+        if at >= old.issued && !needs_refresh(at, old.expires, skew) { return Ok(old); }
+        let refresh = old.refresh.as_deref().ok_or(Error::SignInRequired)?;
+        let reply = self.token_request(&[
+            ("grant_type", "refresh_token"), ("refresh_token", refresh),
+            ("client_id", self.profile.client_id),
+        ], REQUEST)?;
+        let invalid_grant = reply.status == 400 && object(&reply.body).is_ok_and(|d| {
+            d.root().get("error").and_then(Value::text).as_deref() == Some("invalid_grant")
+        });
+        if reply.status == 401 || invalid_grant {
+            self.store.revoke()?;
+            return Err(Error::SignInRequired);
+        }
+        if reply.status != 200 { return Err(Error::Transport); }
+        let doc = object(&reply.body)?;
+        let grant = Grant::issued(doc.root(), at, old.refresh, &old.scope)?;
+        self.store.save(&grant)?;
+        Ok(grant)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::thread;
+
+    struct Site {
+        dir: PathBuf,
+        base: String,
+        auth: String,
+        device: String,
+        token: String,
+        server: TcpListener,
+    }
+
+    impl Site {
+        fn new() -> Self {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            Self {
+                dir: std::env::temp_dir().join(ascii(&random().unwrap()).unwrap()),
+                auth: format!("{}/authorize", base),
+                device: format!("{}/device", base),
+                token: format!("{}/token", base),
+                base, server,
+            }
+        }
+
+        fn profile(&self) -> Profile<'_> {
+            Profile {
+                client_id: "public +client", scope: "read write",
+                authorization_endpoint: Some(&self.auth), device_authorization_endpoint: Some(&self.device),
+                token_endpoint: &self.token, resource_origin: &self.base,
+            }
+        }
+
+        fn client(&self) -> Client<'_> { Client::new(self.profile(), &self.dir).unwrap() }
+        fn key(&self) -> PathBuf { self.dir.join("credentials.json") }
+
+        fn serve<F>(&self, count: usize, mut reply: F) -> thread::JoinHandle<()>
+        where F: FnMut(usize, &str, &str) -> (u16, String) + Send + 'static {
+            let listener = self.server.try_clone().unwrap();
+            thread::spawn(move || {
+                for i in 0..count {
+                    let (mut stream, peer) = listener.accept().unwrap();
+                    assert!(peer.ip().is_loopback());
+                    stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                    let mut data = Vec::new();
+                    let mut byte = [0];
+                    while !data.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        data.push(byte[0]);
+                        assert!(data.len() < MAX_HEAD);
+                    }
+                    let head = ascii(&data).unwrap();
+                    assert!(head.contains("\r\nUser-Agent: codedive/0.1.0\r\n"));
+                    let size = head.lines().find_map(|s| s.strip_prefix("Content-Length: "))
+                        .unwrap_or("0").parse::<usize>().unwrap();
+                    assert!(size < MAX_HEAD);
+                    let mut form = vec![0; size];
+                    stream.read_exact(&mut form).unwrap();
+                    let (status, body) = reply(i, head, ascii(&form).unwrap());
+                    write!(stream, "HTTP/1.1 {} Test\r\nContent-Length: {}\r\n\r\n{}", status, body.len(), body).unwrap();
+                }
+            })
+        }
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); }
+    }
+
+    fn fields(form: &str) -> std::collections::BTreeMap<String, String> {
+        form.split('&').map(|p| {
+            let (k, v) = p.split_once('=').unwrap();
+            (decode(k).unwrap(), decode(v).unwrap())
+        }).collect()
+    }
+
+    fn visit(login: Browser<'_>, target: &str) -> Result<()> {
+        let authority = login.listener.as_ref().unwrap().local_addr().unwrap();
+        let mut socket = TcpStream::connect(authority).unwrap();
+        write!(socket, "GET {} HTTP/1.1\r\nHost: {}\r\n\r\n", target, login.authority).unwrap();
+        let result = login.finish(Duration::from_secs(2));
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(if result.is_ok() { "HTTP/1.1 200" } else { "HTTP/1.1 400" }));
+        assert!(!response.contains(target));
+        result
+    }
+
+    fn secret() -> String { ascii(&random().unwrap()).unwrap().to_string() }
+
+    fn issued(access: &str, refresh: &str) -> String {
+        format!(r#"{{"access_token":"{}","refresh_token":"{}","token_type":"Bearer","scope":"read","expires_in":3600}}"#, access, refresh)
+    }
+
+    fn permissions(site: &Site) {
+        for (p, mode) in [(site.dir.clone(), 0o700), (site.key(), 0o600), (site.dir.join("refresh.lock"), 0o600)] {
+            assert_eq!(fs::metadata(p).unwrap().mode() & 0o7777, mode);
+        }
+        assert_eq!(fs::read_dir(&site.dir).unwrap().count(), 2);
+        assert_eq!(fs::metadata(site.dir.join("refresh.lock")).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn rfc7636_appendix_b_s256() {
+        let verifier = b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert!(challenge(verifier) == *b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn random_material_is_fresh_and_url_safe() {
+        let site = Site::new();
+        let client = site.client();
+        let a = client.browser().unwrap();
+        let b = client.browser().unwrap();
+        assert!(a.verifier != b.verifier && a.state != b.state);
+        assert!(a.state.len() == 43 && a.state != ascii(&a.verifier).unwrap());
+        assert!(a.verifier.iter().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b)));
+    }
+
+    #[test]
+    fn state_comparison_is_exact() {
+        assert!(valid_state("Ωa", "Ωa"));
+        for (expected, state) in [("", ""), ("x", ""), ("a", "A"), ("x", "x "), ("é", "e\u{301}")] {
+            assert!(!valid_state(expected, state));
+        }
+    }
+
+    #[test]
+    fn expiry_equality_and_overflow() {
+        assert!(!needs_refresh(9, 20, 10));
+        assert!(needs_refresh(10, 20, 10));
+        assert!(needs_refresh(20, 20, 0));
+        assert!(needs_refresh(u64::MAX - 1, u64::MAX, 5));
+        assert!(!needs_refresh(0, u64::MAX, u64::MAX - 1));
+    }
+
+    #[test]
+    fn form_encodes_reserved_and_non_ascii_bytes() {
+        let encoded = form(&[("x", " +/%&=ñ")]);
+        assert_eq!(encoded, "x=+%2B%2F%25%26%3D%C3%B1");
+        assert_eq!(decode(&encoded[2..]).unwrap(), " +/%&=ñ");
+        for s in ["%0", "%FF", "%0A", "%zz"] { assert!(decode(s).is_err()); }
+    }
+
+    #[test]
+    fn browser_exchange_and_private_reopen() {
+        let site = Site::new();
+        let access = secret();
+        let refresh = secret();
+        let login_client = site.client();
+        let browser = login_client.browser().unwrap();
+        let auth = fields(browser.authorization_url.split_once('?').unwrap().1);
+        assert!(browser.authorization_url.starts_with(&format!("{}?", site.auth)));
+        assert!(auth.len() == 7 && auth["response_type"] == "code" && auth["client_id"] == "public +client");
+        assert!(auth["redirect_uri"] == browser.redirect && auth["scope"] == "read write");
+        assert!(auth["code_challenge_method"] == "S256");
+        assert!(!browser.authorization_url.contains(ascii(&browser.verifier).unwrap()));
+        let target = format!("/callback?state={}&code=a%2Bb%3Dc", auth["state"]);
+        let (token, next) = (access.clone(), refresh.clone());
+        let worker = site.serve(2, move |i, head, body| {
+            if i == 0 {
+                assert!(head.starts_with("POST /token HTTP/1.1\r\n"));
+                assert!(head.contains("Content-Type: application/x-www-form-urlencoded\r\n"));
+                let fields = fields(body);
+                assert!(fields["grant_type"] == "authorization_code" && fields["code"] == "a+b=c");
+                assert!(fields["client_id"] == auth["client_id"] && fields["redirect_uri"] == auth["redirect_uri"]);
+                let v: &[u8; 43] = fields["code_verifier"].as_bytes().try_into().unwrap();
+                assert!(ascii(&challenge(v)).unwrap() == auth["code_challenge"]);
+                return (200, issued(&token, &next));
+            }
+            assert!(head.starts_with("GET /me HTTP/1.1\r\n"));
+            assert!(head.contains(&format!("Authorization: Bearer {}\r\n", token)));
+            assert!(!head.contains(&next));
+            (200, "ok".to_string())
+        });
+        visit(browser, &target).unwrap();
+        permissions(&site);
+        assert!(site.client().get("/me").unwrap().body == b"ok");
+        let _ = worker.join();
+        let saved = fs::read_to_string(site.key()).unwrap();
+        assert!(saved.contains(&access) && saved.contains(&refresh));
+    }
+
+    #[test]
+    fn callbacks_with_bad_state_path_or_error_cannot_store_or_exchange() {
+        let site = Site::new();
+        let client = site.client();
+        for (target, error) in [
+            ("/callback?code=x&state=wrong", Error::State),
+            ("/callback?code=x", Error::State),
+            ("/callback?state=&code=x", Error::State),
+            ("/other?state=STATE&code=x", Error::Callback),
+            ("/callback?state=STATE&%73tate=STATE&code=x", Error::Callback),
+            ("/callback?state=STATE&code=x&code=y", Error::Callback),
+            ("/callback?state=STATE&error=denied&code=x", Error::Denied),
+            ("/callback?state=STATE&code=", Error::Callback),
+        ] {
+            let login = client.browser().unwrap();
+            let path = target.replace("STATE", &login.state);
+            assert_eq!(visit(login, &path), Err(error));
+            assert!(!site.key().exists());
+        }
+        let listener = &site.server;
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn callback_rejects_confused_hosts_and_methods() {
+        for line in ["POST /callback?code=x&state=s HTTP/1.1\r\nHost: local",
+            "GET /callback?code=x&state=s HTTP/1.1\r\nHost: other",
+            "GET /callback?code=x&state=s HTTP/1.1\r\nHost: local\r\nHost: local"] {
+            assert!(callback(line, "local", "/callback", "s").is_err());
+        }
+    }
+
+    #[test]
+    fn listener_and_partial_headers_have_a_deadline() {
+        let site = Site::new();
+        let client = site.client();
+        assert_eq!(client.browser().unwrap().finish(Duration::from_millis(20)), Err(Error::Timeout));
+        let login = client.browser().unwrap();
+        let mut stream = TcpStream::connect(login.listener.as_ref().unwrap().local_addr().unwrap()).unwrap();
+        stream.write_all(b"GET /call").unwrap();
+        assert_eq!(login.finish(Duration::from_millis(50)), Err(Error::Timeout));
+    }
+
+    fn instructions() -> String {
+        r#"{"device_code":"internal-code","user_code":"ABCD-12","interval":1,"expires_in":60,
+            "verification_uri":"https://example.invalid/device",
+            "verification_uri_complete":"https://example.invalid/device?user_code=ABCD-12"}"#.to_string()
+    }
+
+    #[test]
+    fn private_device_code_is_not_displayed() {
+        let site = Site::new();
+        let worker = site.serve(3, |i, _, _| {
+            let leaked = match i {
+                0 => instructions().replace("ABCD-12", "internal-code"),
+                1 => instructions().replace("user_code=ABCD-12", "device_code=internal%2Dcode"),
+                _ => instructions().replace("ABCD-12", "internal-code").replace("?user_code=internal-code", ""),
+            };
+            (200, leaked)
+        });
+        for _ in 0..3 {
+            assert_eq!(site.client().device().err(), Some(Error::InvalidResponse));
+        }
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn device_pending_slow_down_and_authenticated_request() {
+        let site = Site::new();
+        let access = secret();
+        let refresh = secret();
+        let (token, next) = (access.clone(), refresh.clone());
+        let mut sent = Instant::now();
+        let worker = site.serve(5, move |i, head, form| {
+            if i == 0 {
+                assert!(head.starts_with("POST /device HTTP/1.1"));
+                assert!(form == "client_id=public+%2Bclient&scope=read+write");
+                sent = Instant::now();
+                return (200, instructions());
+            }
+            if i == 4 {
+                assert!(head.starts_with("GET /me HTTP/1.1\r\n"));
+                assert!(head.contains(&format!("Authorization: Bearer {}\r\n", token)));
+                assert!(!head.contains("internal-code") && !head.contains(&next));
+                return (200, "ok".to_string());
+            }
+            assert!(sent.elapsed() >= Duration::from_secs(if i == 3 { 6 } else { 1 }));
+            sent = Instant::now();
+            assert!(head.starts_with("POST /token HTTP/1.1"));
+            let params = fields(form);
+            assert!(params["grant_type"] == DEVICE_GRANT && params["device_code"] == "internal-code");
+            assert!(params["client_id"] == "public +client");
+            match i {
+                1 => (400, r#"{"error":"authorization_pending"}"#.to_string()),
+                2 => (400, r#"{"error":"slow_down"}"#.to_string()),
+                _ => (200, issued(&token, &next)),
+            }
+        });
+        let client = site.client();
+        let device = client.device().unwrap();
+        assert!(device.user_code == "ABCD-12");
+        assert!(device.verification_uri == "https://example.invalid/device");
+        assert!(device.verification_uri_complete.as_deref().unwrap().ends_with("?user_code=ABCD-12"));
+        device.poll(Duration::from_secs(30)).unwrap();
+        permissions(&site);
+        assert!(site.client().get("/me").unwrap().body == b"ok");
+        let _ = worker.join();
+        let contents = fs::read_to_string(site.key()).unwrap();
+        assert!(contents.contains(&access) && contents.contains(&refresh) && !contents.contains("internal-code"));
+    }
+
+    #[test]
+    fn terminal_device_errors_never_retry() {
+        for (code, error) in [("access_denied", Error::Denied), ("expired_token", Error::Expired)] {
+            let site = Site::new();
+            let worker = site.serve(2, move |i, _, _| {
+                if i == 0 { (200, instructions()) }
+                else { (400, format!(r#"{{"error":"{}"}}"#, code)) }
+            });
+            assert_eq!(site.client().device().unwrap().poll(Duration::from_secs(10)), Err(error));
+            let _ = worker.join();
+            assert!(!site.key().exists());
+        }
+    }
+
+    #[test]
+    fn default_device_wait_does_not_overrun_deadline() {
+        let site = Site::new();
+        let worker = site.serve(1, |_, _, _| (200, instructions().replace("\"interval\":1,", "")));
+        let client = site.client();
+        let d = client.device().unwrap();
+        assert_eq!(d.interval, 5);
+        assert_eq!(d.poll(Duration::from_secs(1)), Err(Error::Timeout));
+        let _ = worker.join();
+        assert!(!site.key().exists());
+    }
+
+    #[test]
+    fn instructions_display_consumes_lifetime_but_not_poll_timeout() {
+        let site = Site::new();
+        let worker = site.serve(2, |i, _, _| if i == 0 { (200, instructions()) }
+            else { (400, r#"{"error":"access_denied"}"#.to_string()) });
+        let client = site.client();
+        let mut d = client.device().unwrap();
+        d.started = d.started - Duration::from_secs(4);
+        assert_eq!(d.poll(Duration::from_secs(3)), Err(Error::Denied));
+        let _ = worker.join();
+        let worker = site.serve(1, |_, _, _| (200, instructions()));
+        let mut d = client.device().unwrap();
+        d.started = d.started - d.lifetime;
+        assert_eq!(d.poll(Duration::from_secs(3)), Err(Error::Expired));
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn zero_or_invalid_device_interval_is_refused() {
+        let site = Site::new();
+        let worker = site.serve(1, |_, _, _| (200, instructions().replace("\"interval\":1", "\"interval\":0")));
+        assert_eq!(site.client().device().err(), Some(Error::InvalidResponse));
+        let _ = worker.join();
+    }
+
+    fn expired(client: &Client<'_>, refresh: &str) {
+        let old = Grant { access: secret(), refresh: Some(refresh.to_string()), scope: "read".to_string(),
+            issued: 1, expires: 2 };
+        client.store.save(&old).unwrap();
+    }
+
+    #[test]
+    fn refused_renewal_reports_once_and_releases_lock() {
+        for status in [400, 401] {
+            let site = Site::new();
+            let client = site.client();
+            let token = secret();
+            expired(&client, &token);
+            let previous = token.clone();
+            let worker = site.serve(1, move |_, head, body| {
+                assert!(head.starts_with("POST /token ") && !head.contains(&previous));
+                assert!(fields(body)["refresh_token"] == previous);
+                let body = if status == 401 { previous.clone() }
+                    else { format!(r#"{{"error":"invalid_grant","error_description":"{}"}}"#, previous) };
+                (status, body)
+            });
+            let error = client.get("/me").err().unwrap();
+            assert_eq!(error.to_string(), "Please sign in again");
+            assert!(!format!("{:?}", error).contains(&token));
+            let _ = worker.join();
+            assert!(!site.key().exists());
+            assert_eq!(site.client().get("/me").err(), Some(Error::SignInRequired));
+            assert!(client.store.lock().is_ok());
+            site.server.set_nonblocking(true).unwrap();
+            assert!(site.server.accept().is_err());
+        }
+    }
+
+    #[test]
+    fn an_incomplete_401_still_ends_renewal() {
+        let site = Site::new();
+        let client = site.client();
+        expired(&client, &secret());
+        let listener = site.server.try_clone().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"&client_id=public+%2Bclient") {
+                let mut buf = [0; 1024];
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0 && request.len() < MAX_HEAD);
+                request.extend_from_slice(&buf[..n]);
+            }
+            socket.write_all(b"HTTP/1.1 401 Denied\r\nContent-Length: 100\r\n\r\n").unwrap();
+        });
+        assert_eq!(client.get("/me").err(), Some(Error::SignInRequired));
+        let _ = worker.join();
+        assert!(!site.key().exists());
+    }
+
+    #[test]
+    fn login_expiring_while_waiting_for_the_lock_is_not_saved() {
+        let site = Site::new();
+        let client = site.client();
+        let guard = client.store.lock().unwrap();
+        let json = issued(&secret(), &secret()).replace("\"expires_in\":3600", "\"expires_in\":1");
+        let reply = Reply { status: 200, body: json.into_bytes() };
+        let at = now().unwrap();
+        let holder = thread::spawn(move || {
+            sleep(Duration::from_millis(1050));
+            drop(guard);
+        });
+        assert_eq!(client.save_login(&reply, at), Err(Error::InvalidResponse));
+        let _ = holder.join();
+        assert!(!site.key().exists());
+    }
+
+    #[test]
+    fn without_refresh_use_the_entire_access_lifetime() {
+        let site = Site::new();
+        let client = site.client();
+        let at = now().unwrap();
+        let mut grant = Grant { access: secret(), refresh: None, scope: "read".to_string(),
+            issued: at - 90, expires: at + 30 };
+        client.store.save(&grant).unwrap();
+        assert!(client.current().unwrap().access == grant.access);
+        grant.expires = at;
+        client.store.save(&grant).unwrap();
+        assert_eq!(client.current().err(), Some(Error::SignInRequired));
+    }
+
+    #[test]
+    fn an_expired_bearer_never_reaches_the_resource() {
+        let site = Site::new();
+        let endpoint = Endpoint::parse(&site.base).unwrap();
+        assert!(endpoint.get("/me", &secret(), now().unwrap(), REQUEST).is_err());
+        site.server.set_nonblocking(true).unwrap();
+        assert!(site.server.accept().is_err());
+    }
+
+    #[test]
+    fn transient_failure_retains_the_original_file() {
+        let site = Site::new();
+        let client = site.client();
+        expired(&client, &secret());
+        let before = fs::read(site.key()).unwrap();
+        let worker = site.serve(1, |_, _, _| (503, "{}".to_string()));
+        assert_eq!(client.get("/me").err(), Some(Error::Transport));
+        let _ = worker.join();
+        assert!(fs::read(site.key()).unwrap() == before);
+        permissions(&site);
+    }
+
+    #[test]
+    fn a_new_access_token_can_inherit_the_previous_refresh_token() {
+        let site = Site::new();
+        let client = site.client();
+        let old = secret();
+        expired(&client, &old);
+        let worker = site.serve(1, |_, _, _| (200, format!(
+            r#"{{"access_token":"{}","token_type":"bearer","expires_in":30}}"#, secret())));
+        client.current().unwrap();
+        let _ = worker.join();
+        let fresh = client.current().unwrap();
+        assert!(fresh.refresh.as_deref() == Some(&old) && fresh.scope == "read");
+        permissions(&site);
+    }
+
+    #[test]
+    fn insecure_modes_and_malformed_files_fail_closed() {
+        let site = Site::new();
+        let client = site.client();
+        expired(&client, &secret());
+        fs::set_permissions(site.key(), Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(client.get("/me").err(), Some(Error::Storage));
+        fs::set_permissions(site.key(), Permissions::from_mode(0o600)).unwrap();
+        fs::write(site.key(), b"{").unwrap();
+        assert!(client.get("/me").is_err());
+        fs::set_permissions(&site.dir, Permissions::from_mode(0o755)).unwrap();
+        assert!(Client::new(site.profile(), &site.dir).is_err());
+        assert_eq!(client.get("/me").err(), Some(Error::Storage));
+    }
+
+    #[test]
+    fn refuse_symlinked_key_lock_or_store() {
+        let site = Site::new();
+        let client = site.client();
+        let other = Site::new();
+        let _other = other.client();
+        let link = other.dir.join("link");
+        symlink(&site.dir, &link).unwrap();
+        assert!(Client::new(site.profile(), &link).is_err());
+        let target = other.dir.join("sentinel");
+        fs::write(&target, b"untouched").unwrap();
+        symlink(&target, site.key()).unwrap();
+        assert!(client.store.read().is_err());
+        symlink(&target, site.dir.join("refresh.lock")).unwrap();
+        assert!(client.store.lock().is_err());
+        assert!(fs::read(target).unwrap() == b"untouched");
+    }
+
+    #[test]
+    fn profile_change_does_not_forward_existing_grant() {
+        let site = Site::new();
+        expired(&site.client(), &secret());
+        let mut profile = site.profile();
+        profile.token_endpoint = "https://other.invalid/token";
+        let new = Client::new(profile, &site.dir).unwrap();
+        assert_eq!(new.get("/me").err(), Some(Error::SignInRequired));
+    }
+
+    #[test]
+    fn silent_tls_peer_times_out_without_plaintext_fallback() {
+        let site = Site::new();
+        let endpoint = Endpoint::parse(&site.token.replace("http:", "https:")).unwrap();
+        let payload = secret();
+        // This budget includes the first load of the system trust store.
+        let limit = Duration::from_secs(3);
+        let start = Instant::now();
+        assert!(endpoint.post(&payload, limit).is_err());
+        assert!(start.elapsed() >= limit && start.elapsed() < Duration::from_secs(8));
+        site.server.set_nonblocking(true).unwrap();
+        let (mut socket, _) = site.server.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = Vec::new();
+        let _ = socket.read_to_end(&mut buf);
+        assert_eq!(buf.first(), Some(&22));
+        assert!(!buf.windows(payload.len()).any(|w| w == payload.as_bytes()));
+        assert!(site.server.accept().is_err());
+    }
+
+    #[test]
+    fn endpoint_and_header_injection_are_rejected() {
+        for url in ["http://example.invalid/token", "http://127.0.0.1.example.invalid",
+            "https://a@example.invalid/", "https://user:pass@example.invalid/", "https://example.invalid/#secret",
+            "http://127.0.0.1:0", "https://example.invalid:443\r\nx:1"] {
+            assert!(Endpoint::parse(url).is_none());
+        }
+        let endpoint = Endpoint::parse("http://127.0.0.1:1").unwrap();
+        for path in ["https://other.invalid", "//example.invalid", "/ok\r\nX:bad"] {
+            assert!(endpoint.get(path, "sample", u64::MAX, REQUEST).is_err());
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_bad_token_types_and_invalid_lifetimes_are_refused() {
+        assert!(object(br#"{"access_token":"first","access_\u0074oken":"second"}"#).is_err());
+        let data = issued(&secret(), &secret());
+        for bad in [data.replace("Bearer", "MAC"), data.replace("3600", "0"),
+            data.replace("3600", "18446744073709551615"), issued("a\nb", "c")] {
+            assert!(object(bad.as_bytes()).and_then(|doc| Grant::issued(doc.root(), now()?, None, "")).is_err());
+        }
+    }
+
+    #[test]
+    fn manual_redirect_state_json_and_missing_expiry() {
+        let site = Site::new();
+        let client = site.client().with_token_options(TokenOptions {
+            json: true, client_secret: Some("local\"test"), headers: &[("X-Flow", "manual")],
+        }).unwrap();
+        let auth = client.manual(PkceConfig {
+            callback_host: "localhost", callback_port: Some(1455), callback_path: "/auth/callback",
+        }).unwrap();
+        assert!(auth.listener.is_none());
+        assert_eq!(auth.redirect, "http://localhost:1455/auth/callback");
+        assert!(!auth.authorization_url.contains("secret"));
+        let url = format!("{}?state={}&code=a%2Bb%3D", auth.redirect, auth.state);
+        assert_eq!(auth.parse_redirect_input(&url).unwrap(), "a+b=");
+        assert_eq!(auth.parse_redirect_input(" plain-code ").unwrap(), "plain-code");
+        assert_eq!(auth.parse_redirect_input(&format!("code=a&state={}", auth.state)).unwrap(), "a");
+        for bad in ["", "http://localhost:1455/wrong?code=a", "code=a&state=other",
+            "x#other", "http://localhost:1455/auth/callback?code=a", "http://evil.invalid/?code=a"] {
+            assert!(auth.parse_redirect_input(bad).is_err());
+        }
+        let expected = auth.state.clone();
+        let worker = site.serve(2, move |i, head, body| {
+            assert!(head.contains("Content-Type: application/json\r\n"));
+            assert!(head.contains("X-Flow: manual\r\n"));
+            let doc = object(body.as_bytes()).unwrap();
+            let v = doc.root();
+            assert_eq!(text(v, "client_secret").unwrap(), "local\"test");
+            if i == 0 {
+                assert_eq!(text(v, "code").unwrap(), "a+b=");
+                assert_eq!(text(v, "state").unwrap(), expected);
+                assert_eq!(text(v, "redirect_uri").unwrap(), "http://localhost:1455/auth/callback");
+                assert_eq!(text(v, "code_verifier").unwrap().len(), 43);
+            } else {
+                assert_eq!(text(v, "grant_type").unwrap(), "refresh_token");
+                assert_eq!(text(v, "refresh_token").unwrap(), "previous");
+            }
+            (200, r#"{"access_token":"fresh","token_type":"bearer"}"#.to_string())
+        });
+        auth.finish_input(&url).unwrap();
+        let grant = client.store.read().unwrap();
+        assert_eq!(grant.expires - grant.issued, 3600);
+        assert!(!fs::read_to_string(site.key()).unwrap().contains("local"));
+        expired(&client, "previous");
+        assert!(client.current().unwrap().access == "fresh");
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn fixed_port_callback_and_code_only_use_the_same_exchange() {
+        let site = Site::new();
+        let client = site.client().with_token_options(TokenOptions {
+            client_secret: Some("a+b"), ..TokenOptions::default()
+        }).unwrap();
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let cfg = || PkceConfig { callback_port: Some(port), callback_host: "localhost", callback_path: "/auth/callback" };
+        let worker = site.serve(2, move |_, head, body| {
+            assert!(head.contains("application/x-www-form-urlencoded"));
+            let form = fields(body);
+            assert_eq!(form["client_secret"], "a+b");
+            assert_eq!(form["redirect_uri"], format!("http://localhost:{port}/auth/callback"));
+            assert_eq!(form["code"], "ok");
+            (200, issued(&secret(), &secret()))
+        });
+        let login = client.browser_with(cfg()).unwrap();
+        let target = format!("/auth/callback?code=ok&state={}", login.state);
+        client.manual(cfg()).unwrap().finish_input("ok").unwrap();
+        visit(login, &target).unwrap();
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn configuration_rejects_external_binds_and_header_injection() {
+        let site = Site::new();
+        for (host, path) in [("0.0.0.0", "/"), ("localhost", "//evil"), ("localhost", "/callback?x=1"),
+            ("localhost", "/x\r\n"), ("example.invalid", "/auth")] {
+            assert!(site.client().browser_with(PkceConfig {
+                callback_host: host, callback_path: path, callback_port: None,
+            }).is_err());
+        }
+        for entry in [("Host", "other"), ("X-Test", "bad\r\nHost: a"), ("Transfer-Encoding", "chunked"),
+            ("Content-Length", "0"), ("User-Agent", "other"), ("bad:", "x")] {
+            assert!(site.client().with_token_options(TokenOptions {
+                headers: &[entry], ..TokenOptions::default()
+            }).is_err());
+        }
+    }
+
+    #[test]
+    fn parent_alias_is_allowed_and_substitution_is_refused() {
+        let site = Site::new();
+        let parent = site.client();
+        let alias = site.dir.join("alias");
+        symlink(&site.dir, &alias).unwrap();
+        let nested = Client::new(site.profile(), &alias.join("store")).unwrap();
+        expired(&nested, "previous");
+        let key = site.dir.join("store/credentials.json");
+        fs::hard_link(&key, site.dir.join("other")).unwrap();
+        assert!(nested.store.read().is_err());
+        fs::remove_file(site.dir.join("other")).unwrap();
+        fs::rename(site.dir.join("store"), site.dir.join("old")).unwrap();
+        symlink(site.dir.join("old"), site.dir.join("store")).unwrap();
+        assert!(nested.store.read().is_err());
+        assert!(nested.store.lock().is_err());
+        assert!(parent.store.lock().is_ok());
+    }
+}
