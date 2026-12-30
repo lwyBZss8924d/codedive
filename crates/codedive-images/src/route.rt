@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+use crate::{Result, field, object};
+use codedive_json::{Document, Kind};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Model {
+    pub provider: String,
+    pub id: String,
+    pub supports_images: bool,
+    pub configured: bool,
+}
+
+impl Model {
+    /// The host has already checked credentials. Model metadata never supplies that decision.
+    pub fn from_metadata(provider: &str, json: &str, configured: bool) -> Result<Self> {
+        let doc = Document::parse(json).map_err(|_| "Invalid model metadata".to_string())?;
+        let root = doc.root();
+        object(root)?;
+        let id = field(root, "id")?;
+        if id.trim().is_empty() || provider.trim().is_empty() {
+            return Err("Expected a model provider and id".to_string());
+        }
+        let mut images = None;
+        for key in ["supports_images", "supportsImages", "input", "inputModalities"] {
+            let Some(value) = root.get(key) else { continue; };
+            let flag = if key.starts_with("input") {
+                if value.kind() != Kind::Array || value.items().any(|v| v.kind() != Kind::String) {
+                    return Err("Invalid model input modalities".to_string());
+                }
+                value.items().any(|v| v.text().as_deref() == Some("image"))
+            } else { value.boolean().ok_or("Invalid image capability")? };
+            if images.is_some_and(|v| v != flag) { return Err("Conflicting model image capabilities".to_string()); }
+            images = Some(flag);
+        }
+        Ok(Self { provider: provider.to_string(), id, supports_images: images.unwrap_or(false), configured })
+    }
+}
+
+/// Supply settings layers after host trust checks. A project override may explicitly clear the setting.
+pub fn image_setting(user: &str, project: &str) -> Result<Option<String>> {
+    Ok(image_settings(user, project)?.0)
+}
+
+/// Project settings may restrict image use further, never clear a user block.
+pub fn image_settings(user: &str, project: &str) -> Result<(Option<String>, bool)> {
+    let mut setting = None;
+    let mut blocked = false;
+    for input in [user, project] {
+        let doc = Document::parse(input).map_err(|_| "Invalid model settings JSON".to_string())?;
+        object(doc.root())?;
+        if let Some(images) = doc.root().get("images") {
+            object(images)?;
+            if let Some(flag) = images.get("blockImages") {
+                blocked |= flag.boolean().ok_or("Set images.blockImages to true or false")?;
+            }
+        }
+        if let Some(v) = doc.root().get("imageModel") {
+            setting = match v.kind() {
+                Kind::Null => None,
+                Kind::String => v.text().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                _ => return Err("Set imageModel to a provider/model-id string".to_string()),
+            };
+        }
+    }
+    Ok((setting, blocked))
+}
+
+pub struct Router<'a> {
+    pub active: &'a Model,
+    pub available: &'a [Model],
+    pub image_model: Option<&'a str>,
+    pub block_images: bool,
+}
+
+impl<'a> Router<'a> {
+    fn fallback(&self, name: &str) -> Result<&'a Model> {
+        let key = name.trim();
+        let unusable = |reason: &str| format!(
+            "ImageModelUnusable. Configured imageModel {} {reason}. Update settings.json or use /model and resend.",
+            crate::quote(key));
+        let mut exact = self.available.iter().filter(|m| format!("{}/{}", m.provider, m.id).eq_ignore_ascii_case(key));
+        let model = if let Some(first) = exact.next() {
+            if exact.next().is_some() { return Err(unusable("is ambiguous")); }
+            first
+        } else {
+            let mut bare = self.available.iter().filter(|m| m.id.eq_ignore_ascii_case(key));
+            let first = bare.next().ok_or_else(|| unusable("was not found"))?;
+            if bare.next().is_some() { return Err(unusable("is ambiguous")); }
+            first
+        };
+        if !model.supports_images { return Err(unusable("does not accept image input")); }
+        if !model.configured { return Err(unusable("has no configured credentials")); }
+        Ok(model)
+    }
+
+    pub fn select(&self, has_images: bool) -> Result<&'a Model> {
+        let native = self.active.supports_images;
+        let alternate = if has_images && !self.block_images && !native {
+            self.image_model.map(|key| self.fallback(key)).transpose()?
+        } else { None };
+        if !codedive_images_policy::permitted(!has_images, native, alternate.is_some(), self.block_images) {
+            if self.block_images {
+                return Err("Image input is disabled by images.blockImages. Remove the attachments and resend.".to_string());
+            }
+            return Err(format!("Model {}/{} does not accept image input. Use /model or set imageModel to a configured vision provider/model-id in settings.json and resend.",
+                self.active.provider, self.active.id));
+        }
+        let selected = alternate.unwrap_or(self.active);
+        if !selected.configured { return Err("Configure credentials for the selected model and resend.".to_string()); }
+        Ok(selected)
+    }
+}

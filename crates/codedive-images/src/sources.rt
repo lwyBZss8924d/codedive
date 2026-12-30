@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use crate::{Image, MAX_BYTES, Result, Turn};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub struct Workspace {
+    root: PathBuf,
+}
+
+impl Workspace {
+    pub fn new(root: &Path) -> Result<Self> {
+        let path = root.canonicalize().map_err(|_| "Cannot resolve image workspace")?;
+        if !path.is_dir() { return Err("Expected an image workspace directory".to_string()); }
+        Ok(Self { root: path })
+    }
+
+    fn read(&self, name: &str, sniff: bool) -> Result<Option<Image>> {
+        if name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control) {
+            return Err("Use a regular image file".to_string());
+        }
+        let path = if let Some(tail) = name.strip_prefix("~/") {
+            PathBuf::from(std::env::var_os("HOME").ok_or("Cannot resolve home directory")?).join(tail)
+        } else { self.root.join(name) };
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if sniff && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Image path is missing or unreadable".to_string()),
+        };
+        if path.iter().any(|p| p.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git"))) {
+            return Err("Cannot attach Git metadata".to_string());
+        }
+        let before = fs::metadata(&path).map_err(|_| "Cannot read image metadata")?;
+        if sniff && before.is_dir() { return Ok(None); }
+        if !before.is_file() { return Err("Expected a regular image file".to_string()); }
+        let mut file = File::open(&path).map_err(|_| "Cannot open image file")?;
+        let current = file.metadata().map_err(|_| "Cannot check open image file")?;
+        if !current.is_file() || before.dev() != current.dev() || before.ino() != current.ino() {
+            return Err("Image path changed during open".to_string());
+        }
+        let mut bytes = Vec::new();
+        if sniff {
+            (&mut file).take(12).read_to_end(&mut bytes).map_err(|_| "Cannot read image signature")?;
+            if crate::inspect::signature(&bytes).is_none() { return Ok(None); }
+        }
+        if current.len() > MAX_BYTES as u64 { return Err(format!("Image exceeds {MAX_BYTES} bytes")); }
+        file.take((MAX_BYTES + 1 - bytes.len()) as u64).read_to_end(&mut bytes).map_err(|_| "Cannot read image bytes")?;
+        Image::from_bytes(&bytes).map(Some)
+    }
+
+    fn attachment(&self, name: &str, sniff: bool) -> Result<Option<Image>> {
+        self.read(name, sniff).map_err(|reason| {
+            let label: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
+            format!("Cannot attach {label}. {reason}")
+        })
+    }
+
+    pub fn load(&self, name: &str) -> Result<Image> {
+        self.attachment(name, false)?.ok_or_else(|| "Expected an image file".to_string())
+    }
+
+    /// Leave prompt text intact. Non-image references belong to the ordinary file expander.
+    pub fn prompt(&self, text: &str) -> Result<Turn> {
+        let mut turn = Turn::new(text);
+        let mut chars = text.chars().peekable();
+        let mut boundary = true;
+        while let Some(c) = chars.next() {
+            if c != '@' || !boundary {
+                boundary = c.is_whitespace() || "=:,;([{<>\"'!?\u{60}，：（【".contains(c);
+                continue;
+            }
+            let quote = if matches!(chars.peek(), Some('"' | '\'')) { chars.next() } else { None };
+            let mut path = String::new();
+            let mut closed = quote.is_none();
+            while let Some(&next) = chars.peek() {
+                if next == '\n' || next == '\r' { break; }
+                if Some(next) == quote { chars.next(); closed = true; break; }
+                if quote.is_none() && (next.is_whitespace() || ",:;()[]{}<>!?\"'\u{60}，。".contains(next)) { break; }
+                chars.next();
+                if next == '\\' {
+                    if let Some(escaped) = chars.next() { path.push(escaped); }
+                } else { path.push(next); }
+            }
+            boundary = false;
+            let name = if quote.is_none() { path.trim_end_matches('.') } else { path.as_str() };
+            if name.is_empty() { continue; }
+            if !closed { return Err("Close the quoted image path".to_string()); }
+            if let Some(image) = self.attachment(name, true)? { turn.attach(image)?; }
+        }
+        Ok(turn)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform { Wayland, X11, MacOS }
+
+/// A host supplies a bounded argv runner or a native clipboard adapter.
+/// Run without a shell and stop on the given time and output limits.
+pub trait Clipboard {
+    fn read(&mut self, command: &str, args: &[&str], timeout_ms: u64, max_bytes: usize) -> Result<Vec<u8>>;
+}
+
+pub fn clipboard_image(platform: Platform, source: &mut impl Clipboard) -> Result<Image> {
+    let bytes = match platform {
+        Platform::MacOS => source.read("pngpaste", &["-"], 3000, MAX_BYTES)?,
+        Platform::Wayland | Platform::X11 => {
+            let wayland = platform == Platform::Wayland;
+            let types = if wayland {
+                source.read("wl-paste", &["--list-types"], 1000, 16384)?
+            } else {
+                source.read("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"], 1000, 16384)?
+            };
+            if types.len() > 16384 { return Err("Too many clipboard formats".to_string()); }
+            let list = std::str::from_utf8(&types).map_err(|_| "Invalid clipboard formats")?;
+            let mime = ["image/png", "image/jpeg", "image/webp", "image/gif"].into_iter()
+                .find(|mime| list.lines().any(|s| s.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(mime)))
+                .ok_or("No supported image on the clipboard")?;
+            if wayland {
+                source.read("wl-paste", &["--type", mime, "--no-newline"], 3000, MAX_BYTES)?
+            } else {
+                source.read("xclip", &["-selection", "clipboard", "-t", mime, "-o"], 3000, MAX_BYTES)?
+            }
+        }
+    };
+    Image::from_bytes(&bytes)
+}

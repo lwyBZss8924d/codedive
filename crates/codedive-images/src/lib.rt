@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+//! Byte-preserving image inputs for the common message and session formats.
+pub mod base64;
+mod inspect;
+mod route;
+mod session;
+mod sources;
+
+use codedive_json::{Document, Kind, Value, quote};
+use std::collections::BTreeSet;
+pub use inspect::{Info, inspect};
+pub use route::{Model, Router, image_setting, image_settings};
+pub use session::{Session, Stamp};
+pub use sources::{Clipboard, Platform, Workspace, clipboard_image};
+
+pub type Result<T> = std::result::Result<T, String>;
+pub const MAX_BYTES: usize = 3_375_000;
+pub const MAX_ENCODED: usize = 4_500_000;
+const MAX_TURN_IMAGES: usize = 16;
+const MAX_TURN_DATA: usize = 18_000_000;
+
+fn check_size(count: usize, bytes: usize) -> Result<()> {
+    if count > MAX_TURN_IMAGES || bytes > MAX_TURN_DATA {
+        return Err("Too many image bytes or attachments. Split the turn.".to_string());
+    }
+    Ok(())
+}
+
+fn object(v: Value<'_>) -> Result<()> {
+    if v.kind() != Kind::Object { return Err("Expected a JSON object".to_string()); }
+    let mut seen = BTreeSet::new();
+    for (k, _) in v.members() {
+        if !seen.insert(k) { return Err("Duplicate JSON field".to_string()); }
+    }
+    Ok(())
+}
+
+fn field(v: Value<'_>, key: &str) -> Result<String> {
+    v.get(key).and_then(|s| s.text()).ok_or_else(|| format!("Expected a string for {key}"))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    info: Info,
+    data: String,
+}
+
+impl Image {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Ok(Self { info: inspect(bytes)?, data: base64::encode(bytes) })
+    }
+
+    pub fn from_base64(data: &str, declared: Option<&str>) -> Result<Self> {
+        if data.len() > MAX_ENCODED { return Err("Encoded image exceeds 4,500,000 bytes".to_string()); }
+        let info = inspect(&base64::decode(data)?)?;
+        if declared.is_some_and(|mime| !mime.eq_ignore_ascii_case(info.mime)) {
+            return Err(format!("Declared MIME type disagrees with {} image bytes", info.mime));
+        }
+        Ok(Self { info, data: data.to_string() })
+    }
+
+    pub fn from_data_uri(uri: &str) -> Result<Self> {
+        let Some((mime, data)) = uri.strip_prefix("data:").and_then(|v| v.split_once(";base64,")) else {
+            return Err("Expected a base64 image data URI".to_string());
+        };
+        Self::from_base64(data, Some(mime))
+    }
+
+    pub fn info(&self) -> Info { self.info }
+    pub fn encoded(&self) -> &str { &self.data }
+    pub fn bytes(&self) -> Result<Vec<u8>> { base64::decode(&self.data) }
+    pub fn data_uri(&self) -> String { format!("data:{};base64,{}", self.info.mime, self.data) }
+
+    pub fn part(&self) -> String {
+        format!(r#"{{"type":"image","data":"{}","mimeType":"{}"}}"#, self.data, self.info.mime)
+    }
+}
+
+#[derive(Default)]
+pub struct Turn {
+    pub text: String,
+    images: Vec<Image>,
+}
+
+impl Turn {
+    pub fn new(text: &str) -> Self { Self { text: text.to_string(), images: Vec::new() } }
+
+    pub fn images(&self) -> &[Image] { &self.images }
+
+    pub fn attach(&mut self, image: Image) -> Result<()> {
+        let used: usize = self.images.iter().map(|v| v.data.len()).sum();
+        check_size(self.images.len() + 1, used + image.data.len())?;
+        self.images.push(image);
+        Ok(())
+    }
+
+    /// Cell arguments may be a single path or data URI. Direct tools pass a named object.
+    pub fn attach_image(&mut self, workspace: &Workspace, args: &str) -> Result<Info> {
+        if args.len() > MAX_ENCODED + 8192 { return Err("Image arguments too large".to_string()); }
+        let doc = Document::parse(args).map_err(|_| "Invalid attach_image JSON".to_string())?;
+        let v = doc.root();
+        let image = if let Some(s) = v.text() {
+            if s.starts_with("data:") { Image::from_data_uri(&s)? } else { workspace.load(&s)? }
+        } else {
+            object(v)?;
+            if v.len() == 1 && v.get("path").is_some() {
+                workspace.load(&field(v, "path")?)?
+            } else if v.len() == 1 && v.get("dataUri").is_some() {
+                Image::from_data_uri(&field(v, "dataUri")?)?
+            } else if v.get("data").is_some() && (v.len() == 1 || (v.len() == 2 && v.get("mimeType").is_some())) {
+                let data = field(v, "data")?;
+                if data.starts_with("data:") && v.len() == 1 { Image::from_data_uri(&data)? }
+                else {
+                    let mime = if v.len() == 2 { Some(field(v, "mimeType")?) } else { None };
+                    Image::from_base64(&data, mime.as_deref())?
+                }
+            } else {
+                return Err("attach_image expects path, dataUri or Base64 data with optional mimeType".to_string());
+            }
+        };
+        let info = image.info();
+        self.attach(image)?;
+        Ok(info)
+    }
+
+    pub fn message(&self, timestamp_ms: u64) -> String {
+        let mut content = format!(r#"{{"type":"text","text":{}}}"#, quote(&self.text));
+        for image in &self.images { content.push(','); content.push_str(&image.part()); }
+        format!(r#"{{"role":"user","content":[{content}],"timestamp":{timestamp_ms}}}"#)
+    }
+}
+
+#[cfg(test)]
+mod tests;

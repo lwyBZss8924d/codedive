@@ -1,0 +1,276 @@
+#![dialect(Rust)]
+
+//! Structural checks without decoding, resizing or allocating a pixel buffer.
+use crate::{MAX_BYTES, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+type Size = (u32, u32);
+
+pub(super) fn signature(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
+    else if data.starts_with(b"\xff\xd8\xff") { Some("image/jpeg") }
+    else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") { Some("image/gif") }
+    else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") { Some("image/webp") }
+    else { None }
+}
+
+pub fn inspect(data: &[u8]) -> Result<Info> {
+    if data.len() > MAX_BYTES { return Err(format!("Image exceeds {MAX_BYTES} bytes. Use a smaller file.")); }
+    let mime = signature(data).ok_or("Invalid image signature. Expected a PNG, JPEG, GIF or WebP file.")?;
+    let frame = match mime {
+        "image/png" => png(&data[8..]),
+        "image/jpeg" => jpeg(&data[2..]),
+        "image/gif" => gif(&data[6..]),
+        _ => webp(data),
+    };
+    let (width, height) = frame.ok_or_else(|| format!("Invalid or truncated {mime} structure. Re-export the image."))?;
+    if width == 0 || height == 0 || width as u64 * height as u64 > 36_000_000 {
+        return Err(format!("Invalid {mime} dimensions {width}x{height}. Use nonzero dimensions and at most 36 million pixels."));
+    }
+    Ok(Info { mime, width, height })
+}
+
+fn take<'a>(data: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let bytes = data.get(..n)?;
+    *data = &data[n..];
+    Some(bytes)
+}
+
+// Callers first bound the enclosing record with take().
+fn le16(b: &[u8]) -> u32 { u16::from_le_bytes([b[0], b[1]]) as u32 }
+fn le24(b: &[u8]) -> u32 { le16(b) | (b[2] as u32) << 16 }
+fn le32(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) }
+fn be16(b: &[u8]) -> u32 { u16::from_be_bytes([b[0], b[1]]) as u32 }
+fn be32(b: &[u8]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }
+
+pub(super) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb88320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn png(mut data: &[u8]) -> Option<Size> {
+    let mut size = None;
+    let mut palette = false;
+    let mut palette_limit = 0;
+    let mut indexed = false;
+    let mut zlib = [0u8; 2];
+    let mut started = false;
+    let mut payload = 0;
+    let mut ended = false;
+    loop {
+        let n = be32(take(&mut data, 4)?) as usize;
+        let chunk = take(&mut data, 4 + n)?;
+        let (tag, b) = chunk.split_at(4);
+        if !tag.iter().all(|c| c.is_ascii_alphabetic()) || crc32(chunk) != be32(take(&mut data, 4)?) {
+            return None;
+        }
+        if size.is_none() && tag != b"IHDR" { return None; }
+        match tag {
+            b"IHDR" => {
+                if n != 13 || size.is_some() || b[10] != 0 || b[11] != 0 || b[12] > 1 { return None; }
+                match (b[9], b[8]) {
+                    (0, 1 | 2 | 4 | 8 | 16) | (4, 8 | 16) => (),
+                    (2 | 6, 8 | 16) => palette_limit = 768,
+                    (3, 1 | 2 | 4 | 8) => { indexed = true; palette_limit = 3 << b[8]; }
+                    _ => return None,
+                }
+                size = Some((be32(b), be32(&b[4..])));
+            }
+            b"PLTE" => {
+                if palette || started || n == 0 || n > palette_limit || n % 3 != 0 { return None; }
+                palette = true;
+            }
+            b"IDAT" if !ended && (!indexed || palette) => {
+                started = true;
+                if payload < 2 {
+                    let k = n.min(2 - payload);
+                    zlib[payload..payload+k].copy_from_slice(&b[..k]);
+                }
+                payload += n;
+            }
+            b"IEND" if n == 0 && payload >= 8 && data.is_empty() => {
+                if zlib[0] & 15 != 8 || zlib[0] >> 4 > 7 || zlib[1] & 32 != 0 || be16(&zlib) % 31 != 0 {
+                    return None;
+                }
+                return size;
+            }
+            _ if tag[0].is_ascii_lowercase() => ended = started,
+            _ => return None,
+        }
+    }
+}
+
+fn jpeg(mut data: &[u8]) -> Option<Size> {
+    let mut size = None;
+    let mut scan = false;
+    let mut pixels = false;
+    let mut components = [false; 256];
+    let mut count = 0;
+    let mut frame = 0;
+    loop {
+        if scan {
+            let n = data.iter().position(|b| *b == 0xff)?;
+            pixels |= n > 0;
+            data = &data[n..];
+        }
+        if take(&mut data, 1)?[0] != 0xff { return None; }
+        while data.first() == Some(&0xff) { data = &data[1..]; }
+        let marker = take(&mut data, 1)?[0];
+        match marker {
+            0x00 | 0xd0..=0xd7 if scan => { pixels |= marker == 0; continue; }
+            0xd9 if pixels => return size,
+            0xc0..=0xcf | 0xda..=0xfe => (),
+            _ => return None,
+        }
+        scan = false;
+        let len = be16(take(&mut data, 2)?) as usize;
+        let b = take(&mut data, len.checked_sub(2)?)?;
+        match marker {
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                if size.is_some() || b.len() < 6 || b[0] == 0 || b[0] > 16 ||
+                    b[5] == 0 || b.len() != 6 + 3 * b[5] as usize { return None; }
+                if marker == 0xc0 && b[0] != 8 { return None; }
+                count = b[5];
+                frame = marker;
+                for component in b[6..].chunks_exact(3) {
+                    let id = component[0] as usize;
+                    if components[id] || !(1..=4).contains(&(component[1] >> 4))
+                        || !(1..=4).contains(&(component[1] & 15)) || component[2] > 3 { return None; }
+                    components[id] = true;
+                }
+                size = Some((be16(&b[3..]), be16(&b[1..])));
+            }
+            0xda => {
+                if size.is_none() || b.is_empty() || b[0] == 0 || b[0] > count || b[0] > 4
+                    || len != 6 + 2 * b[0] as usize {
+                    return None;
+                }
+                let mut ids = [false; 256];
+                for channel in b[1..b.len()-3].chunks_exact(2) {
+                    let id = channel[0] as usize;
+                    let (dc, ac) = (channel[1] >> 4, channel[1] & 15);
+                    let max = if frame == 0xc0 { 1 } else { 3 };
+                    if ids[id] || !components[id] || dc > max || ac > max { return None; }
+                    if frame & 3 == 3 && ac != 0 { return None; }
+                    if frame & 3 == 2 {
+                        let dc_scan = b[b.len()-3] == 0;
+                        if (dc_scan && ac != 0) || (!dc_scan && (dc != 0 || b[0] != 1)) { return None; }
+                    }
+                    ids[id] = true;
+                }
+                scan = true;
+                pixels = false;
+            }
+            _ => (),
+        }
+    }
+}
+
+fn color_table(data: &mut &[u8], flags: u8) -> Option<()> {
+    if flags & 128 != 0 { take(data, 6 << (flags & 7))?; }
+    Some(())
+}
+
+fn gif(mut data: &[u8]) -> Option<Size> {
+    let screen = take(&mut data, 7)?;
+    let (w, h) = (le16(screen), le16(&screen[2..]));
+    color_table(&mut data, screen[4])?;
+    let mut frame = false;
+    loop {
+        match take(&mut data, 1)?[0] {
+            0x3b if frame => return Some((w, h)),
+            0x21 => { take(&mut data, 1)?; }
+            0x2c => {
+                let desc = take(&mut data, 9)?;
+                let (x, y) = (le16(&desc[4..]), le16(&desc[6..]));
+                if x == 0 || y == 0 || le16(desc) + x > w || le16(&desc[2..]) + y > h { return None; }
+                color_table(&mut data, desc[8])?;
+                let bits = take(&mut data, 1)?[0];
+                if !(2..=8).contains(&bits) || *data.first()? == 0 { return None; }
+                frame = true;
+            }
+            _ => return None,
+        }
+        loop {
+            let len = take(&mut data, 1)?[0];
+            if len == 0 { break; }
+            take(&mut data, len as usize)?;
+        }
+    }
+}
+
+fn riff_chunk<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let header = take(data, 8)?;
+    let n = le32(&header[4..]) as usize;
+    let bytes = take(data, n)?;
+    if n % 2 != 0 && take(data, 1)?[0] != 0 { return None; }
+    Some((&header[..4], bytes))
+}
+
+fn frame_size(tag: &[u8], b: &[u8]) -> Option<Size> {
+    match tag {
+        b"VP8 " if b.len() > 10 && b[3..6] == [0x9d, 1, 0x2a] => {
+            let tag = le24(b);
+            let version = (tag >> 1) & 7;
+            let partition = (tag >> 5) as usize;
+            if tag & 1 != 0 || version > 3 || tag & 16 == 0 ||
+                partition == 0 || partition >= b.len() - 10 { return None; }
+            Some((le16(&b[6..]) & 0x3fff, le16(&b[8..]) & 0x3fff))
+        }
+        b"VP8L" if b.len() > 5 && b[0] == 0x2f && b[4] & 0xe0 == 0 => {
+            let bits = le32(&b[1..]);
+            Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        _ => None,
+    }
+}
+
+fn webp(bytes: &[u8]) -> Option<Size> {
+    if le32(&bytes[4..]) as usize != bytes.len() - 8 { return None; }
+    let mut data = &bytes[12..];
+    let (tag, frame) = riff_chunk(&mut data)?;
+    if tag != b"VP8X" {
+        if !data.is_empty() { return None; }
+        return frame_size(tag, frame);
+    }
+    if frame.len() != 10 || frame[0] & 0xc1 != 0 || frame[1..4] != [0, 0, 0] { return None; }
+    let size = (le24(&frame[4..]) + 1, le24(&frame[7..]) + 1);
+    let animated = frame[0] & 2 != 0;
+    let mut animation = false;
+    let mut found = false;
+    while !data.is_empty() {
+        let (tag, chunk) = riff_chunk(&mut data)?;
+        match tag {
+            b"ANIM" if animated && !animation && chunk.len() == 6 => animation = true,
+            b"ANMF" if animation && chunk.len() >= 16 => {
+                let w = le24(&chunk[6..]) + 1;
+                let h = le24(&chunk[9..]) + 1;
+                if le24(chunk) * 2 + w > size.0 || le24(&chunk[3..]) * 2 + h > size.1 { return None; }
+                let mut sub = &chunk[16..];
+                let mut image = riff_chunk(&mut sub)?;
+                if image.0 == b"ALPH" { image = riff_chunk(&mut sub)?; }
+                if !sub.is_empty() || frame_size(image.0, image.1)? != (w, h) { return None; }
+                found = true;
+            }
+            b"VP8 " | b"VP8L" if !animated && !found => {
+                if frame_size(tag, chunk)? != size { return None; }
+                found = true;
+            }
+            b"VP8X" | b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L" => return None,
+            _ => (),
+        }
+    }
+    if found { Some(size) } else { None }
+}
