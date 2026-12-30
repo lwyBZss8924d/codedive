@@ -70,6 +70,7 @@ if [[ $(uname -s) == Linux ]]; then
         bun crates/codedive-cli/probe/profile.ts "$scratch/print-control" "$source"
     done
     bun crates/codedive-cli/probe/early.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/terminal-options.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/typing.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"
 fi

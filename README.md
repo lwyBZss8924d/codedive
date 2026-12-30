@@ -36,6 +36,8 @@ With the provider files below, run `codedive` on its own. Start typing as soon a
 | Ctrl+Z and then `fg` | Suspend the foreground job and restore its screen. Use Ctrl+_ for undo. |
 | Ctrl+D on an empty draft | Leave the chat running in the background. |
 
+When a manager already exists, its launch settings stay in effect. The terminal checks explicit provider, model, base URL, thinking, system prompt and offline constraints before sending any input. If the manager or worker conflicts with your selection, the draft stays offline. Use a separate private state directory and socket for a different configuration. You can also stop the old manager after checking its active sessions.
+
 Use `codedive list --json` to find a live ID, then `codedive ui --resume ID` to reconnect. A refused prompt stays editable. If the session has not acknowledged a submission within four seconds, the screen disconnects. Check the transcript before sending that prompt again. On a terminal with bracketed paste, a multiline paste enters the draft as a single edit.
 
 Use `--sync` on terminals that support synchronized output. The optional `--catalog` records use of a fresh public catalog snapshot in the private state directory. The context size comes from the selected model's row. Local undated catalogs can supply a size without a benchmark receipt.
@@ -174,6 +176,7 @@ for source in home state local compat fallback; do
     bun crates/codedive-cli/probe/profile.ts "$bin" "$source"
 done
 bun crates/codedive-cli/probe/early.ts "$bin"
+bun crates/codedive-cli/probe/terminal-options.ts "$bin"
 bun crates/codedive-cli/probe/typing.ts "$bin" --extended
 bun crates/codedive-cli/probe/guard.ts "$bin" --extended
 ```
