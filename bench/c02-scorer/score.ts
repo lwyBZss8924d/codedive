@@ -32,6 +32,8 @@ export interface RelayCall {
     inputTokens: number;
     cachedInputTokens: number;
     cacheWriteTokens?: number;
+    /** Provider-reported subset outside the frozen cache-write tariff. */
+    ttl_12h_tokens?: number;
     failed?: boolean;
     httpStatus?: number;
     estimated?: boolean;
@@ -147,6 +149,9 @@ function readRelay(
     const calls = arrayAt(relay.calls, `${path}.calls`).map((entry, index): RelayCall => {
         const callPath = `${path}.calls[${index}]`;
         const raw = objectAt(entry, callPath);
+        if (raw.ttl_12h_tokens !== undefined && numberAt(raw.ttl_12h_tokens, `${callPath}.ttl_12h_tokens`, true) > 0) {
+            throw new Error(`${callPath} unpriced ttl_12h_tokens`);
+        }
         const callId = idAt(raw.callId, `${callPath}.callId`);
         if (usedCallIds.has(callId)) throw new Error(`${callPath} repeats a relay call ID`);
         usedCallIds.add(callId);

@@ -13,23 +13,47 @@ export interface RelayConfig {
     tariff: Tariff;
 }
 
-function receipt(usage: any, chat: boolean, tariff: Required<Tariff>) {
+function cacheSources(usage: any) {
+    return [usage, usage.input_tokens_details, usage.prompt_tokens_details].filter(record);
+}
+
+function cacheWrites(usage: any) {
+    let total: number | undefined, short: number | undefined, extended: number | undefined;
+    function counter(previous: number | undefined, value: unknown) {
+        if (value === undefined) return previous;
+        const count = integer(value);
+        if (previous !== undefined && previous !== count) throw new Error("conflicting cache write counts");
+        return count;
+    }
+    for (const source of cacheSources(usage)) {
+        total = counter(total, source.cache_write_tokens);
+        total = counter(total, source.cache_creation_input_tokens);
+        const split = source.cache_write_tokens_details;
+        if (split === undefined) continue;
+        if (!record(split)) throw new Error("invalid cache write details");
+        short = counter(short, split.ttl_30m_tokens);
+        extended = counter(extended, split.ttl_12h_tokens);
+    }
+    const classified = integer((short ?? 0) + (extended ?? 0));
+    if (total !== undefined && classified > total) throw new Error("inconsistent cache write subset");
+    if (extended) throw new StreamFault("unpriced ttl_12h_tokens");
+    return total ?? classified;
+}
+
+function receipt(usage: any, chat: boolean, tariff: Required<Tariff>, cacheWriteTokens: number) {
     const inputTokens = integer(chat ? usage.prompt_tokens : usage.input_tokens);
     const outputTokens = integer(chat ? usage.completion_tokens : usage.output_tokens);
     const details = chat ? usage.prompt_tokens_details : usage.input_tokens_details;
     if (details != null && (typeof details !== "object" || Array.isArray(details))) throw new Error("invalid input details");
     const cachedInputTokens = integer(details?.cached_tokens === undefined ? 0 : details.cached_tokens);
-    const writes = [details?.cache_write_tokens, details?.cache_creation_input_tokens,
-        usage.cache_creation_input_tokens, usage.cache_write_tokens].filter(x => x !== undefined).map(integer);
-    const cacheWriteTokens = writes[0] ?? 0;
     const output = chat ? usage.completion_tokens_details : usage.output_tokens_details;
     if (output !== undefined && (!output || typeof output !== "object" || Array.isArray(output) ||
         (output.reasoning_tokens !== undefined && integer(output.reasoning_tokens) > outputTokens))) {
         throw new Error("invalid reasoning subset");
     }
     const tokens = integer(inputTokens + outputTokens);
-    if (writes.some(x => x !== cacheWriteTokens) || cachedInputTokens > inputTokens - cacheWriteTokens ||
-        (usage.total_tokens !== undefined && usage.total_tokens !== tokens)) {
+    if (cacheWriteTokens && cacheWriteTokens > inputTokens - cachedInputTokens) throw new StreamFault("invalid cache write usage");
+    if (cachedInputTokens > inputTokens || (usage.total_tokens !== undefined && usage.total_tokens !== tokens)) {
         throw new Error("inconsistent provider usage");
     }
     return { inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens, reasoningTokens: output?.reasoning_tokens ?? 0,
@@ -45,7 +69,7 @@ function hasOutput(value: any) {
 
 const lineBreak = /\r\n|[\r\n]/;
 
-type Decode = (payload: string | Uint8Array, stream: boolean) => any;
+type Decode = (payload: string | Uint8Array, stream: boolean, httpError?: boolean) => any;
 class StreamFault extends Error {}
 
 function eventData(lines: string[]) {
@@ -60,7 +84,7 @@ function validateErrorBody(bytes: Uint8Array, decode: Decode) {
     for (const part of events.length ? events : [text]) {
         if (part === "[DONE]") continue;
         let value;
-        try { value = decode(part, events.length > 0); } catch (error) {
+        try { value = decode(part, events.length > 0, true); } catch (error) {
             if (error instanceof StreamFault || events.length || /^\s*[\[{]/.test(part)) throw error;
             continue; // Plain-text error body.
         }
@@ -87,6 +111,41 @@ function validStatus(event: any, stream: boolean, seenInProgress: boolean) {
 const externalParts = new Set(["input_image", "image", "image_url", "image_file", "input_file", "file", "file_id",
     "file_url", "file_data", "input_audio", "audio", "audio_url", "item_reference", "input_video", "video",
     "video_url", "computer_screenshot"]);
+
+const standardRetention = new Set(["in_memory", "30m", "5m", "ephemeral"]);
+const requestData = new Set(["metadata", "parameters", "arguments", "schema", "json_schema", "input_schema", "output_schema"]);
+
+function standardCacheOptions(options: any) {
+    return options == null || (record(options) && Object.entries(options).every(([key, value]) => {
+        if (value == null) return true;
+        if (key === "mode") return value === "implicit" || value === "explicit";
+        if (key === "prewarm") return typeof value === "boolean";
+        return ["ttl", "retention", "type"].includes(key) && typeof value === "string" && standardRetention.has(value);
+    }));
+}
+
+function unsupportedCache(body: any) {
+    // Breakpoints on individual parts (including function_call_output.output) override defaults.
+    const pending = [body];
+    while (pending.length) {
+        const item = pending.pop();
+        for (const key of Object.keys(item)) {
+            const value = item[key];
+            if (value == null || requestData.has(key)) continue;
+            if (!/cache|retention|(?:^|_)ttl(?:_|$)/i.test(key)) {
+                if (typeof value === "object") pending.push(value);
+                continue;
+            }
+            if (key === "prompt_cache_key" && typeof value === "string") continue;
+            if (["prompt_cache_retention", "prompt_cache_ttl", "cache_control", "prompt_cache"].includes(key) &&
+                standardRetention.has(value)) continue;
+            if (["prompt_cache_options", "prompt_cache_breakpoint", "cache_control", "prompt_cache"].includes(key) &&
+                standardCacheOptions(value)) continue;
+            return true;
+        }
+    }
+    return false;
+}
 
 function hiddenContext(body: any) {
     if (Object.hasOwn(body, "previous_response_id") || Object.hasOwn(body, "conversation") ||
@@ -264,6 +323,9 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
     const tariff = normalized(supplied);
     const auditTariff = { ...tariff, inputMicrosPerMillion: Math.max(tariff.inputMicrosPerMillion,
         tariff.cachedMicrosPerMillion, tariff.cacheWriteMicrosPerMillion) };
+    // A forbidden write costs 2.5 times ordinary input in total. Never use this rate for admission or scoring.
+    const extendedAudit = { ...auditTariff, cacheWriteMicrosPerMillion: Math.max(auditTariff.inputMicrosPerMillion,
+        Math.ceil(2.5 * tariff.inputMicrosPerMillion)) };
     const policy = policySha256(tariff);
     const base = new URL(upstream);
     const local = base.hostname === "127.0.0.1" && base.protocol === "http:";
@@ -324,7 +386,8 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             const outputField = chat ? (body?.max_tokens !== undefined ? "max_tokens" : "max_completion_tokens")
                 : "max_output_tokens";
             if (body?.model !== tariff.model || (body.n !== undefined && body.n !== 1) || body.background ||
-                (body.service_tier != null && body.service_tier !== "default") || hiddenContext(body) || body.web_search_options ||
+                (body.service_tier != null && body.service_tier !== "default") || unsupportedCache(body) ||
+                hiddenContext(body) || body.web_search_options ||
                 (body.tools != null && (!Array.isArray(body.tools) ||
                     body.tools.some((tool: any) => tool?.type !== "function"))) ||
                 (chat && body.max_tokens !== undefined && body.max_completion_tokens !== undefined) ||
@@ -363,6 +426,12 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             let seenResponseId: string | undefined;
             let seenInProgress = false;
             let seenUsage: ReturnType<typeof receipt> | undefined;
+            let extendedWrites = 0;
+            const recordExtended = (count: number) => {
+                if (!count) return;
+                extendedWrites = Math.max(extendedWrites, count);
+                entry.violate("unpriced ttl_12h_tokens");
+            };
             const floor = { inputTokens: input, outputTokens: output, costMicros: cost };
             const account = (reported: typeof floor) => {
                 floor.inputTokens = Math.max(floor.inputTokens, reported.inputTokens);
@@ -374,16 +443,33 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 }
             };
             // A rejected payload can raise the audit floor, never settle the call.
-            const auditUsage = (usage: any) => {
+            const auditUsage = (usage: any, ambiguousLifetime = false) => {
                 if (!record(usage)) return;
                 const count = (n: number) => Number.isSafeInteger(n) && n >= 0 ? n : 0;
-                const inputTokens = Math.max(count(usage.input_tokens), count(usage.prompt_tokens));
+                let inputTokens = Math.max(count(usage.input_tokens), count(usage.prompt_tokens));
                 const outputTokens = Math.max(count(usage.output_tokens), count(usage.completion_tokens));
-                // Cache subsets are untrusted on a contradictory bill. Use the reservation rate.
+                let extended = ambiguousLifetime ? Math.max(input, inputTokens, extendedWrites) : 0;
+                for (const source of cacheSources(usage)) {
+                    const split = source.cache_write_tokens_details;
+                    if (split === undefined) continue;
+                    const long = split?.ttl_12h_tokens;
+                    recordExtended(count(long));
+                    // If the lifetime cannot be read, assume every input token could be extended.
+                    const unknown = !record(split) || (long !== undefined && long !== count(long));
+                    extended = Math.max(extended, unknown ? Math.max(input, inputTokens) : count(long));
+                }
+                inputTokens = Math.max(inputTokens, extended);
                 let costMicros;
-                try { costMicros = price(auditTariff, inputTokens, 0, 0, outputTokens); }
+                try { costMicros = price(extendedAudit, inputTokens, 0, extended, outputTokens); }
                 catch { costMicros = Number.MAX_SAFE_INTEGER; } // Preserve the fault even on price overflow.
                 account({ inputTokens, outputTokens, costMicros });
+            };
+            const checkedWrites = (usage: any) => {
+                try { return cacheWrites(usage); }
+                catch (error) {
+                    auditUsage(usage);
+                    throw error instanceof StreamFault ? error : new StreamFault("invalid cache write usage");
+                }
             };
             const evidence = (value: any, stream: boolean) => {
                 const response = stream ? value?.response : value;
@@ -393,9 +479,14 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 for (const part of evidence(value, stream)) auditUsage(part.usage);
                 throw new StreamFault(fault);
             };
-            const decode: Decode = (payload, stream) => {
-                const value = parseJson(payload, usages => {
-                    for (const usage of usages) auditUsage(usage);
+            const decode: Decode = (payload, stream, httpError) => {
+                const value = parseJson(payload, (usages, reported) => {
+                    recordExtended(reported);
+                    // Even malformed lifetimes might have been overwritten. Preserve the audit floor.
+                    const raw = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
+                    const ambiguous = raw.replace(/\\u([a-f0-9]{4})/gi, (_, hex) =>
+                        String.fromCharCode(parseInt(hex, 16))).includes("ttl_12h_tokens");
+                    for (const usage of usages) auditUsage(usage, ambiguous);
                     throw new StreamFault("duplicate JSON member");
                 });
                 const source = chat || !stream ? value : value?.response;
@@ -403,6 +494,9 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     if ((part !== source && "usage" in part) || (chat ? responseShape(part) : chatShape(part))) {
                         reject(value, stream, "incompatible stream envelope");
                     }
+                }
+                if (httpError && record(source?.usage) && checkedWrites(source.usage)) {
+                    reject(value, stream, "cache writes on HTTP error");
                 }
                 return value;
             };
@@ -421,7 +515,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 if (fault) reject(value, stream, fault);
                 if (!chat && source?.status === "in_progress") seenInProgress = true;
                 if (source?.usage == null) return;
-                const next = receipt(source.usage, chat, tariff);
+                const next = receipt(source.usage, chat, tariff, checkedWrites(source.usage));
                 account(next);
                 if (seenUsage && (next.inputTokens < seenUsage.inputTokens ||
                     next.cachedInputTokens < seenUsage.cachedInputTokens || next.cacheWriteTokens < seenUsage.cacheWriteTokens ||
@@ -442,6 +536,8 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                         ...floor };
                 }
                 if (bill) {
+                    // A large reservation can cover the charge without making the tariff valid.
+                    if (extendedWrites) bill.ttl_12h_tokens = extendedWrites;
                     if (floor.inputTokens > input || floor.outputTokens > output || floor.costMicros > cost) {
                         Object.assign(bill, floor);
                     }
