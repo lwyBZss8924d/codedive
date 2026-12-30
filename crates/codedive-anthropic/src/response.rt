@@ -35,8 +35,9 @@ impl<'a> Decoder<'a> {
             return Err(provider_error(value));
         }
         let mut message = MessageState::begin(value, false)?;
-        for block in value.get("content").ok_or(Error::Invalid("content"))?.items() {
-            message.add(self.block(block, &envelope, false)?)?;
+        let content = value.get("content").ok_or(Error::Invalid("content"))?;
+        for (i, block) in content.items().enumerate() {
+            message.add(self.block(block, &envelope, false)?, i + 1 == content.len())?;
         }
         message.finish(self, &name(value, "stop_reason")?)
     }
@@ -89,8 +90,8 @@ pub(super) struct MessageState {
     usage: [Option<u64>; 4],
     pub blocks: Vec<String>,
     calls: Vec<String>,
-    /// The last block is a call that ended before any argument arrived.
-    cutoff: Option<String>,
+    /// Empty calls can overlap. Keep their output positions until the stop reason arrives.
+    cutoffs: Vec<(usize, String)>,
 }
 
 impl MessageState {
@@ -109,7 +110,7 @@ impl MessageState {
         }
         let model = if message.get("model").is_some() { Some(name(message, "model")?) } else { None };
         let id = message.get("id").and_then(|v| v.text());
-        let mut result = Self { id, model, usage: [None; 4], blocks: Vec::new(), calls: Vec::new(), cutoff: None };
+        let mut result = Self { id, model, usage: [None; 4], blocks: Vec::new(), calls: Vec::new(), cutoffs: Vec::new() };
         if let Ok(usage) = object(message, "usage") {
             result.update(usage)?;
         }
@@ -129,8 +130,7 @@ impl MessageState {
         Ok(())
     }
 
-    pub fn add(&mut self, block: Block) -> Result<(), Error> {
-        self.cutoff = None;
+    pub fn add(&mut self, block: Block, may_be_cut: bool) -> Result<(), Error> {
         let content = match block {
             Block::Text(text) => text_block(&text),
             Block::Thinking(text, signature) => format!(
@@ -154,8 +154,7 @@ impl MessageState {
                 let compact = if damaged {
                     invalid(args)
                 } else if args.is_empty() {
-                    // The stop reason arrives after the final block.
-                    self.cutoff = Some(encode(&invalid("")));
+                    if may_be_cut { self.cutoffs.push((self.blocks.len(), encode(&invalid("")))); }
                     "{}".to_string()
                 } else {
                     match Document::parse(args) {
@@ -183,11 +182,8 @@ impl MessageState {
             "refusal" | "sensitive" => "error",
             _ => return Err(Error::Invalid("stop_reason")),
         };
-        // The limit came before the first argument, so nobody knows whether the call has any.
         if stop == "length" {
-            if let (Some(last), Some(cut)) = (self.blocks.last_mut(), self.cutoff) {
-                *last = cut;
-            }
+            for (index, cut) in self.cutoffs { self.blocks[index] = cut; }
         }
         let known = self.usage[0].is_some() && self.usage[1].is_some();
         let [input, output, read, write] = self.usage.map(|count| count.unwrap_or(0));

@@ -16,7 +16,8 @@ only the standard library, `codedive_json` and `codedive_message`.
    `parameters` or a native `input_schema`. For common parameters the codec
    projects the object properties and required keys. Use a native object schema
    to retain additional constraints. Set `options.max_tokens`: without it the
-   request allows a third of the model's limit.
+   request allows a third of the model's limit. Claude 4.7 and later omit
+   temperature even when thinking is disabled or unset.
 3. Send the returned method, path, headers and `body.raw()` through the shared
    transport. Keep headers private. Requests identify the client with
    `User-Agent: codedive/0.1.0`. The codec selects API key or bearer authentication
@@ -41,8 +42,10 @@ llama.cpp keep their start order even when they close in reverse order.
 Tool input must be one complete JSON object. The decoder parses accumulated
 argument text strictly. For malformed input the call's only argument is
 `INVALID_JSON`, containing the original text. Never run a marked call. Send the
-text back in an error result. A final call cut off before its first argument
-has an empty marker string. A completed argumentless call uses `{}`. A streamed
+text back in an error result. At a length limit, each streamed call without
+argument bytes gets an empty marker string, even when other blocks overlap.
+In a complete JSON reply this applies only to the final block.
+A completed argumentless call uses `{}`. A streamed
 call may omit its initial input. Argument deltas replace a valid initial input.
 If no deltas arrive, the decoder emits that input just before the block closes.
 
