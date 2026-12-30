@@ -1,0 +1,315 @@
+#![dialect(Rust)]
+
+use super::policy::refusal;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+pub(super) const TEXT_LIMIT: usize = 128 * 1024;
+
+/// One session per live context. Distinct sessions may run concurrently.
+/// Check cancellation between steps, including while waiting for provider I/O.
+pub trait Agent: Send + Sync + 'static {
+    type Session: Send + 'static;
+    fn open(&self, context: &str) -> io::Result<Self::Session>;
+    fn run(&self, session: &mut Self::Session, turn: &Turn) -> io::Result<()>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    Submitted,
+    Working,
+    Completed,
+    Canceled,
+    Failed,
+}
+
+impl Phase {
+    pub fn terminal(self) -> bool { !matches!(self, Self::Submitted | Self::Working) }
+}
+
+#[derive(Clone)]
+pub(super) struct Progress {
+    pub phase: Phase,
+    pub text: String,
+}
+
+impl Progress {
+    pub fn initial() -> Self { Self { phase: Phase::Submitted, text: String::new() } }
+}
+
+/// A task is independent of the connection that submitted it. Each reader has
+/// its own offset into the same bounded artifact, so a slow reader cannot
+/// delay execution or cancellation and never needs an unbounded event queue.
+pub struct Turn {
+    pub id: String,
+    pub context: String,
+    pub message_id: String,
+    pub prompt: String,
+    progress: Mutex<Progress>,
+    changed: Condvar,
+}
+
+impl Turn {
+    pub fn cancelled(&self) -> bool { self.progress.lock().unwrap().phase == Phase::Canceled }
+
+    pub fn wait_cancelled(&self, timeout: Duration) -> bool {
+        let progress = self.progress.lock().unwrap();
+        let (now, _) = self.changed.wait_timeout_while(progress, timeout, |p| !p.phase.terminal()).unwrap();
+        now.phase == Phase::Canceled
+    }
+
+    /// Publish a text delta. Output after cancellation is discarded.
+    pub fn emit(&self, delta: &str) -> io::Result<()> {
+        let mut p = self.progress.lock().unwrap();
+        if p.phase != Phase::Working {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "task stopped"));
+        }
+        if delta.len() > TEXT_LIMIT - p.text.len() {
+            p.phase = Phase::Failed;
+            self.changed.notify_all();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "artifact too large"));
+        }
+        p.text.push_str(delta);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn transition(&self, phase: Phase) -> bool {
+        let mut p = self.progress.lock().unwrap();
+        if p.phase.terminal() {
+            return false;
+        }
+        p.phase = phase;
+        self.changed.notify_all();
+        true
+    }
+
+    pub(super) fn snapshot(&self, blocking: bool) -> Progress {
+        let mut p = self.progress.lock().unwrap();
+        while blocking && !p.phase.terminal() {
+            p = self.changed.wait(p).unwrap();
+        }
+        p.clone()
+    }
+
+    pub(super) fn next(&self, last: Phase, offset: usize) -> Progress {
+        let mut p = self.progress.lock().unwrap();
+        while p.phase == last && p.text.len() == offset && !p.phase.terminal() {
+            p = self.changed.wait(p).unwrap();
+        }
+        // Final updates replace the whole artifact, as in the task snapshot.
+        let start = if p.phase.terminal() { 0 } else { offset };
+        Progress { phase: p.phase, text: p.text[start..].to_string() }
+    }
+}
+
+pub(super) struct Input {
+    pub id: Option<String>,
+    pub context: Option<String>,
+    pub message_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug)]
+pub(super) struct Fault(pub i32, pub &'static str, pub &'static str);
+
+pub(super) const MISSING: Fault = Fault(-32001, "Task not found", "TASK_NOT_FOUND");
+pub(super) const INVALID: Fault = Fault(-32602, "Invalid parameters", "INVALID_PARAMS");
+pub(super) const BUSY: Fault = Fault(-32004, "Context busy or task closed", "UNSUPPORTED_OPERATION");
+
+struct Conversation<S> {
+    queue: Vec<Arc<Turn>>,
+    idle: Option<S>,
+}
+
+struct Registry<S> {
+    serial: u64,
+    stopping: bool,
+    contexts: BTreeMap<String, Conversation<S>>,
+    tasks: BTreeMap<String, Arc<Turn>>,
+    history: VecDeque<String>,
+}
+
+impl<S> Registry<S> {
+    fn retain(&mut self, id: &str) {
+        self.history.push_back(id.to_string());
+        if self.history.len() > 256 {
+            let oldest = self.history.pop_front().unwrap();
+            self.tasks.remove(&oldest);
+        }
+    }
+}
+
+pub(super) struct Engine<A: Agent> {
+    agent: A,
+    registry: Mutex<Registry<A::Session>>,
+    drained: Condvar,
+}
+
+impl<A: Agent> Engine<A> {
+    pub fn new(agent: A) -> Self {
+        Self {
+            agent,
+            registry: Mutex::new(Registry {
+                serial: 0,
+                stopping: false,
+                contexts: BTreeMap::new(),
+                tasks: BTreeMap::new(),
+                history: VecDeque::new(),
+            }),
+            drained: Condvar::new(),
+        }
+    }
+
+    // Keep admission, enqueue and starting the sole worker under the same lock.
+    // The worker cannot see a partial insertion. No user code runs under it.
+    pub fn submit(engine: &Arc<Self>, input: Input) -> Result<Arc<Turn>, Fault> {
+        let mut book = engine.registry.lock().unwrap();
+        if book.stopping {
+            return Err(Fault(-32603, "Server stopping", "SHUTTING_DOWN"));
+        }
+        // Explicit legacy task IDs and context IDs share the generated namespaces.
+        // Never attach a fresh conversation to a caller-chosen live name.
+        let mut serial = book.serial;
+        loop {
+            serial = serial.checked_add(1).ok_or(BUSY)?;
+            if (input.id.is_some() || !book.tasks.contains_key(&format!("task-{serial}")))
+                && (input.context.is_some() || !book.contexts.contains_key(&format!("context-{serial}")))
+            {
+                break;
+            }
+        }
+        let id = input.id.unwrap_or_else(|| format!("task-{serial}"));
+        if book.tasks.contains_key(&id) {
+            return Err(BUSY);
+        }
+        let context = input.context.unwrap_or_else(|| format!("context-{serial}"));
+        let existing = book.contexts.contains_key(&context);
+        let reason = refusal(book.contexts.len(), existing);
+        if !reason.is_empty() {
+            return Err(Fault(
+                -32603,
+                "Capacity reached (64 live conversations). Reuse a contextId or close an idle conversation.",
+                reason,
+            ));
+        }
+        let queued = book.contexts.get(&context).map_or(0, |c| c.queue.len());
+        if queued >= 32 || book.tasks.len() - book.history.len() >= 512 {
+            return Err(Fault(-32603, "Too many pending tasks", "TASK_LIMIT_REACHED"));
+        }
+        let turn = Arc::new(Turn {
+            id: id.clone(),
+            context: context.clone(),
+            message_id: input.message_id.unwrap_or_else(|| format!("input-{serial}")),
+            prompt: input.text,
+            progress: Mutex::new(Progress::initial()),
+            changed: Condvar::new(),
+        });
+        if queued == 0 {
+            let owner = engine.clone();
+            let key = context.clone();
+            thread::Builder::new()
+                .spawn(move || owner.work(key))
+                .map_err(|_| Fault(-32603, "Worker unavailable", "WORKER_UNAVAILABLE"))?;
+        }
+        book.serial = serial;
+        book.tasks.insert(id, turn.clone());
+        book.contexts
+            .entry(context)
+            .or_insert_with(|| Conversation { queue: Vec::new(), idle: None })
+            .queue
+            .push(turn.clone());
+        Ok(turn)
+    }
+
+    fn work(&self, context: String) {
+        let mut book = self.registry.lock().unwrap();
+        let mut session = book.contexts.get_mut(&context).unwrap().idle.take();
+        loop {
+            let turn = book.contexts[&context].queue[0].clone();
+            let start = turn.transition(Phase::Working);
+            drop(book);
+            let mut outcome = Phase::Failed;
+            if start {
+                if session.is_none() {
+                    session = self.agent.open(&context).ok();
+                }
+                if let Some(active) = &mut session {
+                    if !turn.cancelled() && self.agent.run(active, &turn).is_ok() {
+                        outcome = Phase::Completed;
+                    }
+                }
+            }
+            book = self.registry.lock().unwrap();
+            let slot = book.contexts.get_mut(&context).unwrap();
+            slot.queue.remove(0);
+            let idle = slot.queue.is_empty();
+            // A concurrent cancellation owns the verdict, even if run returned success.
+            let keep = turn.transition(outcome) && outcome == Phase::Completed;
+            if idle {
+                if keep && !book.stopping {
+                    book.contexts.get_mut(&context).unwrap().idle = session.take();
+                } else {
+                    book.contexts.remove(&context);
+                }
+            }
+            book.retain(&turn.id);
+            if idle {
+                self.drained.notify_all();
+                drop(book);
+                return;
+            }
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Result<Arc<Turn>, Fault> {
+        self.registry.lock().unwrap().tasks.get(id).cloned().ok_or(MISSING)
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<Arc<Turn>, Fault> {
+        let mut book = self.registry.lock().unwrap();
+        let turn = book.tasks.get(id).cloned().ok_or(MISSING)?;
+        if !turn.transition(Phase::Canceled) {
+            return Err(Fault(-32002, "Task not cancelable", "TASK_NOT_CANCELABLE"));
+        }
+        let queue = &mut book.contexts.get_mut(&turn.context).unwrap().queue;
+        // The worker owns the head until it exits. Queued tasks have no worker yet.
+        if let Some(index) = queue.iter().position(|t| t.id == id) {
+            if index != 0 {
+                queue.remove(index);
+                book.retain(id);
+            }
+        }
+        Ok(turn)
+    }
+
+    pub fn close(&self, context: &str) -> Result<(), Fault> {
+        let mut book = self.registry.lock().unwrap();
+        if !book.contexts.get(context).ok_or(MISSING)?.queue.is_empty() {
+            return Err(BUSY);
+        }
+        let removed = book.contexts.remove(context);
+        drop(book);
+        drop(removed);
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let mut book = self.registry.lock().unwrap();
+        book.stopping = true;
+        for slot in book.contexts.values() {
+            for turn in &slot.queue {
+                turn.transition(Phase::Canceled);
+            }
+        }
+        while book.contexts.values().any(|s| !s.queue.is_empty()) {
+            book = self.drained.wait(book).unwrap();
+        }
+        let closed = std::mem::take(&mut book.contexts);
+        drop(book);
+        drop(closed);
+    }
+}

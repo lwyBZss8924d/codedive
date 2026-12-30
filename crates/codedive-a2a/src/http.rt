@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+use super::policy::{authorized, may_bind};
+use super::tasks::{Agent, Engine};
+use super::wire::{self, Reply};
+use std::hint::black_box;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_PORT: u16 = 7800;
+const MAX_HEADER: usize = 16384;
+const MAX_BODY: usize = 4 * 1024 * 1024;
+const TOKEN_BYTES: usize = 1024;
+
+fn invalid() -> io::Error { io::Error::new(ErrorKind::InvalidInput, "invalid A2A mode options") }
+
+struct Gate {
+    local: bool,
+    secret: Option<[u8; TOKEN_BYTES]>,
+}
+
+impl Gate {
+    fn new(local: bool, token: Option<&str>) -> io::Result<Self> {
+        let secret = match token {
+            Some(value) => {
+                if value.is_empty()
+                    || value.len() > TOKEN_BYTES
+                    || !value.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err(invalid());
+                }
+                let mut padded = [0; TOKEN_BYTES];
+                padded[..value.len()].copy_from_slice(value.as_bytes());
+                Some(padded)
+            }
+            None => None,
+        };
+        if !may_bind(local, secret.is_some()) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "non-loopback A2A requires a bearer token",
+            ));
+        }
+        Ok(Self { local, secret })
+    }
+
+    fn accepts(&self, header: Option<&str>) -> bool {
+        let matches = self.secret.as_ref().is_some_and(|secret| {
+            let Some((scheme, value)) = header.and_then(|h| h.split_once(' ')) else {
+                return false;
+            };
+            if !scheme.eq_ignore_ascii_case("Bearer")
+                || value.len() > TOKEN_BYTES
+                || !value.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return false;
+            }
+            // No secret-dependent loop count, early exit, or address. Graphic
+            // tokens cannot contain the padding byte, even at the end.
+            let mut supplied = [0; TOKEN_BYTES];
+            supplied[..value.len()].copy_from_slice(value.as_bytes());
+            let mut difference = 0u8;
+            for i in 0..TOKEN_BYTES {
+                difference |= black_box(secret[i] ^ supplied[i]);
+            }
+            black_box(difference) == 0
+        });
+        authorized(self.local, self.secret.is_some(), matches)
+    }
+}
+
+pub struct Server<A: Agent> {
+    listener: TcpListener,
+    gate: Arc<Gate>,
+    engine: Arc<Engine<A>>,
+}
+
+impl<A: Agent> Server<A> {
+    /// Parse just the mode arguments. The caller supplies the secret separately.
+    pub fn from_args(args: &[&str], token: Option<&str>, agent: A) -> io::Result<Self> {
+        let mut host = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let mut port = DEFAULT_PORT;
+        let mut mode = false;
+        let mut options = args.iter();
+        while let Some(name) = options.next() {
+            let value = *options.next().ok_or_else(invalid)?;
+            match *name {
+                "--mode" if value == "a2a" => mode = true,
+                "--a2a-host" => host = value.parse().map_err(|_| invalid())?,
+                "--a2a-port" => port = value.parse().map_err(|_| invalid())?,
+                _ => return Err(invalid()),
+            }
+        }
+        if !mode {
+            return Err(invalid());
+        }
+        Self::bind(SocketAddr::new(host, port), token, agent)
+    }
+
+    pub fn bind(address: SocketAddr, token: Option<&str>, agent: A) -> io::Result<Self> {
+        // Validate the exact numeric address before opening any descriptor.
+        let gate = Arc::new(Gate::new(address.ip().is_loopback(), token)?);
+        let listener = TcpListener::bind(address)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self { listener, gate, engine: Arc::new(Engine::new(agent)) })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> { self.listener.local_addr() }
+
+    /// Called by the session owner on idle eviction. Never evicts a busy worker.
+    pub fn close_context(&self, context: &str) -> bool { self.engine.close(context).is_ok() }
+
+    /// Serve until stopped. One request per connection, with independent
+    /// readers for blocking sends, streams and control requests.
+    pub fn serve(&self, stop: &AtomicBool) -> io::Result<()> {
+        let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
+        let result = loop {
+            if stop.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            clients.retain(|h| !h.is_finished());
+            match self.listener.accept() {
+                Ok((mut socket, _)) => {
+                    if clients.len() >= 160 {
+                        let _ = socket.set_write_timeout(Some(Duration::from_millis(100)));
+                        let _ = plain(&mut socket, "503 Service Unavailable");
+                        continue;
+                    }
+                    let gate = self.gate.clone();
+                    let engine = self.engine.clone();
+                    if let Ok(handle) = thread::Builder::new().spawn(move || {
+                        let _ = handle(socket, &gate, &engine);
+                    }) {
+                        clients.push(handle);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e),
+            }
+        };
+        self.engine.stop();
+        for handle in clients {
+            let _ = handle.join();
+        }
+        result
+    }
+}
+
+fn plain(socket: &mut TcpStream, status: &str) -> io::Result<()> {
+    let challenge = if status == "401 Unauthorized" { "WWW-Authenticate: Bearer\r\n" } else { "" };
+    write!(socket, "HTTP/1.1 {status}\r\n{challenge}Content-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+fn json(socket: &mut TcpStream, text: &str) -> io::Result<()> {
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        text.len()
+    )?;
+    socket.write_all(text.as_bytes())
+}
+
+fn loopback(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host == "[::1]" {
+        return true;
+    }
+    if let Some((name, port)) = host.split_once(':') {
+        if name.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok() {
+            return true;
+        }
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || host.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback())
+}
+
+#[derive(Default)]
+struct Headers<'a> {
+    auth: Option<&'a str>,
+    host: Option<&'a str>,
+    length: Option<&'a str>,
+    media: Option<&'a str>,
+    version: Option<&'a str>,
+    origin: bool,
+}
+
+impl<'a> Headers<'a> {
+    fn add(&mut self, line: &'a str) -> bool {
+        let Some((name, value)) = line.split_once(':') else { return false };
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !value.bytes().all(|b| b == b'\t' || (32..=126).contains(&b))
+        {
+            return false;
+        }
+        let field = match name.to_ascii_lowercase().as_str() {
+            "authorization" => &mut self.auth,
+            "host" => &mut self.host,
+            "content-length" => &mut self.length,
+            "content-type" => &mut self.media,
+            "a2a-version" => &mut self.version,
+            "origin" => {
+                self.origin = true;
+                return true;
+            }
+            "transfer-encoding" => return false,
+            _ => return true,
+        };
+        field.replace(value.trim_start()).is_none()
+    }
+}
+
+fn handle<A: Agent>(mut socket: TcpStream, gate: &Gate, engine: &Arc<Engine<A>>) -> io::Result<()> {
+    // Some platforms propagate the listener's nonblocking flag on accept.
+    socket.set_nonblocking(false)?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_nodelay(true)?;
+    let start = Instant::now();
+    let mut received = Vec::new();
+    let mut chunk = [0; 4096];
+    let end = loop {
+        let from = received.len().saturating_sub(3);
+        let n = socket.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        received.extend_from_slice(&chunk[..n]);
+        if let Some(i) = received[from..].windows(4).position(|v| v == b"\r\n\r\n") {
+            break from + i;
+        }
+        if received.len() > MAX_HEADER || start.elapsed() > Duration::from_secs(5) {
+            return plain(&mut socket, "431 Request Header Fields Too Large");
+        }
+    };
+    if end > MAX_HEADER {
+        return plain(&mut socket, "431 Request Header Fields Too Large");
+    }
+    let Ok(head) = std::str::from_utf8(&received[..end]) else {
+        return plain(&mut socket, "400 Bad Request");
+    };
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) =
+        (first.next(), first.next(), first.next(), first.next())
+    else {
+        return plain(&mut socket, "400 Bad Request");
+    };
+    let mut headers = Headers::default();
+    for line in lines {
+        if !headers.add(line) {
+            return plain(&mut socket, "400 Bad Request");
+        }
+    }
+    if !gate.accepts(headers.auth) {
+        return plain(&mut socket, "401 Unauthorized");
+    }
+    if headers.origin || (gate.local && !loopback(headers.host.unwrap_or(""))) {
+        return plain(&mut socket, "403 Forbidden");
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let version = headers
+        .version
+        .or_else(|| query.split('&').find_map(|p| p.strip_prefix("A2A-Version=")))
+        .unwrap_or("");
+    if method == "GET" && matches!(path, "/.well-known/agent-card.json" | "/.well-known/agent.json") {
+        let url = format!("http://{}/", socket.local_addr()?);
+        let card = wire::card(&url, gate.secret.is_some(), matches!(version, "1.0" | "1.0.0"));
+        return json(&mut socket, &card);
+    }
+    if method != "POST" || path != "/" {
+        return plain(&mut socket, "404 Not Found");
+    }
+    let Some(size) = headers.length else { return plain(&mut socket, "411 Length Required") };
+    if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) {
+        return plain(&mut socket, "400 Bad Request");
+    }
+    let length = size.parse::<usize>().unwrap_or(usize::MAX);
+    if length > MAX_BODY {
+        return plain(&mut socket, "413 Payload Too Large");
+    }
+    let media = headers.media.unwrap_or("").split(';').next().unwrap_or("").trim();
+    let mut body = received[end + 4..].to_vec();
+    if body.len() > length {
+        return plain(&mut socket, "400 Bad Request");
+    }
+    while body.len() < length {
+        let left = (length - body.len()).min(chunk.len());
+        let n = socket.read(&mut chunk[..left])?;
+        if n == 0 || start.elapsed() > Duration::from_secs(15) {
+            return plain(&mut socket, "400 Bad Request");
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    match wire::dispatch(engine, &body, media.eq_ignore_ascii_case("application/json"), version) {
+        Reply::Json(text) => json(&mut socket, &text),
+        Reply::Stream(stream) => {
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+            stream.send(&mut socket)
+        }
+    }
+}

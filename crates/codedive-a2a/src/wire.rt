@@ -1,0 +1,375 @@
+#![dialect(Rust)]
+
+//! A2A 1.0 ProtoJSON and the earlier JSON-RPC methods.
+use super::tasks::{Agent, BUSY, Engine, Fault, INVALID, Input, Phase, Progress, TEXT_LIMIT, Turn};
+use codedive_json::{Document, Kind, Value, quote};
+use std::io::{self, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+
+pub(super) fn card(url: &str, secured: bool, v1: bool) -> String {
+    let url = quote(url);
+    let mut json = format!(
+        r#"{{"name":"Codedive","description":"Run coding tasks in a conversation.","version":"0.1.0","capabilities":{{"streaming":true,"pushNotifications":false}},"defaultInputModes":["text/plain"],"defaultOutputModes":["text/markdown"],"skills":[{{"id":"coding","name":"Coding","description":"Discuss code and carry out coding tasks.","tags":["coding"]}}],"supportedInterfaces":[{{"url":{url},"protocolBinding":"JSONRPC","protocolVersion":"1.0"}}]"#
+    );
+    if !v1 {
+        json.push_str(&format!(r#","url":{url},"preferredTransport":"JSONRPC","protocolVersion":"0.3.0""#));
+    }
+    if secured {
+        if v1 {
+            json.push_str(r#","securitySchemes":{"bearer":{"httpAuthSecurityScheme":{"scheme":"Bearer"}}},"securityRequirements":[{"schemes":{"bearer":{"list":[]}}}]"#);
+        } else {
+            json.push_str(r#","securitySchemes":{"bearer":{"type":"http","scheme":"bearer"}},"security":[{"bearer":[]}]"#);
+        }
+    }
+    json.push('}');
+    json
+}
+
+fn success(id: &str, value: &str) -> String { format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{value}}}"#) }
+
+fn error(id: &str, fault: Fault) -> Reply {
+    let Fault(code, message, reason) = fault;
+    Reply::Json(format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":{},"data":[{{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"codedive","reason":{}}}]}}}}"#,
+        quote(message),
+        quote(reason)
+    ))
+}
+
+fn field(value: Value<'_>, name: &str) -> Result<Option<String>, Fault> {
+    match value.get(name) {
+        Some(v) => Ok(Some(v.text().ok_or(INVALID)?)),
+        None => Ok(None),
+    }
+}
+
+fn key(value: Value<'_>, name: &str) -> Result<Option<String>, Fault> {
+    let id = field(value, name)?;
+    if id.as_ref().is_some_and(|s| s.len() > 256 || s.trim().is_empty()) {
+        return Err(INVALID);
+    }
+    Ok(id)
+}
+
+fn flag(value: Option<Value<'_>>, name: &str, default: bool) -> Result<bool, Fault> {
+    match value.and_then(|v| v.get(name)) {
+        Some(v) => v.boolean().ok_or(INVALID),
+        None => Ok(default),
+    }
+}
+
+const CONTENT: Fault = Fault(-32005, "Content type not supported", "CONTENT_TYPE_NOT_SUPPORTED");
+const VERSION: Fault = Fault(-32009, "A2A version not supported", "VERSION_NOT_SUPPORTED");
+
+fn read_input(params: Value<'_>, v1: bool, legacy: bool) -> Result<Input, Fault> {
+    let message = params.get("message").ok_or(INVALID)?;
+    let role = if v1 { "ROLE_USER" } else { "user" };
+    if field(message, "role")?.as_deref() != Some(role) {
+        return Err(INVALID);
+    }
+    let message_id = key(message, "messageId")?;
+    if v1 && message_id.is_none() {
+        return Err(INVALID);
+    }
+    let mut text = String::new();
+    for (i, part) in message.get("parts").ok_or(INVALID)?.items().enumerate() {
+        if part.get("data").is_some()
+            || part.get("raw").is_some()
+            || part.get("url").is_some()
+            || part.get("file").is_some()
+        {
+            return Err(if part.get("text").is_some() { INVALID } else { CONTENT });
+        }
+        for name in ["kind", "type"] {
+            if field(part, name)?.is_some_and(|k| k != "text") {
+                return Err(CONTENT);
+            }
+        }
+        if i > 0 {
+            text.push('\n');
+        }
+        text.push_str(&field(part, "text")?.ok_or(INVALID)?);
+    }
+    if text.trim().is_empty() || text.len() > TEXT_LIMIT {
+        return Err(INVALID);
+    }
+    let context = key(message, "contextId")?.or(key(params, "sessionId")?).or(key(params, "contextId")?);
+    let id = if legacy { key(params, "id")? } else { None };
+    Ok(Input { id, context, message_id, text })
+}
+
+fn history_length(params: Option<Value<'_>>) -> Result<u64, Fault> {
+    match params.and_then(|p| p.get("historyLength")) {
+        Some(v) => v.unsigned().ok_or(INVALID),
+        None => Ok(2),
+    }
+}
+
+pub(super) enum Reply {
+    Json(String),
+    Stream(Stream),
+}
+
+pub(super) fn dispatch<A: Agent>(engine: &Arc<Engine<A>>, body: &[u8], json: bool, version: &str) -> Reply {
+    let Ok(doc) = Document::parse_bytes(body) else {
+        return error("null", Fault(-32700, "Invalid JSON payload", "PARSE_ERROR"));
+    };
+    let root = doc.root();
+    let invalid = Fault(-32600, "Invalid request", "INVALID_REQUEST");
+    let Some(id) = root.get("id") else { return error("null", invalid) };
+    let Some(method) = root.get("method").and_then(|v| v.text()) else {
+        return error("null", invalid);
+    };
+    if !matches!(id.kind(), Kind::String | Kind::Number | Kind::Null)
+        || root.get("jsonrpc").and_then(|v| v.text()).as_deref() != Some("2.0")
+    {
+        return error("null", invalid);
+    }
+    let id = id.raw();
+    if !json {
+        return error(id, CONTENT);
+    }
+    let v1 = match version {
+        "1.0" | "1.0.0" => true,
+        "" | "0.3" | "0.3.0" => false,
+        _ => return error(id, VERSION),
+    };
+    match method.as_str() {
+        "SendMessage" | "SendStreamingMessage" | "GetTask" | "CancelTask" | "SubscribeToTask"
+            if !v1 => return error(id, VERSION),
+        "message/send" | "message/stream" | "tasks/send" | "tasks/sendSubscribe" |
+        "tasks/get" | "tasks/cancel" | "tasks/resubscribe" if v1 => return error(id, VERSION),
+        _ => {}
+    }
+    let Some(params) = root.get("params").filter(|p| p.kind() == Kind::Object) else {
+        return error(id, INVALID);
+    };
+    match route(engine, id, &method, params, v1) {
+        Ok(reply) => reply,
+        Err(fault) => error(id, fault),
+    }
+}
+
+fn route<A: Agent>(
+    engine: &Arc<Engine<A>>,
+    id: &str,
+    method: &str,
+    params: Value<'_>,
+    v1: bool,
+) -> Result<Reply, Fault> {
+    let send = matches!(method, "SendMessage" | "message/send" | "tasks/send");
+    let stream = matches!(method, "SendStreamingMessage" | "message/stream" | "tasks/sendSubscribe");
+    if send || stream {
+        let legacy = method.starts_with("tasks/");
+        let input = read_input(params, v1, legacy)?;
+        let message = params.get("message").ok_or(INVALID)?;
+        if let Some(task_id) = key(message, "taskId")? {
+            let previous = engine.get(&task_id)?;
+            if input.context.as_ref().is_some_and(|c| *c != previous.context) {
+                return Err(INVALID);
+            }
+            return Err(BUSY);
+        }
+        let config = params.get("configuration");
+        if let Some(cfg) = config {
+            if cfg.kind() != Kind::Object {
+                return Err(INVALID);
+            }
+            if cfg.get("taskPushNotificationConfig").is_some() || cfg.get("pushNotificationConfig").is_some()
+            {
+                return Err(Fault(
+                    -32003,
+                    "Push notifications not supported",
+                    "PUSH_NOTIFICATION_NOT_SUPPORTED",
+                ));
+            }
+            if let Some(modes) = cfg.get("acceptedOutputModes") {
+                if modes.kind() != Kind::Array {
+                    return Err(INVALID);
+                }
+                if !modes.is_empty()
+                    && !modes.items().any(|m| {
+                        m.text().is_some_and(|s| {
+                            s.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/markdown")
+                        })
+                    })
+                {
+                    return Err(CONTENT);
+                }
+            }
+        }
+        let blocking =
+            if v1 { !flag(config, "returnImmediately", false)? } else { flag(config, "blocking", true)? };
+        let history = history_length(config)?;
+        let turn = Engine::submit(engine, input)?;
+        let view = View { v1, turn };
+        if stream {
+            return Ok(Reply::Stream(Stream {
+                id: id.to_string(),
+                view,
+                first: Progress::initial(),
+                history,
+            }));
+        }
+        let task = view.task(&view.turn.snapshot(blocking), history);
+        let value = if v1 { format!(r#"{{"task":{task}}}"#) } else { task };
+        return Ok(Reply::Json(success(id, &value)));
+    }
+    if method == "contexts/close" {
+        engine.close(&key(params, "contextId")?.ok_or(INVALID)?)?;
+        return Ok(Reply::Json(success(id, r#"{"closed":true}"#)));
+    }
+    let history = history_length(Some(params))?;
+    let task_id = || key(params, "id")?.ok_or(INVALID);
+    let turn = match method {
+        "tasks/get" | "GetTask" | "SubscribeToTask" | "tasks/resubscribe" => engine.get(&task_id()?)?,
+        "tasks/cancel" | "CancelTask" => engine.cancel(&task_id()?)?,
+        _ => return Err(Fault(-32601, "Method not found", "METHOD_NOT_FOUND")),
+    };
+    let first = turn.snapshot(false);
+    let view = View { v1, turn };
+    if matches!(method, "SubscribeToTask" | "tasks/resubscribe") {
+        if first.phase.terminal() {
+            return Err(BUSY);
+        }
+        return Ok(Reply::Stream(Stream { id: id.to_string(), view, first, history }));
+    }
+    Ok(Reply::Json(success(id, &view.task(&first, history))))
+}
+
+struct View {
+    v1: bool,
+    turn: Arc<Turn>,
+}
+
+impl View {
+    fn status(&self, phase: Phase) -> String {
+        let state = match phase {
+            Phase::Submitted => "submitted",
+            Phase::Working => "working",
+            Phase::Canceled => "canceled",
+            Phase::Completed => "completed",
+            Phase::Failed => "failed",
+        };
+        if self.v1 {
+            format!(r#"{{"state":"TASK_STATE_{}"}}"#, state.to_ascii_uppercase())
+        } else {
+            format!(r#"{{"state":"{state}"}}"#)
+        }
+    }
+
+    fn part(&self, text: &str) -> String {
+        let tag = if self.v1 { "" } else { r#""kind":"text","type":"text","# };
+        format!(r#"{{{tag}"text":{}}}"#, quote(text))
+    }
+
+    fn message(&self, user: bool, text: &str) -> String {
+        let t = &self.turn;
+        let role = if user { "user" } else { "agent" };
+        let role = if self.v1 { format!("ROLE_{}", role.to_ascii_uppercase()) } else { role.to_string() };
+        let tag = if self.v1 { "" } else { r#""kind":"message","# };
+        let mid = if user { t.message_id.clone() } else { format!("{}-response", t.id) };
+        format!(
+            r#"{{{tag}"role":"{role}","messageId":{},"taskId":{},"contextId":{},"parts":[{}]}}"#,
+            quote(&mid),
+            quote(&t.id),
+            quote(&t.context),
+            self.part(text)
+        )
+    }
+
+    fn artifact(&self, text: &str) -> String {
+        let id = quote(&format!("{}-response", self.turn.id));
+        format!(r#"{{"artifactId":{id},"name":"response","parts":[{}]}}"#, self.part(text))
+    }
+
+    fn task(&self, p: &Progress, length: u64) -> String {
+        let t = &self.turn;
+        let mut history = Vec::new();
+        let has_answer = p.phase.terminal() && !p.text.is_empty();
+        if length > u64::from(has_answer) {
+            history.push(self.message(true, &t.prompt));
+        }
+        if length > 0 && has_answer {
+            history.push(self.message(false, &p.text));
+        }
+        let artifacts = if p.text.is_empty() { String::new() } else { self.artifact(&p.text) };
+        let tag = if self.v1 {
+            String::new()
+        } else {
+            format!(r#""kind":"task","sessionId":{},"#, quote(&t.context))
+        };
+        format!(
+            r#"{{{tag}"id":{},"contextId":{},"status":{},"artifacts":[{artifacts}],"history":[{}]}}"#,
+            quote(&t.id),
+            quote(&t.context),
+            self.status(p.phase),
+            history.join(",")
+        )
+    }
+}
+
+pub(super) struct Stream {
+    id: String,
+    view: View,
+    first: Progress,
+    history: u64,
+}
+
+impl Stream {
+    fn frame(&self, out: &mut TcpStream, event: &str, kind: &str, data: &str) -> io::Result<()> {
+        let t = &self.view.turn;
+        let keys = format!(r#""taskId":{},"contextId":{}"#, quote(&t.id), quote(&t.context));
+        let value = if self.view.v1 {
+            format!(r#"{{"{event}":{{{keys},{data}}}}}"#)
+        } else {
+            format!(r#"{{"kind":"{kind}",{keys},{data}}}"#)
+        };
+        self.write(out, &value)
+    }
+
+    fn write(&self, out: &mut TcpStream, value: &str) -> io::Result<()> {
+        write!(out, "data: {}\n\n", success(&self.id, value))?;
+        out.flush()
+    }
+
+    pub fn send(self, out: &mut TcpStream) -> io::Result<()> {
+        let mut task = self.view.task(&self.first, self.history);
+        if self.view.v1 {
+            task = format!(r#"{{"task":{task}}}"#);
+        }
+        self.write(out, &task)?;
+        let mut phase = self.first.phase;
+        let mut offset = self.first.text.len();
+        while !phase.terminal() {
+            let p = self.view.turn.next(phase, offset);
+            let done = p.phase.terminal();
+            if p.phase != phase && !done {
+                self.status(out, p.phase)?;
+            }
+            if !p.text.is_empty() {
+                let append = !done && offset > 0;
+                let data = format!(
+                    r#""artifact":{},"append":{append},"lastChunk":{done}"#,
+                    self.view.artifact(&p.text)
+                );
+                self.frame(out, "artifactUpdate", "artifact-update", &data)?;
+                offset += p.text.len();
+            }
+            if done {
+                self.status(out, p.phase)?;
+            }
+            phase = p.phase;
+        }
+        Ok(())
+    }
+
+    fn status(&self, out: &mut TcpStream, phase: Phase) -> io::Result<()> {
+        let mut data = format!(r#""status":{}"#, self.view.status(phase));
+        if !self.view.v1 {
+            data.push_str(&format!(r#","final":{}"#, phase.terminal()));
+        }
+        self.frame(out, "statusUpdate", "status-update", &data)
+    }
+}

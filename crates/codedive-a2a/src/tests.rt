@@ -1,0 +1,517 @@
+#![dialect(Rust)]
+
+use super::*;
+
+#[test]
+fn policy_boundaries() {
+    for local in [false, true] {
+        assert_eq!(may_bind(local, false), local);
+        assert!(may_bind(local, true));
+        assert_eq!(authorized(local, false, false), local);
+        assert!(!authorized(local, true, false));
+        assert!(authorized(local, true, true));
+    }
+    assert!(!authorized(false, false, true));
+    assert_eq!(MAX_CONVERSATIONS, 64);
+    for live in 0..=65 {
+        assert_eq!(admit(live, false), live < 64);
+        assert!(admit(live, true));
+    }
+}
+
+use super::tasks::{Engine, Input, Phase};
+use codedive_json::{Document, Value, quote};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Fixture(Arc<AtomicBool>);
+
+impl Agent for Fixture {
+    type Session = usize;
+
+    fn open(&self, _: &str) -> io::Result<usize> { Ok(0) }
+
+    fn run(&self, n: &mut usize, turn: &Turn) -> io::Result<()> {
+        *n += 1;
+        turn.emit(&format!("turn {n}\n"))?;
+        if turn.prompt == "hold" {
+            assert!(turn.wait_cancelled(Duration::from_secs(10)));
+            self.0.store(true, Ordering::Release);
+            assert!(turn.emit("too late").is_err());
+            return Ok(());
+        }
+        if turn.prompt == "fail" {
+            return Err(io::Error::other("internal details"));
+        }
+        turn.emit(&turn.prompt)
+    }
+}
+
+const AUTH: &str = "Authorization: Bearer fixture-42\r\n";
+const V1: &str = "A2A-Version: 1.0\r\n";
+const CARD: &str = "/.well-known/agent-card.json";
+
+struct Live {
+    addr: SocketAddr,
+    stopped: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    serving: thread::JoinHandle<()>,
+}
+
+impl Live {
+    fn start(secure: bool) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let token = if secure { Some("fixture-42") } else { None };
+        let server =
+            Server::from_args(&["--mode", "a2a", "--a2a-port", "0"], token, Fixture(stopped.clone()))
+                .unwrap();
+        let addr = server.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let serving = thread::spawn(move || server.serve(&signal).unwrap());
+        Self { addr, stopped, stop, serving }
+    }
+
+    fn finish(self) {
+        self.stop.store(true, Ordering::Release);
+        self.serving.join().unwrap();
+    }
+
+    fn socket(&self) -> TcpStream {
+        let s = TcpStream::connect(self.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    }
+
+    fn get(&self, path: &str, extra: &str) -> String {
+        let mut s = self.socket();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n").unwrap();
+        read(s)
+    }
+
+    fn post(&self, body: &str, extra: &str) -> TcpStream {
+        let mut s = self.socket();
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: {}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.addr,
+            body.len()
+        );
+        s.write_all(format!("{head}{body}").as_bytes()).unwrap();
+        s
+    }
+
+    fn rpc(&self, method: &str, params: &str, extra: &str) -> Document {
+        let response = read(self.post(&request(method, params), extra));
+        let doc = json_body(&response);
+        assert_eq!(doc.root().get("id").unwrap().raw(), "9007199254740993");
+        doc
+    }
+}
+
+fn request(method: &str, params: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":9007199254740993,"method":"{method}","params":{params}}}"#)
+}
+
+fn read(mut s: TcpStream) -> String {
+    let mut response = String::new();
+    s.read_to_string(&mut response).unwrap();
+    response
+}
+
+fn json_body(response: &str) -> Document {
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains("Content-Type: application/json"));
+    assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+    Document::parse(body).unwrap()
+}
+
+fn result(doc: &Document) -> Value<'_> { doc.root().get("result").unwrap() }
+
+fn code(doc: &Document) -> &str { doc.root().get("error").unwrap().get("code").unwrap().raw() }
+
+fn state(t: Value<'_>) -> String { t.get("status").unwrap().get("state").unwrap().text().unwrap() }
+
+fn text(t: Value<'_>) -> String {
+    t.get("artifacts")
+        .unwrap()
+        .at(0)
+        .unwrap()
+        .get("parts")
+        .unwrap()
+        .at(0)
+        .unwrap()
+        .get("text")
+        .unwrap()
+        .text()
+        .unwrap()
+}
+
+fn line(reader: &mut BufReader<TcpStream>) -> String {
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    line
+}
+
+fn stream(s: TcpStream) -> BufReader<TcpStream> {
+    let mut reader = BufReader::new(s);
+    assert!(line(&mut reader).starts_with("HTTP/1.1 200"));
+    assert!(line(&mut reader).contains("text/event-stream"));
+    while line(&mut reader) != "\r\n" {}
+    reader
+}
+
+fn event(reader: &mut BufReader<TcpStream>) -> Document {
+    let data = line(reader);
+    assert_eq!(line(reader), "\n");
+    Document::parse(data.strip_prefix("data: ").unwrap()).unwrap()
+}
+
+#[test]
+fn startup_requires_a_secret_before_remote_bind() {
+    assert_eq!(DEFAULT_PORT, 7800);
+    for host in ["0.0.0.0", "::", "192.0.2.44", "::ffff:127.0.0.1"] {
+        let result = Server::from_args(
+            &["--mode", "a2a", "--a2a-host", host],
+            None,
+            Fixture(Arc::new(AtomicBool::new(false))),
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    }
+    for bad in ["", " ", "two words", "abc\n"] {
+        assert!(
+            Server::from_args(&["--mode", "a2a"], Some(bad), Fixture(Arc::new(AtomicBool::new(false))))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn protected_card_and_rpc_check_the_entire_header() {
+    let live = Live::start(true);
+    for value in [
+        "",
+        "Basic fixture-42",
+        "Bearer fixture-4",
+        "Bearer fixture-420",
+        "Bearer fIxture-42",
+        "Bearer fixture-42 ",
+        "Bearer  fixture-42",
+        "Bearer fixture-43",
+    ] {
+        let h = format!("Authorization: {value}\r\n");
+        let reply = live.get(CARD, &h);
+        assert!(reply.starts_with("HTTP/1.1 401"));
+        assert!(reply.contains("WWW-Authenticate: Bearer"));
+        for method in ["message/send", "message/stream", "tasks/cancel", "tasks/get"] {
+            assert!(read(live.post(&request(method, "{}"), &h)).starts_with("HTTP/1.1 401"));
+        }
+    }
+    assert!(live.get("/.well-known/agent.json", "").starts_with("HTTP/1.1 401"));
+    assert!(live.get(CARD, &format!("{AUTH}{AUTH}")).starts_with("HTTP/1.1 400"));
+    assert!(live.get(CARD, &format!("{AUTH}Origin: null\r\n")).starts_with("HTTP/1.1 403"));
+    let card = live.get(CARD, "authorization: bEaReR fixture-42\r\n");
+    assert!(!card.contains("fixture-42"));
+    assert!(json_body(&card).root().get("securitySchemes").is_some());
+    let missing = live.rpc("tasks/get", r#"{"id":"no-task"}"#, AUTH);
+    assert_eq!(code(&missing), "-32001");
+    live.finish();
+}
+
+#[test]
+fn delayed_split_request_and_bad_frames() {
+    let live = Live::start(false);
+    let mut s = live.socket();
+    thread::sleep(Duration::from_millis(15));
+    s.write_all(b"GET /.well-known/agent.json HTTP/1.1\r\nHost: localhost\r\n\r").unwrap();
+    thread::sleep(Duration::from_millis(10));
+    s.write_all(b"\n").unwrap();
+    let card = json_body(&read(s));
+    assert_eq!(card.root().get("url").unwrap().text().unwrap(), format!("http://{}/", live.addr));
+    for (headers, status) in [
+        ("Host: foreign.invalid", "403"),
+        ("Host: localhost\r\nContent-Length: 0\r\nContent-Length: 0", "400"),
+        ("Host: localhost\r\nTransfer-Encoding: chunked", "400"),
+        ("Host: localhost\r\nContent-Length: 4194305", "413"),
+    ] {
+        let mut s = live.socket();
+        write!(s, "POST / HTTP/1.1\r\n{headers}\r\n\r\n").unwrap();
+        assert!(read(s).starts_with(&format!("HTTP/1.1 {status}")));
+    }
+    for (body, expected) in [
+        (r#"{"id":1,}"#, "-32700"),
+        ("[]", "-32600"),
+        (r#"{"method":"tasks/cancel","jsonrpc":"2.0","id":"task-1"}"#, "-32602"),
+    ] {
+        assert_eq!(code(&json_body(&read(live.post(body, "")))), expected);
+    }
+    assert_eq!(code(&live.rpc("GetTask", "{}", "")), "-32009");
+    assert_eq!(code(&live.rpc("unknown", "{}", "")), "-32601");
+    for message in [
+        r#"{"role":"agent","parts":[{"text":"bad"}]}"#,
+        r#"{"role":"user","parts":[{"text":"  "}]}"#,
+        r#"{"role":"user","parts":[{"text":"x","data":{}}]}"#,
+    ] {
+        let params = format!(r#"{{"message":{message}}}"#);
+        assert_eq!(code(&live.rpc("message/send", &params, "")), "-32602");
+    }
+    live.finish();
+}
+
+#[test]
+fn row58_send_get_stream_and_cancel() {
+    let live = Live::start(true);
+    let card = json_body(&live.get(CARD, AUTH));
+    assert_eq!(card.root().get("capabilities").unwrap().get("streaming").unwrap().boolean(), Some(true));
+    let first = live.rpc("message/send",
+        r#"{"message":{"kind":"message","messageId":"m1","contextId":"thread","role":"user","parts":[{"kind":"text","text":"a\"b"},{"kind":"text","text":"é"}]}}"#, AUTH);
+    assert_eq!(text(result(&first)), "turn 1\na\"b\né");
+    let id = result(&first).get("id").unwrap().raw();
+    let query = format!(r#"{{"id":{id}}}"#);
+    assert_eq!(result(&live.rpc("tasks/get", &query, AUTH)).raw(), result(&first).raw());
+    assert_eq!(code(&live.rpc("tasks/cancel", &query, AUTH)), "-32002");
+    let body = request(
+        "message/stream",
+        r#"{"message":{"contextId":"thread","role":"user","parts":[{"kind":"text","text":"hold"}]}}"#,
+    );
+    let mut reader = stream(live.post(&body, AUTH));
+    let opening = event(&mut reader);
+    assert_eq!(state(result(&opening)), "submitted");
+    let id = result(&opening).get("id").unwrap().raw();
+    let query = format!(r#"{{"id":{id}}}"#);
+    assert_eq!(state(result(&event(&mut reader))), "working");
+    let update = event(&mut reader);
+    assert!(result(&update).get("artifact").unwrap().raw().contains(r#"turn 2\n"#));
+    assert_eq!(state(result(&live.rpc("tasks/get", &query, AUTH))), "working");
+    let start = Instant::now();
+    let canceled = live.rpc("tasks/cancel", &query, AUTH);
+    assert_eq!(state(result(&canceled)), "canceled");
+    assert!(result(&event(&mut reader)).get("lastChunk").unwrap().boolean().unwrap());
+    let last = event(&mut reader);
+    assert_eq!(state(result(&last)), "canceled");
+    assert!(result(&last).get("final").unwrap().boolean().unwrap());
+    assert!(reader.fill_buf().unwrap().is_empty());
+    while !live.stopped.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(1));
+        thread::yield_now();
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(result(&live.rpc("tasks/get", &query, AUTH)).raw(), result(&canceled).raw());
+    live.finish();
+}
+
+fn message(context: &str, prompt: &str) -> String {
+    format!(
+        r#"{{"message":{{"contextId":{},"role":"user","parts":[{{"text":{}}}]}}}}"#,
+        quote(context),
+        quote(prompt)
+    )
+}
+
+#[test]
+fn live_limit_get_existing_cancel_and_close() {
+    let live = Live::start(false);
+    for i in 1..=63 {
+        let sent = live.rpc("message/send", &message(&format!("c{i}"), "first"), "");
+        assert_eq!(state(result(&sent)), "completed");
+    }
+    let hold = r#"{"id":"running","sessionId":"c64","message":{"role":"user","parts":[{"type":"text","text":"hold"}]},"configuration":{"blocking":false}}"#;
+    let started = live.rpc("tasks/send", hold, "");
+    assert_eq!(result(&started).get("id").unwrap().text().unwrap(), "running");
+    let extra = message("c65", "new");
+    let denied = live.rpc("message/stream", &extra, "");
+    assert_eq!(code(&denied), "-32603");
+    let error = denied.root().get("error").unwrap();
+    assert_eq!(
+        error.get("data").unwrap().at(0).unwrap().get("reason").unwrap().text().unwrap(),
+        "CONTEXT_LIMIT_REACHED"
+    );
+    assert!(error.get("message").unwrap().text().unwrap().contains("64"));
+    let again = live.rpc("message/send", &message("c1", "again"), "");
+    assert_eq!(text(result(&again)), "turn 2\nagain");
+    let query = r#"{"id":"running"}"#;
+    assert_eq!(state(result(&live.rpc("tasks/get", query, ""))), "working");
+    assert_eq!(code(&live.rpc("contexts/close", r#"{"contextId":"c64"}"#, "")), "-32004");
+    let queued = live.rpc("tasks/send", &hold.replace("running", "queued"), "");
+    assert_eq!(state(result(&queued)), "submitted");
+    assert_eq!(state(result(&live.rpc("tasks/cancel", r#"{"id":"queued"}"#, ""))), "canceled");
+    assert_eq!(state(result(&live.rpc("tasks/get", query, ""))), "working");
+    assert_eq!(state(result(&live.rpc("tasks/cancel", query, ""))), "canceled");
+    let until = Instant::now();
+    loop {
+        let retry = live.rpc("message/send", &extra, "");
+        if retry.root().get("result").is_some() {
+            break;
+        }
+        assert_eq!(code(&retry), "-32603");
+        assert!(until.elapsed() < Duration::from_secs(1));
+    }
+    assert_eq!(code(&live.rpc("message/send", &message("next", "new"), "")), "-32603");
+    let closed = live.rpc("contexts/close", r#"{"contextId":"c1"}"#, "");
+    assert!(result(&closed).get("closed").unwrap().boolean().unwrap());
+    assert_eq!(state(result(&live.rpc("message/send", &message("next", "new"), ""))), "completed");
+    assert_eq!(state(result(&live.rpc("tasks/get", query, ""))), "canceled");
+    live.finish();
+}
+
+#[test]
+fn v1_envelopes_and_legacy_stream_alias() {
+    let live = Live::start(false);
+    let card = json_body(&live.get(CARD, V1));
+    let interface = card.root().get("supportedInterfaces").unwrap().at(0).unwrap();
+    assert_eq!(interface.get("protocolVersion").unwrap().text().unwrap(), "1.0");
+    let first =
+        r#"{"message":{"messageId":"a","role":"ROLE_USER","contextId":"v1","parts":[{"text":"one"}]}}"#;
+    let sent = live.rpc("SendMessage", first, V1);
+    let task = result(&sent).get("task").unwrap();
+    assert_eq!(state(task), "TASK_STATE_COMPLETED");
+    assert_eq!(text(task), "turn 1\none");
+    let mut reader = stream(live.post(&request("SendStreamingMessage", &first.replace("one", "hold")), V1));
+    let first = event(&mut reader);
+    let task = result(&first).get("task").unwrap();
+    let query = format!(r#"{{"id":{},"historyLength":0}}"#, task.get("id").unwrap().raw());
+    assert_eq!(state(task), "TASK_STATE_SUBMITTED");
+    assert_eq!(state(result(&event(&mut reader)).get("statusUpdate").unwrap()), "TASK_STATE_WORKING");
+    assert!(result(&event(&mut reader)).get("artifactUpdate").is_some());
+    let found = live.rpc("GetTask", &query, V1);
+    assert_eq!(text(result(&found)), "turn 2\n");
+    assert!(result(&found).get("history").unwrap().is_empty());
+    let mut second = stream(live.post(&request("SubscribeToTask", &query), V1));
+    assert_eq!(state(result(&event(&mut second)).get("task").unwrap()), "TASK_STATE_WORKING");
+    let canceled = live.rpc("CancelTask", &query, V1);
+    assert_eq!(state(result(&canceled)), "TASK_STATE_CANCELED");
+    for mut source in [reader, second] {
+        assert!(result(&event(&mut source)).get("artifactUpdate").is_some());
+        assert_eq!(state(result(&event(&mut source)).get("statusUpdate").unwrap()), "TASK_STATE_CANCELED");
+        assert!(source.fill_buf().unwrap().is_empty());
+    }
+    let body = request(
+        "tasks/sendSubscribe",
+        r#"{"id":"old","sessionId":"legacy","message":{"role":"user","parts":[{"type":"text","text":"hello"}]}}"#,
+    );
+    let mut old = stream(live.post(&body, ""));
+    assert_eq!(result(&event(&mut old)).get("id").unwrap().text().unwrap(), "old");
+    loop {
+        let next = event(&mut old);
+        if result(&next).get("final").and_then(|v| v.boolean()) == Some(true) {
+            assert_eq!(state(result(&next)), "completed");
+            break;
+        }
+    }
+    live.finish();
+}
+
+fn input(name: &str, text: &str) -> Input {
+    Input { id: None, context: Some(name.to_string()), message_id: None, text: text.to_string() }
+}
+
+#[test]
+fn two_admissions_race_for_the_last_slot() {
+    let engine = Arc::new(Engine::new(Fixture(Arc::new(AtomicBool::new(false)))));
+    for i in 1..64 {
+        let turn = Engine::submit(&engine, input(&format!("c{i}"), "test")).unwrap();
+        assert!(turn.snapshot(true).phase == Phase::Completed);
+    }
+    let go = Arc::new(std::sync::Barrier::new(2));
+    let launch = |name: &'static str| {
+        let gate = go.clone();
+        let e = engine.clone();
+        thread::spawn(move || {
+            gate.wait();
+            Engine::submit(&e, input(name, "last"))
+        })
+    };
+    let a = launch("a");
+    let b = launch("b");
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    assert_ne!(a.is_ok(), b.is_ok());
+    for result in [a, b] {
+        match result {
+            Ok(t) => assert!(t.snapshot(true).phase == Phase::Completed),
+            Err(f) => assert_eq!(f.2, "CONTEXT_LIMIT_REACHED"),
+        }
+    }
+    engine.close("c1").unwrap();
+    let failed = Engine::submit(&engine, input("failed", "fail")).unwrap();
+    assert!(failed.snapshot(true).phase == Phase::Failed);
+    let fresh = Engine::submit(&engine, input("fresh", "ok")).unwrap();
+    assert!(fresh.snapshot(true).phase == Phase::Completed);
+    engine.stop();
+}
+
+#[test]
+fn generated_contexts_are_fresh_and_queued_work_is_serial() {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let engine = Arc::new(Engine::new(Fixture(stopped.clone())));
+    let mut chosen = input("context-2", "hold");
+    chosen.id = Some("task-2".to_string());
+    let head = Engine::submit(&engine, chosen).unwrap();
+    let until = Instant::now();
+    while head.snapshot(false).text.is_empty() {
+        assert!(until.elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    let queued = Engine::submit(
+        &engine,
+        Input { id: None, context: None, message_id: None, text: "separate".to_string() },
+    )
+    .unwrap();
+    assert_ne!(head.context, queued.context);
+    assert_ne!(head.id, queued.id);
+    assert_eq!(queued.snapshot(true).text, "turn 1\nseparate");
+    let next = Engine::submit(&engine, input(&head.context, "follow")).unwrap();
+    assert!(next.snapshot(false).phase == Phase::Submitted);
+    engine.cancel(&head.id).unwrap();
+    assert_eq!(next.snapshot(true).text, "turn 2\nfollow");
+    assert!(stopped.load(Ordering::Acquire));
+    engine.stop();
+}
+
+#[test]
+fn sixty_four_running_sessions_stop_without_late_output() {
+    let engine = Arc::new(Engine::new(Fixture(Arc::new(AtomicBool::new(false)))));
+    let mut live = Vec::new();
+    for i in 0..64 {
+        let turn = Engine::submit(&engine, input(&format!("live-{i}"), "hold")).unwrap();
+        let mut p = turn.next(Phase::Submitted, 0);
+        if p.text.is_empty() {
+            p = turn.next(p.phase, 0);
+        }
+        assert!(p.phase == Phase::Working);
+        assert_eq!(p.text, "turn 1\n");
+        live.push(turn);
+    }
+    let full = Engine::submit(&engine, input("extra", "first")).err().unwrap();
+    assert_eq!(full.2, "CONTEXT_LIMIT_REACHED");
+    let started = Instant::now();
+    engine.stop();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    for turn in live {
+        let p = turn.snapshot(false);
+        assert!(p.phase == Phase::Canceled);
+        assert_eq!(p.text, "turn 1\n");
+    }
+    let stopped = Engine::submit(&engine, input("extra", "first")).err().unwrap();
+    assert_eq!(stopped.2, "SHUTTING_DOWN");
+}
+
+#[test]
+fn stream_disconnect_does_not_abandon_the_turn() {
+    let live = Live::start(false);
+    let body = request("message/stream", &message("detached", "hold"));
+    let mut reader = stream(live.post(&body, ""));
+    let opening = event(&mut reader);
+    let id = result(&opening).get("id").unwrap().raw();
+    let query = format!(r#"{{"id":{id}}}"#);
+    assert_eq!(state(result(&event(&mut reader))), "working");
+    drop(reader);
+    let task = live.rpc("tasks/get", &query, "");
+    assert_eq!(state(result(&task)), "working");
+    assert_eq!(state(result(&live.rpc("tasks/cancel", &query, ""))), "canceled");
+    live.finish();
+}
