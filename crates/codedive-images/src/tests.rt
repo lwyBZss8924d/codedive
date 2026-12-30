@@ -1,0 +1,725 @@
+#![dialect(Rust)]
+
+use super::*;
+use base64::{decode, encode};
+use codedive_message::{Content, SessionRow};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+
+// Tiny 3 by 2 reference files from independent encoders, with metadata stripped.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACAQMAAACnuvRZAAAAA1BMVEUAAIBKwr76AAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC";
+const JPEG: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAACAAMDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAFCP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ADSVWEf/2Q==";
+const GIF: &str = "R0lGODlhAwACAPAAAAAAgAAAACH5BAAAAAAALAAAAAADAAIAAAIChF8AOw==";
+const VP8: &str = "UklGRjYAAABXRUJQVlA4ICoAAABwAQCdASoDAAIAAgA0JaACdAFAAAD++sQ//0JP/+Js//pNnwiowmkjsAA=";
+const VP8L: &str = "UklGRhwAAABXRUJQVlA4TA8AAAAvAkAAAAcQUcD+ByKi/wEA";
+const PROGRESSIVE: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wgARCAACAAMDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACP/EABUBAQEAAAAAAAAAAAAAAAAAAAQH/9oADAMBAAIQAxAAAAE0VUP/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAEFAn//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/AX//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/AX//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAY/An//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/IX//2gAMAwEAAgADAAAAEP8A/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPxB//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPxB//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxB//9k=";
+const VP8X: &str = "UklGRloAAABXRUJQVlA4WAoAAAAQAAAAAgAAAQAAQUxQSAcAAAAAZmZmZmZmAFZQOCAsAAAAkAEAnQEqAwACAAIANCWgAnS6AAOYAP76IZf/eM//tk//tk/+TTzXxAtwAAA=";
+const ANIMATED_WEBP: &str = "UklGRrQAAABXRUJQVlA4WAoAAAACAAAAAgAAAQAAQU5JTQYAAAD/////AABBTk1GRAAAAAAAAAAAAAIAAAEAADIAAAJWUDggLAAAAJABAJ0BKgMAAgACADQloAJ0ugADmAD++ZNv/5Af/5Af/5Af/yA/4hd7IDAAQU5NRjwAAAAAAAAAAAACAAABAAAyAAAAVlA4ICQAAAB0AQCdASoDAAIAAAA0JZgCdAF1AAD+9tGu8wP87fiD9QSwAAA=";
+const ANIMATED_GIF: &str = "R0lGODlhAwACAPAAAAAA/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQABQAAACwAAAAAAwACAAACAoRfACH5BAAFAAAALAAAAAADAAIAgP/AywAAAAIChF8AOw==";
+
+fn fixture(encoded: &str, mime: &'static str) {
+    let bytes = decode(encoded).unwrap();
+    let image = Image::from_bytes(&bytes).unwrap();
+    assert_eq!(image.info(), Info { mime, width: 3, height: 2 });
+    assert_eq!(image.encoded(), encoded);
+    assert_eq!(Image::from_data_uri(&image.data_uri()).unwrap().bytes().unwrap(), bytes);
+    let part = Document::parse(&image.part()).unwrap();
+    assert_eq!(field(part.root(), "type").unwrap(), "image");
+    assert_eq!(field(part.root(), "mimeType").unwrap(), mime);
+    assert_eq!(decode(&field(part.root(), "data").unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn png_bytes() { fixture(PNG, "image/png"); }
+#[test]
+fn baseline_jpeg_bytes() { fixture(JPEG, "image/jpeg"); }
+#[test]
+fn progressive_jpeg_bytes() { fixture(PROGRESSIVE, "image/jpeg"); }
+#[test]
+fn gif89a_bytes() { fixture(GIF, "image/gif"); }
+#[test]
+fn animated_gif_frames() { fixture(ANIMATED_GIF, "image/gif"); }
+#[test]
+fn lossy_webp() { fixture(VP8, "image/webp"); }
+#[test]
+fn lossless_webp() { fixture(VP8L, "image/webp"); }
+#[test]
+fn extended_webp_with_alpha() { fixture(VP8X, "image/webp"); }
+#[test]
+fn animation_frame_bounds() { fixture(ANIMATED_WEBP, "image/webp"); }
+
+#[test]
+fn gif87a_bytes() {
+    let mut bytes = decode(GIF).unwrap();
+    bytes[4] = b'7';
+    bytes.drain(19..27);
+    fixture(&encode(&bytes), "image/gif");
+}
+
+#[test]
+fn truncated_at_every_byte() {
+    for encoded in [PNG, JPEG, PROGRESSIVE, GIF, ANIMATED_GIF, VP8, VP8L, VP8X, ANIMATED_WEBP] {
+        let bytes = decode(encoded).unwrap();
+        for end in 0..bytes.len() { assert!(inspect(&bytes[..end]).is_err()); }
+    }
+}
+
+#[test]
+fn rejects_junk_and_trailing_bytes() {
+    for bytes in [b"hello".as_slice(), b"GIF87a", b"\xff\xd8\xff\xd9", b"RIFF\xff\xff\xff\xffWEBP", b"\x89PNG\r\n\x1a\n"] {
+        assert!(inspect(bytes).is_err());
+    }
+    for sample in [PNG, JPEG, GIF, VP8, VP8L, VP8X] {
+        let mut bytes = decode(sample).unwrap();
+        bytes.push(0);
+        assert!(inspect(&bytes).is_err());
+    }
+}
+
+#[test]
+fn png_checks_every_crc_and_chunk_length() {
+    let bytes = decode(PNG).unwrap();
+    for i in 0..bytes.len() {
+        let mut corrupt = bytes.clone();
+        corrupt[i] ^= 1;
+        assert!(inspect(&corrupt).is_err());
+    }
+}
+
+#[test]
+fn jpeg_frame_cannot_have_zero_dimensions_or_wrong_length() {
+    let bytes = decode(JPEG).unwrap();
+    let sof = bytes.windows(2).position(|b| b == b"\xff\xc0").unwrap();
+    for i in [3, 4, 6, 8, 9] {
+        let mut corrupt = bytes.clone();
+        corrupt[sof + i] = 0;
+        assert!(inspect(&corrupt).is_err());
+    }
+}
+
+#[test]
+fn jpeg_invalid_marker_or_missing_scan() {
+    let mut bytes = decode(JPEG).unwrap();
+    bytes[5] = 1;
+    assert!(inspect(&bytes).is_err());
+    let mut bytes = decode(JPEG).unwrap();
+    let sos = bytes.windows(2).position(|b| b == b"\xff\xda").unwrap();
+    bytes[sos+1] = 0xd9;
+    assert!(inspect(&bytes).is_err());
+}
+
+#[test]
+fn gif_bad_canvas_or_frame() {
+    for i in [6, 8, 32, 34] {
+        let mut bytes = decode(GIF).unwrap();
+        bytes[i] = 0;
+        assert!(inspect(&bytes).is_err());
+    }
+}
+
+#[test]
+fn webp_container_and_dimension_checks() {
+    for (sample, i) in [(VP8, 4), (VP8, 23), (VP8L, 20), (VP8L, 24),
+        (VP8X, 16), (VP8X, 21), (VP8X, 24), (ANIMATED_WEBP, 58)] {
+        let mut bytes = decode(sample).unwrap();
+        bytes[i] ^= 0xff;
+        assert!(inspect(&bytes).is_err());
+    }
+    let mut bytes = decode(VP8).unwrap();
+    bytes[26] ^= 0xff;
+    assert_eq!(inspect(&bytes).unwrap().width, 252);
+    bytes[26] = 0;
+    assert!(inspect(&bytes).is_err());
+}
+
+#[test]
+fn decompression_size_guard() {
+    let mut bytes = decode(VP8L).unwrap();
+    bytes[21..25].copy_from_slice(&[255, 255, 255, 15]);
+    assert!(inspect(&bytes).unwrap_err().contains("dimensions"));
+}
+
+#[test]
+fn rfc4648_padded_vectors() {
+    for (text, encoded) in [("", ""), ("f","Zg=="), ("fo","Zm8="), ("foo","Zm9v"),
+        ("foob","Zm9vYg=="), ("fooba","Zm9vYmE="), ("foobar","Zm9vYmFy")] {
+        assert_eq!(encode(text.as_bytes()), encoded);
+        assert_eq!(decode(encoded).unwrap(), text.as_bytes());
+    }
+    assert_eq!(encode(&[251, 255, 255]), "+///");
+}
+
+#[test]
+fn base64_roundtrip_all_octets_and_remainders() {
+    let bytes: Vec<u8> = (0..=255).collect();
+    for n in 0..=256 {
+        assert_eq!(decode(&encode(&bytes[..n])).unwrap(), &bytes[..n]);
+    }
+}
+
+#[test]
+fn base64_rejects_noncanonical_pad_bits() {
+    for value in ["Zh==", "Zm9=", "AB==", "AAF=", "A/=="] { assert!(decode(value).is_err()); }
+}
+
+#[test]
+fn base64_rejects_whitespace_alternate_alphabet_and_misplaced_padding() {
+    for value in ["a", "a==", "abcd=", "Zg", "xy z", "ab\nd", "éé", "==ab", "Y===", "====",
+        "abc=abcd", "ab==abcd", "a=cd", "AA=A", "-_8="] { assert!(decode(value).is_err()); }
+}
+
+#[test]
+fn base64_inline_limit_roundtrip() {
+    let bytes = vec![0xa5; MAX_BYTES];
+    let encoded = encode(&bytes);
+    assert_eq!(encoded.len(), MAX_ENCODED);
+    assert_eq!(decode(&encoded).unwrap(), bytes);
+    assert!(Image::from_base64(&(encoded + "AAAA"), None).is_err());
+}
+
+#[test]
+fn declared_mime_cannot_override_content() {
+    assert!(Image::from_base64(PNG, Some("image/jpeg")).is_err());
+    assert!(Image::from_data_uri(&format!("data:text/plain;base64,{PNG}")).is_err());
+    assert!(Image::from_data_uri("data:image/png,abc").is_err());
+    assert!(Image::from_base64("dGV4dA==", None).is_err());
+}
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("image-check-{}-{test}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir.canonicalize().unwrap())
+    }
+
+    fn workspace(&self) -> Workspace { Workspace::new(&self.0).unwrap() }
+    fn write(&self, path: &str, data: &str) { fs::write(self.0.join(path), decode(data).unwrap()).unwrap(); }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+#[test]
+fn shot_png_in_middle_of_prompt() {
+    let f = Folder::new("middle");
+    f.write("shot.png", PNG);
+    let turn = f.workspace().prompt("describe (@shot.png), please").unwrap();
+    assert_eq!(turn.text, "describe (@shot.png), please");
+    assert_eq!(turn.images().len(), 1);
+    assert_eq!(turn.images()[0].encoded(), PNG);
+}
+
+#[test]
+fn multiple_references_preserve_order() {
+    let f = Folder::new("order");
+    for (path, data) in [("a.PNG", PNG), ("b.jpeg", JPEG), ("c.jpg", PROGRESSIVE), ("d.gif", GIF), ("e.webp", VP8)] {
+        f.write(path, data);
+    }
+    let turn = f.workspace().prompt("@a.PNG @b.jpeg\n@c.jpg,@d.gif and @e.webp.").unwrap();
+    let encoded: Vec<_> = turn.images().iter().map(|v| v.encoded()).collect();
+    assert_eq!(encoded, vec![PNG, JPEG, PROGRESSIVE, GIF, VP8]);
+}
+
+#[test]
+fn quoted_unicode_and_escaped_path() {
+    let f = Folder::new("quoted");
+    f.write("图 ä.png", PNG);
+    for text in ["@\"图 ä.png\"", "@'图 ä.png'", "@图\\ ä.png"] {
+        assert_eq!(f.workspace().prompt(text).unwrap().images()[0].encoded(), PNG);
+    }
+}
+
+#[test]
+fn email_and_non_image_references_are_not_read() {
+    let f = Folder::new("email");
+    let prompt = "a@b.png @file.md and @photo.png.txt";
+    assert!(f.workspace().prompt(prompt).unwrap().images().is_empty());
+}
+
+#[test]
+fn fake_png_names_file_and_reason() {
+    let f = Folder::new("fake");
+    fs::write(f.0.join("shot.png"), b"ordinary text").unwrap();
+    let e = f.workspace().prompt("@shot.png").err().unwrap();
+    assert!(e.contains("shot.png") && e.contains("signature"));
+}
+
+#[test]
+fn truncated_image_names_file() {
+    let f = Folder::new("short");
+    fs::write(f.0.join("shot.png"), &decode(PNG).unwrap()[..40]).unwrap();
+    let e = f.workspace().prompt("@shot.png").err().unwrap();
+    assert!(e.contains("shot.png") && e.contains("truncated"));
+}
+
+#[test]
+fn oversized_file_is_refused() {
+    let f = Folder::new("big");
+    fs::write(f.0.join("big.jpg"), vec![0; MAX_BYTES + 1]).unwrap();
+    assert!(f.workspace().load("big.jpg").err().unwrap().contains("bytes"));
+}
+
+#[test]
+fn paths_cannot_escape_workspace() {
+    let outside = Folder::new("outside");
+    let f = Folder::new("bounds");
+    outside.write("secret.png", PNG);
+    let path = outside.0.join("secret.png");
+    let workspace = f.workspace();
+    assert!(workspace.load(path.to_str().unwrap()).is_err());
+    assert!(workspace.load("../secret.png").is_err());
+    symlink(&path, f.0.join("alias.png")).unwrap();
+    symlink(&outside.0, f.0.join("link")).unwrap();
+    for path in ["alias.png", "link/secret.png", ".git/shot.png"] {
+        assert!(workspace.load(path).is_err());
+    }
+}
+
+#[test]
+fn explicit_workspace_path_uses_actual_mime() {
+    let f = Folder::new("mime");
+    f.write("file.png", VP8L);
+    let name = f.0.join("file.png");
+    assert_eq!(f.workspace().load(name.to_str().unwrap()).unwrap().info().mime, "image/webp");
+}
+
+fn png_chunk(target: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+    target.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = target.len();
+    target.extend_from_slice(kind);
+    target.extend_from_slice(data);
+    let crc = inspect::crc32(&target[start..]);
+    target.extend_from_slice(&crc.to_be_bytes());
+}
+
+#[test]
+fn png_rejects_corrupt_ihdr_even_with_valid_checksum() {
+    let bytes = decode(PNG).unwrap();
+    for i in [3, 7, 8, 9, 10, 12] {
+        let mut b = bytes[16..29].to_vec();
+        b[i] = if i < 8 { 0 } else { 255 };
+        let mut image = bytes[..8].to_vec();
+        png_chunk(&mut image, b"IHDR", &b);
+        image.extend_from_slice(&bytes[33..]);
+        assert!(inspect(&image).is_err());
+    }
+}
+
+#[test]
+fn png_split_zlib_header_must_be_valid() {
+    let bytes = decode(PNG).unwrap();
+    let pos = bytes.windows(4).position(|v| v == b"IDAT").unwrap();
+    for valid in [true, false] {
+        let mut image = bytes[..pos-4].to_vec();
+        let first = if valid { bytes[pos+4] } else { 0 };
+        png_chunk(&mut image, b"IDAT", &[first]);
+        png_chunk(&mut image, b"IDAT", &bytes[pos+5..bytes.len()-16]);
+        png_chunk(&mut image, b"IEND", &[]);
+        assert_eq!(inspect(&image).is_ok(), valid);
+    }
+}
+
+#[test]
+fn jpeg_sampling_and_scan_selectors() {
+    let bytes = decode(JPEG).unwrap();
+    for (marker, offset, value) in [(0xc0,4,9), (0xc0,11,0), (0xda,5,99)] {
+        let start = bytes.windows(2).position(|v| v == [255, marker]).unwrap();
+        let mut damaged = bytes.clone();
+        damaged[start + offset] = value;
+        assert!(inspect(&damaged).is_err());
+    }
+}
+
+#[test]
+fn direct_and_cell_attachment_paths() {
+    let f = Folder::new("attach");
+    f.write("file", JPEG);
+    let workspace = f.workspace();
+    let mut turn = Turn::new("file");
+    for args in [r#"{"path":"file"}"#, r#""file""#] {
+        assert_eq!(turn.attach_image(&workspace, args).unwrap().mime, "image/jpeg");
+    }
+    assert_eq!(turn.images().len(), 2);
+}
+
+#[test]
+fn raw_and_uri_attachments() {
+    let f = Folder::new("uri");
+    let mut turn = Turn::default();
+    let uri = format!("data:image/png;base64,{PNG}");
+    for json in [quote(&uri), format!(r#"{{"dataUri":{}}}"#, quote(&uri)),
+        format!(r#"{{"data":"{PNG}","mimeType":"image/png"}}"#),
+        format!(r#"{{"data":{}}}"#, quote(&uri))] {
+        turn.attach_image(&f.workspace(), &json).unwrap();
+    }
+    turn.attach(Image::from_bytes(&decode(PNG).unwrap()).unwrap()).unwrap();
+    assert_eq!(turn.images().len(), 5);
+    assert!(turn.images().iter().all(|i| i.encoded() == PNG));
+}
+
+#[test]
+fn failed_attachment_does_not_mutate_turn() {
+    let f = Folder::new("invalid");
+    f.write("p.png", PNG);
+    let mut turn = Turn::default();
+    for bad in [r#"{"path":"p.png","data":"x"}"#, r#"{"path":"p.png","p\u0061th":"p.png"}"#,
+        r#"{"path":"missing"}"#, r#"{"data":1}"#, r#"{"data":""}"#, r#"{"extra":"value"}"#] {
+        assert!(turn.attach_image(&f.workspace(), bad).is_err());
+        assert!(turn.images().is_empty());
+    }
+}
+
+#[test]
+fn turn_attachment_limits() {
+    let image = Image::from_base64(GIF, None).unwrap();
+    let mut turn = Turn::default();
+    for _ in 0..16 { turn.attach(image.clone()).unwrap(); }
+    assert!(turn.attach(image).is_err());
+    assert_eq!(turn.images().len(), 16);
+    assert!(check_size(4, MAX_TURN_DATA).is_ok());
+    assert!(check_size(5, MAX_TURN_DATA + 1).is_err());
+}
+
+struct FakeClipboard {
+    platform: Platform,
+    calls: usize,
+    data: Vec<u8>,
+}
+
+impl Clipboard for FakeClipboard {
+    fn read(&mut self, command: &str, args: &[&str], timeout_ms: u64, limit: usize) -> Result<Vec<u8>> {
+        self.calls += 1;
+        if self.platform != Platform::MacOS && self.calls == 1 {
+            assert_eq!((timeout_ms, limit), (1000, 16384));
+            if self.platform == Platform::Wayland {
+                assert_eq!(command, "wl-paste");
+                assert_eq!(args, &["--list-types"]);
+            } else {
+                assert_eq!(command, "xclip");
+                assert_eq!(args, &["-selection", "clipboard", "-t", "TARGETS", "-o"]);
+            }
+            return Ok(b"text/plain\nimage/gif\nIMAGE/PNG; x=y\n".to_vec());
+        }
+        assert_eq!((timeout_ms, limit), (3000, MAX_BYTES));
+        match self.platform {
+            Platform::MacOS => { assert_eq!(command, "pngpaste"); assert_eq!(args, &["-"]); }
+            Platform::Wayland => assert_eq!(args, &["--type","image/png","--no-newline"]),
+            Platform::X11 => assert_eq!(args, &["-selection","clipboard","-t","image/png","-o"]),
+        }
+        Ok(self.data.clone())
+    }
+}
+
+fn paste(platform: Platform) {
+    let mut source = FakeClipboard { platform, calls: 0, data: decode(PNG).unwrap() };
+    let mut turn = Turn::default();
+    turn.attach(clipboard_image(platform, &mut source).unwrap()).unwrap();
+    assert_eq!(turn.images()[0].encoded(), PNG);
+    assert_eq!(source.calls, if platform == Platform::MacOS { 1 } else { 2 });
+}
+
+#[test]
+fn wayland_clipboard() { paste(Platform::Wayland); }
+#[test]
+fn x11_clipboard() { paste(Platform::X11); }
+#[test]
+fn macos_clipboard() { paste(Platform::MacOS); }
+
+#[test]
+fn clipboard_format_claim_never_overrides_bytes() {
+    let mut source = FakeClipboard { platform: Platform::Wayland, calls: 0, data: decode(GIF).unwrap() };
+    assert_eq!(clipboard_image(Platform::Wayland, &mut source).unwrap().info().mime, "image/gif");
+    source.calls = 0;
+    source.data = b"not an image".to_vec();
+    assert!(clipboard_image(Platform::Wayland, &mut source).is_err());
+}
+
+fn model(provider: &str, id: &str, supports_images: bool) -> Model {
+    Model { provider: provider.to_string(), id: id.to_string(), supports_images, configured: true }
+}
+
+fn stamp(id: &str) -> Stamp<'_> {
+    Stamp { id, iso: "2026-01-01T00:00:00Z", millis: 1767225600000 }
+}
+
+fn attached() -> Turn {
+    let mut t = Turn::new("inspect");
+    t.attach(Image::from_base64(PNG, None).unwrap()).unwrap();
+    t
+}
+
+#[test]
+fn policy_all_eight_cases() {
+    for text in [false, true] {
+        for active in [false, true] {
+            for fallback in [false, true] {
+                assert_eq!(codedive_images_policy::permitted(text, active, fallback),
+                    text || active || fallback);
+            }
+        }
+    }
+}
+
+#[test]
+fn model_modalities_and_flags() {
+    for raw in [r#"{"id":"v","input":["text","image"]}"#, r#"{"id":"v","inputModalities":["image"]}"#,
+        r#"{"id":"v","supports_images":true}"#, r#"{"id":"v","supportsImages":true}"#] {
+        assert_eq!(Model::from_metadata("demo", raw, true).unwrap(), model("demo", "v", true));
+    }
+    assert!(!Model::from_metadata("demo", r#"{"id":"t"}"#, true).unwrap().supports_images);
+}
+
+#[test]
+fn malformed_or_conflicting_capabilities_fail_closed() {
+    for raw in [r#"{"id":"v","input":"image"}"#, r#"{"id":"v","supports_images":1}"#,
+        r#"{"id":"v","supports_images":true,"input":["text"]}"#, r#"{"id":"v","id":"t"}"#] {
+        assert!(Model::from_metadata("p", raw, true).is_err());
+    }
+}
+
+#[test]
+fn project_image_model_overrides_user_value() {
+    let user = r#"{"imageModel":" personal/vision "}"#;
+    assert_eq!(image_setting(user, "{}").unwrap().as_deref(), Some("personal/vision"));
+    assert_eq!(image_setting(user, r#"{"imageModel":"team/v"}"#).unwrap().as_deref(), Some("team/v"));
+    assert_eq!(image_setting(user, r#"{"imageModel":null}"#).unwrap(), None);
+    assert!(image_setting(user, r#"{"imageModel":false}"#).is_err());
+}
+
+#[test]
+fn native_model_wins_before_fallback_lookup() {
+    let active = model("a", "v", true);
+    let router = Router { active: &active, available: &[], image_model: Some("missing") };
+    assert_eq!(router.select(true).unwrap(), &active);
+    assert_eq!(router.select(false).unwrap(), &active);
+}
+
+#[test]
+fn qualified_or_unique_bare_id_routes_only_image_turns() {
+    let active = model("main", "text", false);
+    let choices = [model("other", "vision", true)];
+    for name in ["ViSiOn", " Other/VISION "] {
+        let router = Router { active: &active, available: &choices, image_model: Some(name) };
+        assert_eq!(router.select(true).unwrap(), &choices[0]);
+        assert_eq!(router.select(false).unwrap(), &active);
+    }
+}
+
+#[test]
+fn ambiguous_bare_model_requires_provider() {
+    let active = model("main", "text", false);
+    let choices = [model("a", "v", true), model("b", "v", true)];
+    let mut router = Router { active: &active, available: &choices, image_model: Some("v") };
+    assert!(router.select(true).is_err());
+    router.image_model = Some("b/v");
+    assert_eq!(router.select(true).unwrap(), &choices[1]);
+}
+
+#[test]
+fn refusal_keeps_provider_log_and_session_unchanged() {
+    let active = model("main", "text", false);
+    let mut no_auth = model("a", "vision", true);
+    no_auth.configured = false;
+    let choices = [model("a", "blind", false), no_auth];
+    let mut session = Session::default();
+    let mut log = Vec::new();
+    let turn = attached();
+    for setting in [None, Some("a/blind"), Some("missing"), Some("a/vision")] {
+        let router = Router { active: &active, image_model: setting, available: &choices };
+        let error = session.send(&router, &turn, stamp("one"), |model, _| {
+            log.push(model.id.clone());
+            Ok(())
+        }).unwrap_err();
+        assert!(error.contains("imageModel") && error.contains("/model"));
+        assert_eq!(session.messages(), "[]");
+        assert!(log.is_empty());
+    }
+}
+
+#[test]
+fn fallback_reverts_and_history_is_retained() {
+    let active = model("main", "text", false);
+    let choices = [model("other", "vision", true)];
+    let router = Router { active: &active, available: &choices, image_model: Some("other/vision") };
+    let mut s = Session::default();
+    let mut log = Vec::new();
+    for (id, turn) in [("1", attached()), ("2", Turn::new("hello")), ("3", attached())] {
+        s.send(&router, &turn, stamp(id), |m, body| {
+            log.push(m.id.clone());
+            if m.supports_images {
+                assert_eq!(body.matches(PNG).count(), log.len().div_ceil(2));
+            } else {
+                assert!(body.contains("image omitted") && !body.contains(PNG));
+            }
+            Ok(())
+        }).unwrap();
+    }
+    assert_eq!(log, vec!["vision", "text", "vision"]);
+    assert_eq!(s.messages().matches(PNG).count(), 2);
+}
+
+fn image_bytes(request: &str, row: usize, part: usize) -> Vec<u8> {
+    let doc = Document::parse(request).unwrap();
+    let block = doc.root().at(row).unwrap().get("content").unwrap().at(part).unwrap();
+    assert_eq!(field(block, "type").unwrap(), "image");
+    decode(&field(block, "data").unwrap()).unwrap()
+}
+
+#[test]
+fn row12_file_request_save_delete_and_resume() {
+    let f = Folder::new("row12");
+    let original = decode(PNG).unwrap();
+    fs::write(f.0.join("shot.png"), &original).unwrap();
+    let vision = model("a", "v", true);
+    let router = Router { active: &vision, image_model: None, available: &[] };
+    let turn = f.workspace().prompt("@shot.png\nWhat do you see?").unwrap();
+    let mut history = Session::default();
+    history.send(&router, &turn, stamp("u1"), |target, request| {
+        assert_eq!(target, &vision);
+        assert_eq!(image_bytes(request, 0, 1), original);
+        Ok(())
+    }).unwrap();
+    history.append_row(r#"{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"text","text":"Blue."}]}}"#).unwrap();
+    let path = f.0.join("chat.jsonl");
+    history.save(&mut fs::File::create(&path).unwrap()).unwrap();
+    drop(history);
+    fs::remove_file(f.0.join("shot.png")).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(saved.lines().count(), 2);
+    let row = SessionRow::parse(saved.lines().next().unwrap()).unwrap();
+    assert_eq!(row.timestamp().as_deref(), Some(stamp("u1").iso));
+    let message = row.message().unwrap();
+    assert_eq!(message.timestamp(), Some(stamp("u1").millis));
+    assert_eq!(message.text().as_deref(), Some(turn.text.as_str()));
+    let Content::Blocks(parts) = message.content().unwrap() else { panic!("expected mixed content") };
+    let media = parts.at(1).unwrap().image().unwrap();
+    assert_eq!(media.mime_type().as_deref(), Some("image/png"));
+    assert_eq!(decode(&media.data().unwrap()).unwrap(), original);
+    let mut resumed = Session::resume(&saved).unwrap();
+    resumed.send(&router, &Turn::new("why?"), stamp("u2"), |_, request| {
+        assert_eq!(image_bytes(request, 0, 1), original);
+        let doc = Document::parse(request).unwrap();
+        assert_eq!(doc.root().len(), 3);
+        assert_eq!(field(doc.root().at(1).unwrap(), "role").unwrap(), "assistant");
+        Ok(())
+    }).unwrap();
+    let mut rows = Vec::new();
+    resumed.save(&mut rows).unwrap();
+    let last = rows.strip_suffix(b"\n").unwrap().rsplit(|c| *c == b'\n').next().unwrap();
+    assert_eq!(SessionRow::parse_bytes(last).unwrap().parent_id().as_deref(), Some("a1"));
+}
+
+#[test]
+fn row12_refusal_then_configured_reroute_same_file() {
+    let f = Folder::new("reroute");
+    f.write("shot.png", PNG);
+    let turn = f.workspace().prompt("@shot.png").unwrap();
+    let active = Model::from_metadata("a", r#"{"id":"chat","input":["text"]}"#, true).unwrap();
+    let choices = [Model::from_metadata("b", r#"{"id":"sight","input":["text","image"]}"#, true).unwrap()];
+    let mut session = Session::default();
+    let mut router = Router { active: &active, available: &choices, image_model: None };
+    let mut log = Vec::new();
+    let mut send = |m: &Model, body: &str| {
+        log.push(m.provider.clone());
+        assert_eq!(image_bytes(body, 0, 1), decode(PNG).unwrap());
+        Ok(())
+    };
+    assert!(session.send(&router, &turn, stamp("one"), &mut send).is_err());
+    let setting = image_setting("{}", r#"{"imageModel":"b/sight"}"#).unwrap();
+    router.image_model = setting.as_deref();
+    session.send(&router, &turn, stamp("one"), &mut send).unwrap();
+    assert_eq!(log, vec!["b"]);
+}
+
+#[test]
+fn all_source_types_survive_resume_in_order() {
+    let f = Folder::new("all");
+    f.write("shot.gif", GIF);
+    let w = f.workspace();
+    let mut t = w.prompt("@shot.gif").unwrap();
+    let mut clipboard = FakeClipboard { platform: Platform::MacOS, calls: 0, data: decode(PNG).unwrap() };
+    t.attach(clipboard_image(Platform::MacOS, &mut clipboard).unwrap()).unwrap();
+    t.attach_image(&w, &quote(&format!("data:image/jpeg;base64,{JPEG}"))).unwrap();
+    t.attach(Image::from_bytes(&decode(VP8L).unwrap()).unwrap()).unwrap();
+    let active = model("a", "v", true);
+    let r = Router { active: &active, available: &[], image_model: None };
+    let mut s = Session::default();
+    s.send(&r, &t, stamp("first"), |_, _| Ok(())).unwrap();
+    let mut saved = Vec::new();
+    s.save(&mut saved).unwrap();
+    let m = Session::resume(std::str::from_utf8(&saved).unwrap()).unwrap().messages();
+    for (i, expected) in [GIF, PNG, JPEG, VP8L].into_iter().enumerate() {
+        assert_eq!(image_bytes(&m, 0, i + 1), decode(expected).unwrap());
+    }
+}
+
+fn recorded(role: &str, part: &str) -> String {
+    format!(r#"{{"type":"message","id":"m","parentId":null,"message":{{"role":"{role}","content":[{part}]}}}}"#)
+}
+
+#[test]
+fn tool_result_image_survives_text_only_model_switch() {
+    let part = attached().images()[0].part();
+    let mut session = Session::resume(&recorded("toolResult", &part)).unwrap();
+    let active = model("a", "text", false);
+    let mut router = Router { active: &active, available: &[], image_model: None };
+    session.send(&router, &Turn::new("continue"), stamp("one"), |_, history| {
+        assert!(history.contains("tool image omitted") && !history.contains(PNG));
+        Ok(())
+    }).unwrap();
+    let vision = model("a", "vision", true);
+    router.active = &vision;
+    session.send(&router, &Turn::new("again"), stamp("two"), |_, history| {
+        assert_eq!(image_bytes(history, 0, 0), decode(PNG).unwrap());
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn invalid_replayed_images_fail_before_dispatch() {
+    for p in [r#"{"type":"image","data":"bad!","mimeType":"image/png"}"#.to_string(),
+        format!(r#"{{"type":"image","data":"{PNG}","mimeType":"image/gif"}}"#),
+        r#"{"type":"image","mimeType":"image/png"}"#.to_string(),
+        r#"{"type":"text","type":"image"}"#.to_string(),
+        r#"{"type":"image","data":"dGV4dA==","mimeType":"image/png"}"#.to_string()] {
+        assert!(Session::resume(&recorded("user", &p)).is_err());
+    }
+}
+
+#[test]
+fn resume_rechecks_turn_limits() {
+    let part = attached().images()[0].part();
+    assert!(Session::resume(&recorded("user", &vec![part; 17].join(","))).is_err());
+}
+
+#[test]
+fn jsonl_preserves_unknown_fields_and_branch_boundaries() {
+    let header = r#"{"type":"session","version":3,"id":"session"}"#;
+    let abandoned = recorded("user", &attached().images()[0].part());
+    let fork = r#"{"type":"message","id":"fork","parentId":null,"message":{"role":"user","content":"new branch","extra":123}}"#;
+    let original = format!("{header}\n{abandoned}\n{fork}\n");
+    let session = Session::resume(&original).unwrap();
+    let request = session.messages();
+    assert!(!request.contains(PNG));
+    assert!(request.contains("new branch") && request.contains("123"));
+    let mut out = Vec::new();
+    session.save(&mut out).unwrap();
+    assert_eq!(out, original.as_bytes());
+}
+
+#[test]
+fn invalid_parent_or_duplicate_id_preserves_session() {
+    let mut s = Session::default();
+    let initial = recorded("user", &attached().images()[0].part());
+    s.append_row(&initial).unwrap();
+    let before = s.messages();
+    for raw in [initial.as_str(), r#"{"type":"message","message":{"role":"user"},"parentId":"missing"}"#,
+        r#"{"type":"message","message":null}"#] {
+        assert!(s.append_row(raw).is_err());
+        assert_eq!(s.messages(), before);
+    }
+}

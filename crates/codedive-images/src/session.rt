@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+use crate::{Image, Model, Result, Router, Turn, object};
+use codedive_json::{Kind, quote};
+use codedive_message::{Content, Message, SessionRow};
+use std::collections::BTreeMap;
+use std::io::Write;
+
+pub struct Stamp<'a> {
+    pub id: &'a str,
+    pub iso: &'a str,
+    pub millis: u64,
+}
+
+struct Row {
+    data: SessionRow,
+    parent: Option<usize>,
+}
+
+/// The session owner supplies row IDs and timestamps. Branch selection never
+/// rewrites signed assistant content or reloads attachments from paths.
+#[derive(Default)]
+pub struct Session {
+    rows: Vec<Row>,
+    ids: BTreeMap<String, usize>,
+    tip: Option<usize>,
+}
+
+fn validate(row: &SessionRow) -> Result<()> {
+    object(row.value())?;
+    if row.kind().as_deref() != Some("message") { return Ok(()); }
+    let msg = row.message().ok_or("Missing session message")?;
+    object(msg.value())?;
+    msg.role().ok_or("Missing message role")?;
+    if let Some(Content::Blocks(blocks)) = msg.content() {
+        let (mut count, mut bytes) = (0, 0);
+        for block in blocks.iter() {
+            object(block.value())?;
+            if let Some(media) = block.image() {
+                let data = media.data().ok_or("Missing session image data")?;
+                let mime = media.mime_type().ok_or("Missing session image MIME type")?;
+                count += 1;
+                bytes += data.len();
+                crate::check_size(count, bytes)?;
+                Image::from_base64(&data, Some(&mime))?;
+            }
+        }
+    } else if let Some(v) = msg.value().get("content") {
+        if v.kind() != Kind::String { return Err("Invalid session content".to_string()); }
+    }
+    Ok(())
+}
+
+// A text-only follow-up gets placeholders. Keep original bytes in the row
+// so a later vision-capable model sees the whole branch again.
+fn text_view(msg: Message<'_>) -> String {
+    let Some(Content::Blocks(blocks)) = msg.content() else { return msg.value().raw().to_string(); };
+    if !blocks.iter().any(|b| b.image().is_some()) { return msg.value().raw().to_string(); }
+    let omitted = if msg.tool_result().is_some() {
+        r#"{"type":"text","text":"(tool image omitted: model does not support images)"}"#
+    } else {
+        r#"{"type":"text","text":"(image omitted: model does not support images)"}"#
+    };
+    let content = blocks.iter().map(|b| if b.image().is_some() { omitted } else { b.value().raw() })
+        .collect::<Vec<_>>().join(",");
+    let mut fields = Vec::new();
+    for (name, value) in msg.value().members() {
+        if name == "content" { fields.push(format!(r#""content":[{content}]"#)); }
+        else { fields.push(format!("{}:{}", quote(&name), value.raw())); }
+    }
+    format!("{{{}}}", fields.join(","))
+}
+
+impl Session {
+    pub fn resume(jsonl: &str) -> Result<Self> {
+        let mut session = Self::default();
+        for (i, line) in jsonl.lines().enumerate() {
+            if !line.trim().is_empty() {
+                session.append_row(line).map_err(|e| format!("Session line {}. {e}", i + 1))?;
+            }
+        }
+        Ok(session)
+    }
+
+    pub fn append_row(&mut self, raw: &str) -> Result<()> {
+        let row = SessionRow::parse(raw).map_err(|e| e.to_string())?;
+        validate(&row)?;
+        if row.kind().as_deref() == Some("session") {
+            if !self.rows.is_empty() { return Err("Unexpected second session header".to_string()); }
+            self.rows.push(Row { data: row, parent: None });
+            return Ok(());
+        }
+        let parent = match row.value().get("parentId") {
+            None => self.tip,
+            Some(value) if value.kind() == Kind::Null => None,
+            Some(value) => {
+                let id = value.text().ok_or("Invalid parent identifier")?;
+                Some(*self.ids.get(&id).ok_or("Unknown session parent")?)
+            }
+        };
+        let index = self.rows.len();
+        if row.value().get("id").is_some() {
+            let id = row.id().ok_or("Invalid row identifier")?;
+            if id.is_empty() || self.ids.contains_key(&id) { return Err("Empty or duplicate row identifier".to_string()); }
+            self.ids.insert(id, index);
+        }
+        self.tip = Some(index);
+        self.rows.push(Row { data: row, parent });
+        Ok(())
+    }
+
+    pub fn save(&self, out: &mut impl Write) -> Result<()> {
+        for row in &self.rows {
+            out.write_all(row.data.raw().as_bytes()).and_then(|_| out.write_all(b"\n"))
+                .map_err(|_| "Cannot save session rows")?;
+        }
+        out.flush().map_err(|_| "Cannot flush session rows".to_string())
+    }
+
+    pub fn messages(&self) -> String { self.history(true) }
+
+    fn history(&self, vision: bool) -> String {
+        let mut history = Vec::new();
+        let mut cursor = self.tip;
+        while let Some(index) = cursor {
+            let row = &self.rows[index];
+            if let Some(msg) = row.data.message() { history.push(msg); }
+            cursor = row.parent;
+        }
+        history.reverse();
+        let mut body = String::from("[");
+        for (i, msg) in history.into_iter().enumerate() {
+            if i != 0 { body.push(','); }
+            if vision { body.push_str(msg.value().raw()); }
+            else { body.push_str(&text_view(msg)); }
+        }
+        body.push(']');
+        body
+    }
+
+    /// The override applies only to a new image-bearing turn. A refusal
+    /// happens before the user row is appended or the host receives a request.
+    pub fn send<T>(&mut self, router: &Router<'_>, turn: &Turn, stamp: Stamp<'_>,
+        dispatch: impl FnOnce(&Model, &str) -> Result<T>) -> Result<T> {
+        let selected = router.select(!turn.images().is_empty())?;
+        let parent = match self.tip {
+            Some(i) => self.rows[i].data.id().map(|s| quote(&s)),
+            None => Some("null".to_string()),
+        };
+        let mut row = format!(r#"{{"type":"message","id":{},"timestamp":{},"#, quote(stamp.id), quote(stamp.iso));
+        if let Some(id) = parent { row.push_str(&format!(r#""parentId":{id},"#)); }
+        row.push_str(&format!(r#""message":{}}}"#, turn.message(stamp.millis)));
+        self.append_row(&row)?;
+        dispatch(selected, &self.history(selected.supports_images))
+    }
+}
