@@ -11,7 +11,7 @@ probe=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd -P)
 run() { timeout --kill-after=6s 70s "$probe" "$@"; }
 
-for test in smoke readiness invalid quick-failure grace force historic live live-sub adoptees subreaper lifecycle streams delayed abandoned short; do
+for test in smoke jobs readiness invalid quick-failure grace force historic live live-sub adoptees subreaper lifecycle streams delayed abandoned short; do
     run "$test"
 done
 (

@@ -1,7 +1,7 @@
 //! Per-session v3 cell control. A cell is optional, started on demand
 //! and owned by this session. No program path comes from a socket request.
 
-use crate::{cell_wire::Wire, config, host};
+use crate::{cell_wire::Wire, config, host, jobs};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::Program;
 use std::fs::{self, OpenOptions};
@@ -33,28 +33,37 @@ fn strings(object: Value<'_>, key: &str) -> io::Result<Vec<String>> {
     items.items().map(|v| v.text().filter(|s| !s.contains('\0')).ok_or_else(settings_error)).collect()
 }
 
+pub(super) fn trusted(root: &Path, shell: bool) -> io::Result<Document> {
+    let root_info = fs::symlink_metadata(root)?;
+    if !root_info.is_dir() || root_info.mode() & 0o077 != 0 ||
+        root_info.uid() != fs::metadata("/proc/self")?.uid() { return Err(settings_error()); }
+    // Never inherit a project, remote or compatibility settings file.
+    let file = OpenOptions::new().read(true).custom_flags(0o404000)
+        .open(root.join("settings.json")).map_err(|_| settings_error())?;
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 ||
+        m.uid() != fs::metadata("/proc/self")?.uid() || m.len() > config::LIMIT as u64 {
+        return Err(settings_error());
+    }
+    if m.mode() & (if shell { 0o077 } else { 0o022 }) != 0 {
+        return Err(io::Error::other("settings.json has unsafe permissions. Run chmod 600 settings.json in the private state directory"));
+    }
+    let mut raw = String::new();
+    file.take(config::LIMIT as u64 + 1).read_to_string(&mut raw)?;
+    if raw.len() != m.len() as usize { return Err(settings_error()); }
+    config::jsonc(&raw)
+}
+
 struct Options {
     program: Program,
+    shell: bool,
     deny: Vec<String>,
 }
 
 impl Options {
     fn load(root: &Path) -> io::Result<Self> {
         let disabled = || io::Error::other("no cell program in private settings.json");
-        // Never inherit a project, remote or compatibility settings file.
-        let file = OpenOptions::new().read(true).custom_flags(0o404000)
-            .open(root.join("settings.json")).map_err(|e| {
-                if e.kind() == io::ErrorKind::NotFound { disabled() } else { settings_error() }
-            })?;
-        let m = file.metadata()?;
-        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o022 != 0 ||
-            m.uid() != fs::metadata("/proc/self")?.uid() || m.len() > config::LIMIT as u64 {
-            return Err(settings_error());
-        }
-        let mut raw = String::new();
-        file.take(config::LIMIT as u64 + 1).read_to_string(&mut raw)?;
-        if raw.len() != m.len() as usize { return Err(settings_error()); }
-        let doc = config::jsonc(&raw)?;
+        let doc = trusted(root, false)?;
         let mut matches = doc.root().members().filter(|(key, _)| key == "cell");
         let (_, spec) = matches.next().ok_or_else(disabled)?;
         if matches.next().is_some() { return Err(settings_error()); }
@@ -71,7 +80,7 @@ impl Options {
                        (String::from("LANG"), String::from("C.UTF-8"))];
         let program = Program { path, args, env, cwd: std::env::current_dir()?,
                                 timeout: Duration::from_secs(24 * 60 * 60) };
-        Ok(Self { program, deny })
+        Ok(Self { program, deny, shell: false })
     }
 }
 
@@ -93,6 +102,7 @@ struct Runtime {
     wire: Wire,
     ready: bool,
     pending: Option<Request>,
+    shell: Option<(String, jobs::Wait)>,
 }
 
 impl Cells {
@@ -101,11 +111,12 @@ impl Cells {
     }
 
     // Pin the same program and permission set across the tool loop.
-    pub fn configure(&mut self, denied: &mut Vec<String>) -> io::Result<()> {
+    pub fn configure(&mut self, denied: &mut Vec<String>, shell: bool) -> io::Result<()> {
         let mut selected = Options::load(&config::session_dir()?)?;
         for name in &selected.deny {
             if !denied.contains(name) { denied.push(name.clone()); }
         }
+        selected.shell = shell;
         selected.deny = denied.clone();
         self.options = Some(selected);
         Ok(())
@@ -116,7 +127,9 @@ impl Cells {
         self.runtime.as_ref()?.pending.as_ref().map(|job| job.id.as_str())
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.runtime.as_ref()?.pending.as_ref().map(|job| job.deadline)
+        let state = self.runtime.as_ref()?;
+        let end = state.pending.as_ref()?.deadline;
+        Some(state.shell.as_ref().and_then(|(_, w)| w.deadline()).map_or(end, |t| end.min(t)))
     }
 
     pub fn watch(&self, fds: &mut Vec<(i32, bool, bool)>) {
@@ -176,13 +189,13 @@ impl Cells {
         let options = self.options.as_ref().ok_or_else(settings_error)?;
         if action == "tools" {
             names(req, &["type", "action"])?;
-            return Ok(format!("{{\"type\":\"tools\",\"tools\":{}}}", host::tools(&options.deny)));
+            return Ok(format!("{{\"type\":\"tools\",\"tools\":{}}}", host::tools(&options.deny, options.shell)));
         }
         let id = format!("c{}", self.sequence.checked_add(1).ok_or_else(bad)?);
         let wire = self.payload(req, action, &id)?;
         if self.runtime.is_none() {
             self.runtime = Some(Runtime {
-                wire: Wire::start(&options.program)?, ready: false, pending: None,
+                wire: Wire::start(&options.program)?, ready: false, pending: None, shell: None,
             });
         }
         let state = self.runtime.as_mut().ok_or_else(bad)?;
@@ -196,10 +209,11 @@ impl Cells {
         Ok(format!("{{\"type\":\"cellAccepted\",\"id\":{}}}", quote(&id)))
     }
 
-    pub fn tick(&mut self) -> Vec<(String, String)> {
+    pub fn tick(&mut self, jobs: &mut jobs::Jobs, key: &str) -> Vec<(String, String)> {
         let mut emitted = Vec::new();
         let (Some(options), Some(state)) = (&self.options, &mut self.runtime) else { return emitted; };
-        if let Err(e) = state.advance(options, &mut emitted) {
+        if let Err(e) = state.advance(options, &mut emitted, jobs, key) {
+            if let Some((_, mut wait)) = state.shell.take() { let _ = jobs.stop(&mut wait); }
             if let Some(job) = state.pending.take() {
                 let reason = if job.interrupted { String::from("cell interrupted") } else { e.to_string() };
                 emitted.push((job.id.clone(), format!(
@@ -221,19 +235,46 @@ fn string(value: Value<'_>, field: &str) -> io::Result<String> {
 }
 
 impl Runtime {
-    fn callback(&mut self, obj: Value<'_>, options: &Options) -> io::Result<()> {
+    fn callback(&mut self, obj: Value<'_>, options: &Options, jobs: &mut jobs::Jobs, secret: &str) -> io::Result<()> {
         let key = string(obj, "id")?;
         if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
         let data = obj.get("data").ok_or_else(invalid)?;
         let name = string(data, "type")?;
-        let reply = match host::call(&options.program.cwd, &options.deny, &name, data) {
+        if self.shell.is_some() { return Err(invalid()); }
+        let result = if jobs::NAMES.contains(&name.as_str()) {
+            match jobs.request(&name, data, true, &options.deny, secret) {
+                Ok(jobs::Reply::Now(value)) => Ok(value),
+                Ok(jobs::Reply::Later(wait)) => {
+                    self.shell = Some((key, wait));
+                    return Ok(());
+                }
+                Err(e) => Err(e),
+            }
+        } else { host::call(&options.program.cwd, &options.deny, &name, data) };
+        self.respond(&key, result)
+    }
+
+    fn respond(&mut self, key: &str, result: io::Result<String>) -> io::Result<()> {
+        let reply = match result {
             Ok(value) => format!("\"status\":\"ok\",\"result\":{}", value),
             Err(e) => format!("\"status\":\"error\",\"error\":{}", quote(&e.to_string())),
         };
         self.wire.send(format!("{{\"type\":\"host_reply\",\"id\":{},\"data\":{{{}}}}}", quote(&key), reply))
     }
 
-    fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>) -> io::Result<()> {
+    fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>,
+               jobs: &mut jobs::Jobs, secret: &str) -> io::Result<()> {
+        if let Some((id, mut wait)) = self.shell.take() {
+            if self.pending.as_ref().is_none_or(|job| job.interrupted) {
+                jobs.stop(&mut wait)?;
+            } else {
+                match jobs.result(&wait, secret) {
+                    Ok(None) => self.shell = Some((id, wait)),
+                    Ok(Some(text)) => self.respond(&id, Ok(text))?,
+                    Err(e) => self.respond(&id, Err(e))?,
+                }
+            }
+        }
         if self.pending.as_ref().is_some_and(|job| Instant::now() >= job.deadline) {
             return Err(io::Error::other("cell request timed out"));
         }
@@ -264,7 +305,7 @@ impl Runtime {
             let job = self.pending.as_ref().ok_or_else(invalid)?;
             if kind == "host_request" {
                 if job.interrupted { return Err(io::Error::other("callback after interrupt")); }
-                self.callback(obj, options)?;
+                self.callback(obj, options, jobs, secret)?;
                 continue;
             }
             if string(obj, "id")? != job.id { return Err(invalid()); }
@@ -275,6 +316,7 @@ impl Runtime {
                 }
                 "error" => { string(obj, "ename")?; string(obj, "evalue")?; }
                 "done" => {
+                    if self.shell.is_some() { return Err(invalid()); }
                     let status = string(obj, "status")?;
                     if !matches!(status.as_str(), "ok" | "error") { return Err(invalid()); }
                     if job.interrupted && status == "ok" {

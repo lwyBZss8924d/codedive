@@ -18,7 +18,7 @@ import tempfile
 import time
 
 
-MAX_FRAME = 128 * 1024
+MAX_FRAME = 4 * 1024 * 1024
 MAX_STATE = 4096
 STORE_GROUP = re.compile(r"fixture_store_group\((0|[1-9][0-9]{0,2})\)")
 ESCAPED = "one\ntwo\tthree C:\\new\n"
@@ -26,6 +26,13 @@ HOST_CALLS = {
     "host_echo()": {"type": "echo", "text": "fixture echo"},
     "host_denied()": {"type": "list_files"},
     "read_fixture()": {"type": "read_file", "path": "fixture.txt"},
+    "host_shell()": {
+        "type": "bash",
+        "command": r"printf 'cell stdout\n'; printf 'cell stderr\n' >&2; exit 23",
+    },
+    "host_capacity()": {"type": "bash", "command": "cat capacity.txt"},
+    "host_capacity_poll()": {"type": "bash_poll", "handle": "job-2"},
+    "host_shell_denied()": {"type": "bash_kill", "handle": "job-1"},
 }
 GUARDED_KEYS = ("CODEDIVE_TEST_PROVIDER_MARKER", "OPENAI_API_KEY")
 
@@ -170,6 +177,28 @@ class Peer:
             self.error(request_id, "ProtocolError", "invalid fixture host result")
             return
         result = data["result"]
+        if code in ("host_capacity()", "host_capacity_poll()"):
+            expected = "中" * 174762 + "\n... [902853 bytes dropped] ...\n" + "中" * 524287 + "\n"
+            if not isinstance(result, dict) or result.get("output") != expected or result.get("bytes") != 3000001:
+                self.error(request_id, "ProtocolError", "missing or broken UTF-8 job output")
+                return
+            self.send("result", id=request_id, text="full job data verified")
+            self.done(request_id)
+            return
+        if code == "host_shell()":
+            if not isinstance(result, dict):
+                self.error(request_id, "ProtocolError", "fixture shell result needs a job object")
+                return
+            encoded = json_bytes(result)
+            if len(encoded) > MAX_STATE:
+                self.error(request_id, "ProtocolError", "fixture shell result is too large")
+                return
+            self.send("result", id=request_id, text=encoded.decode("utf-8"))
+            self.done(request_id)
+            return
+        if code == "host_shell_denied()":
+            self.error(request_id, "ProtocolError", "denied bash_kill unexpectedly returned a result")
+            return
         if isinstance(result, dict):
             result = result.get("text")
         if not isinstance(result, str) or len(result.encode("utf-8")) > MAX_STATE:

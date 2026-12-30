@@ -1,0 +1,429 @@
+//! Session-owned command handles. A record is a receipt, never authority
+//! to signal an old PID. Only an open monitor channel can stop a job.
+
+use crate::{capture::Capture, config, transport};
+use codedive_json::{Kind, Value, quote};
+use codedive_session::{checksum, private_dir};
+use codedive_sys::{Child, Program, State};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const FOREGROUND: Duration = Duration::from_secs(30);
+const LIVE: usize = 16;
+const SAVED: usize = 16;
+pub const NAMES: [&str; 3] = ["bash", "bash_poll", "bash_kill"];
+
+pub fn definitions(deny: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    for name in NAMES {
+        if deny.iter().any(|s| s == name) { continue; }
+        let (description, schema) = match name {
+            "bash" => ("Run a fresh shell command in the project. Returns a handle after 30 seconds or immediately with background=true.",
+                r#"{"properties":{"command":{"type":"string"},"background":{"type":"boolean"},"persistent":{"type":"boolean","enum":[false]}},"required":["command"],"type":"object","additionalProperties":false}"#),
+            "bash_poll" => ("Read the current merged output and exit status of a job in this session.",
+                r#"{"properties":{"handle":{"type":"string"}},"required":["handle"],"type":"object","additionalProperties":false}"#),
+            _ => ("Stop a live job and its process group, allowing five seconds for cleanup.",
+                r#"{"properties":{"handle":{"type":"string"}},"required":["handle"],"type":"object","additionalProperties":false}"#),
+        };
+        result.push(format!(concat!("{{\"type\":\"function\",\"function\":{{\"name\":{},",
+            "\"description\":{},\"parameters\":{}}}}}"), quote(name), quote(description), schema));
+    }
+    result
+}
+
+pub fn display(name: &str, text: &str) -> Option<String> {
+    if !NAMES.contains(&name) { return None; }
+    let doc = codedive_json::Document::parse(text).ok()?;
+    let value = doc.root();
+    let handle = value.get("handle")?.text()?;
+    let status = if value.get("running")?.boolean()? { String::from("running") }
+        else { format!("exit {}", value.get("exit_code")?.unsigned()?) };
+    Some(format!("{} · {}\n{}", handle, status, value.get("output")?.text()?))
+}
+
+fn bad() -> io::Error { io::Error::other("invalid shell tool arguments") }
+fn invalid() -> io::Error { io::Error::other("invalid or incomplete shell job receipt") }
+
+fn validate(name: &str, value: Value<'_>, tagged: bool) -> io::Result<()> {
+    let mut keys = BTreeSet::new();
+    if value.kind() != Kind::Object { return Err(bad()); }
+    for (key, item) in value.members() {
+        let allowed = match key.as_str() {
+            "type" if tagged => item.text().as_deref() == Some(name),
+            "command" if name == "bash" => item.kind() == Kind::String,
+            "background" if name == "bash" => item.boolean().is_some(),
+            "persistent" if name == "bash" => item.boolean() == Some(false),
+            "handle" if name != "bash" => item.kind() == Kind::String,
+            _ => false,
+        };
+        if !allowed || !keys.insert(key) { return Err(bad()); }
+    }
+    Ok(())
+}
+
+pub enum Reply { Now(String), Later(Wait) }
+pub struct Wait { index: u64, due: Option<Instant>, model: bool }
+
+impl Wait {
+    pub fn deadline(&self) -> Option<Instant> { self.due }
+}
+
+struct Job {
+    index: u64,
+    turn: u64,
+    pid: i32,
+    child: Option<Child>,
+    start: Instant,
+    finished: Option<Instant>,
+    code: Option<i32>,
+    failure: Option<String>,
+    capture: Capture,
+    preview: Vec<u8>,
+}
+
+impl Job {
+    fn describe(&self, key: &str, model: bool) -> io::Result<String> {
+        if let Some(message) = &self.failure { return Err(io::Error::other(message.clone())); }
+        let ms = self.finished.unwrap_or_else(Instant::now).saturating_duration_since(self.start).as_millis();
+        let code = self.code.map_or_else(|| "null".to_string(), |x| x.to_string());
+        let observation = if model { self.capture.model() } else { self.capture.render() };
+        let text = transport::redact(&observation, key);
+        Ok(format!(concat!("{{\"handle\":\"job-{}\",\"pid\":{},\"running\":{},",
+                "\"exit_code\":{},\"output\":{},\"duration\":{}.{:03},\"bytes\":{}}}"),
+            self.index, self.pid, self.child.is_some(), code, quote(&text), ms / 1000, ms % 1000, self.capture.bytes()))
+    }
+
+    fn step(&mut self, key: &str, out: &mut Vec<(u64, u64, String)>) {
+        let Some(child) = self.child.as_mut() else { return; };
+        let state = child.poll(|_, bytes| {
+            self.capture.push(bytes);
+            self.preview.extend_from_slice(bytes);
+            Ok(())
+        });
+        match state {
+            Ok(State::Running | State::Stopping) => {}
+            Ok(State::Complete(status)) => {
+                self.code = status.code.or_else(|| status.signal.map(|s| 128 + s));
+                self.finished = Some(Instant::now());
+                self.child = None;
+            }
+            Err(e) => {
+                self.failure = Some(format!("job monitor failed, outcome unknown: {}", e));
+                self.finished = Some(Instant::now());
+                self.child = None;
+            }
+        }
+        let text = preview(&mut self.preview, key, self.child.is_none());
+        if !text.is_empty() { out.push((self.index, self.turn, text)); }
+    }
+}
+
+// Finish each UTF-8 sequence before decoding it. Mask full credential
+// matches before retaining a suffix, including self-overlapping secrets.
+fn preview(bytes: &mut Vec<u8>, key: &str, done: bool) -> String {
+    if bytes.is_empty() { return String::new(); }
+    let mut n = bytes.len();
+    if !done {
+        let mut at = 0;
+        while let Err(e) = std::str::from_utf8(&bytes[at..]) {
+            at += e.valid_up_to();
+            if let Some(skip) = e.error_len() { at += skip; }
+            else { n = at; break; }
+        }
+    }
+    let mut text = transport::redact(&String::from_utf8_lossy(&bytes[..n]), key);
+    let mut carry = key.len().saturating_sub(1).min(text.len());
+    if !done && carry > 0 {
+        if carry > 256 {
+            while !text.is_char_boundary(text.len() - carry) { carry += 1; }
+        } else {
+            while carry > 0 && !text.as_bytes().ends_with(&key.as_bytes()[..carry]) { carry -= 1; }
+        }
+        if carry != 0 {
+            let mut next = text.split_off(text.len() - carry).into_bytes();
+            next.extend_from_slice(&bytes[n..]);
+            *bytes = next;
+            return text;
+        }
+    }
+    bytes.drain(..n);
+    text
+}
+
+fn number(name: &str) -> io::Result<u64> {
+    let n = name.strip_prefix("job-").and_then(|s| s.parse::<u64>().ok()).ok_or_else(bad)?;
+    if n == 0 || name != format!("job-{}", n) { return Err(bad()); }
+    Ok(n)
+}
+
+fn read_record(path: &Path) -> io::Result<(i32, Option<i32>)> {
+    let file = OpenOptions::new().read(true).custom_flags(0o404000).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > 1024 { return Err(invalid()); }
+    let mut text = String::new();
+    file.take(1024).read_to_string(&mut text)?;
+    let mut lines = text.lines();
+    let pid = lines.next().and_then(|s| s.strip_prefix("group ")).and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse::<i32>().ok()).filter(|n| *n > 1).ok_or_else(invalid)?;
+    let code = lines.next().filter(|s| s.ends_with(" false") && text.ends_with('\n'))
+        .and_then(|s| s.strip_prefix("reaped ")).and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse::<i32>().ok()).filter(|n| *n >= 0)
+        .map(|status| if status & 127 != 0 { 128 + (status & 127) } else { (status >> 8) & 255 });
+    Ok((pid, code))
+}
+
+pub struct Jobs {
+    active: Vec<Job>,
+    pub turn: u64,
+    dir: Option<PathBuf>,
+    next: u64,
+    offline: bool,
+}
+
+impl Jobs {
+    pub fn new(id: &str, enabled: bool, offline: bool) -> io::Result<Self> {
+        let mut jobs = Self { active: Vec::new(), turn: 0, dir: None, next: 1, offline };
+        if enabled {
+            let name = if id.is_empty() {
+                let mut bytes = [0u8; 16];
+                File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                checksum(&format!("{:?}", bytes))
+            } else { checksum(id) };
+            let dir = config::session_dir()?.join(format!("jobs-{}", name));
+            if dir.try_exists()? {
+                private_dir(&dir)?;
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let index = number(entry.file_name().to_str().ok_or_else(invalid)?)?;
+                    jobs.next = jobs.next.max(index.checked_add(1).ok_or_else(invalid)?);
+                    if !matches!(read_record(&entry.path()), Ok((_, Some(_)))) {
+                        let _ = writeln!(io::stderr(), "codedive: job-{} has no confirmed completion. Check before retrying.", index);
+                    }
+                }
+            }
+            jobs.dir = Some(dir);
+        }
+        Ok(jobs)
+    }
+
+    pub fn watch(&self, fds: &mut Vec<(i32,bool,bool)>) {
+        for job in &self.active {
+            if let Some(child) = &job.child {
+                for fd in child.readers() { fds.push((fd, true, false)); }
+            }
+        }
+    }
+
+    pub fn step(&mut self, key: &str) -> Vec<(u64, u64, String)> {
+        let mut out = Vec::new();
+        for job in &mut self.active { job.step(key, &mut out); }
+        out
+    }
+
+    fn lookup(&mut self, index: u64) -> io::Result<&mut Job> {
+        self.active.iter_mut().find(|j| j.index == index).ok_or_else(|| io::Error::other("unknown shell job"))
+    }
+
+    pub fn stop(&mut self, wait: &mut Wait) -> io::Result<()> {
+        if let Some(child) = self.lookup(wait.index)?.child.as_mut() { child.stop()?; }
+        wait.due = None;
+        Ok(())
+    }
+
+    pub fn result(&mut self, wait: &Wait, key: &str) -> io::Result<Option<String>> {
+        let job = self.lookup(wait.index)?;
+        if job.child.is_none() || wait.due.is_some_and(|time| time <= Instant::now()) {
+            return job.describe(key, wait.model).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub fn request(&mut self, name: &str, args: Value<'_>, tagged: bool,
+                   deny: &[String], key: &str) -> io::Result<Reply> {
+        if !NAMES.contains(&name) { return Err(bad()); }
+        if deny.iter().any(|rule| rule == name) {
+            return Err(io::Error::other(format!("tool denied by policy deny:{}", name)));
+        }
+        let dir = self.dir.as_ref().ok_or_else(|| io::Error::other("shell disabled by tools.allowShell"))?;
+        validate(name, args, tagged)?;
+        if name == "bash" {
+            let command = args.get("command").and_then(Value::text)
+                .filter(|s| !s.contains('\0') && !s.trim().is_empty()).ok_or_else(bad)?;
+            if !key.is_empty() && command.contains(key) { return Err(bad()); }
+            let background = args.get("background").and_then(Value::boolean).unwrap_or(false);
+            return self.start(command, background, key, !tagged);
+        }
+        let handle = args.get("handle").and_then(Value::text).ok_or_else(bad)?;
+        let index = number(&handle)?;
+        if !self.active.iter().any(|j| j.index == index) {
+            // A held reference never grants authority over a recycled PID.
+            if name == "bash_kill" {
+                return Err(io::Error::other("no live job monitor owns this handle"));
+            }
+            let (pid, status) = read_record(&dir.join(&handle))?;
+            let code = status.ok_or_else(|| io::Error::other("job completion unknown, check before retrying"))?;
+            return Ok(Reply::Now(format!(concat!("{{\"handle\":{},\"pid\":{},\"running\":false,",
+                "\"exit_code\":{},\"output\":\"\",\"duration\":null,\"output_available\":false}}"),
+                quote(&handle), pid, code)));
+        }
+        let job = self.lookup(index)?;
+        if name == "bash_kill" {
+            if let Some(child) = job.child.as_mut() {
+                child.stop()?;
+                return Ok(Reply::Later(Wait { index, due: None, model: !tagged }));
+            }
+        }
+        Ok(Reply::Now(job.describe(key, !tagged)?))
+    }
+
+    fn start(&mut self, command: String, background: bool, key: &str, model: bool) -> io::Result<Reply> {
+        if self.active.iter().filter(|j| j.child.is_some()).count() >= LIVE {
+            return Err(io::Error::other("too many running shell jobs"));
+        }
+        while self.active.iter().filter(|j| j.child.is_none()).count() >= SAVED {
+            let at = self.active.iter().position(|j| j.child.is_none()).ok_or_else(invalid)?;
+            self.active.remove(at);
+        }
+        let dir = self.dir.as_ref().ok_or_else(bad)?;
+        private_dir(dir)?;
+        let index = self.next;
+        let next = index.checked_add(1).ok_or_else(invalid)?;
+        let spec = program(command, key, self.offline)?;
+        let path = dir.join(format!("job-{}", index));
+        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        self.next = next;
+        file.sync_all()?;
+        File::open(dir)?.sync_all()?;
+        let start = Instant::now();
+        let child = Child::start_job(&spec, file, self.offline)?;
+        let pid = child.pid();
+        self.active.push(Job { index, turn: self.turn, pid, child: Some(child), start, finished: None,
+            code: None, failure: None, capture: Capture::new(), preview: Vec::new() });
+        if background { return Ok(Reply::Now(self.lookup(index)?.describe(key, model)?)); }
+        Ok(Reply::Later(Wait { index, due: Some(start + FOREGROUND), model }))
+    }
+}
+
+const DEV_PATHS: &[&str] = &["VIRTUAL_ENV", "CONDA_PREFIX", "JAVA_HOME", "CARGO_HOME",
+    "RUSTUP_HOME", "GOPATH", "GOROOT"];
+const MAX_PATHS: usize = 32 * 1024;
+
+fn allowed_path(name: &str, value: &str) -> bool {
+    if value.len() > 8192 || value.chars().any(char::is_control) { return false; }
+    if matches!(name, "PATH" | "GOPATH") {
+        return value.split(':').all(|entry| Path::new(entry).is_absolute());
+    }
+    (matches!(name, "SHELL" | "TMPDIR") || DEV_PATHS.contains(&name)) &&
+        Path::new(value).is_absolute()
+}
+
+// Allow only the opening client's explicit toolchain paths. The manager
+// never snapshots the whole environment or writes paths to a journal.
+pub fn client_paths(root: &Path) -> Option<String> {
+    let settings = crate::cell::trusted(root, true).ok()?;
+    if !settings.root().get("tools")?.get("allowShell")?.boolean()? { return None; }
+    let mut pairs = Vec::new();
+    for name in DEV_PATHS.iter().chain(["SHELL", "PATH", "TMPDIR"].iter()) {
+        if let Ok(value) = std::env::var(name) {
+            if allowed_path(name, &value) { pairs.push(format!("{}:{}", quote(name), quote(&value))); }
+        }
+    }
+    let text = format!("{{{}}}", pairs.join(","));
+    (text.len() <= MAX_PATHS).then_some(text)
+}
+
+pub fn apply_paths(vars: &mut Vec<(String, String)>, paths: Value<'_>) -> io::Result<()> {
+    if paths.kind() != Kind::Object || paths.raw().len() > MAX_PATHS { return Err(bad()); }
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::new();
+    for (name, raw) in paths.members() {
+        let value = raw.text().ok_or_else(bad)?;
+        if !allowed_path(&name, &value) || !seen.insert(name.clone()) { return Err(bad()); }
+        selected.push((name, value));
+    }
+    vars.retain(|(name, _)| !seen.contains(name) && !DEV_PATHS.contains(&name.as_str()));
+    vars.extend(selected);
+    Ok(())
+}
+
+fn program(command: String, key: &str, offline: bool) -> io::Result<Program> {
+    let allow = |name| std::env::var(name).ok().filter(|s| key.is_empty() || !s.contains(key));
+    let shell = allow("SHELL").filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/bash".to_string());
+    let path = PathBuf::from(&shell);
+    if !path.is_absolute() || !path.is_file() { return Err(io::Error::other("SHELL must name an absolute executable")); }
+    let mut env = vec![("SHELL".into(), shell),
+        ("PATH".into(), allow("PATH").unwrap_or_else(|| "/usr/bin:/bin".to_string()))];
+    for name in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TZ"] {
+        if let Some(value) = allow(name) { env.push((name.to_string(), value)); }
+    }
+    for &name in DEV_PATHS {
+        if let Some(path) = allow(name).filter(|p| allowed_path(name, p)) {
+            env.push((name.into(), path));
+        }
+    }
+    for (name, value) in [("TERM", "dumb"), ("NO_COLOR", "1"), ("CLICOLOR", "0"),
+        ("FORCE_COLOR", "0"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_TERMINAL_PROMPTS", "0"),
+        ("GIT_ASKPASS", "false"), ("SSH_ASKPASS_REQUIRE", "never"), ("EDITOR", "true"),
+        ("VISUAL", "true"), ("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true"),
+        ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("DEBIAN_FRONTEND", "noninteractive")] {
+        env.push((name.into(), value.into()));
+    }
+    if offline { env.push(("PI_OFFLINE".into(), "1".into())); }
+    Ok(Program { path, args: vec!["-c".into(), command], env, cwd: std::env::current_dir()?,
+                 timeout: Duration::from_secs(24 * 60 * 60) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_opening_client_paths_enter_the_session() {
+        let mut vars = vec![("VIRTUAL_ENV".into(), "/previous".into()), ("SHELL".into(), "/bin/sh".into())];
+        for bad in [r#"{"UNLISTED":"no"}"#, r#"{"PATH":"/foo::/bin"}"#, r#"{"JAVA_HOME":"relative"}"#,
+                    r#"{"CARGO_HOME":"/a","CARGO_HOME":"/b"}"#, r#"{"SSH_AUTH_SOCK":"/agent"}"#,
+                    r#"{"HTTP_PROXY":"https://server"}"#, r#"{"SHELL":"/bin/bash\n"}"#] {
+            let doc = codedive_json::Document::parse(bad).unwrap();
+            assert!(apply_paths(&mut vars, doc.root()).is_err());
+            assert_eq!(vars.len(), 2);
+        }
+        let doc = codedive_json::Document::parse(r#"{"CARGO_HOME":"/build","SHELL":"/bin/bash"}"#).unwrap();
+        apply_paths(&mut vars, doc.root()).unwrap();
+        assert_eq!(vars, [("CARGO_HOME".into(), "/build".into()), ("SHELL".into(), "/bin/bash".into())]);
+    }
+
+    #[test]
+    fn previews_keep_split_characters_and_hide_split_credentials() {
+        for key in ["abcab", "aaaa", "éΩ", "0123"] {
+            let source = format!("ab🙂{}🦀{} tail", key, key);
+            let bytes = source.as_bytes();
+            for split in 0..=bytes.len() {
+                let mut pending = bytes[..split].to_vec();
+                let mut text = preview(&mut pending, key, false);
+                pending.extend_from_slice(&bytes[split..]);
+                text.push_str(&preview(&mut pending, key, false));
+                text.push_str(&preview(&mut pending, key, true));
+                assert_eq!(text, transport::redact(&source, key));
+                assert!(pending.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn shell_settings_and_tags_cannot_be_selected_by_arguments() {
+        for raw in [r#"{"command":"ls","command":"echo duplicate"}"#,
+                    r#"{"command":"ls","type":"bash"}"#, r#"{"command":"ls","background":1}"#,
+                    r#"{"command":"ls","persistent":true}"#, r#"{"command":"ls","env":[]}"#] {
+            let doc = codedive_json::Document::parse(raw).unwrap();
+            assert!(validate("bash", doc.root(), false).is_err());
+        }
+        for name in ["job-0", "job-01", "../job-1", "job-+3", "1", "job--1"] {
+            assert!(number(name).is_err());
+        }
+        assert_eq!(number("job-17").unwrap(), 17);
+    }
+}

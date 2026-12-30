@@ -232,11 +232,14 @@ let failure: unknown;
 try {
   for (const dir of [home, cwd]) mkdirSync(dir, { mode: 0o700 });
   const settings = join(home, "settings.json");
-  writeFileSync(settings, JSON.stringify({ cell: { program: python, args: cellArgs, deny: ["list_files"] } }),
-    { flag: "wx", mode: 0o600 });
+  writeFileSync(settings, JSON.stringify({
+    cell: { program: python, args: cellArgs, deny: ["list_files"] },
+    tools: { allowShell: true, deny: ["bash_kill"] },
+  }), { flag: "wx", mode: 0o600 });
   const meta = lstatSync(settings);
   assert(meta.isFile() && (meta.mode & 0o777) === 0o600 && realpathSync(settings) === settings);
   writeFileSync(join(cwd, "fixture.txt"), contents, { flag: "wx", mode: 0o600 });
+  writeFileSync(join(cwd, "capacity.txt"), "中".repeat(1000000) + "\n", {flag:"wx", mode:0o600});
   const child = Bun.spawn([binary, "session", "serve", "--offline", "--base-url", "http://127.0.0.1:1/v1", "--model", "fake"],
     { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
   session = child;
@@ -259,7 +262,7 @@ try {
   }
   primary.send({type: "cell", action: "tools"});
   const schemas = await wait("enabled schemas", () => primary!.inbox.find(row => row.frame.type === "tools"));
-  assert.deepEqual(schemas.frame.tools?.map(t => t.function.name), ["echo", "read_file"]);
+  assert.deepEqual(schemas.frame.tools?.map(t => t.function.name), ["echo", "read_file", "bash", "bash_poll"]);
   await refused({action: "execute", program: python, code: "pass"}, /invalid cell command/);
   await refused({action: "restore", path: "other"}, /invalid cell command/);
   assert.equal(primary.starts().length, 0);
@@ -279,6 +282,18 @@ try {
   assert.equal(output(await run("execute", "x"), "result"), "41");
   assert.equal(output(await run("execute", "host_echo()")), "fixture echo\n");
   failed(await run("execute", "host_denied()"), /deny:list_files/);
+  const job = JSON.parse(output(await run("execute", "host_shell()"), "result"));
+  const merged = "cell stdout\ncell stderr\n";
+  assert.equal(job.handle, "job-1");
+  assert.equal(job.output, merged);
+  assert.equal(job.exit_code, 23);
+  assert.equal(job.running, false);
+  assert.equal(job.bytes, Buffer.byteLength(merged));
+  failed(await run("execute", "host_shell_denied()"), /deny:bash_kill/);
+  for (const code of ["host_capacity()", "host_capacity_poll()"]) {
+    const result = await finish(await accept("execute", code), 14000);
+    assert.equal(output(result, "result"), "full job data verified");
+  }
   assert.equal(output(await run("execute", "read_fixture()")), contents);
   assert.equal(output(await run("execute", String.raw`print("one\ntwo\tthree C:\\new")`)), "one\ntwo\tthree C:\\new\n");
 
@@ -384,4 +399,4 @@ try {
   } finally { c.close(); }
 }
 if (faults.length) throw faults[0];
-console.log("PASS cell v3 large and burst output to two peers, results and recovery, private replies, host policy, state, interrupt, crash and cleanup");
+console.log("PASS cell v3 large and burst output to two peers, results and recovery, private replies, host policy, UTF-8 job and poll, state, interrupt, crash and cleanup");

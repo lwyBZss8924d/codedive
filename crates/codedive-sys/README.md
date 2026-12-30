@@ -22,6 +22,14 @@ Run `sys_probe pressure` as PID 1 and `sys_probe pressure-sub` under a reaping i
 
 Run `sys_probe adoptees` separately as PID 1 in a disposable container. It starts three detached echo processes and checks for `ECHILD` after the handles finish. The ordinary and `subreaper` variants in the shell suite use an external init. The suite also checks that an early leader exit preserves a descendant's 80 ms TERM handler and that an ignoring descendant produces `forced=true` under both stop and deadline. The extended `failed-starts` probe checks all 100 startup errors immediately with a non-consuming wait.
 
+## Supervise a shell job
+
+`Child::start_job` takes a program, a fresh owner-only receipt file and the offline flag. Sync the enclosing directory before calling it. Unlike an ordinary command, the job has one ordered output pipe and no input. Its five-second TERM grace is specific to shell jobs. The monitor launches workloads with Linux `POSIX_SPAWN_SETSID` so the command leads its own process group and session without inheriting a controlling terminal. The interactive screen has a separate terminal guardian.
+
+The internal `--codedive-job-gate` mode starts in a new process group with no shell text or environment. The monitor records the PID, birth tick, boot ID and its own PID, syncs that record and waits for the owner to acknowledge the launch. Only then does it send the bounded program request over a private socket. The gate closes the socket, applies the [offline policy](../../docs/shell.md) and replaces itself with the user shell. The monitor appends the wait status after collecting the group. Old receipts never authorize signaling.
+
+Run `sys_probe jobs` in an isolated Linux guest to test merged output, failed publication, an inherited pipe writer and five-second escalation. The monitor and gate are modes of the same Rattle executable. The header checks validate the Linux ABI at build time.
+
 ## Use the interface
 
 `Child::start_channel` returns the child handle and one endpoint of a Unix stream. The target receives the other endpoint on fd 3. It should immediately set close-on-exec. The supervisor verifies that both inherited channels come from its parent, gives the target only the application channel, then closes its copy. Check child status independently of socket EOF because a descendant can retain the socket. An ordinary `Child::start` still gives the target only stdin, stdout and stderr.

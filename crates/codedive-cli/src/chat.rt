@@ -46,6 +46,7 @@ pub struct Chat {
     log: codedive_session::Transcript,
     foreground: bool,
     pub cells: Cells,
+    pub jobs: crate::jobs::Jobs,
     policy: Policy,
     batch: Option<Batch>,
     rounds: usize,
@@ -85,6 +86,7 @@ impl Chat {
             None => (String::new(), Cells::new(std::path::Path::new(""))),
         };
         let policy = Policy::load(&mut cells)?;
+        let jobs = crate::jobs::Jobs::new(&id, policy.shell, settings.offline)?;
         let route = codedive_session::checksum(&format!("{:?}", (
             &settings.provider, &settings.base, &settings.model, &settings.system,
             settings.offline, &settings.thinking, &policy.profile,
@@ -97,7 +99,7 @@ impl Chat {
             return Err(io::Error::other("waiting prompt includes the configured credential"));
         }
         Ok(Self {
-            id, cells, policy, batch: None, rounds: 0,
+            id, cells, jobs, policy, batch: None, rounds: 0,
             settings: Arc::new(settings), log, foreground: false,
             route, queue, next,
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
@@ -118,7 +120,8 @@ impl Chat {
         self.closing = true;
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.retry.or_else(|| (self.saving.is_some() || (self.idle() && !self.queue.is_empty()) ||
+        self.retry.or_else(|| self.batch.as_ref().and_then(Batch::deadline))
+            .or_else(|| (self.saving.is_some() || (self.idle() && !self.queue.is_empty()) ||
             self.batch.as_ref().is_some_and(|batch| !batch.waiting())).then(Instant::now))
     }
 
@@ -169,6 +172,7 @@ impl Chat {
                 return Err(io::Error::other("session is busy"));
             }
             if !self.policy.cell { return Err(io::Error::other("cell tool not enabled or denied by policy")); }
+            self.jobs.turn = 0;
             return self.cells.request(req, self.settings.secret()).map(line);
         }
         let mut seen = 0u8;
@@ -192,7 +196,7 @@ impl Chat {
                 if let Some(source) = self.feed.as_ref().filter(|_| id == self.current) {
                     source.cancel();
                 } else if let Some(batch) = self.batch.as_mut().filter(|_| id == self.current) {
-                    batch.cancel(&mut self.cells)?;
+                    batch.cancel(&mut self.cells, &mut self.jobs)?;
                 } else if let Some(index) = self.queue.iter().position(|p| p.turn == id) {
                     self.log.forget(&self.queue[index])?;
                     self.queue.remove(index);
@@ -254,6 +258,7 @@ impl Chat {
             }
         } else { self.log.admit(content)?; }
         self.current = id;
+        self.jobs.turn = id;
         self.rounds = 0;
         self.prompt = prompt.to_string();
         self.text.clear();
@@ -277,6 +282,7 @@ impl Chat {
         while !self.idle() {
             let mut interests = vec![(self.fd(), true, false)];
             self.cells.watch(&mut interests);
+            self.jobs.watch(&mut interests);
             let mut delay = Duration::from_secs(60);
             for end in [self.deadline(), self.cells.deadline()].into_iter().flatten() {
                 delay = delay.min(end.saturating_duration_since(Instant::now()));
@@ -324,7 +330,7 @@ impl Chat {
         }
         if batch.result.is_none() {
             if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
-            batch.start(&mut self.cells, &self.policy, self.settings.secret());
+            batch.start(&mut self.cells, &mut self.jobs, &self.policy, self.settings.secret());
         }
         let Some(outcome) = &batch.result else { return Ok(()); };
         let call = batch.queue.front().ok_or_else(|| io::Error::other("missing tool result identity"))?;
@@ -335,7 +341,8 @@ impl Chat {
         }
         // Retain the completed effect until the exact pending row is synced.
         // A retry above can therefore never execute the call twice.
-        let note = format!("{} {}", call.name, outcome.text);
+        let note = crate::jobs::display(&call.name, &outcome.text)
+            .unwrap_or_else(|| format!("{} {}", call.name, outcome.text));
         let fields = format!(",\"id\":{},\"name\":{},\"text\":{},\"isError\":{}",
                              quote(&call.id), quote(&call.name), quote(&outcome.text), outcome.error);
         batch.result = None;
@@ -416,7 +423,13 @@ impl Chat {
 
     pub fn tick(&mut self, readable: bool) -> io::Result<()> {
         let active = self.cells.busy();
-        for (id, data) in self.cells.tick() {
+        for (index, turn, text) in self.jobs.step(self.settings.secret()) {
+            if !self.foreground {
+                self.emit("toolOutput", turn, &format!(",\"handle\":\"job-{}\",\"text\":{}", index, quote(&text)));
+            }
+        }
+        if let Some(batch) = &mut self.batch { batch.progress(&mut self.jobs, self.settings.secret()); }
+        for (id, data) in self.cells.tick(&mut self.jobs, self.settings.secret()) {
             if let Some(batch) = &mut self.batch {
                 batch.event(&id, &data, self.settings.secret());
                 continue;
