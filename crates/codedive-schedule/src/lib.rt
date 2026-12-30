@@ -45,10 +45,6 @@ fn number(v: Value<'_>, key: &str) -> io::Result<u64> {
     v.get(key).and_then(Value::unsigned).ok_or_else(corrupt)
 }
 
-fn boolean(v: Value<'_>, key: &str) -> io::Result<bool> {
-    v.get(key).and_then(Value::boolean).ok_or_else(corrupt)
-}
-
 fn fields(v: Value<'_>, keys: &[&str]) -> bool {
     v.kind() == Kind::Object && v.len() == keys.len() && keys.iter().all(|key| v.get(key).is_some())
 }
@@ -77,14 +73,26 @@ impl Job {
             self.interval_ms, self.epoch, self.pending, self.model)
     }
 
+    fn packed(&self) -> String {
+        format!("[{},{},{},{},{},{},{},{}]", quote(&self.id), quote(&self.session_id), quote(&self.prompt),
+            self.next_due_ms, self.interval_ms, self.epoch, self.pending, self.model)
+    }
+
     fn parse(v: Value<'_>) -> io::Result<Self> {
-        if !fields(v, &["id", "session_id", "prompt", "next_due_ms", "interval_ms", "epoch", "pending", "model"]) {
+        let keys = ["id", "session_id", "prompt", "next_due_ms", "interval_ms", "epoch", "pending", "model"];
+        if v.kind() == Kind::Array {
+            if v.len() != keys.len() { return Err(corrupt()); }
+        } else if !fields(v, &keys) {
             return Err(corrupt());
         }
+        let field = |i: usize| if v.kind() == Kind::Array { v.at(i) } else { v.get(keys[i]) };
+        let string = |i| field(i).and_then(Value::text).ok_or_else(corrupt);
+        let integer = |i| field(i).and_then(Value::unsigned).ok_or_else(corrupt);
+        let flag = |i| field(i).and_then(Value::boolean).ok_or_else(corrupt);
         let job = Self {
-            id: text(v, "id")?, session_id: text(v, "session_id")?, prompt: text(v, "prompt")?,
-            next_due_ms: number(v, "next_due_ms")?, interval_ms: number(v, "interval_ms")?,
-            epoch: number(v, "epoch")?, pending: boolean(v, "pending")?, model: boolean(v, "model")?,
+            id: string(0)?, session_id: string(1)?, prompt: string(2)?,
+            next_due_ms: integer(3)?, interval_ms: integer(4)?,
+            epoch: integer(5)?, pending: flag(6)?, model: flag(7)?,
         };
         session_id(&job.session_id).map_err(|_| corrupt())?;
         prompt(&job.prompt).map_err(|_| corrupt())?;
@@ -112,15 +120,19 @@ impl State {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let doc = Document::parse_bytes(bytes).map_err(|_| corrupt())?;
         let v = doc.root();
-        if !fields(v, &["version", "generation", "jobs"]) || number(v, "version")? != 1 {
-            return Err(corrupt());
-        }
+        let (key, kind) = match number(v, "version")? {
+            1 => ("jobs", Kind::Object),
+            2 => ("rows", Kind::Array),
+            _ => return Err(corrupt()),
+        };
+        if !fields(v, &["version", "generation", key]) { return Err(corrupt()); }
         let generation = number(v, "generation")?;
-        let list = v.get("jobs").filter(|x| x.kind() == Kind::Array).ok_or_else(corrupt)?;
+        let list = v.get(key).filter(|x| x.kind() == Kind::Array).ok_or_else(corrupt)?;
         let mut jobs = Vec::new();
         let mut ids = BTreeSet::new();
         let mut heartbeats = BTreeSet::new();
         for entry in list.items() {
+            if entry.kind() != kind { return Err(corrupt()); }
             let j = Job::parse(entry)?;
             let n = j.id.strip_prefix('s').and_then(|s| s.parse::<u64>().ok()).ok_or_else(corrupt)?;
             if n == 0 || n > generation || j.id != format!("s{}", n) || !ids.insert(n)
@@ -151,9 +163,18 @@ struct Transaction<'a> {
 }
 
 impl Transaction<'_> {
-    fn commit(&mut self) -> io::Result<()> {
+    fn commit(&mut self, admitting: bool) -> io::Result<()> {
         let generation = self.state.next()?;
-        let bytes = format!(r#"{{"version":1,"generation":{},"jobs":[{}]}}"#, generation, jobs_json(&self.state.jobs));
+        let jobs = &self.state.jobs;
+        let mut bytes = format!(r#"{{"version":1,"generation":{},"jobs":[{}]}}"#, generation, jobs_json(jobs));
+        if admitting && !schedule_policy::admits(bytes.len() as u64, jobs.len() as u64, MAX_BYTES as u64) {
+            return Err(bad("schedule store size limit exceeded"));
+        }
+        // Old full snapshots lack that reserve. Omitting field names frees over 60 bytes per job.
+        if bytes.len() > MAX_BYTES {
+            let rows = jobs.iter().map(Job::packed).collect::<Vec<_>>().join(",");
+            bytes = format!(r#"{{"version":2,"generation":{},"rows":[{}]}}"#, generation, rows);
+        }
         if bytes.len() > MAX_BYTES { return Err(bad("schedule store size limit exceeded")); }
         let path = self.door.path.join(TEMP);
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
@@ -234,7 +255,7 @@ impl Door {
             tx.state.jobs.retain(|j| j.interval_ms == 0 || j.session_id != session || j.model != model);
         }
         tx.state.jobs.push(job.clone());
-        tx.commit()?;
+        tx.commit(true)?;
         Ok(job)
     }
 
@@ -257,7 +278,7 @@ impl Door {
         let before = tx.state.jobs.len();
         tx.state.jobs.retain(|j| !predicate(j));
         let count = before - tx.state.jobs.len();
-        if count > 0 { tx.commit()?; }
+        if count > 0 { tx.commit(false)?; }
         Ok(count)
     }
 
@@ -296,7 +317,7 @@ impl Door {
                 let job = &mut tx.state.jobs[i];
                 job.epoch = job.epoch.checked_add(1).ok_or_else(corrupt)?;
                 job.pending = true;
-                tx.commit()?;
+                tx.commit(false)?;
             }
             if let Err(e) = enqueue(&tx.state.jobs[i]) {
                 failure = Some(e);
@@ -320,7 +341,7 @@ impl Door {
             } else {
                 tx.state.jobs.remove(i);
             }
-            tx.commit()?;
+            tx.commit(false)?;
             sent += 1;
         }
         Ok((sent, failure))
@@ -786,7 +807,7 @@ mod tests {
         for (definition, name) in doc.root().items().zip(names) {
             assert_eq!(text(definition, "name").unwrap(), name);
             let params = definition.get("parameters").unwrap();
-            assert!(!boolean(params, "additionalProperties").unwrap());
+            assert_eq!(params.get("additionalProperties").unwrap().boolean(), Some(false));
             let props = params.get("properties").unwrap();
             let required = params.get("required").unwrap();
             assert_eq!(props.len(), required.len());
@@ -980,6 +1001,45 @@ mod tests {
         let second = t.open().add("s", AT, "second", 0).unwrap();
         assert_ne!(first.id, second.id);
         assert!(t.open().cancel(&first.id).is_err());
+    }
+
+    #[test]
+    fn a_full_admission_can_grow_deadlines_and_survive_pending_recovery() {
+        let t = Trial::new();
+        let door = t.open();
+        door.heartbeat("a", "10s", "x", 0).unwrap();
+        let size = MAX_BYTES - 60 - t.bytes().len() + 1;
+        let job = door.heartbeat("a", "10s", &"x".repeat(size), 0).unwrap();
+        assert_eq!(t.bytes().len(), MAX_BYTES - 60);
+        assert!(door.heartbeat("a", "10s", &"x".repeat(size + 1), 0).is_err());
+        assert_eq!(fire(&door, 10_000)[0].epoch, 1);
+        let late = 1_999_999_999_999;
+        assert!(door.tick(late, |_| Err(Error::other("offline"))).is_err());
+        assert!(door.list().unwrap()[0].pending);
+        let reopened = t.open();
+        assert_eq!(fire(&reopened, late)[0].epoch, 2);
+        assert_eq!(reopened.list().unwrap()[0].next_due_ms, late + 10_000);
+        reopened.cancel(&job.id).unwrap();
+        assert!(reopened.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pre_reservation_snapshot_at_the_physical_limit_can_still_tick() {
+        let t = Trial::new();
+        let door = t.open();
+        let job = door.heartbeat("a", "10s", "x", 0).unwrap();
+        let raw = fs::read_to_string(t.key()).unwrap();
+        let full = raw.replace("\"x\"", &quote(&"x".repeat(MAX_BYTES - raw.len() + 1)));
+        assert_eq!(full.len(), MAX_BYTES);
+        fs::write(t.key(), full).unwrap();
+        assert_eq!(fire(&door, 100_000)[0].epoch, 1);
+        let restored = t.open().list().unwrap().remove(0);
+        assert_eq!(restored.next_due_ms, 110_000);
+        assert_eq!(restored.prompt.len(), MAX_BYTES - raw.len() + 1);
+        assert_eq!(restored.epoch, 1);
+        assert!(!restored.pending);
+        assert!(t.bytes().len() <= MAX_BYTES);
+        door.cancel(&job.id).unwrap();
     }
 
     #[test]

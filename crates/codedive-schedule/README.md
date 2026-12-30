@@ -50,8 +50,13 @@ local filesystem supporting directory locks, atomic rename and directory sync.
 Each operation locks the directory and reloads `schedules.v1.json` (0600).
 A writer syncs the private sibling `.schedules.v1.pending`, renames it and syncs
 the directory. Recovery discards that reserved sibling. A malformed snapshot
-fails closed. The snapshot limit is 8 MiB. Listing shows outstanding jobs in
-deadline order. Cancellation and completion remove jobs without reusing IDs.
+fails closed. The snapshot limit is 8 MiB. Admission reserves 20 bytes for
+generation growth and 40 per job for deadlines, epochs and pending flags.
+If an older full snapshot outgrows that limit during delivery, the writer
+uses version 2 rows in the same file, omitting repeated field names. Older
+readers cannot load these rows. Writes return to version 1 when it fits.
+Listing shows outstanding jobs in deadline order. Cancellation and completion
+remove jobs without reusing IDs.
 
 Run `Door::serve(shutdown, enqueue)` on the door timer thread without waiting for
 a UI. For each job the callback must wake its session and durably enqueue the
