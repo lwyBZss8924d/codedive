@@ -196,7 +196,23 @@ fn load(path: &Path, project: Option<&Path>, issues: &mut Vec<Diagnostic>) -> Op
     Some(doc)
 }
 
-// Kernel locks vanish at process exit. Also recover Prime's abandoned empty lock directories.
+// Only an abandoned, empty directory can be removed. Keep regular lock files in place.
+fn open_lock(path: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => return Err(invalid()),
+        Ok(meta) if meta.is_dir() => {
+            if !meta.modified()?.elapsed().is_ok_and(|age| age >= Duration::from_secs(10)) {
+                return Ok(None);
+            }
+            fs::remove_dir(path)?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    open(path, true).map(Some)
+}
+
 fn acquire(target: &Path) -> io::Result<File> {
     let mut name = target.as_os_str().to_os_string();
     name.push(".lock");
@@ -204,18 +220,16 @@ fn acquire(target: &Path) -> io::Result<File> {
     // Reuse the open descriptor under contention. Never steal a live kernel lock based on its age.
     let mut handle = None;
     for _ in 0..200 {
-        if handle.is_none() && path.is_dir() {
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.is_symlink() { return Err(invalid()); }
-            if meta.modified()?.elapsed().is_ok_and(|age| age >= Duration::from_secs(10)) {
-                match fs::remove_dir(&path) {
-                    Ok(()) => continue,
-                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
-                }
+        if handle.is_none() {
+            match open_lock(&path) {
+                Ok(file) => handle = file,
+                // A peer can remove the directory and install a file between any two operations.
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory
+                    | ErrorKind::AlreadyExists | ErrorKind::IsADirectory) => {}
+                Err(e) => return Err(e),
             }
-        } else {
-            let file = match handle.take() { Some(file) => file, None => open(&path, true)? };
+        }
+        if let Some(file) = handle.take() {
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(fs::TryLockError::WouldBlock) => handle = Some(file),
