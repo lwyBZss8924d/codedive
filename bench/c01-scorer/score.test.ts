@@ -5,6 +5,8 @@ import { inputSchema, primeReference, scenarios, score } from "./score";
 type Arm = "prime" | "codedive";
 
 test("the trial protocol pins the public cached catalog for this release", () => {
+  expect(protocol.version).toBe(3);
+  expect(protocol.amends_sha256).toBe("c5940611ff5df8e6a6af42c7f1672e5e145288d3e37fd99084640c830477aa0f");
   expect(protocol.reference.cached_catalog_required).toBe(true);
   expect(protocol.reference.catalog).toMatchObject({
     layout: "cached-catalog", scope: "public", bundled_bytes: 718759, max_age_ms_exclusive: 3600000,
@@ -17,7 +19,6 @@ type Duration = (measuredBlock: number, arm: Arm, scenario: Scenario) => number;
 function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
   const environment = "synthetic-linux";
   const fixtureDigest = "1".repeat(64);
-  const age = { prime: 0, codedive: 0 };
   let start = 0;
   return {
     schema: inputSchema,
@@ -34,6 +35,8 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
       pty: [120, 36],
     },
     blocks: Array.from({ length: 33 }, (_, index) => {
+      const age = { prime: 0, codedive: 0 };
+      const snapshot = (index + 1).toString(16).padStart(64, "0");
       const measuredBlock = index - 2;
       const order: Arm[] = (index + 1) % 2 === 0
         ? ["prime", "codedive"]
@@ -50,6 +53,9 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
             const trial = {
               scenario,
               catalog_sha256: protocol.reference.catalog.bundled_sha256,
+              catalog_fetched_at_ms: 1000 + index,
+              snapshot_sha256: snapshot,
+              snapshot_end_sha256: snapshot,
               catalog_cache_hit: true,
               catalog_refresh_or_fallback: false,
               catalog_age_ms_at_start: age[arm],
@@ -187,11 +193,15 @@ test("touching intervals are valid even when supplied out of order", () => {
   expect(scoredFixture(input).meets_point_target).toBe(true);
 });
 
-test("tracks independent frozen snapshots across all 33 alternating blocks", () => {
+test("a shared snapshot allows fresh ages per block and independent chronological arm checks", () => {
   const input = fixture();
   for (const block of input.blocks) {
     expect(block.arms[0].arm).toBe(block.block % 2 === 0 ? "prime" : "codedive");
     for (const arm of block.arms) {
+      for (const row of arm.trials) {
+        expect(row.catalog_fetched_at_ms).toBe(block.arms[0].trials[0].catalog_fetched_at_ms);
+        expect(row.snapshot_sha256).toBe(block.arms[0].trials[0].snapshot_sha256);
+      }
       if (arm.arm === "codedive") {
         for (const trial of arm.trials) {
           trial.catalog_age_ms_at_start += 5000;
@@ -222,12 +232,25 @@ const invalidCases: Array<[string, (input: ReturnType<typeof fixture>) => void, 
   ["catalog age rollback between warmup trials", input => {
     input.blocks[0].arms[0].trials[1].catalog_age_ms_at_start = 0;
   }, /block 1.*codedive.*catalog age/],
-  ["catalog age rollback across the warmup boundary", input => {
-    input.blocks[3].arms[1].trials[0].catalog_age_ms_at_start = 0;
+  ["different snapshots in the same block", input => {
+    for (const row of input.blocks[3].arms[1].trials) row.snapshot_sha256 = row.snapshot_end_sha256 = "a".repeat(64);
+  }, /block 4.*snapshot mismatch/],
+  ["different timestamps across arms", input => {
+    for (const row of input.blocks[0].arms[1].trials) row.catalog_fetched_at_ms++;
+  }, /block 1.*snapshot mismatch/],
+  ["snapshot change within an arm", input => {
+    const row = input.blocks[2].arms[0].trials[4];
+    row.snapshot_sha256 = row.snapshot_end_sha256 = "b".repeat(64);
+  }, /block 3.*snapshot mismatch/],
+  ["changed snapshot at trial end", i => { i.blocks[0].arms[0].trials[1].snapshot_end_sha256 = "0".repeat(64); }, /snapshot changed/],
+  ["missing snapshot digest", i => { Reflect.deleteProperty(i.blocks[0].arms[0].trials[1], "snapshot_sha256"); }, /snapshot_sha256/],
+  ["missing block timestamp", i => { Reflect.deleteProperty(i.blocks[0].arms[1].trials[0], "catalog_fetched_at_ms"); }, /catalog_fetched/],
+  ["decreasing snapshot timestamp across the warmup boundary", input => {
+    for (const arm of input.blocks[3].arms) for (const row of arm.trials) row.catalog_fetched_at_ms -= 2;
     input.blocks.reverse();
-  }, /block 4.*codedive.*catalog age/],
-  ["catalog age rollback across measured blocks", input => {
-    input.blocks[4].arms[1].trials[0].catalog_age_ms_at_start = 19;
+  }, /block 4.*timestamp decreased/],
+  ["catalog age rollback inside a measured block", input => {
+    input.blocks[4].arms[1].trials[2].catalog_age_ms_at_start = 1;
   }, /block 5.*prime.*catalog age/],
   ["non-alternating warmup with valid interval order", input => {
     // Change client identities, keeping the actual intervals and ages valid.

@@ -12,7 +12,7 @@ Exit `0` means a complete run was scored, including a run that missed the point 
 
 ## Input
 
-The root object uses `schema` equal to `codedive.c01-observations.v2`, plus `manifest` and `blocks`. The standalone scorer keeps the parsed input, including any additional evidence fields, under `raw_input`. Version 1 has no catalog controls. Preserve its records separately.
+The root object uses `schema` equal to `codedive.c01-observations.v3`, plus `manifest` and `blocks`. The standalone scorer keeps the parsed input, including any additional evidence fields, under `raw_input`. Preserve v1 and v2 observations with their original scorers. Revision 3 requires snapshot identity on every trial.
 
 | Manifest field | Required value |
 | --- | --- |
@@ -42,9 +42,11 @@ Run scenarios serially within each arm, including warmups. Trial intervals use a
 | `peak_rss_bytes` | Positive integer peak RSS in bytes including descendants |
 | `catalog_sha256` | Digest of the source catalog used to seed the verified logical payload in either client |
 | `catalog_cache_hit`, `catalog_refresh_or_fallback` | Respectively `true` and `false`, including warmup trials |
-| `catalog_age_ms_at_start`, `catalog_age_ms_at_end` | Subtract the same frozen client snapshot timestamp from wall time just before and after every trial. Both values must be integer milliseconds from 0 through 3,599,999. Reject a future timestamp even if it becomes current during the trial. Age must never decrease within a trial or from one trial's end to the next start for the same client. Check in chronological order across warmups and all measured blocks. |
+| `catalog_fetched_at_ms` | Nonnegative integer Unix milliseconds. Mint one snapshot at the start of each block and use its timestamp for all ten trials. Block timestamps may stay equal or increase. |
+| `snapshot_sha256`, `snapshot_end_sha256` | Lowercase SHA-256 of the serialized cache file before and after the trial. All ten copies in a block must agree across both clients. |
+| `catalog_age_ms_at_start`, `catalog_age_ms_at_end` | Subtract the block timestamp from actual wall time at each boundary. Both values must be integer milliseconds from 0 through 3,599,999. Reject future or expired snapshots at either boundary. Within each block and arm, require start ≤ end ≤ the next start in chronological order. Reset the comparison at the next block. |
 | `bundled_catalog_present` | Prime must report `true` after verifying the bundled file remains present |
-| `session_integrity_passed` | `true` on `reconnect` after verifying the tail, ready input, event uniqueness and job continuity |
+| `session_integrity_passed` | `true` on `reconnect` after verifying the tail, ready input, event uniqueness and a live job with the same PID and process start time through detach and reattach |
 | `verified_completions_per_client` | `[25, 25, 25, 25]` on `throughput`, measured from the shared start to the last verified result |
 | `wrong_session_checks_passed` | `true` on `throughput` after checking for responses from the wrong session |
 
