@@ -12,10 +12,12 @@ and tool execution belong to the session.
   first line is that header. The client submits the prompt and prints events
   without RPC acknowledgements. The ordinary interrupt path signals abort
   and returns 130. It does not invent a final text delta or completion.
-- For `--mode rpc`, call `rpc(stdin, stdout, session)`. A bounded reader
-  accepts LF and CRLF, including a final command without LF. The owner
-  thread alone writes and flushes stdout. It polls events while stdin is
-  quiet. EOF waits for all admitted commands, the turn and its final frames.
+- For `--mode rpc`, call `rpc(input, stdout, session)`. Use a finite reader or
+  set live input to nonblocking mode first. When quiet it must report
+  `WouldBlock` or `TimedOut`, leaving the pump free to poll events.
+  The same thread frames LF and CRLF, accepts a final command without LF,
+  writes stdout and releases input on every exit. EOF waits for all
+  admitted commands, the turn and its final frames.
   There is no banner or session header in this mode.
 
 Example RPC input
@@ -83,7 +85,9 @@ The standalone `rpc_probe --mode rpc PORT` and
 session on IPv4 loopback. The port is a probe argument only. In print mode
 the fixture sends the header first. The probe forwards JSON commands.
 The fixture acknowledges each with `{"success":true}` and optional `data`
-or replies with `success: false` and an error. Tagged replies match by ID.
+or replies with `success: false` and an error. Tagged replies match decoded JSON
+IDs, including escaped strings and exact decimal values. Stdout uses the
+original command's ID spelling.
 Untagged replies must arrive in submission order. Each admission has a
 three-second deadline. The fixture sends `{"seq":1,"event":{"type":"agent_start"}}`
 and subsequent events, then `{"idle":true}` after the last event. Prompt,

@@ -7,14 +7,38 @@ use codedive_message::SessionRow;
 pub use rpc_policy::{accept_seq, lifecycle, next_seq};
 pub use rpc_wire::{Delta, Event, Tool};
 use rpc_wire::unique;
-use std::io::{self, Error, ErrorKind, Read, Write};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::io::{self, BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::thread;
 use std::time::Duration;
 
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 fn invalid(reason: &'static str) -> Error { Error::new(ErrorKind::InvalidData, reason) }
+
+// Decimal digits and scale avoid rounding distinct large IDs to the same float.
+fn decimal(raw: &str) -> Option<(bool, String, i64)> {
+    let (mantissa, exp) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let unsigned = mantissa.trim_start_matches('-');
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{}{}", whole, fraction);
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() { return Some((false, String::new(), 0)); }
+    let significant = digits.trim_end_matches('0');
+    let shift = (digits.len() - significant.len()) as i64 - fraction.len() as i64;
+    Some((raw.starts_with('-'), significant.to_string(), exp.parse::<i64>().ok()?.checked_add(shift)?))
+}
+
+fn same_id(a: Value<'_>, b: Value<'_>) -> bool {
+    if a.kind() != b.kind() { return false; }
+    if a.raw() == b.raw() { return true; }
+    match a.kind() {
+        Kind::String => a.text() == b.text(),
+        Kind::Number => decimal(a.raw()).is_some_and(|n| Some(n) == decimal(b.raw())),
+        Kind::Array => a.len() == b.len() && a.items().zip(b.items()).all(|(x, y)| same_id(x, y)),
+        Kind::Object => a.len() == b.len() && a.members().all(|(key, x)| b.get(&key).is_some_and(|y| same_id(x, y))),
+        _ => false,
+    }
+}
 
 /// Parsed once, retaining all payload fields, including images and streamingBehavior.
 pub struct Command {
@@ -39,6 +63,10 @@ impl Command {
     pub fn payload(&self) -> Value<'_> { self.doc.root() }
     pub fn id(&self) -> Option<Value<'_>> {
         self.payload().get("id").filter(|v| v.kind() != Kind::Null)
+    }
+
+    pub fn matches_id(&self, id: Value<'_>) -> bool {
+        self.id().is_some_and(|original| same_id(original, id))
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -155,51 +183,50 @@ impl<W: Write> Output<W> {
 enum Frame {
     Line(Vec<u8>),
     TooLong,
-    Failed(Error),
+    Partial,
     Eof,
 }
 
-/// Keep at most one bounded line under construction. Discard an oversized tail up to LF.
-fn read_frames(mut input: impl Read, tx: SyncSender<Frame>) {
-    let mut buffer = [0; 8192];
-    let mut line = Vec::new();
-    let mut over = false;
-    loop {
-        let count = match input.read(&mut buffer) {
-            Ok(0) => {
-                if over { let _ = tx.send(Frame::TooLong); }
-                else if !line.is_empty() { let _ = tx.send(Frame::Line(line)); }
-                let _ = tx.send(Frame::Eof);
-                return;
-            }
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => { let _ = tx.send(Frame::Failed(e)); return; }
-        };
-        for &b in &buffer[..count] {
-            if b == b'\n' {
-                if line.last() == Some(&b'\r') { line.pop(); }
-                let frame = if over { Frame::TooLong } else { Frame::Line(std::mem::take(&mut line)) };
-                if tx.send(frame).is_err() { return; }
-                over = false;
-            } else if !over {
-                if line.len() >= MAX_LINE_BYTES && !(line.len() == MAX_LINE_BYTES && b == b'\r') {
-                    over = true;
-                    line.clear();
-                } else {
-                    line.push(b);
-                }
+/// Consume at most one buffer per poll so even a long unterminated line yields to events.
+#[derive(Default)]
+struct Framer {
+    line: Vec<u8>,
+    over: bool,
+}
+
+impl Framer {
+    fn poll(&mut self, input: &mut impl BufRead) -> io::Result<Frame> {
+        let bytes = input.fill_buf()?;
+        let eof = bytes.is_empty();
+        if eof && !self.over && self.line.is_empty() { return Ok(Frame::Eof); }
+        let lf = bytes.iter().position(|&b| b == b'\n');
+        let n = lf.unwrap_or(bytes.len());
+        if !self.over {
+            let len = self.line.len() + n;
+            if len > MAX_LINE_BYTES + 1 {
+                self.over = true;
+                self.line.clear();
+            } else {
+                self.line.extend_from_slice(&bytes[..n]);
             }
         }
+        input.consume(n + usize::from(lf.is_some()));
+        if !eof && lf.is_none() { return Ok(Frame::Partial); }
+        if !eof && self.line.last() == Some(&b'\r') { self.line.pop(); }
+        let line = std::mem::take(&mut self.line);
+        if std::mem::take(&mut self.over) || line.len() > MAX_LINE_BYTES {
+            return Ok(Frame::TooLong);
+        }
+        Ok(Frame::Line(line))
     }
 }
 
 const WAIT_MS: u64 = 3;
 
-/// Drive one connection. A waiting stdin reader cannot block asynchronous session events.
-pub fn rpc<R: Read + Send + 'static>(input: R, writer: impl Write, session: &mut impl Session) -> io::Result<()> {
-    let (tx, rx) = mpsc::sync_channel(4);
-    let reader = thread::spawn(move || read_frames(input, tx));
+/// Drive one connection. Live input must be nonblocking and report WouldBlock while quiet.
+pub fn rpc(input: impl Read, writer: impl Write, session: &mut impl Session) -> io::Result<()> {
+    let mut input = BufReader::new(input);
+    let mut framer = Framer::default();
     let mut out = Output::new(writer);
     let mut eof = false;
     let mut pending = 0usize;
@@ -237,13 +264,17 @@ pub fn rpc<R: Read + Send + 'static>(input: R, writer: impl Write, session: &mut
             if wait != 0 { thread::sleep(Duration::from_millis(wait)); }
             continue;
         }
-        let parsed = match rx.recv_timeout(Duration::from_millis(wait)) {
+        let parsed = match framer.poll(&mut input) {
             Ok(Frame::Eof) => { eof = true; continue; }
             Ok(Frame::Line(bytes)) => Command::parse(&bytes),
             Ok(Frame::TooLong) => Err("Failed to parse command: line too long".to_string()),
-            Ok(Frame::Failed(e)) => return Err(e),
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return Err(invalid("stdin reader stopped")),
+            Ok(Frame::Partial) => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if wait != 0 { thread::sleep(Duration::from_millis(wait)); }
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let command = match parsed {
             Ok(command) => command,
@@ -259,7 +290,6 @@ pub fn rpc<R: Read + Send + 'static>(input: R, writer: impl Write, session: &mut
             pending += 1;
         }
     }
-    let _ = reader.join();
     Ok(())
 }
 
@@ -576,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn command_order_across_channel_backpressure() {
+    fn command_order_across_buffered_lines() {
         let raw = (0..48).map(|i| format!("{{\"type\":\"get_state\",\"id\":{}}}\n", i)).collect::<String>();
         let docs = send(&raw);
         assert_eq!(docs.len(), 48);
@@ -595,6 +625,26 @@ mod tests {
     fn explicit_null_data_is_preserved() {
         let docs = send(r#"{"type":"cycle_model"}"#);
         assert_eq!(docs[0].root().get("data").unwrap().kind(), Kind::Null);
+    }
+
+    #[test]
+    fn tagged_replies_match_values_and_echo_the_commands_original_id() {
+        for (original, equivalent, different) in [
+            (r#""β""#, r#""\u03b2""#, r#""B""#),
+            (r#""\u03b2""#, r#""β""#, r#""\u03b3""#),
+            ("-0", "0", r#""0""#),
+            ("12345678901234567890", "1234567890123456789e1", "12345678901234567891"),
+            ("-12.50", "-125e-1", "12.5"),
+            (r#"{"k":[1,"β"],"x":false}"#, r#"{"x":false,"k":[1.0,"\u03b2"]}"#, r#"{"k":[1,"β"],"x":0}"#),
+        ] {
+            let line = format!(r#"{{"type":"get_state","id":{}}}"#, original);
+            let cmd = Command::parse(line.as_bytes()).unwrap();
+            assert!(cmd.matches_id(Document::parse(equivalent).unwrap().root()));
+            assert!(!cmd.matches_id(Document::parse(different).unwrap().root()));
+            let mut bytes = Vec::new();
+            Output::new(&mut bytes).reply(Some(&cmd), Ok(None)).unwrap();
+            assert_eq!(lines(&bytes)[0].root().get("id").unwrap().raw(), original);
+        }
     }
 
     #[test]
@@ -732,7 +782,7 @@ mod tests {
 
     #[test]
     fn recorded_rpc_stream_cancel_and_settle() {
-        let (input, mut sender) = pair();
+        let (input, mut sender) = input_pair();
         let (output, mut reader) = pair();
         let worker = thread::spawn(move || {
             let mut events = recorded(true);
@@ -807,6 +857,12 @@ mod tests {
         assert_eq!(docs.len(), 17);
     }
 
+    fn input_pair() -> (TcpStream, TcpStream) {
+        let (input, peer) = pair();
+        input.set_nonblocking(true).unwrap();
+        (input, peer)
+    }
+
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -818,7 +874,7 @@ mod tests {
     #[test]
     fn cancellation_during_hold_closes_the_provider_before_eof() {
         for verb in ["abort", "cancel"] {
-            let (input, mut sender) = pair();
+            let (input, mut sender) = input_pair();
             let (upstream, mut provider) = pair();
             let worker = thread::spawn(move || {
                 let mut script = Script { hold: Some(upstream), ..Script::default() };
@@ -839,7 +895,7 @@ mod tests {
 
     #[test]
     fn session_events_do_not_wait_for_the_next_stdin_line() {
-        let (input, mut sender) = pair();
+        let (input, mut sender) = input_pair();
         let (output, mut reader) = pair();
         let worker = thread::spawn(move || {
             rpc(input, output, &mut Script::with(recorded(false))).unwrap();
@@ -1016,6 +1072,30 @@ mod tests {
     impl Write for Failed {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(Error::other("closed")) }
         fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn pump_errors_release_still_open_input() {
+        struct Broken(bool);
+        impl Session for Broken {
+            fn submit(&mut self, _: Command) -> io::Result<()> { self.0 = true; Ok(()) }
+            fn poll(&mut self) -> io::Result<Poll> {
+                if self.0 { Err(Error::other("session stopped")) } else { Ok(Poll::Idle) }
+            }
+        }
+        for output_failure in [true, false] {
+            // A full command is ready. Any second blocking read would retain this connection.
+            let (input, mut peer) = pair();
+            writeln!(peer, "{}", STATE).unwrap();
+            let err = if output_failure {
+                rpc(input, Failed, &mut Script::default()).unwrap_err()
+            } else {
+                rpc(input, io::sink(), &mut Broken(false)).unwrap_err()
+            };
+            assert_eq!(err.to_string(), if output_failure { "closed" } else { "session stopped" });
+            peer.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]
