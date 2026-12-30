@@ -146,8 +146,21 @@ fn connect(path: &Path, root: &Path) -> io::Result<UnixStream> {
             }
             Ok(None) => {}
             Err(error) => {
-                if let Some(socket) = idle_socket(path)? { return Ok(socket); }
-                return Err(error);
+                // An independently launched manager can hold the lifetime
+                // lock while its listener is still being prepared. Wait
+                // under the original deadline. No command was sent yet.
+                let owner = lock(path, "owner")?;
+                loop {
+                    if let Some(socket) = idle_socket(path)? { return Ok(socket); }
+                    match owner.try_lock() {
+                        Ok(()) => return Err(error),
+                        Err(TryLockError::Error(e)) => return Err(e),
+                        Err(TryLockError::WouldBlock) => {}
+                    }
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() { return Err(error); }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                }
             }
         }
         let remaining = until.saturating_duration_since(Instant::now());
@@ -164,8 +177,8 @@ pub fn request(path: &Path, root: &Path, operation: &str, id: Option<&str>) -> i
     socket.set_read_timeout(timeout)?;
     socket.set_write_timeout(timeout)?;
     let extra = id.map_or_else(String::new, |s| format!(",\"id\":{}", quote(s)));
-    // Do not retry a request after writing any bytes. A response lost
-    // after open must be reconciled by listing live sessions first.
+    // A lost reply after open must be reconciled by listing live sessions.
+    // Never repeat a mutation on a new connection.
     writeln!(socket, "{{\"op\":{},\"cwd\":{}{}}}", quote(operation), quote(&cwd), extra)?;
     let text = registry::read_record(&socket, 128 * 1024)?;
     let reply = Document::parse(&text).map_err(|_| io::Error::other("invalid door response"))?;
@@ -426,7 +439,15 @@ pub fn command(args: &[String]) -> io::Result<bool> {
         ("shutdown", _) => return Err(io::Error::other("shutdown requires --force")),
         _ => return Err(usage()),
     };
-    let reply = request(&path, &root, op, id)?;
+    // A roster query is read-only. Retry one lost connection before
+    // the first response byte, including when a manager is being replaced.
+    // Every mutation and every partial response keeps its original error.
+    let reply = match request(&path, &root, op, id) {
+        Err(e) if op == "list" && matches!(e.kind(), ErrorKind::ConnectionReset |
+            ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof | ErrorKind::ConnectionAborted) =>
+            request(&path, &root, op, id)?,
+        other => other?,
+    };
     writeln!(io::stdout(), "{}", reply)?;
     Ok(true)
 }
