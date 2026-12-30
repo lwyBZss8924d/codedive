@@ -58,7 +58,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
     }
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.mode() & 0o077 != 0 {
-        return Err(io::Error::other("expected a private session directory (mode 0700)"));
+        return Err(io::Error::other(format!("expected a private directory (mode 0700): {}", path.display())));
     }
     Ok(())
 }
@@ -185,7 +185,8 @@ impl Session {
         let file = OpenOptions::new().read(true).write(true).custom_flags(0o400000 | 0o4000).open(&path)?;
         if !file.metadata()?.is_file() { return Err(broken()); }
         let end = log::repair(&file, &lease)?;
-        let (offset, data) = log::tail(&file, end, 256)?;
+        // The model needs the whole chat. A shorter tail serves only a screen.
+        let (offset, data) = log::tail(&file, end, usize::MAX)?;
         let history = rows::history(&path, offset, &data);
         Ok(Self { file, path, end, history, pending: None, draft: None, lease })
     }
@@ -199,14 +200,6 @@ impl Session {
     pub fn socket_name(&self) -> io::Result<String> {
         let name = self.path.file_name().and_then(|s| s.to_str()).ok_or_else(broken)?;
         Ok(format!("chat-{}.sock", digest::checksum(name)))
-    }
-
-    /// Load completed exchanges after a durable append in a long-lived chat.
-    pub fn refresh(&mut self) -> io::Result<()> {
-        self.flush()?;
-        let (offset, data) = log::tail(&self.file, self.end, 256)?;
-        self.history = rows::history(&self.path, offset, &data);
-        Ok(())
     }
 
     pub fn needs_flush(&self) -> bool { self.pending.is_some() }
@@ -224,10 +217,8 @@ impl Session {
         result
     }
 
-    /// A comma-terminated list of OpenAI chat messages. It contains only
-    /// previously completed pairs from the loaded suffix.
+    /// A comma-terminated list of OpenAI chat messages with the whole chat.
     pub fn context(&self) -> &str { &self.history.context }
-    pub fn exchanges(&self) -> usize { self.history.complete }
 
     pub fn push_user(&mut self, content: &str) -> io::Result<()> {
         self.flush()?;
@@ -249,7 +240,12 @@ impl Session {
             if current.dev() != meta.dev() || current.ino() != meta.ino() || current.nlink() != 1 {
                 return Err(broken());
             }
-            self.end = entry.commit(&self.file, self.end, &self.lease)?;
+            let start = self.end;
+            self.end = entry.commit(&self.file, start, &self.lease)?;
+            // Apply the same projection as a reopen, only to the newly
+            // committed row. A failed sync leaves no speculative context.
+            let appended = rows::history(&self.path, start, entry.data.as_bytes());
+            self.history.context.push_str(&appended.context);
             self.history.parent = Some(entry.id.clone());
             self.pending = None;
             if self.draft.take().is_some() {

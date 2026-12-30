@@ -226,8 +226,7 @@ try {
   const recovery = "Fresh prompt after a recorded error.";
   answerOnly(await print(largeProject, recovery, ["--continue"], {
     check(actual) {
-      assert.deepEqual(actual.slice(0, large.length), large);
-      assert.deepEqual(actual.at(-1), user(recovery));
+      assert.deepEqual(actual, [...large, user(failPrompt), user(recovery)]);
     },
     respond: () => stream(answerFrames("Error recovery answer.")),
   }), "Error recovery answer.");
@@ -244,7 +243,7 @@ try {
     interrupted.push(user(pending));
     const arrived = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    active = exactPlan([...short, user(pending)], () => {
+    active = exactPlan([...short, ...interrupted], () => {
       let disconnected = false;
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
@@ -280,11 +279,10 @@ try {
     }
   }
 
-  await turn(shortProject, short, "Fresh prompt after interruption.", "Healthy continuation.", ["--continue"]);
+  const whole = [...short, ...interrupted];
+  await turn(shortProject, whole, "Fresh prompt after interruption.", "Healthy continuation.", ["--continue"]);
   const recovered = readSession(shortPath, shortProject).messages;
-  assert.deepEqual(recovered.slice(0, short.length - 2), short.slice(0, -2));
-  assert.deepEqual(recovered.slice(-2), short.slice(-2));
-  assert.deepEqual(recovered.slice(short.length - 2, -2), interrupted);
+  assert.deepEqual(recovered, whole);
   assert.deepEqual(readdirSync(join(home, "session-leases")), []);
   assert(!recovered.some(row => row.role === "assistant" && row.text === provisional));
   assert.deepEqual(paths(), [largePath, shortPath].sort());

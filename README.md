@@ -1,6 +1,6 @@
 # Codedive
 
-Codedive is a coding agent client written in Rattle. The development build runs one foreground chat turn with an OpenAI-compatible HTTP server. It reads a prompt, piped text and files you select. The answer goes to standard output. Diagnostics go to standard error.
+Codedive is a coding agent client written in Rattle. Run a single foreground chat turn or keep a local chat open for multiple clients. Both modes use an OpenAI-compatible HTTP server. Print mode reads a prompt, piped text and files you select. The answer goes to standard output. Diagnostics go to standard error.
 
 ## Try a local model
 
@@ -43,7 +43,7 @@ For repeated use, create a private `~/.codedive` directory and put these two fil
 }
 ```
 
-`CODEDIVE_HOME` selects a different absolute configuration directory. For compatibility, the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` and falls back to `~/.prime/agent` when the Codedive directory is absent. The first explicit directory wins. Use a dedicated configuration for Codedive to keep provider choices separate.
+`CODEDIVE_HOME` selects a different absolute directory for configuration and sessions. `CODEDIVE_STATE_DIR` is a compatibility alias used when `CODEDIVE_HOME` is unset. Without either setting the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` for provider configuration and falls back to `~/.prime/agent` if the default Codedive directory has no provider files. Use a dedicated configuration for Codedive to keep provider choices separate.
 
 ```sh
 codedive --offline --provider local --thinking high \
@@ -65,10 +65,32 @@ codedive --offline --continue -p 'Which requirement affects the build machine?'
 
 Use `--continue` to open the most recently modified chat for the current project. Without a match it starts a new chat. Use `--resume ID` or `--resume PATH` for a specific transcript in the same sessions directory. Its header must identify the same project path.
 
-* The private directory is `$CODEDIVE_HOME` or `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The filename without `.jsonl` is the ID. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
-* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. Only completed pairs from the most recent 256 rows are sent to the provider. Older rows remain in the file. An unfinished prompt is never sent automatically on restart.
+* The private directory defaults to `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The filename without `.jsonl` is the ID. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
+* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. The whole chat is sent with each new prompt. A prompt stays in the chat if its answer failed, and the failed answer is left out. Nothing is sent without a new prompt.
 * Writers coordinate through a Prime-compatible owner record under `session-leases/`. Mutual exclusion requires a shared canonical filename, lease directory and Linux PID namespace, with all writers observing the same protocol. Do not open a live transcript from a separate container or machine.
 * The writer syncs completed records and repairs a torn final line on reopen. A broken link or a damaged middle row produces a warning. Inspect the original file before relying on incomplete history. A full disk can leave the answer available only on standard output. Save that output and check the transcript before making another request.
+
+## Keep a session open
+
+Start a foreground session in your project. Add `--continue` to reopen the most recent conversation.
+
+```sh
+codedive session serve --offline --base-url http://127.0.0.1:8080/v1 --model example-model
+```
+
+The first output line gives the session ID, process ID and local Unix socket. In a second terminal, use an interactive Unix socket client such as `socat - UNIX-CONNECT:"$socket"`, setting `socket` to the announced address. After the initial snapshot, send a single line.
+
+```json
+{"type":"prompt","text":"Give me an example of a pure function."}
+```
+
+* `accepted` identifies a turn whose prompt was saved. `queued` gives a position in the in-memory queue by turn number. Each submission gets a distinct number, even when two clients send the same text. At most 32 turns wait behind the current turn. Check for `error` or a later `refused` event.
+* `start` begins a new answer. Append the text in each `delta`. A `done` event includes the save status, any error and the truncation flag. A failed answer remains in the local log but stays out of future requests. Its user prompt remains part of the conversation.
+* A `snapshot` replaces your view through its `seq`. It carries the current prompt and answer, queue size and the latest saved completion number (`completedSeq`). Apply subsequent events in sequence. Slow readers can receive a fresh snapshot. Disconnecting leaves the turn running. Reconnect to the same socket while the process is live.
+* Send `{"type":"cancel","turn":1}` to cancel a pending turn by number. Send `{"type":"shutdown"}` when the session is idle to close it.
+* A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. Unfinished turns and queued prompts can be lost if it is killed.
+
+The socket serves at most 64 clients and accepts UTF-8 JSON lines up to 128 KiB including the line feed. A partial line expires after 10 seconds from its first byte. Set `--message-timeout-ms` to 1 through 60000 to change that deadline. Keep the directory private. Other processes running as the same user can access this chat.
 
 ## Build and test
 
@@ -84,7 +106,7 @@ bin="$PWD/bazel-bin/crates/codedive-cli/codedive"
 "$bin" --help
 ```
 
-Bun 1.3.14 runs the external, loopback-only integration tests. They use synthetic replies and require no account. Add `--extended` to each probe to include delayed responses and long streams.
+Bun 1.3.14 runs the external, loopback-only integration tests. They use synthetic replies and require no account. The optional extended runs cover interrupted writes, contention, long requests and live reconnects.
 
 ```sh
 bun crates/codedive-cli/probe/print.ts "$bin"
@@ -93,7 +115,12 @@ bun crates/codedive-cli/probe/session.ts "$bin"
 bun crates/codedive-cli/probe/lease.ts "$bin" --extended
 bun crates/codedive-cli/probe/recovery.ts "$bin" --extended
 bun crates/codedive-cli/probe/durability.ts "$bin"
+bun crates/codedive-cli/probe/context.ts "$bin" --extended
+bun crates/codedive-cli/probe/events.ts "$bin" --extended
+bun crates/codedive-cli/probe/queue.ts "$bin" --extended
 ```
+
+The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget` inside an isolated container. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).
 
 To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.
 

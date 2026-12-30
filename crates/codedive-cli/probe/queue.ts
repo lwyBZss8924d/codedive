@@ -14,7 +14,7 @@ const model = "test-model", encoder = new TextEncoder();
 const faults: unknown[] = [];
 const sockets = new Set<ReturnType<typeof createConnection>>();
 const admitted = new Set<number>();
-let posted = 0, clippedContexts = 0, sessionId = "";
+let posted = 0, longContexts = 0, sessionId = "";
 
 async function bounded<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -184,8 +184,8 @@ try {
       assert(body.model === model && body.stream === true);
       assert.deepEqual(actual.at(-1), user(item.prompt));
       if (item.previous) {
-        if (item.previous.length > 256) clippedContexts++;
-        assert.deepEqual(actual, [...item.previous.slice(-256), user(item.prompt)], "provider prompt order or context");
+        if (item.previous.length > 256) longContexts++;
+        assert.deepEqual(actual, [...item.previous, user(item.prompt)], "provider prompt order or context");
         if (item.previous.length) {
           const prior = journal();
           assert(prior, "prior context was not durable before the next POST");
@@ -243,7 +243,7 @@ try {
   assert.equal(posted, warmup + pairs * 2);
   assert.equal(pairTurns.length, pairs * 2);
   if (extended) assert(inWindow >= target, "fewer than 40 measured pairs within 3 ms");
-  if (extended) assert(clippedContexts > 0, "extended pairs must cross the history boundary");
+  if (extended) assert(longContexts > 0, "exercise histories longer than 256 messages");
   assert.deepEqual(readable(journal()!.messages), expected);
 
   const full = schedule("Hold while queue fills", "release complete", { held: "running prefix Ω " });
@@ -286,7 +286,8 @@ try {
   assert.equal(afterCancel.length, expected.length + 2);
   assert.deepEqual(readable(afterCancel.slice(-2))[0], user(cancelled.prompt));
   assert(afterCancel.at(-1)?.role === "assistant" && afterCancel.at(-1)?.stopReason === "error");
-  const next = schedule("Continue after cancel", "next answer", { omitResult: true, checkContext: false });
+  expected.push(user(cancelled.prompt));
+  const next = schedule("Continue after cancel", "next answer", { omitResult: true });
   await done(observer, await submit(left, next.prompt));
   const saved = journal()!;
   assert.deepEqual(readable(saved.messages), [...readable(afterCancel), user(next.prompt), assistant(next.answer)]);
@@ -301,7 +302,7 @@ try {
   assert.equal(posted, plans.length);
   assert.deepEqual(observer.events.filter(row => row.type === "done").map(row => row.turn), [...admitted]);
   console.log(JSON.stringify({ equal_pairs: pairs, within_3ms: inWindow, paired_posts: pairTurns.length, queued: fifo.length,
-    refused: 40 - fifo.length, cancelled: 1, context_evictions: clippedContexts, max_send_gap_ms: +maxGap.toFixed(2) }));
+    refused: 40 - fifo.length, cancelled: 1, full_over_256: longContexts, max_send_gap_ms: +maxGap.toFixed(2) }));
 } finally {
   for (const item of plans) item.gate?.resolve();
   for (const socket of sockets) socket.destroy();
