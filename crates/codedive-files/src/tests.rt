@@ -1,0 +1,767 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub(super) struct Tree(pub(super) PathBuf);
+
+impl Tree {
+    pub(super) fn new() -> Self {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("files-{}-{tick}", std::process::id()));
+        for id in 0..1024 {
+            let dir = root.with_extension(id.to_string());
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir.canonicalize().unwrap()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create test tree: {e}"),
+            }
+        }
+        panic!("no free test tree")
+    }
+
+    pub(super) fn put(&self, name: &str, bytes: &[u8]) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn finish(&self) -> FileWalkSession {
+        let mut s = FileWalkSession::new(&self.0).unwrap();
+        while !s.done() { s.step_batch(64); }
+        s
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+}
+
+#[test]
+fn first_batch_and_indexed_queries_on_fifty_thousand_files() {
+    let t = Tree::new();
+    t.put(".gitignore", b"node_modules/\ntarget/\n");
+    for path in ["node_modules/dependency", "target/binary", ".git/hidden"] { t.put(path, b"x"); }
+    for dir in 0..100 {
+        let root = t.0.join(format!("src/group-{dir:02}"));
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..500 {
+            fs::File::create(root.join(format!("feature_{:05}.rt", dir * 500 + i))).unwrap();
+        }
+    }
+    // Include the first process invocation in nine independently opened
+    // sessions. Report cold latency separately from the median.
+    let open = || {
+        let start = Instant::now();
+        let mut walk = FileWalkSession::new(&t.0).unwrap();
+        let first = walk.step_batch(16);
+        let ready = start.elapsed();
+        let rows = walk.index().suggestions("read @", 6, 10);
+        let elapsed = start.elapsed();
+        assert!(!first.done);
+        assert_eq!(rows[0], "src/");
+        assert_eq!(rows.len(), 2);
+        (walk, elapsed, elapsed - ready)
+    };
+    let (mut walk, cold, lookup) = open();
+    let mut samples = vec![cold];
+    for _ in 1..9 { samples.push(open().1); }
+    samples.sort_unstable();
+    let elapsed = samples[4];
+    let start = Instant::now();
+    while !walk.done() { walk.step_batch(512); }
+    let total = start.elapsed() + cold;
+    let bytes = walk.index().storage_bytes();
+    assert_eq!(walk.index().len(), 50102);
+    assert!(!walk.truncated());
+    let timer = Instant::now();
+    let matches = walk.search("feature_49327.rt", 20);
+    let query = timer.elapsed();
+    assert_eq!(matches[0], "src/group-98/feature_49327.rt");
+    println!("bench cold_us={} cold_lookup_us={} median_first_us={} walk_us={} query_us={} retained_bytes={}",
+        cold.as_micros(), lookup.as_micros(), elapsed.as_micros(), total.as_micros(), query.as_micros(), bytes);
+    for q in ["grp9849327", "group-98/feature_49327", "feature", "src/"] {
+        let start = Instant::now();
+        let found = walk.search(q, 20);
+        println!("bench {} us={} hits={}", q, start.elapsed().as_micros(), found.len());
+        assert!(!found.is_empty());
+    }
+    assert!(bytes < 24 * 1024 * 1024);
+    assert!(lookup.as_micros() < 5000);
+    assert!(elapsed.as_micros() < 5000);
+    assert!(elapsed.as_micros() * 10 < total.as_micros());
+    assert!(query.as_micros() < 15000);
+}
+
+#[test]
+fn simple_nested() {
+    let t = Tree::new();
+    t.put("sub/foo.rt", b"text");
+    assert_eq!(t.finish().search("foo", 4), ["sub/foo.rt"]);
+}
+
+fn query(text: &str) -> Option<String> {
+    active_token(text, text.len()).map(|t| t.query)
+}
+
+#[test]
+fn bare_at_triggers_a_menu_but_no_attachment() {
+    assert_eq!(query("@").as_deref(), Some(""));
+    assert_eq!(references("@").count(), 0);
+}
+
+#[test]
+fn mid_line_and_later_line_triggers() {
+    for text in ["@src", "please @src", "read\nnow @src", "choose\n@src", "input\t@src"] {
+        assert_eq!(query(text).as_deref(), Some("src"));
+    }
+}
+
+#[test]
+fn only_whitespace_and_equals_delimit_path_words() {
+    for lead in ["(", "[", ":", ",", "!", "“", "（"] {
+        assert_eq!(query(&format!("before{lead}@qu")), None);
+    }
+    assert_eq!(query("a=@f:x=y"), None);
+    assert_eq!(query("look @app/(auth)/"), Some("app/(auth)/".to_string()));
+}
+
+#[test]
+fn email_and_embedded_at_are_not_references() {
+    for text in ["user@example.com", "中@foo", "hello.name+tag@site", "x_@test", r"\@literal"] {
+        assert!(query(text).is_none());
+        assert_eq!(references(text).count(), 0);
+    }
+}
+
+#[test]
+fn cursor_must_be_at_a_utf8_boundary() {
+    for i in [0, 1, 2, 3, 5, 6, 100] { assert!(active_token("中@深", i).is_none()); }
+    let t = active_token("中 @深🌐", 8).unwrap();
+    assert_eq!(t.start, 4);
+    assert_eq!(t.end, 12);
+    assert_eq!(t.query, "深");
+}
+
+#[test]
+fn quoted_and_escaped_paths_decode_once() {
+    let text = r#"@"a file" @'another file' @next\ file"#;
+    let refs: Vec<_> = references(text).map(|r| r.query).collect();
+    assert_eq!(refs, ["a file", "another file", "next file"]);
+    assert!(query(r#"@"a file""#).is_none());
+}
+
+#[test]
+fn unclosed_quote_does_not_consume_another_line() {
+    assert_eq!(query("@\"some path").as_deref(), Some("some path"));
+    let text = "@\"unterminated\ncheck @later";
+    assert_eq!(references(text).count(), 1);
+    assert_eq!(query(text).as_deref(), Some("later"));
+}
+
+#[test]
+fn enter_replaces_entire_token_in_middle() {
+    let text = "now @foo.rt please";
+    let (buf, pos) = accept_completion(text, 7, "src/bar.rt").unwrap();
+    assert_eq!(buf, "now @src/bar.rt please");
+    assert_eq!(&buf[pos..], "please");
+}
+
+#[test]
+fn enter_on_a_file_keeps_at_and_advances_one_space() {
+    let (out, pos) = accept_completion("see @", 5, "src/文件.rt").unwrap();
+    assert_eq!(out, "see @src/文件.rt ");
+    assert_eq!(pos, out.len());
+    assert!(active_token(&out, pos).is_none());
+}
+
+#[test]
+fn directory_stays_open_then_accepts_child() {
+    let (dir, pos) = accept_completion("@", 1, "src/").unwrap();
+    assert_eq!((&dir[..], pos), ("@src/", 5));
+    assert_eq!(query(&dir).as_deref(), Some("src/"));
+    let (path, _) = accept_completion(&dir, pos, "src/main.rt").unwrap();
+    assert_eq!(path, "@src/main.rt ");
+}
+
+#[test]
+fn quoted_directory_cursor_stays_inside_quote() {
+    let (buf, pos) = accept_completion("@'x'", 3, "my dir/").unwrap();
+    assert_eq!(buf, "@'my dir/'");
+    assert_eq!(pos, buf.len()-1);
+    let (out, _) = accept_completion(&buf, pos, "my dir/f").unwrap();
+    assert_eq!(out, "@'my dir/f' ");
+}
+
+#[test]
+fn selected_path_spelling_round_trips() {
+    for value in ["'leading", "\"quote", "two words", "中文/大 字", "both'\"quoted", r"a\b", "q,@(x)", "file=value", "foo@bar"] {
+        let (buf, _) = accept_completion("@", 1, value).unwrap();
+        assert_eq!(references(&buf).next().unwrap().query, value);
+    }
+}
+
+#[test]
+fn no_completion_for_unsafe_or_absent_selection() {
+    for path in ["", "/root", "../outside", "x/./a", "a//b", ".git/log", "name\ninjection"] {
+        assert!(accept_completion("@", 1, path).is_none());
+    }
+    assert!(accept_completion("no", 2, "file").is_none());
+}
+
+#[test]
+fn row9_first_page_insertion_and_request() {
+    let t = Tree::new();
+    t.put("src/main.rt", b"first line");
+    t.put(".gitignore", b"generated/\n");
+    t.put("generated/not-visible", b"ignored");
+    let mut session = FileWalkSession::new(&t.0).unwrap();
+    let first = session.step_batch(32);
+    assert!(!first.done);
+    for text in ["@", "explain @", "above\nbelow @"] {
+        let active = active_token(text, text.len()).unwrap();
+        let rows = session.search(&active.query, 10);
+        assert_eq!(rows[0], "src/");
+        assert!(!rows.contains(&"generated/"));
+        let (accepted, pos) = accept_completion(text, text.len(), rows[0]).unwrap();
+        assert_eq!(&accepted[..pos], format!("{text}src/"));
+        let result = expand_references(&t.0, &[], &accepted).unwrap();
+        assert!(result.text.ends_with(&accepted));
+        assert!(result.text.contains("main.rt"));
+    }
+    while !session.done() { session.step_batch(8); }
+    let file = session.search("main", 1)[0];
+    let (accepted, _) = accept_completion("review @ma", 10, file).unwrap();
+    let result = expand_references(&t.0, &[], &accepted).unwrap();
+    assert_eq!(result.text, "<file name=\"src/main.rt\">\nfirst line\n</file>\n\nreview @src/main.rt ");
+}
+
+#[test]
+fn ignore_even_without_repository() {
+    let t = Tree::new();
+    t.put(".gitignore", b"logs/\n*.out\n");
+    for path in ["logs/private", "sub/logs/private", "sub/foo.out", "sub/visible"] { t.put(path, b""); }
+    let s = t.finish();
+    assert_eq!(s.search("private", 10).len(), 0);
+    assert_eq!(s.search(".out", 10).len(), 0);
+    assert_eq!(s.search("visible", 10), ["sub/visible"]);
+}
+
+#[test]
+fn always_prune_git_at_any_level() {
+    let t = Tree::new();
+    t.put(".gitignore", b"!.git/\n");
+    t.put(".git/info/exclude", b"");
+    t.put("sub/.git/config", b"");
+    assert!(t.finish().index().paths().all(|p| !p.contains(".git/")));
+}
+
+#[test]
+fn local_excludes_have_lower_priority_than_root_rules() {
+    let t = Tree::new();
+    t.put(".git/info/exclude", b"*.bak\n*.log\n");
+    t.put(".gitignore", b"!pinned.log\n");
+    for p in ["pinned.log","cache.log","copy.bak"] { t.put(p, b""); }
+    let s = t.finish();
+    assert_eq!(s.search(".log", 8), ["pinned.log"]);
+    assert!(s.search(".bak", 8).is_empty());
+}
+
+#[test]
+fn deeper_rules_override_ancestors_but_not_siblings() {
+    let t = Tree::new();
+    t.put(".gitignore", b"*.tmp\n");
+    t.put("a/.gitignore", b"!keep.tmp\n");
+    t.put("a/b/.gitignore", b"keep.tmp\n");
+    for p in ["a/keep.tmp", "other/keep.tmp", "a/b/keep.tmp"] { t.put(p, b""); }
+    assert_eq!(t.finish().search("keep.tmp", 10), ["a/keep.tmp"]);
+}
+
+#[test]
+fn ignored_parent_cannot_be_resurrected_by_a_child_rule() {
+    let t = Tree::new();
+    t.put(".gitignore", b"build/\n!build/keep\n");
+    t.put("build/keep", b"");
+    assert!(t.finish().search("keep", 1).is_empty());
+}
+
+#[test]
+fn negation_after_excluding_children() {
+    let t = Tree::new();
+    t.put(".gitignore", b"build/*\n!build/keep\n");
+    t.put("build/keep", b"");
+    t.put("build/drop", b"");
+    assert_eq!(t.finish().search("build/", 10), ["build/keep"]);
+}
+
+#[test]
+fn slash_anchors_to_rule_directory() {
+    let t = Tree::new();
+    t.put(".gitignore", b"/root-only\n");
+    t.put("a/.gitignore", b"/generated/\n");
+    for p in ["root-only","a/root-only","a/generated/secret","a/deep/generated/secret"] { t.put(p, b""); }
+    let s = t.finish();
+    assert_eq!(s.search("root-only", 10), ["a/root-only"]);
+    assert_eq!(s.search("secret", 10), ["a/deep/generated/secret"]);
+}
+
+#[test]
+fn directory_only_rules_leave_same_named_files() {
+    let t = Tree::new();
+    t.put(".gitignore", b"artifact/\n");
+    t.put("artifact/a", b"");
+    t.put("sub/artifact", b"");
+    assert_eq!(t.finish().search("artifact", 8), ["sub/artifact"]);
+}
+
+#[test]
+fn globstars_cover_zero_or_many_directories() {
+    let t = Tree::new();
+    t.put(".gitignore", b"src/**/temp?.rt\n**/secret\ncache/**\n");
+    for p in ["src/temp1.rt","src/a/b/temp2.rt","src/temp10.rt","secret","a/secret","cache/data"] {
+        t.put(p, b"");
+    }
+    let s = t.finish();
+    assert_eq!(s.search("temp", 10), ["src/temp10.rt"]);
+    assert!(s.search("secret", 1).is_empty());
+    assert_eq!(s.search("cache", 10), ["cache/"]);
+}
+
+#[test]
+fn normal_star_does_not_cross_slash() {
+    let t = Tree::new();
+    t.put(".gitignore", b"a/*/out\n");
+    for p in ["a/out","a/b/out","a/b/c/out"] { t.put(p, b""); }
+    assert_eq!(t.finish().search("out", 10), ["a/out","a/b/c/out"]);
+}
+
+#[test]
+fn comments_escape_negation_crlf_and_spaces() {
+    let t = Tree::new();
+    t.put(".gitignore", b"#comment\r\n\\#literal\r\n\\!important\ntrail  \nkeep\\ \n");
+    for p in ["#comment","#literal","!important","trail","keep ","keep"] { t.put(p, b""); }
+    let s = t.finish();
+    assert_eq!(s.index().len(), 3);
+    assert_eq!(s.search("#", 8), ["#comment"]);
+    assert_eq!(s.search("keep", 8), ["keep"]);
+}
+
+#[test]
+fn byte_classes_ranges_and_negative_ranges() {
+    let t = Tree::new();
+    t.put(".gitignore", b"[a-c]?\nfile[!0-9]\n");
+    for p in ["a8","d8","file0","fileX"] { t.put(p, b""); }
+    let s = t.finish();
+    assert_eq!(s.search("8", 10), ["d8"]);
+    assert_eq!(s.search("file", 10), ["file0"]);
+}
+
+#[test]
+fn worker_publishes_partial_rows_before_descending() {
+    let t = Tree::new();
+    t.put("src/main.rt", b"hello");
+    let worker = spawn_walk(t.0.clone(), 16, |session, batch| {
+        if !batch.done {
+            assert_eq!(session.index().suggestions("see @", 5, 10), ["src/"]);
+        }
+        true
+    });
+    let index = worker.join().unwrap().unwrap();
+    assert_eq!(index.suggestions("see @ma", 7, 2), ["src/main.rt"]);
+    assert!(index.suggestions("a@ma", 4, 2).is_empty());
+}
+
+#[test]
+fn worker_can_cancel_after_first_page() {
+    let t = Tree::new();
+    t.put("sub/a", b"x");
+    let worker = spawn_walk(t.0.clone(), 0, |_, batch| { assert!(!batch.done); false });
+    assert_eq!(worker.join().unwrap().unwrap().len(), 1);
+}
+
+#[test]
+fn one_entry_batches_advance_by_one_and_terminate() {
+    let t = Tree::new();
+    t.put(".gitignore", b"*.ignore");
+    t.put("a.ignore", b"");
+    t.put("b/c/d", b"");
+    let mut walk = FileWalkSession::new(&t.0).unwrap();
+    assert_eq!(walk.step_batch(0).inspected, 0);
+    assert!(walk.index().is_empty());
+    let mut total = 0;
+    for _ in 0..20 {
+        let b = walk.step_batch(1);
+        assert!(b.inspected <= 1 && b.added <= b.inspected);
+        total += b.inspected;
+        if b.done { break; }
+    }
+    assert_eq!(total, 5);
+    assert!(walk.done());
+    assert_eq!(walk.step_batch(5).added, 0);
+    assert_eq!(walk.index().len(), 4);
+}
+
+#[test]
+fn traversal_is_breadth_first() {
+    let t = Tree::new();
+    for name in ["one/a/b", "two/c", "two/d/e/f", "root"] { t.put(name, b""); }
+    let s = t.finish();
+    let mut depth = 0;
+    for p in s.index().paths() {
+        let next = p.trim_end_matches('/').split('/').count();
+        assert!(depth <= next);
+        depth = next;
+    }
+}
+
+#[test]
+fn follow_file_and_directory_links_but_prune_back_edges() {
+    let t = Tree::new();
+    let outside = Tree::new();
+    t.put("src/a", b"");
+    outside.put("file", b"");
+    std::os::unix::fs::symlink(&t.0, t.0.join("src/back")).unwrap();
+    std::os::unix::fs::symlink(&outside.0, t.0.join("other")).unwrap();
+    std::os::unix::fs::symlink("src/a", t.0.join("alias")).unwrap();
+    std::os::unix::fs::symlink("src", t.0.join("copy")).unwrap();
+    let s = t.finish();
+    let mut rows: Vec<_> = s.index().paths().collect();
+    rows.sort_unstable();
+    assert_eq!(rows, ["alias", "copy/", "copy/a", "other/", "other/file", "src/", "src/a"]);
+}
+
+#[test]
+fn vanished_subdirectory_does_not_hide_siblings() {
+    let t = Tree::new();
+    t.put("gone/a", b"");
+    t.put("kept/b", b"");
+    let mut s = FileWalkSession::new(&t.0).unwrap();
+    s.step_batch(10);
+    fs::remove_dir_all(t.0.join("gone")).unwrap();
+    while !s.done() { s.step_batch(10); }
+    assert_eq!(s.skipped(), 1);
+    assert_eq!(s.search("b", 2), ["kept/b"]);
+}
+
+#[test]
+fn malformed_or_oversize_rules_skip_only_the_file() {
+    let t = Tree::new();
+    t.put("bad/.gitignore", b"\xff");
+    t.put("bad/secret", b"");
+    t.put(".gitignore", &vec![b'x'; 256 * 1024 + 1]);
+    t.put("good/ok", b"");
+    let s = t.finish();
+    assert_eq!(s.skipped(), 2);
+    assert_eq!(s.search("secret", 10), ["bad/secret"]);
+    assert_eq!(s.search("ok", 10), ["good/ok"]);
+}
+
+#[test]
+fn non_utf8_and_control_file_names_are_skipped() {
+    use std::os::unix::ffi::OsStringExt;
+    let t = Tree::new();
+    let invalid = std::ffi::OsString::from_vec(vec![0xff]);
+    // Some filesystems reject this name at creation, others return it on readdir.
+    let created = fs::write(t.0.join(invalid), b"").is_ok();
+    t.put("unexpected\nline", b"");
+    t.put("shown", b"");
+    let s = t.finish();
+    assert_eq!(s.skipped(), usize::from(created));
+    assert_eq!(s.search("", 5), ["shown"]);
+}
+
+fn index(paths: &[&str]) -> FileIndex {
+    let mut index = FileIndex::default();
+    for &p in paths { index.insert(p.to_string()); }
+    index
+}
+
+#[test]
+fn ordering_by_class_then_depth_and_spelling() {
+    let i = index(&["food/", "a/foo", "foo", "b/foo", "x/foo/bar", "aafoo", "f-a-o-o", "c/foo-first"]);
+    assert_eq!(i.search("foo", 10), ["foo", "a/foo", "b/foo", "food/", "c/foo-first",
+        "x/foo/bar", "aafoo", "f-a-o-o"]);
+}
+
+#[test]
+fn empty_query_prefers_visible_shallow_directories() {
+    let i = index(&[".dot", "README", "src/sub/", "src/", "abc/", "a.rs", ".hidden/"]);
+    assert_eq!(i.search("", 3), ["abc/", "src/", "README"]);
+    assert_eq!(i.search(".h", 2), [".hidden/"]);
+}
+
+#[test]
+fn basename_and_partial_path_find_deep_file() {
+    let i = index(&["other/food", "src/sub/foo.rt", "sub/", "src/sub/"]);
+    for q in ["foo.rt", "sub/foo", "./sub/foo", "SuB/FOO", "sbf.rt"] {
+        assert_eq!(i.search(q, 1), ["src/sub/foo.rt"]);
+    }
+}
+
+#[test]
+fn directory_query_suggests_descendants_instead_of_itself() {
+    let i = index(&["src/", "src/a", "src/b/", "src/b/code"]);
+    assert_eq!(i.search("@", 0).len(), 0);
+    assert_eq!(i.search("src/", 3), ["src/a","src/b/","src/b/code"]);
+}
+
+#[test]
+fn trigram_rejection_never_discards_subsequences() {
+    let mut i = FileIndex::default();
+    for n in 0..200 {
+        i.insert(format!("misc/n{n}"));
+        if n == 62 { i.insert("sub/foo.rt".to_string()); }
+    }
+    assert_eq!(i.search("sfo", 4), ["sub/foo.rt"]);
+    assert_eq!(i.search("sub/foo", 4), ["sub/foo.rt"]);
+    assert!(i.search("sfoz", 3).is_empty());
+    assert_eq!(i.search("n", usize::MAX).len(), MAX_RESULTS);
+    assert_eq!(i.search("", usize::MAX).len(), MAX_RESULTS);
+}
+
+#[test]
+fn incremental_tail_remains_searchable_on_both_sides_of_bitset_boundary() {
+    let mut i = FileIndex::default();
+    for n in 0..130 {
+        let path = format!("src/f{n}.rt");
+        i.insert(path.clone());
+        assert_eq!(i.search(&path, 1), [path]);
+    }
+}
+
+#[test]
+fn unicode_subsequence_uses_scalars() {
+    let i = index(&["å中目🌐", "界/中间🌐.txt", "äø"]);
+    assert_eq!(i.search("中🌐", 2), ["å中目🌐", "界/中间🌐.txt"]);
+    assert!(i.search("øä", 1).is_empty());
+}
+
+#[test]
+fn deterministic_top_k_is_independent_of_discovery_order() {
+    let mut a = FileIndex::default();
+    let mut b = FileIndex::default();
+    for n in 0..500 {
+        a.insert(format!("z{n}/file"));
+        b.insert(format!("z{}/file",499-n));
+    }
+    for q in ["", "file", "fi", "z1/", "z1le", "missing"] {
+        assert_eq!(a.search(q, 20), b.search(q, 20));
+    }
+}
+
+#[test]
+fn safe_file_and_sorted_directory_blocks_precede_the_original() {
+    let t = Tree::new();
+    t.put("src/a file", b"alpha");
+    t.put("src/z/sub", b"beta");
+    t.put("src/c.rt", b"");
+    let prompt = r#"inspect @"src/a file" and @src/"#;
+    let e = expand_references(&t.0, &[], prompt).unwrap();
+    assert_eq!(e.attached, ["src/a file", "src/"]);
+    assert!(e.text.contains("alpha\n</file>"));
+    assert!(e.text.contains("a file\nc.rt\nz/\n</directory>"));
+    assert!(!e.text.contains("beta"));
+    assert!(e.text.ends_with(prompt));
+}
+
+#[test]
+fn directory_and_explicit_file_use_the_same_ignore_stack() {
+    let t = Tree::new();
+    t.put(".git/info/exclude", b"cache\n");
+    t.put(".gitignore", b"*.log\n");
+    t.put("src/.gitignore", b"!ok.log\n");
+    for path in ["src/ok.log", "src/bad.log", "src/cache/private"] { t.put(path, b"x"); }
+    let e = expand_references(&t.0, &[], "@src/").unwrap();
+    assert!(e.text.contains("ok.log"));
+    assert!(!e.text.contains("bad.log"));
+    assert!(!e.text.contains("cache"));
+    let e = expand_references(&t.0, &[], "@src/bad.log @src/cache/private").unwrap();
+    assert!(e.attached.is_empty());
+    assert_eq!(e.skipped[0].1, Issue::Ignored);
+    assert_eq!(e.skipped[1].1, Issue::Ignored);
+}
+
+#[test]
+fn parent_traversal_and_repository_metadata_are_refused() {
+    let t = Tree::new();
+    t.put(".git/config", b"secret");
+    let e = expand_references(&t.0, &[], "@../secret @dir/../../file @.git/config @.GIT/config").unwrap();
+    assert_eq!(e.skipped.len(), 4);
+    assert!(e.skipped.iter().all(|(_, reason)| *reason == Issue::OutsideRoot));
+}
+
+#[test]
+fn absolute_reference_requires_approved_root() {
+    let t = Tree::new();
+    let outside = Tree::new();
+    outside.put("file", b"GRANTED");
+    let prompt = format!("@\"{}/file\"", outside.0.display());
+    let denied = expand_references(&t.0, &[], &prompt).unwrap();
+    assert_eq!(denied.skipped[0].1, Issue::OutsideRoot);
+    assert_eq!(denied.text, prompt);
+    let allowed = expand_references(&t.0, &[&outside.0], &prompt).unwrap();
+    assert!(allowed.text.contains("GRANTED"));
+}
+
+#[test]
+fn symlink_files_and_directories_cannot_escape_the_root() {
+    let t = Tree::new();
+    let outside = Tree::new();
+    outside.put("secret", b"SENSITIVE");
+    std::os::unix::fs::symlink(outside.0.join("secret"), t.0.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&outside.0, t.0.join("jump")).unwrap();
+    let e = expand_references(&t.0, &[], "@alias @jump/secret @jump/").unwrap();
+    assert_eq!(e.skipped.len(), 3);
+    assert!(!e.text.contains("SENSITIVE"));
+}
+
+#[test]
+fn missing_binary_and_non_utf8_files_do_not_abort_valid_references() {
+    let t = Tree::new();
+    t.put("binary", b"abc\0payload");
+    t.put("controls", b"\x01\x02\x03");
+    t.put("invalid", b"\xff");
+    t.put("good", b"ok");
+    let e = expand_references(&t.0, &[], "@missing @binary @invalid @controls @good").unwrap();
+    assert_eq!(e.attached, ["good"]);
+    assert_eq!(e.skipped[0].1, Issue::Unreadable);
+    assert_eq!(e.skipped[1].1, Issue::Binary);
+    assert_eq!(e.skipped[2].1, Issue::Binary);
+    assert_eq!(e.skipped[3].1, Issue::Binary);
+    assert!(!e.text.contains("payload"));
+}
+
+#[test]
+fn oversized_files_and_combined_bytes_are_bounded() {
+    let t = Tree::new();
+    let block = vec![b'x'; MAX_FILE_BYTES];
+    for name in ["a", "b", "c", "d"] { t.put(name, &block); }
+    t.put("big", &vec![b'x'; MAX_FILE_BYTES+1]);
+    let prompt = "@big @a @b @c @d";
+    let e = expand_references(&t.0, &[], prompt).unwrap();
+    assert_eq!(e.skipped[0].1, Issue::TooLarge);
+    assert_eq!(e.attached, ["a", "b", "c"]);
+    assert!(e.truncated);
+    assert!(e.text.len() <= MAX_ATTACHMENT_BYTES + prompt.len());
+}
+
+#[test]
+fn repeated_reference_deduplicates_and_count_is_bounded() {
+    let t = Tree::new();
+    t.put("same", b"content");
+    let e = expand_references(&t.0, &[], &"@same ".repeat(100)).unwrap();
+    assert_eq!(e.attached, ["same"]);
+    assert!(e.truncated);
+    assert_eq!(e.text.matches("content").count(), 1);
+}
+
+#[test]
+fn trailing_sentence_period_and_dangling_escape() {
+    let refs: Vec<_> = references("see @file.rt. @x\\\n@\"end.\"").map(|t| t.query).collect();
+    assert_eq!(refs, ["file.rt.", "end."]);
+    let (out, _) = accept_completion("@", 1, "end.").unwrap();
+    assert_eq!(references(&out).next().unwrap().query, "end.");
+}
+
+#[test]
+fn periods_do_not_close_a_quote_or_terminate_a_name() {
+    let text = r#"see @"my file". then @other"#;
+    assert_eq!(references(text).map(|t| t.query).collect::<Vec<_>>(), Vec::<String>::new());
+    assert_eq!(accept_completion("see @fo.", 7, "file").unwrap().0, "see @file ");
+    assert_eq!(query("@file.").as_deref(), Some("file."));
+    assert_eq!(references("@it's.txt").next().unwrap().query, "it's.txt");
+}
+
+#[test]
+fn anchored_path_beats_incidental_subdirectory() {
+    let i = index(&["src/", "src/z", "a/src/"]);
+    assert_eq!(i.search("src/", 1), ["src/z"]);
+}
+
+#[test]
+fn overlapping_boundary_match_beats_plain_substring() {
+    let i = index(&["xa/a/a","ba/a/z"]);
+    assert_eq!(i.search("a/a", 1), ["xa/a/a"]);
+}
+
+#[test]
+fn ancestor_replaced_between_batches_cannot_redirect_descent() {
+    let t = Tree::new();
+    let outside = Tree::new();
+    t.put("a/b/inside", b"");
+    outside.put("b/outside", b"");
+    let mut s = FileWalkSession::new(&t.0).unwrap();
+    s.step_batch(8);
+    s.step_batch(1);
+    assert!(s.index().paths().any(|p| p == "a/b/"));
+    fs::remove_dir_all(t.0.join("a")).unwrap();
+    std::os::unix::fs::symlink(&outside.0, t.0.join("a")).unwrap();
+    while !s.done() { s.step_batch(32); }
+    assert!(s.search("outside", 1).is_empty());
+}
+
+#[test]
+fn route_names_and_interior_quotes_are_path_characters() {
+    for name in ["app/(auth)/page.tsx", "src/[id].ts", "a,b.txt", "foo's.md", "a!;:.", "a\"b"] {
+        let text = format!("file=@{name}");
+        assert_eq!(query(&text).as_deref(), Some(name));
+        assert_eq!(references(&text).next().unwrap().query, name);
+    }
+    let text = r#"@"abc"=d".txt" @z"#;
+    assert_eq!(references(text).map(|t| t.query).collect::<Vec<_>>(), ["abc\"=d\".txt", "z"]);
+    assert_eq!(active_token(text, 6).unwrap().query, "abc\"");
+}
+
+#[test]
+fn linked_worktree_rules_start_at_repository_and_ignore_overrides_git() {
+    let t = Tree::new();
+    t.put("repo/.git", b"gitdir: ../common/worktrees/test\n");
+    t.put("common/worktrees/test/commondir", b"../..\n");
+    t.put("common/info/exclude", b"/pkg/private\n");
+    t.put("common/config", b"[core]\n excludesFile = ../global\n");
+    t.put("global", b"*.bak\n");
+    t.put("repo/.gitignore", b"/pkg/log\n/other\n*.tmp\n");
+    t.put("repo/.ignore", b"!keep.tmp\n");
+    t.put("repo/pkg/.gitignore", b"keep.tmp\n");
+    for name in ["private", "old.bak", "log", "other", "bad.tmp", "keep.tmp"] {
+        t.put(&format!("repo/pkg/{name}"), b"");
+    }
+    let mut s = FileWalkSession::new(&t.0.join("repo/pkg")).unwrap();
+    while !s.done() { s.step_batch(8); }
+    let mut rows: Vec<_> = s.index().paths().collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [".gitignore", "keep.tmp", "other"]);
+}
+
+#[test]
+fn direct_listing_keeps_borrowed_rows_and_explicit_prefixes() {
+    let t = Tree::new();
+    t.put("project/.gitignore", b"target/\ndist/\n");
+    t.put("project/target/leaf", b"");
+    t.put("project/dist/my file", b"");
+    t.put("outside", b"");
+    let mut s = FileWalkSession::new(&t.0.join("project")).unwrap();
+    while !s.done() { s.step_batch(8); }
+    assert!(s.search("leaf", 10).is_empty());
+    let rows: Vec<&str> = s.index().suggestions("@target/", 8, 10);
+    assert_eq!(rows, ["target/leaf"]);
+    assert_eq!(s.search("dist/m", 1), ["dist/my file"]);
+    assert_eq!(s.search("../out", 1), ["../outside"]);
+    assert_eq!(accept_completion("@../out", 7, "../outside").unwrap().0, "@../outside ");
+    assert_eq!(rows[0], "target/leaf");
+    assert!(s.search("target/", 0).is_empty());
+}
+
+#[test]
+fn nested_launch_uses_ancestor_rules_only_up_to_nearest_git_root() {
+    let t = Tree::new();
+    t.put(".gitignore", b"visible\n");
+    t.put("repo/.git/info/exclude", b"/nested/private\n");
+    t.put("repo/.gitignore", b"/nested/hidden\n");
+    for name in ["visible", "private", "hidden"] {
+        t.put(&format!("repo/nested/{name}"), b"");
+    }
+    let mut s = FileWalkSession::new(&t.0.join("repo/nested")).unwrap();
+    while !s.done() { s.step_batch(8); }
+    assert_eq!(s.search("", 8), ["visible"]);
+}

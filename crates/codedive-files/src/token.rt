@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+/// UTF-8 byte offsets of the entire replaceable reference. The active query
+/// contains only the decoded spelling before the caret.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Token {
+    pub start: usize,
+    pub end: usize,
+    pub query: String,
+    quote: Option<char>,
+    escaped: bool,
+    closed: bool,
+    dangling_escape: bool,
+}
+
+fn delimiter(c: char) -> bool { c.is_whitespace() || c == '=' }
+
+fn scan(text: &str, start: usize) -> Token {
+    let mut chars = text[start + 1..].chars().peekable();
+    let quote = match chars.peek() {
+        Some('"' | '\'') => chars.next(),
+        _ => None,
+    };
+    let mut token = Token { start, end: start + 1 + usize::from(quote.is_some()), query: String::new(),
+        quote, escaped: false, closed: false, dangling_escape: false };
+    while let Some(c) = chars.next() {
+        if c == '\n' || c == '\r' { break; }
+        if quote == Some(c) && chars.peek().is_none_or(|&next| next.is_whitespace()) {
+            token.end += 1;
+            token.closed = true;
+            break;
+        }
+        if quote.is_none() && delimiter(c) { break; }
+        token.end += c.len_utf8();
+        if c == '\\' && (quote.is_none() || chars.peek().is_some_and(|&x| x == '\\' || Some(x) == quote)) {
+            token.escaped = true;
+            token.dangling_escape = true;
+            let Some(next) = chars.next() else { break; };
+            if next == '\n' || next == '\r' { break; }
+            token.dangling_escape = false;
+            token.query.push(next);
+            token.end += next.len_utf8();
+        } else {
+            token.query.push(c);
+        }
+    }
+    token
+}
+
+struct Tokens<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl Iterator for Tokens<'_> {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        loop {
+            let at = self.pos + self.text[self.pos..].find('@')?;
+            self.pos = at + 1;
+            if self.text[..at].chars().next_back().is_some_and(|c| !delimiter(c)) { continue; }
+            let token = scan(self.text, at);
+            self.pos = token.end;
+            return Some(token);
+        }
+    }
+}
+
+pub fn active_token(text: &str, cursor_byte: usize) -> Option<Token> {
+    let prefix = text.get(..cursor_byte)?;
+    let pos = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let mut token = Tokens { text, pos }.find(|t| t.end >= cursor_byte)?;
+    if token.start >= cursor_byte || (token.closed && cursor_byte == token.end) { return None; }
+    if token.end > cursor_byte {
+        let partial = scan(prefix, token.start);
+        token.query = partial.query;
+        if partial.closed && !text[cursor_byte..].starts_with(char::is_whitespace) {
+            token.query.push(partial.quote?);
+        }
+    }
+    Some(token)
+}
+
+/// A bare @ or unfinished quote can open the menu but never loads a file.
+pub fn references(text: &str) -> impl Iterator<Item = Token> + '_ {
+    Tokens { text, pos: 0 }.filter_map(|t| {
+        if t.query.is_empty() || t.dangling_escape || (t.quote.is_some() && !t.closed) { return None; }
+        Some(t)
+    })
+}
+
+fn render(token: &Token, path: &str) -> String {
+    let mut value = String::from("@");
+    let quote = token.quote.or_else(|| {
+        if path.starts_with(['"', '\'']) { return Some('"'); }
+        if !token.escaped && path.chars().any(|c| delimiter(c) || c == '\\') { Some('"') } else { None }
+    });
+    if let Some(q) = quote { value.push(q); }
+    for c in path.chars() {
+        if c == '\\' || Some(c) == quote || (quote.is_none() && delimiter(c)) { value.push('\\'); }
+        value.push(c);
+    }
+    if let Some(q) = quote { value.push(q); }
+    value
+}
+
+/// Accept one menu row. Directory selections keep completion open.
+pub fn accept_completion(text: &str, cursor_byte: usize, path: &str) -> Option<(String, usize)> {
+    let token = active_token(text, cursor_byte)?;
+    let body = path.strip_suffix('/').unwrap_or(path);
+    if body.starts_with('/') && !token.query.starts_with('/') { return None; }
+    let mut body = body.strip_prefix('/').unwrap_or(body);
+    let mut query = token.query.as_str();
+    while let Some(rest) = body.strip_prefix("../") {
+        query = query.strip_prefix("../")?;
+        body = rest;
+    }
+    if path.chars().any(char::is_control) ||
+        body.split('/').any(|s| matches!(s, "" | "." | "..") || crate::git_dir(s)) { return None; }
+    let mut out = text[..token.start].to_string();
+    out.push_str(&render(&token, path));
+    let suffix = &text[token.end..];
+    let mut cursor = out.len();
+    if path.ends_with('/') {
+        if out.ends_with(['\'', '"']) { cursor -= 1; }
+    } else if suffix.is_empty() {
+        out.push(' ');
+        cursor += 1;
+    } else if suffix.starts_with(' ') {
+        cursor += 1;
+    }
+    out.push_str(suffix);
+    Some((out, cursor))
+}

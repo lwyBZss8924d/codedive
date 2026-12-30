@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+
+use crate::{ignore, references, MAX_DEPTH};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub const MAX_REFERENCES: usize = 32;
+pub const MAX_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_ATTACHMENT_BYTES: usize = 256 * 1024;
+const MAX_LISTING: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Issue { OutsideRoot, Ignored, Unreadable, Binary, TooLarge }
+
+pub struct Expansion {
+    pub text: String,
+    pub attached: Vec<String>,
+    pub skipped: Vec<(String, Issue)>,
+    pub truncated: bool,
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn listing(path: &Path, prefix: &str, rules: &ignore::Rules) -> Result<String, Issue> {
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    for (i, entry) in fs::read_dir(path).map_err(|_| Issue::Unreadable)?.enumerate() {
+        // Refuse the whole listing instead of returning a filesystem-dependent subset.
+        if i >= MAX_LISTING { return Err(Issue::TooLarge); }
+        let entry = entry.map_err(|_| Issue::Unreadable)?;
+        let kind = entry.file_type().map_err(|_| Issue::Unreadable)?;
+        let Ok(mut name) = entry.file_name().into_string() else { continue; };
+        if !kind.is_file() && !kind.is_dir() || crate::git_dir(&name) || name.chars().any(char::is_control) { continue; }
+        if rules.ignores(&format!("{prefix}{name}"), &name, kind.is_dir()) { continue; }
+        if kind.is_dir() { name.push('/'); }
+        bytes += name.len() + 1;
+        if bytes > MAX_FILE_BYTES { return Err(Issue::TooLarge); }
+        rows.push(name);
+    }
+    rows.sort_unstable();
+    Ok(rows.join("\n"))
+}
+
+fn read_text(path: &Path, expected: &fs::Metadata) -> Result<String, Issue> {
+    let file = File::open(path).map_err(|_| Issue::Unreadable)?;
+    let actual = file.metadata().map_err(|_| Issue::Unreadable)?;
+    if !actual.is_file() || actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+        return Err(Issue::OutsideRoot);
+    }
+    if actual.len() > MAX_FILE_BYTES as u64 { return Err(Issue::TooLarge); }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| Issue::Unreadable)?;
+    if bytes.len() > MAX_FILE_BYTES { return Err(Issue::TooLarge); }
+    if bytes.iter().any(|&b| b.is_ascii_control() && !matches!(b, b'\t' | b'\r' | b'\n')) {
+        return Err(Issue::Binary);
+    }
+    String::from_utf8(bytes).map_err(|_| Issue::Binary)
+}
+
+fn section(roots: &[PathBuf], value: &str) -> Result<String, Issue> {
+    if value.chars().any(char::is_control) || value.split('/').any(|s| s == ".." || crate::git_dir(s)) {
+        return Err(Issue::OutsideRoot);
+    }
+    let input = Path::new(value);
+    let path = roots[0].join(input);
+    let root = roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.as_os_str().len())
+        .ok_or(Issue::OutsideRoot)?;
+    let relative = path.strip_prefix(root).map_err(|_| Issue::OutsideRoot)?;
+    let mut current = root.clone();
+    let mut prefix = String::new();
+    let mut loader = ignore::Loader::new();
+    let mut rules = loader.root_rules(root);
+    if loader.skipped != 0 { return Err(Issue::Unreadable); }
+    let mut parts = relative.iter().peekable();
+    let mut depth = 0;
+    while let Some(part) = parts.next() {
+        let name = part.to_str().ok_or(Issue::OutsideRoot)?;
+        if name == "." { continue; }
+        depth += 1;
+        if depth > MAX_DEPTH { return Err(Issue::TooLarge); }
+        current.push(name);
+        let meta = fs::symlink_metadata(&current).map_err(|_| Issue::Unreadable)?;
+        if meta.is_symlink() { return Err(Issue::OutsideRoot); }
+        prefix.push_str(name);
+        if rules.ignores(&prefix, name, meta.is_dir()) { return Err(Issue::Ignored); }
+        if meta.is_dir() {
+            prefix.push('/');
+            rules = loader.nested(&current, prefix.len(), rules);
+            if loader.skipped != 0 { return Err(Issue::Unreadable); }
+        } else {
+            if !meta.is_file() || parts.peek().is_some() || value.ends_with('/') { return Err(Issue::Unreadable); }
+            let body = read_text(&current, &meta)?;
+            return Ok(format!("<file name=\"{}\">\n{body}\n</file>\n\n", escape(value)));
+        }
+    }
+    let names = listing(&current, &prefix, &rules)?;
+    Ok(format!("<directory name=\"{}\">\n{names}\n</directory>\n\n", escape(value)))
+}
+
+/// Attach regular text files and shallow directory listings, then the original prompt.
+/// Additional roots are explicit grants for absolute references.
+pub fn expand_references(workspace: &Path, extra_roots: &[&Path], prompt: &str) -> io::Result<Expansion> {
+    let mut roots = Vec::new();
+    for root in std::iter::once(workspace).chain(extra_roots.iter().copied()) {
+        let path = root.canonicalize()?;
+        if !path.is_dir() { return Err(io::ErrorKind::InvalidInput.into()); }
+        roots.push(path);
+    }
+    let mut out = Expansion { text: String::new(), attached: Vec::new(), skipped: Vec::new(), truncated: false };
+    for (i, token) in references(prompt).enumerate() {
+        if i == MAX_REFERENCES { out.truncated = true; break; }
+        if token.query.len() > 4096 { out.truncated = true; continue; }
+        if out.attached.contains(&token.query) { continue; }
+        match section(&roots, &token.query) {
+            Ok(block) if out.text.len() + block.len() <= MAX_ATTACHMENT_BYTES => {
+                out.text.push_str(&block);
+                out.attached.push(token.query);
+            }
+            Ok(_) => { out.truncated = true; out.skipped.push((token.query, Issue::TooLarge)); }
+            Err(e) => out.skipped.push((token.query, e)),
+        }
+    }
+    out.text.push_str(prompt);
+    Ok(out)
+}

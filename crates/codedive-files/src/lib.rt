@@ -1,0 +1,179 @@
+#![dialect(Rust)]
+
+//! Incremental workspace completion for the editor and request builder.
+mod attach;
+mod ignore;
+mod index;
+mod token;
+
+pub use attach::{expand_references, Expansion, Issue, MAX_ATTACHMENT_BYTES, MAX_FILE_BYTES, MAX_REFERENCES};
+pub use index::{FileIndex, MAX_RESULTS};
+pub use token::{accept_completion, active_token, references, Token};
+
+use ignore::Rules;
+use std::collections::VecDeque;
+use std::fs::{self, ReadDir};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+const MAX_DEPTH: usize = 128;
+const MAX_ENTRIES: usize = 200_000;
+const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
+
+fn git_dir(name: &str) -> bool { name.eq_ignore_ascii_case(".git") }
+
+struct Location {
+    path: PathBuf,
+    parent: Option<Arc<Location>>,
+}
+
+impl Location {
+    fn contains(&self, path: &Path) -> bool {
+        let mut current = Some(self);
+        while let Some(dir) = current {
+            if dir.path == path { return true; }
+            current = dir.parent.as_deref();
+        }
+        false
+    }
+}
+
+struct Directory {
+    location: Arc<Location>,
+    prefix: String,
+    rules: Arc<Rules>,
+}
+
+struct Active {
+    dir: Directory,
+    entries: ReadDir,
+}
+
+/// A worker owns this session. Each call publishes directly to the searchable
+/// index. Dropping the session cancels the walk and closes its one directory.
+pub struct FileWalkSession {
+    root: PathBuf,
+    active: Option<Active>,
+    pending: VecDeque<Directory>,
+    index: FileIndex,
+    loader: ignore::Loader,
+    path_budget: usize,
+    skipped: usize,
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Batch {
+    pub inspected: usize,
+    pub added: usize,
+    pub done: bool,
+}
+
+/// Start on workspace open. The callback runs on the worker and can publish
+/// just the current menu rows. Return false to cancel between batches.
+pub fn spawn_walk<F>(root: PathBuf, batch_size: usize, mut publish: F)
+    -> JoinHandle<io::Result<FileIndex>>
+where F: FnMut(&FileWalkSession, Batch) -> bool + Send + 'static {
+    thread::spawn(move || {
+        let mut session = FileWalkSession::new(&root)?;
+        loop {
+            let batch = session.step_batch(batch_size.max(1));
+            if !publish(&session, batch) || batch.done { return Ok(session.index); }
+        }
+    })
+}
+
+impl FileWalkSession {
+    pub fn new(workspace: &Path) -> io::Result<Self> {
+        let root = workspace.canonicalize()?;
+        let entries = fs::read_dir(&root)?;
+        let mut loader = ignore::Loader::new();
+        let rules = loader.root_rules(&root);
+        let location = Arc::new(Location { path: root.clone(), parent: None });
+        let dir = Directory { location, prefix: String::new(), rules };
+        let index = FileIndex::new(root.clone());
+        Ok(Self { root, active: Some(Active { dir, entries }), pending: VecDeque::new(),
+            index, loader, path_budget: MAX_PATH_BYTES, skipped: 0, truncated: false })
+    }
+
+    pub fn index(&self) -> &FileIndex { &self.index }
+    pub fn skipped(&self) -> usize { self.skipped + self.loader.skipped }
+    pub fn truncated(&self) -> bool { self.truncated }
+    pub fn done(&self) -> bool { self.active.is_none() && self.pending.is_empty() }
+
+    pub fn search(&self, query: &str, limit: usize) -> Vec<&str> {
+        self.index.search(query, limit)
+    }
+
+    fn open(&mut self, mut dir: Directory) -> io::Result<Active> {
+        let path = self.root.join(dir.prefix.trim_end_matches('/'));
+        // An ancestor can be replaced while the directory is queued.
+        if path.canonicalize()? != dir.location.path { return Err(io::ErrorKind::InvalidInput.into()); }
+        dir.rules = self.loader.nested(&path, dir.prefix.len(), dir.rules);
+        Ok(Active { dir, entries: fs::read_dir(path)? })
+    }
+
+    /// Bound examined entries, including ignored paths. Empty or unreadable
+    /// directories also consume work. Publish the root before descending.
+    pub fn step_batch(&mut self, max_entries: usize) -> Batch {
+        let before = self.index.len();
+        let mut inspected = 0;
+        for _ in 0..max_entries {
+            if self.active.is_none() {
+                let Some(next) = self.pending.pop_front() else { break; };
+                match self.open(next) {
+                    Ok(active) => self.active = Some(active),
+                    Err(_) => { self.skipped += 1; continue; }
+                }
+            }
+            let Some(active) = &mut self.active else { break; };
+            let Some(entry) = active.entries.next() else {
+                let top = active.dir.prefix.is_empty();
+                self.active = None;
+                if top { break; }
+                continue;
+            };
+            inspected += 1;
+            let Ok(entry) = entry else { self.skipped += 1; continue; };
+            let Ok(name) = entry.file_name().into_string() else { self.skipped += 1; continue; };
+            if git_dir(&name) || name.chars().any(char::is_control) { continue; }
+            let Ok(kind) = entry.file_type() else { self.skipped += 1; continue; };
+            let dir = &active.dir;
+            let mut linked = None;
+            let kind = if kind.is_symlink() {
+                let Ok(target) = entry.path().canonicalize() else { self.skipped += 1; continue; };
+                if dir.location.contains(&target) || target.iter().any(|p| p.to_str().is_some_and(git_dir)) { continue; }
+                let Ok(meta) = target.metadata() else { self.skipped += 1; continue; };
+                linked = Some(target);
+                meta.file_type()
+            } else { kind };
+            if !kind.is_file() && !kind.is_dir() { continue; }
+            let mut relative = String::with_capacity(dir.prefix.len() + name.len() + 1);
+            relative.push_str(&dir.prefix);
+            relative.push_str(&name);
+            if dir.rules.ignores(&relative, &name, kind.is_dir()) { continue; }
+            if kind.is_dir() { relative.push('/'); }
+            if self.index.len() == MAX_ENTRIES || relative.len() > self.path_budget {
+                self.truncated = true;
+                self.pending.clear();
+                self.active = None;
+                break;
+            }
+            self.path_budget -= relative.len();
+            if kind.is_dir() {
+                if relative.bytes().filter(|&b| b == b'/').count() < MAX_DEPTH {
+                    let path = linked.unwrap_or_else(|| dir.location.path.join(&name));
+                    let location = Arc::new(Location { path, parent: Some(dir.location.clone()) });
+                    self.pending.push_back(Directory { location, prefix: relative.clone(), rules: dir.rules.clone() });
+                } else { self.truncated = true; }
+            }
+            self.index.insert(relative);
+        }
+        Batch { inspected, added: self.index.len() - before, done: self.done() }
+    }
+}
+
+#[cfg(test)]
+mod tests;

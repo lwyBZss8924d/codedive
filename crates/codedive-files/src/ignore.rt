@@ -1,0 +1,281 @@
+#![dialect(Rust)]
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const FILE_LIMIT: u64 = 256 * 1024;
+const RULE_BUDGET: usize = 4 * 1024 * 1024;
+
+struct Rule {
+    pattern: String,
+    negated: bool,
+    directory: bool,
+    by_path: bool,
+    literal: bool,
+}
+
+impl Rule {
+    fn parse(mut line: &str) -> Option<Self> {
+        if line.starts_with('#') { return None; }
+        while let Some(prefix) = line.strip_suffix(' ') {
+            if prefix.bytes().rev().take_while(|&c| c == b'\\').count() % 2 != 0 { break; }
+            line = prefix;
+        }
+        let negated = line.starts_with('!');
+        if negated { line = &line[1..]; }
+        let directory = line.ends_with('/');
+        if directory { line = &line[..line.len()-1]; }
+        let by_path = line.contains('/');
+        let pattern = line.strip_prefix('/').unwrap_or(line);
+        if pattern.is_empty() { return None; }
+        let literal = !pattern.contains(['*', '?', '[', '\\']);
+        Some(Self { pattern: pattern.to_string(), negated, directory, by_path, literal })
+    }
+
+    fn matches(&self, relative: &str, name: &str, directory: bool) -> bool {
+        if self.directory && !directory { return false; }
+        if self.literal { return self.pattern == if self.by_path { relative } else { name }; }
+        if self.by_path { path_match(&self.pattern, relative) }
+        else { component(self.pattern.as_bytes(), name.as_bytes()) }
+    }
+}
+
+// A star can consume bytes in its own component only. Save just the last
+// star, so hostile patterns cannot cause recursive exponential backtracking.
+fn component(pattern: &[u8], name: &[u8]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    let mut star = None;
+    while j < name.len() {
+        let b = name[j];
+        let step = match pattern.get(i) {
+            Some(b'*') => { i += 1; star = Some((i, j)); continue; }
+            Some(b'?') => 1,
+            Some(b'\\') => if pattern.get(i+1) == Some(&b) { 2 } else { 0 },
+            Some(b'[') => class(&pattern[i..], b),
+            Some(literal) if *literal == b => 1,
+            _ => 0,
+        };
+        if step != 0 {
+            i += step;
+            j += 1;
+        } else if let Some((resume, consumed)) = star {
+            i = resume;
+            j = consumed + 1;
+            star = Some((i, j));
+        } else { return false; }
+    }
+    pattern[i..].iter().all(|&c| c == b'*')
+}
+
+fn class(pat: &[u8], b: u8) -> usize {
+    let inverted = matches!(pat.get(1), Some(b'!' | b'^'));
+    let first = if inverted { 2 } else { 1 };
+    let mut i = first;
+    let mut hit = false;
+    while i < pat.len() {
+        if pat[i] == b']' && i > first { return if hit != inverted { i + 1 } else { 0 }; }
+        if pat[i] == b'\\' && i + 1 < pat.len() { i += 1; }
+        let left = pat[i];
+        i += 1;
+        if i + 1 < pat.len() && pat[i] == b'-' && pat[i+1] != b']' {
+            hit |= left <= b && b <= pat[i+1];
+            i += 2;
+        } else { hit |= left == b; }
+    }
+    0
+}
+
+fn path_match(pattern: &str, path: &str) -> bool {
+    let mut pats = pattern.split('/');
+    let mut names = path.split('/');
+    let mut star = None;
+    loop {
+        let pat = pats.next();
+        if pat == Some("**") {
+            if pats.clone().next().is_none() { return names.next().is_some(); }
+            star = Some((pats.clone(), names.clone()));
+            continue;
+        }
+        match (pat, names.next()) {
+            (None, None) => return true,
+            (Some(p), Some(s)) if component(p.as_bytes(), s.as_bytes()) => continue,
+            _ => (),
+        }
+        let Some((resume, remaining)) = &mut star else { return false; };
+        if remaining.next().is_none() { return false; }
+        pats = resume.clone();
+        names = remaining.clone();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Rules {
+    prefix: usize,
+    ancestor: String,
+    rules: Vec<Rule>,
+    overrides: Vec<Rule>,
+    parent: Option<Arc<Rules>>,
+}
+
+impl Rules {
+    pub fn ignores(&self, path: &str, name: &str, directory: bool) -> bool {
+        let mut git = None;
+        let mut layer = self;
+        loop {
+            let expanded;
+            let relative = if layer.ancestor.is_empty() {
+                &path[layer.prefix..]
+            } else {
+                expanded = format!("{}{path}", layer.ancestor);
+                &expanded
+            };
+            let matches = |r: &&Rule| r.matches(relative, name, directory);
+            // A .ignore match takes precedence even over a deeper .gitignore.
+            if let Some(rule) = layer.overrides.iter().rev().find(matches) { return !rule.negated; }
+            if git.is_none() {
+                git = layer.rules.iter().rev().find(matches).map(|r| !r.negated);
+            }
+            let Some(parent) = &layer.parent else { return git.unwrap_or(false); };
+            layer = parent;
+        }
+    }
+}
+
+fn text(path: &Path) -> io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > FILE_LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+    let mut source = String::new();
+    File::open(path)?.take(FILE_LIMIT + 1).read_to_string(&mut source)?;
+    if source.len() as u64 > FILE_LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(source)
+}
+
+fn git_dir(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join(".git");
+    if path.is_dir() { return Some(path); }
+    let data = text(&path).ok()?;
+    let target = data.trim().strip_prefix("gitdir:")?.trim();
+    if target.is_empty() { return None; }
+    let git = dir.join(target);
+    git.is_dir().then_some(git)
+}
+
+fn excludes(config: &Path) -> Option<String> {
+    let mut core = false;
+    let mut result = None;
+    for line in text(config).ok()?.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            core = line.eq_ignore_ascii_case("[core]");
+        } else if core {
+            let Some((key, value)) = line.split_once('=') else { continue; };
+            if !key.trim().eq_ignore_ascii_case("excludesfile") { continue; }
+            let value = value.trim();
+            let path = match value.strip_prefix('"') {
+                Some(v) => v.split_once('"')?.0,
+                None => value.split(['#', ';']).next()?.trim(),
+            };
+            result = Some(path.to_string());
+        }
+    }
+    result
+}
+
+fn global(repo: &Path, git: Option<&Path>, home: Option<&Path>, xdg: Option<&Path>) -> Option<PathBuf> {
+    let config = xdg.filter(|p| p.is_absolute()).map(Path::to_path_buf)
+        .or_else(|| home.map(|p| p.join(".config"))).map(|p| p.join("git"));
+    let custom = git.and_then(|p| excludes(&p.join("config")))
+        .or_else(|| home.and_then(|p| excludes(&p.join(".gitconfig"))))
+        .or_else(|| config.as_ref().and_then(|p| excludes(&p.join("config"))));
+    match custom {
+        Some(path) => match path.strip_prefix("~/") {
+            Some(suffix) => Some(home?.join(suffix)),
+            None => Some(repo.join(path)),
+        },
+        None => Some(config?.join("ignore")),
+    }
+}
+
+pub(super) struct Loader {
+    budget: usize,
+    pub skipped: usize,
+}
+
+impl Loader {
+    pub fn new() -> Self { Self { budget: RULE_BUDGET, skipped: 0 } }
+
+    fn read(&mut self, path: &Path) -> Vec<Rule> {
+        let source = match text(path) {
+            Ok(source) => source,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+            Err(_) => { self.skipped += 1; return Vec::new(); }
+        };
+        let mut left = self.budget;
+        let mut rules = Vec::new();
+        for line in source.trim_start_matches('\u{feff}').lines() {
+            if let Some(rule) = Rule::parse(line) {
+                let bytes = std::mem::size_of::<Rule>() + rule.pattern.len();
+                if bytes > left { self.skipped += 1; return Vec::new(); }
+                left -= bytes;
+                rules.push(rule);
+            }
+        }
+        self.budget = left;
+        rules
+    }
+
+    pub fn root_rules(&mut self, root: &Path) -> Arc<Rules> {
+        let repo = root.ancestors().find_map(|dir| git_dir(dir).map(|git| (dir, git)));
+        let (top, common) = match repo {
+            Some((dir, git)) => {
+                let common = text(&git.join("commondir")).map(|p| git.join(p.trim())).unwrap_or(git);
+                (dir, Some(common))
+            }
+            None => {
+                let top = root.ancestors().filter(|dir| {
+                    dir.join(".gitignore").is_file() || dir.join(".ignore").is_file()
+                }).last().unwrap_or(root);
+                (top, None)
+            }
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let mut base = Rules::default();
+        if let Some(file) = global(top, common.as_deref(), home.as_deref(), xdg.as_deref()) {
+            base.rules = self.read(&file);
+        }
+        if let Some(git) = common { base.rules.extend(self.read(&git.join("info/exclude"))); }
+        let dirs: Vec<_> = root.ancestors().take_while(|dir| dir.starts_with(top)).collect();
+        let mut parent = Arc::new(Rules::default());
+        for dir in dirs.into_iter().rev() {
+            parent = self.layer(dir, root, std::mem::take(&mut base), parent);
+        }
+        parent
+    }
+
+    fn layer(&mut self, dir: &Path, root: &Path, mut layer: Rules, parent: Arc<Rules>) -> Arc<Rules> {
+        layer.rules.extend(self.read(&dir.join(".gitignore")));
+        layer.overrides = self.read(&dir.join(".ignore"));
+        if layer.rules.is_empty() && layer.overrides.is_empty() { return parent; }
+        if dir != root { layer.ancestor = format!("{}/", root.strip_prefix(dir).unwrap().display()); }
+        layer.parent = Some(parent);
+        Arc::new(layer)
+    }
+
+    pub fn nested(&mut self, dir: &Path, prefix: usize, parent: Arc<Rules>) -> Arc<Rules> {
+        self.layer(dir, dir, Rules { prefix, ..Rules::default() }, parent)
+    }
+}
+
+#[test]
+fn global_excludes_resolve_home_xdg_and_explicit_config() {
+    let t = crate::tests::Tree::new();
+    let home = t.0.as_path();
+    let xdg = home.join("xdg");
+    assert_eq!(global(home, None, Some(home), None), Some(home.join(".config/git/ignore")));
+    assert_eq!(global(home, None, Some(home), Some(&xdg)), Some(xdg.join("git/ignore")));
+    t.put(".gitconfig", b"[Core]\n excludesFile = \"~/my rules\" # user\n");
+    assert_eq!(global(home, None, Some(home), Some(&xdg)), Some(home.join("my rules")));
+}
