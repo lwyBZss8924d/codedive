@@ -16,6 +16,8 @@ set -euo pipefail
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #if !defined(__linux__) || !defined(__x86_64__) || defined(__ILP32__) || \
@@ -66,6 +68,13 @@ _Static_assert(P_ALL == 0 && P_PID == 1 && WNOHANG == 1 && WEXITED == 4 &&
                WNOWAIT == 0x01000000 && ESRCH == 3 && EINTR == 4 && ECHILD == 10,
                "wait flags and errno");
 
+_Static_assert(SIGHUP == 1 && SIGINT == 2 && SIGQUIT == 3 && SIGUSR1 == 10 &&
+               SIGCONT == 18 && SIGTSTP == 20 && SIGTTIN == 21 && SIGTTOU == 22 &&
+               SIG_BLOCK == 0 && SIG_SETMASK == 2, "terminal guardian signals");
+_Static_assert(WUNTRACED == 2 && TCIFLUSH == 0 && sizeof(struct timespec) == 16 &&
+               offsetof(struct timespec, tv_sec) == 0 && offsetof(struct timespec, tv_nsec) == 8,
+               "terminal guardian wait");
+
 #define MATCH(function, signature) \
     _Static_assert(_Generic(&(function), signature: 1, default: 0), #function " ABI")
 
@@ -99,6 +108,11 @@ MATCH(kill, int (*)(pid_t, int));
 MATCH(syscall, long (*)(long, ...));
 MATCH(getsockopt, int (*)(int, int, int, void *, socklen_t *));
 MATCH(getppid, pid_t (*)(void));
+MATCH(getpgrp, pid_t (*)(void));
+MATCH(getsid, pid_t (*)(pid_t));
+MATCH(tcgetpgrp, pid_t (*)(int));
+_Static_assert(ENOTTY == 25 && ENXIO == 6, "Linux terminal errors");
+MATCH(tcflush, int (*)(int, int));
 MATCH(geteuid, uid_t (*)(void));
 MATCH(fstatvfs, int (*)(int, struct statvfs *));
 C

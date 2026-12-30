@@ -9,30 +9,32 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json message session cli; do
+for unit in json message session tui cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
     if [[ $unit == cli ]]; then root=main; fi
     grep -Fxq '#![dialect(Rust)]' "$src/$root.rt"
-    for path in "$src"/*.rt; do
-        module=$(basename "$path" .rt)
-        sed '1{/^#!\[dialect(Rust)\]$/d;}' "$path" > "$scratch/$unit/$module.rs"
-    done
+    while IFS= read -r -d '' path; do
+        module=${path#"$src"/}
+        mkdir -p "$scratch/$unit/$(dirname "$module")"
+        sed '1{/^#!\[dialect(Rust)\]$/d;}' "$path" > "$scratch/$unit/${module%.rt}.rs"
+    done < <(find "$src" -type f -name '*.rt' -print0)
     if [[ $unit == cli && $(uname -s) == Darwin ]]; then
         # Only the external macOS control needs the Darwin open(2) flag.
         sed -i '' -e 's/NONBLOCK: i32 = 0o4000;/NONBLOCK: i32 = 0x04;/' "$scratch/cli/input.rs"
     fi
     name=codedive_$unit
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
-    if [[ $unit != json ]]; then
+    if [[ $unit != json && $unit != tui ]]; then
         args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib")
     fi
     if [[ $unit == session ]]; then
         args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
     fi
     if [[ $unit == cli ]]; then
-        args+=(--extern "codedive_session=$scratch/libcodedive_session.rlib"
+        args+=(--extern "codedive_tui=$scratch/libcodedive_tui.rlib"
+               --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib" -L "dependency=$scratch")
     fi
     if [[ $unit == cli ]]; then
@@ -67,4 +69,8 @@ if [[ $(uname -s) == Linux ]]; then
     for source in home state local compat fallback; do
         bun crates/codedive-cli/probe/profile.ts "$scratch/print-control" "$source"
     done
+    bun crates/codedive-cli/probe/early.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/terminal-options.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/typing.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"
 fi

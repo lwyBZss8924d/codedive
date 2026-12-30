@@ -17,6 +17,31 @@ printf '%s\n' 'a = 6 * 7' | codedive --offline \
 
 `--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. This build uses unencrypted HTTP. Keep credentials and private material off untrusted networks. The command sends the selected input to the server. It does not execute tool calls or retry a failed turn.
 
+### Chat in a terminal
+
+With a local model listening on port 8080, open a terminal and run
+
+```sh
+codedive ui --local 8080 --model example-model
+```
+
+With the provider files below, run `codedive` on its own. Start typing as soon as `opening>` appears. The prompt changes to `ready>` once the session is attached. The first Enter waits for that connection. The screen shows the latest turn. Use the saved transcript to inspect older turns.
+
+| Key | Effect |
+| --- | --- |
+| Enter | Submit the current draft. An empty draft sends nothing. |
+| Shift+Enter or explicit Kitty Ctrl+J | Insert a line break in terminals that send distinct key codes. |
+| Escape | Cancel the current answer. |
+| Ctrl+C | Cancel an active answer, keep unsent text or exit an idle chat with an empty draft. |
+| Ctrl+Z and then `fg` | Suspend the foreground job and restore its screen. Use Ctrl+_ for undo. |
+| Ctrl+D on an empty draft | Leave the chat running in the background. |
+
+When a manager already exists, its launch settings stay in effect. The terminal checks explicit provider, model, base URL, thinking, system prompt and offline constraints before sending any input. If the manager or worker conflicts with your selection, the draft stays offline. Use a separate private state directory and socket for a different configuration. You can also stop the old manager after checking its active sessions.
+
+Use `codedive list --json` to find a live ID, then `codedive ui --resume ID` to reconnect. A refused prompt stays editable. If the session has not acknowledged a submission within four seconds, the screen disconnects. Check the transcript before sending that prompt again. On a terminal with bracketed paste, a multiline paste enters the draft as a single edit.
+
+Use `--sync` on terminals that support synchronized output. The optional `--catalog` records use of a fresh public catalog snapshot in the private state directory. The context size comes from the selected model's row. Local undated catalogs can supply a size without a benchmark receipt.
+
 ### Choose a provider
 
 For repeated use, create a private `~/.codedive` directory and put these two files there. Both files support comments and trailing commas.
@@ -150,10 +175,14 @@ bun crates/codedive-cli/probe/coexist.ts "$bin"
 for source in home state local compat fallback; do
     bun crates/codedive-cli/probe/profile.ts "$bin" "$source"
 done
+bun crates/codedive-cli/probe/early.ts "$bin"
+bun crates/codedive-cli/probe/terminal-options.ts "$bin"
+bun crates/codedive-cli/probe/typing.ts "$bin" --extended
+bun crates/codedive-cli/probe/guard.ts "$bin" --extended
 ```
 
 Run the manager crash probes inside a disposable Linux container with an init process, a private PID namespace and read-only `/sys`. Run `bun crates/codedive-cli/probe/door-race.ts "$bin" --early-bind` directly under that init to check delayed socket readiness and response loss. A read-only list retries once if the connection closes without any reply bytes. A partial response or a failed mutation requires explicit reconciliation. Use `bun crates/codedive-cli/probe/door.ts "$bin" --extended` and `bun crates/codedive-cli/probe/restart.ts "$bin"`. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).
 
 To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.
 
-The external CI job checks the Rust dialect with a pinned `rustc` and runs unit tests and local probes. The product build uses Rattle. See [SPEC.md](SPEC.md) for the roadmap and [LICENSE](LICENSE) for the license.
+The terminal probes require Linux x86-64, a working `/dev/pts`, Bash, `setsid`, `stty` and glibc with PID file descriptor wrappers. They signal their own processes inside a disposable environment. The external CI job checks the Rust dialect with a pinned `rustc` and runs unit tests and local probes. The product build uses Rattle. See [SPEC.md](SPEC.md) for the roadmap and [LICENSE](LICENSE) for the license.

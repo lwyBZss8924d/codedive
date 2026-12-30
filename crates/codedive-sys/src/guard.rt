@@ -1,0 +1,371 @@
+//! Foreground terminal guardian for the Linux x86-64 glibc ABI.
+
+use crate::{spawn, terminal};
+use std::ffi::{CString, c_char, c_int, c_long, c_short, c_void};
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::ffi::OsStrExt;
+use std::ptr;
+use std::time::{Duration, Instant};
+
+const INPUT: i32 = 0;
+const OUTPUT: i32 = 1;
+const HUP: i32 = 1;
+const INT: i32 = 2;
+const QUIT: i32 = 3;
+const KILL: i32 = 9;
+const RESUMED: i32 = 10; // Private SIGUSR1 acknowledgment.
+const TERM: i32 = 15;
+const CHLD: i32 = 17;
+const CONT: i32 = 18;
+const STOP: i32 = 19;
+const TSTP: i32 = 20;
+const TTIN: i32 = 21;
+const TTOU: i32 = 22;
+const EVENTS: [i32; 6] = [HUP, INT, QUIT, TERM, CHLD, TSTP];
+const SIG_BLOCK: c_int = 0;
+const SIG_SETMASK: c_int = 2;
+const NOHANG_STOPPED: c_int = 1 | 2;
+const TCIFLUSH: c_int = 0;
+const SPAWN_SIGNALS: c_short = 4 | 8;
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?2004h";
+const LEAVE: &[u8] = b"\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h";
+const GRACE: Duration = Duration::from_millis(250);
+const OUTPUT_LIMIT: Duration = Duration::from_millis(200);
+type SignalSet = [u64; 16];
+type SignalInfo = [u64; 16];
+
+#[repr(C)]
+struct Timespec { seconds: c_long, nanoseconds: c_long }
+
+unsafe extern "C" {
+    fn getpgrp() -> c_int;
+    fn getppid() -> c_int;
+    fn getsid(pid: c_int) -> c_int;
+    fn tcgetpgrp(fd: c_int) -> c_int;
+    fn tcflush(fd: c_int, queue: c_int) -> c_int;
+    fn sigprocmask(how: c_int, set: *const u64, old: *mut u64) -> c_int;
+    fn sigaction(signal: c_int, action: *const c_void, old: *mut c_void) -> c_int;
+    fn sigtimedwait(set: *const c_void, info: *mut c_void, timeout: *const Timespec) -> c_int;
+    fn kill(pid: c_int, signal: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn posix_spawnattr_init(storage: *mut c_void) -> c_int;
+    fn posix_spawnattr_destroy(storage: *mut c_void) -> c_int;
+    fn posix_spawnattr_setsigdefault(storage: *mut c_void, mask: *const c_void) -> c_int;
+    fn posix_spawnattr_setsigmask(storage: *mut c_void, mask: *const c_void) -> c_int;
+    fn posix_spawnattr_setflags(storage: *mut c_void, flags: c_short) -> c_int;
+}
+
+fn invalid(message: &'static str) -> io::Error { io::Error::new(ErrorKind::InvalidInput, message) }
+
+fn syscall(status: i32) -> io::Result<()> {
+    if status == 0 { Ok(()) } else { Err(spawn::last_error()) }
+}
+
+fn spawn_status(status: i32) -> io::Result<()> {
+    if status == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(status)) }
+}
+
+fn signal_set(signals: &[i32]) -> SignalSet {
+    let mut set = [0u64; 16];
+    for &signal in signals { set[0] |= 1u64 << (signal - 1); }
+    set
+}
+
+struct Signals { saved_mask: SignalSet, saved_chld: Option<[u64; 19]> }
+
+impl Signals {
+    fn block() -> io::Result<Self> {
+        let mut blocked = signal_set(&EVENTS);
+        blocked[0] |= signal_set(&[TTOU])[0];
+        let mut saved_mask = [0u64; 16];
+        syscall(unsafe { sigprocmask(SIG_BLOCK, blocked.as_ptr().cast(), saved_mask.as_mut_ptr().cast()) })?;
+        let mut signals = Self { saved_mask, saved_chld: None };
+        let mut saved = [0u64; 19];
+        let default = [0u64; 19];
+        syscall(unsafe { sigaction(CHLD, default.as_ptr().cast(), saved.as_mut_ptr().cast()) })?;
+        signals.saved_chld = Some(saved);
+        Ok(signals)
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        if let Some(saved) = &self.saved_chld {
+            let _ = unsafe { sigaction(CHLD, saved.as_ptr().cast(), ptr::null_mut()) };
+        }
+        let _ = unsafe { sigprocmask(SIG_SETMASK, self.saved_mask.as_ptr().cast(), ptr::null_mut()) };
+    }
+}
+
+fn received(set: &SignalSet, timeout: Option<Duration>, info: Option<&mut SignalInfo>) -> io::Result<Option<i32>> {
+    let spec = timeout.map(|time| Timespec {
+        seconds: time.as_secs() as c_long, nanoseconds: time.subsec_nanos() as c_long,
+    });
+    let until = spec.as_ref().map_or(ptr::null(), |ts| ts as *const Timespec);
+    let info = info.map_or(ptr::null_mut(), |storage| storage.as_mut_ptr().cast());
+    let signal = unsafe { sigtimedwait(set.as_ptr().cast(), info, until) };
+    if signal > 0 { return Ok(Some(signal)); }
+    let error = spawn::last_error();
+    if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) { Ok(None) } else { Err(error) }
+}
+
+fn foreground(fd: i32) -> io::Result<bool> {
+    let group = unsafe { tcgetpgrp(fd) };
+    if group < 0 {
+        let error = spawn::last_error();
+        // A PTY harness can supply a real slave without assigning it to
+        // a controlling session. Never treat a pipe or a background job
+        // on a controlling terminal as such a slave.
+        if error.raw_os_error() == Some(25) && terminal::is_terminal(fd) {
+            return Ok(matches!(File::open("/dev/tty"), Err(e) if e.raw_os_error() == Some(6)));
+        }
+        return Err(error);
+    }
+    Ok(group == unsafe { getpgrp() })
+}
+
+struct Screen { raw: Option<terminal::RawTerminal>, output: File, visible: bool }
+
+impl Screen {
+    fn emit(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + OUTPUT_LIMIT;
+        while !bytes.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !terminal::multiplex(&[(self.output.as_raw_fd(), false, true)], left)?[0].1 {
+                return Err(io::Error::new(ErrorKind::TimedOut, "terminal display write timed out"));
+            }
+            match self.output.write(bytes) {
+                Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "terminal display write stalled")),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self) -> io::Result<()> {
+        self.raw = Some(terminal::RawTerminal::enter(INPUT)?);
+        self.visible = true;
+        self.emit(ENTER)
+    }
+
+    fn leave(&mut self, discard: bool) -> io::Result<()> {
+        let display = if self.visible { self.emit(LEAVE) } else { Ok(()) };
+        if display.is_ok() { self.visible = false; }
+        let discard = discard && self.raw.is_some();
+        let first = if discard { syscall(unsafe { tcflush(INPUT, TCIFLUSH) }) } else { Ok(()) };
+        let restored = self.raw.as_mut().map_or(Ok(()), |mode| mode.restore());
+        if restored.is_ok() { self.raw = None; }
+        let last = if discard { syscall(unsafe { tcflush(INPUT, TCIFLUSH) }) } else { Ok(()) };
+        restored.and(last).and(first).and(display)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) { let _ = self.leave(true); }
+}
+
+fn c_string(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| invalid("NUL in screen argv or environment"))
+}
+
+fn pointers(strings: &[CString]) -> Vec<*const c_char> {
+    let mut result: Vec<_> = strings.iter().map(|text| text.as_c_str().as_ptr()).collect();
+    result.push(ptr::null());
+    result
+}
+
+fn spawn_screen(args: &[String], socket: UnixStream) -> io::Result<Child> {
+    let image = c_string(format!("/proc/{}/exe", std::process::id()).as_bytes())?;
+    let name = std::env::args_os().next().ok_or_else(|| invalid("screen argv[0] is unavailable"))?;
+    let mut strings = vec![c_string(name.as_os_str().as_bytes())?];
+    for argument in args { strings.push(c_string(argument.as_bytes())?); }
+    // The screen receives structural options and an attached session by
+    // descriptor. Model configuration stays with the launcher.
+    let environment: Vec<CString> = Vec::new();
+    let copies = [io::stdin().as_fd().try_clone_to_owned()?, io::stdout().as_fd().try_clone_to_owned()?,
+                  io::stderr().as_fd().try_clone_to_owned()?, socket.into()];
+    let dir = c_string(b".")?;
+    let argv = pointers(&strings);
+    let envp = pointers(&environment);
+    let mut attributes = [0u64; 48];
+    let attr = attributes.as_mut_ptr().cast::<c_void>();
+    spawn_status(unsafe { posix_spawnattr_init(attr) })?;
+    let result = (|| {
+        let defaults = signal_set(&[HUP, INT, QUIT, RESUMED, TERM, CHLD, CONT, TSTP, TTIN, TTOU]);
+        let blocked = signal_set(&[RESUMED]);
+        unsafe {
+            spawn_status(posix_spawnattr_setsigdefault(attr, defaults.as_ptr().cast()))?;
+            spawn_status(posix_spawnattr_setsigmask(attr, blocked.as_ptr().cast()))?;
+            spawn_status(posix_spawnattr_setflags(attr, SPAWN_SIGNALS))?;
+        }
+        let pid = spawn::spawn_with_actions(attr, &image, &dir, &argv, &envp, &copies)?;
+        Ok(Child { pid })
+    })();
+    let _ = unsafe { posix_spawnattr_destroy(attr) };
+    result
+}
+
+struct Child { pid: i32 }
+
+impl Child {
+    fn send(&self, signal: i32) -> io::Result<()> {
+        if self.pid == 0 || unsafe { kill(self.pid, signal) } == 0 { return Ok(()); }
+        let error = spawn::last_error();
+        if error.raw_os_error() == Some(3) { Ok(()) } else { Err(error) }
+    }
+
+    fn event(&mut self) -> io::Result<Option<i32>> {
+        loop {
+            let mut raw = 0;
+            let result = unsafe { waitpid(self.pid, &mut raw, NOHANG_STOPPED) };
+            if result == 0 { return Ok(None); }
+            if result == self.pid {
+                if raw & 255 != 127 { self.pid = 0; }
+                return Ok(Some(raw));
+            }
+            let error = spawn::last_error();
+            if error.raw_os_error() == Some(10) { self.pid = 0; }
+            if error.kind() != ErrorKind::Interrupted { return Err(error); }
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        if self.pid > 1 {
+            let _ = self.send(KILL);
+            spawn::wait_until_reaped(self.pid);
+        }
+    }
+}
+
+fn stop_self() -> io::Result<()> { syscall(unsafe { kill(std::process::id() as i32, STOP) }) }
+
+fn stop_job() -> io::Result<()> {
+    let group = unsafe { getpgrp() };
+    if unsafe { tcgetpgrp(INPUT) } != group { return stop_self(); }
+    let session = unsafe { getsid(0) };
+    if session < 0 { return Err(spawn::last_error()); }
+    // A job wrapper can lead our group. Keep the controlling-session group
+    // outside the stop unless the guardian itself leads that session.
+    if group > 1 && (group != session || group == std::process::id() as i32) {
+        syscall(unsafe { kill(-group, STOP) })
+    } else {
+        stop_self()
+    }
+}
+
+fn pause(screen: &mut Screen, child: &Child) -> io::Result<()> {
+    screen.leave(true)?;
+    loop {
+        stop_job()?;
+        if foreground(INPUT)? { break; }
+    }
+    screen.enter()?;
+    child.send(RESUMED)?;
+    child.send(CONT)
+}
+
+fn watch(child: &mut Child, screen: &mut Screen) -> io::Result<i32> {
+    let events = signal_set(&EVENTS);
+    let mut terminating = None;
+    let mut suspend_requested = false;
+    let mut due: Option<Instant> = None;
+    loop {
+        if let Some(raw) = child.event()? {
+            if raw & 255 == 127 {
+                if terminating.is_some() { child.send(CONT)?; }
+                else if suspend_requested || (raw >> 8) & 255 == TSTP {
+                    suspend_requested = false;
+                    pause(screen, child)?;
+                }
+                continue;
+            }
+            let signal = raw & 127;
+            return Ok(terminating.map_or_else(|| if signal == 0 { (raw >> 8) & 255 } else { 128 + signal },
+                                              |signal| 128 + signal));
+        }
+        let left = due.map(|end| end.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|time| time.is_zero()) {
+            child.send(KILL)?;
+            screen.leave(true)?;
+            due = None;
+            continue;
+        }
+        match received(&events, left, None)? {
+            Some(TSTP) if terminating.is_none() => {
+                suspend_requested = true;
+                child.send(STOP)?;
+            }
+            Some(signal @ (HUP | INT | QUIT | TERM)) if terminating.is_none() => {
+                child.send(signal)?;
+                child.send(CONT)?;
+                terminating = Some(signal);
+                due = Some(Instant::now() + GRACE);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Run once in the foreground launcher before starting other threads.
+/// Arguments begin with the private screen mode and omit argv[0].
+pub fn run(args: &[String], link: impl FnOnce(UnixStream) + Send + 'static) -> io::Result<i32> {
+    if args.first().map(String::as_str) != Some("__screen") {
+        return Err(invalid("missing private screen mode"));
+    }
+    let _signals = Signals::block()?;
+    if !foreground(INPUT)? || !foreground(OUTPUT)? { return Err(invalid("screen requires the foreground tty")); }
+    let output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let mut screen = Screen { raw: None, output, visible: false };
+    screen.enter()?;
+    let (owner, remote) = UnixStream::pair()?;
+    let mut child = spawn_screen(args, remote)?;
+    std::thread::Builder::new().spawn(move || link(owner))?;
+    let result = watch(&mut child, &mut screen);
+    if result.is_err() { let _ = child.send(KILL); }
+    let cleanup = screen.leave(!matches!(result, Ok(0)));
+    let code = result?;
+    cleanup?;
+    Ok(code)
+}
+
+/// Stop the screen and return after the parent has reclaimed its tty and
+/// restored the alternate screen. The caller then redraws.
+pub fn suspend() -> io::Result<()> {
+    let ready = signal_set(&[RESUMED]);
+    let mut mask = [0u64; 16];
+    syscall(unsafe { sigprocmask(SIG_BLOCK, ptr::null(), mask.as_mut_ptr().cast()) })?;
+    let parent = unsafe { getppid() };
+    if mask[0] & ready[0] == 0 || parent <= 1 { return Err(invalid("screen guardian is unavailable")); }
+    let _ = received(&ready, Some(Duration::ZERO), None)?;
+    syscall(unsafe { kill(parent, TSTP) })?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || unsafe { getppid() } != parent {
+            return Err(io::Error::new(ErrorKind::TimedOut, "screen guardian did not resume"));
+        }
+        let mut info = [0u64; 16];
+        if received(&ready, Some(left), Some(&mut info))? == Some(RESUMED)
+            && (info[2] & 0xffff_ffff) as i32 == parent
+        {
+            return Ok(());
+        }
+    }
+}
+
+pub fn channel() -> io::Result<UnixStream> {
+    let mut mask = [0u64; 16];
+    syscall(unsafe { sigprocmask(SIG_BLOCK, ptr::null(), mask.as_mut_ptr().cast()) })?;
+    if mask[0] & signal_set(&[RESUMED])[0] == 0 || crate::monitor::peer_pid(3)? != unsafe { getppid() } {
+        return Err(invalid("missing screen guardian"));
+    }
+    // The launcher maps exactly one private control descriptor beyond stderr.
+    Ok(unsafe { UnixStream::from_raw_fd(3) })
+}
