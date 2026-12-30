@@ -1,0 +1,1110 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Session-facing JSON and RPC modes. Only the pump owns stdout.
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::SessionRow;
+pub use rpc_policy::{accept_seq, lifecycle, next_seq};
+pub use rpc_wire::{Delta, Event, Tool};
+use rpc_wire::unique;
+use std::io::{self, Error, ErrorKind, Read, Write};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread;
+use std::time::Duration;
+
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+fn invalid(reason: &'static str) -> Error { Error::new(ErrorKind::InvalidData, reason) }
+
+/// Parsed once, retaining all payload fields, including images and streamingBehavior.
+pub struct Command {
+    doc: Document,
+    verb: String,
+}
+
+impl Command {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_LINE_BYTES { return Err("Failed to parse command: line too long".to_string()); }
+        let doc = Document::parse_bytes(bytes).map_err(|e| format!("Failed to parse command: {}", e))?;
+        if !unique(doc.root()) { return Err("Failed to parse command: duplicate key".to_string()); }
+        let verb = doc.root().get("type").and_then(Value::text)
+            .ok_or_else(|| "Invalid command: expected an object with a string type".to_string())?;
+        Ok(Self { doc, verb })
+    }
+
+    pub fn verb(&self) -> &str { &self.verb }
+    pub fn operation(&self) -> &str {
+        if self.verb == "cancel" { "abort" } else { self.verb() }
+    }
+    pub fn payload(&self) -> Value<'_> { self.doc.root() }
+    pub fn id(&self) -> Option<Value<'_>> {
+        self.payload().get("id").filter(|v| v.kind() != Kind::Null)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let v = self.payload();
+        let string = |key: &str| v.get(key).and_then(Value::text)
+            .ok_or_else(|| format!("{} requires a {}", self.verb, key));
+        match self.verb() {
+            "prompt" | "steer" | "follow_up" => { string("message")?; }
+            "set_model" => { string("provider")?; string("modelId")?; }
+            "set_thinking_level" => { string("level")?; }
+            "set_steering_mode" | "set_follow_up_mode" => {
+                if !matches!(string("mode")?.as_str(), "all" | "one-at-a-time") {
+                    return Err("Invalid queue mode".to_string());
+                }
+            }
+            "set_auto_compaction" | "set_auto_retry" => {
+                if v.get("enabled").and_then(Value::boolean).is_none() {
+                    return Err(format!("{} requires enabled", self.verb));
+                }
+            }
+            "switch_session" => { string("sessionPath")?; }
+            "fork" => { string("entryId")?; }
+            "set_session_name" => { string("name")?; }
+            "compact" => {
+                if v.get("customInstructions").is_some_and(|s| s.kind() != Kind::String) {
+                    return Err("Invalid customInstructions".to_string());
+                }
+            }
+            "abort" | "cancel" | "get_state" | "get_messages" | "get_last_assistant_text" |
+            "get_session_stats" | "get_commands" | "get_fork_messages" | "get_available_models" |
+            "new_session" | "cycle_model" | "cycle_thinking_level" | "abort_retry" | "refine" |
+            "clone" | "export_html" | "list_schedules" | "list_heartbeats" | "get_heartbeat" |
+            "add_schedule" | "cancel_schedule" | "set_heartbeat" | "update_heartbeat" | "manage_heartbeat" |
+            "send_message" | "agent_messages_status" | "agent_messages_pause" | "agent_messages_resume" |
+            "agent_messages_clear" | "observe" | "unobserve" | "bash" | "abort_bash" => {}
+            other => return Err(format!("Unknown command: {}", other)),
+        }
+        Ok(())
+    }
+}
+
+/// None omits data. A document containing JSON null keeps the data field.
+pub type Reply = Result<Option<Document>, String>;
+
+pub enum Poll {
+    Response(Command, Reply),
+    Event(u64, Event),
+    /// A command is still running, even if there are currently no bytes on the wire.
+    Busy,
+    /// All admitted work settled and its final events have been returned.
+    Idle,
+}
+
+pub trait Session {
+    /// Submit without waiting. Signal abort on the control path even with requests outstanding.
+    /// Return each original command exactly once in Poll::Response at admission.
+    fn submit(&mut self, command: Command) -> io::Result<()>;
+    /// Nonblocking, in connection publication order.
+    fn poll(&mut self) -> io::Result<Poll>;
+}
+
+pub struct Output<W> {
+    writer: W,
+    last: Option<u64>,
+    agent_open: bool,
+}
+
+impl<W: Write> Output<W> {
+    pub fn new(writer: W) -> Self { Self { writer, last: None, agent_open: false } }
+    pub fn last_seq(&self) -> Option<u64> { self.last }
+
+    fn line(&mut self, body: &str) -> io::Result<()> {
+        self.writer.write_all(body.as_bytes())?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()
+    }
+
+    pub fn emit(&mut self, event: &Event) -> io::Result<u64> {
+        let seq = u64::try_from(next_seq(self.last.unwrap_or(0))).map_err(|_| invalid("event sequence exhausted"))?;
+        self.forward(seq, event)?;
+        Ok(seq)
+    }
+
+    pub fn forward(&mut self, sequence: u64, event: &Event) -> io::Result<()> {
+        if self.last.is_some_and(|last| !accept_seq(last, sequence)) {
+            return Err(invalid("duplicate or out-of-order event"));
+        }
+        self.line(event.raw())?;
+        self.last = Some(sequence);
+        match event.kind() {
+            "agent_start" => self.agent_open = true,
+            "agent_end" => self.agent_open = false,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, command: Option<&Command>, reply: Reply) -> io::Result<()> {
+        let id = command.and_then(Command::id).map(|v| format!(r#""id":{},"#, v.raw())).unwrap_or_default();
+        let name = command.map(Command::verb).unwrap_or("parse");
+        let tail = match reply {
+            Ok(None) => String::new(),
+            Ok(Some(ref data)) => format!(r#","data":{}"#, data.root().raw()),
+            Err(ref message) => format!(r#","error":{}"#, quote(message)),
+        };
+        let (error, _) = lifecycle(reply.is_err(), false, false);
+        let body = format!(r#"{{{}"type":"response","command":{},"success":{}{}}}"#,
+            id, quote(name), !error, tail);
+        self.line(&body.replace(['\n', '\r'], " "))
+    }
+
+}
+
+enum Frame {
+    Line(Vec<u8>),
+    TooLong,
+    Failed(Error),
+    Eof,
+}
+
+/// Keep at most one bounded line under construction. Discard an oversized tail up to LF.
+fn read_frames(mut input: impl Read, tx: SyncSender<Frame>) {
+    let mut buffer = [0; 8192];
+    let mut line = Vec::new();
+    let mut over = false;
+    loop {
+        let count = match input.read(&mut buffer) {
+            Ok(0) => {
+                if over { let _ = tx.send(Frame::TooLong); }
+                else if !line.is_empty() { let _ = tx.send(Frame::Line(line)); }
+                let _ = tx.send(Frame::Eof);
+                return;
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => { let _ = tx.send(Frame::Failed(e)); return; }
+        };
+        for &b in &buffer[..count] {
+            if b == b'\n' {
+                if line.last() == Some(&b'\r') { line.pop(); }
+                let frame = if over { Frame::TooLong } else { Frame::Line(std::mem::take(&mut line)) };
+                if tx.send(frame).is_err() { return; }
+                over = false;
+            } else if !over {
+                if line.len() >= MAX_LINE_BYTES && !(line.len() == MAX_LINE_BYTES && b == b'\r') {
+                    over = true;
+                    line.clear();
+                } else {
+                    line.push(b);
+                }
+            }
+        }
+    }
+}
+
+const WAIT_MS: u64 = 3;
+
+/// Drive one connection. A waiting stdin reader cannot block asynchronous session events.
+pub fn rpc<R: Read + Send + 'static>(input: R, writer: impl Write, session: &mut impl Session) -> io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel(4);
+    let reader = thread::spawn(move || read_frames(input, tx));
+    let mut out = Output::new(writer);
+    let mut eof = false;
+    let mut pending = 0usize;
+    let mut prompts = 0usize;
+    let mut buffered = std::collections::VecDeque::new();
+    loop {
+        let step = if prompts == 0 && !buffered.is_empty() {
+            buffered.pop_front().ok_or_else(|| invalid("event buffer"))?
+        } else { session.poll()? };
+        let (active, wait) = match step {
+            Poll::Event(seq, event) => {
+                if event.kind() == "session" { return Err(invalid("unexpected RPC session header")); }
+                if prompts == 0 {
+                    out.forward(seq, &event)?;
+                } else {
+                    if buffered.len() >= 256 { return Err(invalid("prompt admission backlog")); }
+                    buffered.push_back(Poll::Event(seq, event));
+                }
+                (true, 0)
+            }
+            Poll::Response(command, reply) => {
+                pending = pending.checked_sub(1).ok_or_else(|| invalid("unexpected response"))?;
+                if command.verb() == "prompt" {
+                    prompts = prompts.checked_sub(1).ok_or_else(|| invalid("unexpected prompt response"))?;
+                }
+                out.reply(Some(&command), reply)?;
+                (true, 0)
+            }
+            Poll::Busy => (true, WAIT_MS),
+            Poll::Idle if pending != 0 || out.agent_open => return Err(invalid("session reported idle before draining")),
+            Poll::Idle => (false, WAIT_MS),
+        };
+        if lifecycle(false, eof, active).1 { break; }
+        if eof {
+            if wait != 0 { thread::sleep(Duration::from_millis(wait)); }
+            continue;
+        }
+        let parsed = match rx.recv_timeout(Duration::from_millis(wait)) {
+            Ok(Frame::Eof) => { eof = true; continue; }
+            Ok(Frame::Line(bytes)) => Command::parse(&bytes),
+            Ok(Frame::TooLong) => Err("Failed to parse command: line too long".to_string()),
+            Ok(Frame::Failed(e)) => return Err(e),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err(invalid("stdin reader stopped")),
+        };
+        let command = match parsed {
+            Ok(command) => command,
+            Err(reason) => { out.reply(None, Err(reason))?; continue; }
+        };
+        if let Err(reason) = command.validate() {
+            out.reply(Some(&command), Err(reason))?;
+        } else if pending > 256 || (pending == 256 && command.operation() != "abort") {
+            out.reply(Some(&command), Err("Too many pending commands".to_string()))?;
+        } else {
+            if command.verb() == "prompt" { prompts += 1; }
+            session.submit(command)?;
+            pending += 1;
+        }
+    }
+    let _ = reader.join();
+    Ok(())
+}
+
+/// Print mode sends no RPC replies. Outside retry backoff the caller maps an interrupt to 130.
+pub fn json(
+    writer: impl Write, session: &mut impl Session, header: &SessionRow, prompt: &str,
+    mut interrupted: impl FnMut() -> bool,
+) -> io::Result<i32> {
+    let mut out = Output::new(writer);
+    out.line(Event::session(header)?.raw())?;
+    let cmd = format!(r#"{{"type":"prompt","message":{}}}"#, quote(prompt));
+    let command = Command::parse(cmd.as_bytes()).map_err(Error::other)?;
+    session.submit(command)?;
+    let mut admitted = false;
+    loop {
+        if interrupted() {
+            session.submit(Command::parse(br#"{"type":"abort"}"#).map_err(Error::other)?)?;
+            return Ok(130);
+        }
+        match session.poll()? {
+            Poll::Event(seq, event) => {
+                if event.kind() == "session" { return Err(invalid("duplicate session header")); }
+                out.forward(seq, &event)?;
+            }
+            Poll::Busy => thread::sleep(Duration::from_millis(WAIT_MS)),
+            Poll::Response(command, reply) => {
+                if admitted || command.verb() != "prompt" { return Err(invalid("unexpected print response")); }
+                reply.map_err(Error::other)?;
+                admitted = true;
+            }
+            Poll::Idle if admitted && !out.agent_open => return Ok(0),
+            Poll::Idle => return Err(invalid("incomplete print response")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::Cursor;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Instant;
+
+    const HEADER: &str = r#"{"type":"session","version":3,"id":"sample","timestamp":"2030-01-01T00:00:00Z","cwd":".","rlmDepth":0}"#;
+    const PROMPT: &str = r#"{"id":"p","type":"prompt","message":"hi"}"#;
+    const STATE: &str = r#"{"id":7,"type":"get_state"}"#;
+    const MESSAGES: &str = r#"{"type":"get_messages"}"#;
+    const USER: &str = r#"{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1}"#;
+    const TEXT: &str = r#"{"role":"assistant","content":[{"type":"text","text":"hello"}],"api":"local","provider":"test","model":"demo","usage":{"input":3,"output":2,"cacheRead":4,"cacheWrite":1,"totalTokens":10,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":2}"#;
+
+    fn row(raw: &str) -> SessionRow {
+        SessionRow::parse(&format!(r#"{{"type":"message","message":{}}}"#, raw)).unwrap()
+    }
+
+    fn lines(bytes: &[u8]) -> Vec<Document> {
+        assert!(!bytes.contains(&b'\r'));
+        assert!(bytes.is_empty() || bytes.last() == Some(&b'\n'));
+        std::str::from_utf8(bytes).unwrap().split_terminator('\n').map(|s| {
+            let doc = Document::parse(s).unwrap();
+            assert!(unique(doc.root()) && doc.root().kind() == Kind::Object);
+            doc
+        }).collect()
+    }
+
+    fn field(v: Value<'_>, key: &str) -> String { v.get(key).unwrap().text().unwrap() }
+
+    fn types(docs: &[Document]) -> Vec<String> {
+        docs.iter().map(|d| field(d.root(), "type")).collect()
+    }
+
+    fn success(v: Value<'_>) -> bool { v.get("success").unwrap().boolean().unwrap() }
+
+    fn recorded(aborted: bool) -> Vec<Event> {
+        // Normalized local capture. Retain the harness digest pair without any private content.
+        let custom = row(r#"{"role":"custom","customType":"harness_digest","content":"sample","display":false,"details":{},"timestamp":0}"#);
+        let user = row(USER);
+        let start = row(&TEXT.replace("hello", ""));
+        let text = row(TEXT);
+        let final_row = if aborted {
+            row(&TEXT.replace(r#""stop""#, r#""aborted","errorMessage":"Request was aborted""#))
+        } else { row(TEXT) };
+        let digest = custom.message().unwrap();
+        let u = user.message().unwrap();
+        let a = start.message().unwrap();
+        let b = text.message().unwrap();
+        let z = final_row.message().unwrap();
+        let mut frames = vec![
+            Event::agent_start().unwrap(), Event::turn_start().unwrap(),
+            Event::message_start(digest).unwrap(), Event::message_end(digest).unwrap(),
+            Event::message_start(u).unwrap(), Event::message_end(u).unwrap(),
+            Event::message_start(a).unwrap(), Event::update(a, 0, Delta::TextStart).unwrap(),
+            Event::update(b, 0, Delta::Text("hello")).unwrap(),
+        ];
+        if !aborted { frames.push(Event::update(b, 0, Delta::TextEnd("hello")).unwrap()); }
+        frames.push(Event::message_end(z).unwrap());
+        frames.push(Event::turn_end(z, &[]).unwrap());
+        frames.push(Event::agent_end(&[digest, u, z], aborted).unwrap());
+        frames
+    }
+
+    #[derive(Default)]
+    struct Script {
+        requested: Vec<String>,
+        next: VecDeque<Poll>,
+        ready: VecDeque<Poll>,
+        cancelled: usize,
+        hold: Option<TcpStream>,
+    }
+
+    impl Script {
+        fn with(events: Vec<Event>) -> Self {
+            let mut script = Self::default();
+            for (i, event) in events.into_iter().enumerate() {
+                script.next.push_back(Poll::Event(i as u64 + 1, event));
+            }
+            script
+        }
+    }
+
+    impl Script {
+        fn request(&mut self, cmd: &Command) -> Reply {
+            self.requested.push(cmd.payload().raw().to_string());
+            let data = match cmd.verb() {
+                "prompt" => {
+                    if let Some(peer) = &mut self.hold { peer.write_all(b"R").unwrap(); }
+                    self.ready.append(&mut self.next);
+                    return Ok(None);
+                }
+                "get_state" => r#"{"isStreaming":false,"isCompacting":false,"messageCount":0,"sessionActions":{"queuedCount":0,"steering":[],"followUps":[]}}"#,
+                "get_messages" => r#"{"messages":[]}"#,
+                "cycle_model" => "null",
+                "set_model" => r#"{"provider":"example","id":"small"}"#,
+                "get_commands" => "{\n\"commands\":\r\n[]}",
+                "compact" => r#"{"summary":"done"}"#,
+                "bash" => return Err("unavailable\nin this session".to_string()),
+                _ => return Ok(None),
+            };
+            Ok(Some(Document::parse(data).unwrap()))
+        }
+
+        fn abort(&mut self) -> Result<(), String> {
+            self.cancelled += 1;
+            if let Some(peer) = self.hold.take() { peer.shutdown(Shutdown::Both).unwrap(); }
+            Ok(())
+        }
+
+    }
+
+    impl Session for Script {
+        fn submit(&mut self, command: Command) -> io::Result<()> {
+            let reply = if command.operation() == "abort" {
+                self.abort().map(|()| None)
+            } else { self.request(&command) };
+            self.ready.push_front(Poll::Response(command, reply));
+            Ok(())
+        }
+
+        fn poll(&mut self) -> io::Result<Poll> {
+            if let Some(step) = self.ready.pop_front() { return Ok(step); }
+            Ok(if self.hold.is_some() { Poll::Busy } else { Poll::Idle })
+        }
+    }
+
+    fn exchange(input: &[u8], script: &mut Script) -> Vec<Document> {
+        let mut bytes = Vec::new();
+        rpc(Cursor::new(input.to_vec()), &mut bytes, script).unwrap();
+        lines(&bytes)
+    }
+
+    fn send(input: &str) -> Vec<Document> {
+        exchange(input.as_bytes(), &mut Script::default())
+    }
+
+    fn between(bad: &[u8]) -> Document {
+        let mut input = format!("{}\n", STATE).into_bytes();
+        input.extend_from_slice(bad);
+        input.extend_from_slice(format!("\n{}\n", MESSAGES).as_bytes());
+        let mut s = Script::default();
+        let mut replies = exchange(&input, &mut s);
+        assert_eq!(replies.len(), 3);
+        assert_eq!(s.requested.len(), 2);
+        assert!(success(replies[0].root()) && !success(replies[1].root()) && success(replies[2].root()));
+        replies.remove(1)
+    }
+
+    #[test]
+    fn malformed_never_exits_open_input() {
+        for active in [true, false] { assert_eq!(lifecycle(true, false, active), (true, false)); }
+    }
+
+    #[test]
+    fn eof_iff_idle() {
+        for error in [true, false] {
+            assert_eq!(lifecycle(error, true, true), (error, false));
+            assert_eq!(lifecycle(error, true, false), (error, true));
+        }
+    }
+
+    #[test]
+    fn successor_does_not_wrap() {
+        assert_eq!(next_seq(0), 1);
+        assert_eq!(next_seq(u64::MAX), 1u128 << 64);
+    }
+
+    #[test]
+    fn strict_sequence_allows_gaps() {
+        assert!(accept_seq(7, 99));
+        assert!(!accept_seq(99, 99) && !accept_seq(99, 7));
+    }
+
+    #[test]
+    fn idle_eof_has_no_banner() { assert!(send("").is_empty()); }
+
+    #[test]
+    fn malformed_json_preserves_next_command() {
+        let response = between(b"{bad");
+        assert_eq!(field(response.root(), "command"), "parse");
+        assert!(field(response.root(), "error").starts_with("Failed to parse command:"));
+    }
+
+    #[test]
+    fn invalid_utf8_recovers() { between(b"{\"type\":\"\xf0\x9f"); }
+
+    #[test]
+    fn truncated_json_at_eof() {
+        let docs = send("{\"type\":");
+        assert!(docs.len() == 1 && !success(docs[0].root()));
+    }
+
+    #[test]
+    fn empty_and_whitespace_frames_report_once_each() {
+        let docs = send("\n\n \t\r\n");
+        assert_eq!(docs.len(), 3);
+        assert!(docs.iter().all(|d| !success(d.root())));
+    }
+
+    #[test]
+    fn missing_and_invalid_types() {
+        for raw in ["{}", "true", "null", "[]", "{\"type\":4}"] {
+            let d = between(raw.as_bytes());
+            assert_eq!(field(d.root(), "error"), "Invalid command: expected an object with a string type");
+        }
+    }
+
+    #[test]
+    fn duplicate_command_or_id_is_ambiguous() {
+        for raw in [r#"{"type":"prompt","type":"cancel"}"#, r#"{"type":"get_state","id":1,"\u0069d":2}"#] {
+            let d = between(raw.as_bytes());
+            assert!(d.root().get("id").is_none());
+            assert!(field(d.root(), "error").contains("duplicate"));
+        }
+    }
+
+    #[test]
+    fn nested_duplicate_keys_inside_arrays() {
+        between(br#"{"type":"get_state","args":[{"a":1,"\u0061":2}]}"#);
+    }
+
+    #[test]
+    fn unknown_verb_preserves_correlation() {
+        let d = between(br#"{"type":"mystery","id":"q"}"#);
+        assert_eq!(d.raw(), r#"{"id":"q","type":"response","command":"mystery","success":false,"error":"Unknown command: mystery"}"#);
+    }
+
+    #[test]
+    fn unknown_with_controls_cannot_inject_an_output_line() {
+        let d = between(br#"{"type":"bad\r\n\"","id":"\n"}"#);
+        assert_eq!(field(d.root(), "id"), "\n");
+        assert_eq!(field(d.root(), "command"), "bad\r\n\"");
+    }
+
+    #[test]
+    fn parse_failure_omits_input_text() {
+        let d = between(b"personal text");
+        assert!(!d.raw().contains("personal"));
+    }
+
+    #[test]
+    fn oversized_line_is_discarded_through_lf() {
+        let mut raw = vec![b' '; MAX_LINE_BYTES + 9];
+        raw.extend_from_slice(br#"{"type":"abort"}"#);
+        let d = between(&raw);
+        assert!(field(d.root(), "error").contains("too long"));
+    }
+
+    #[test]
+    fn oversized_last_line_still_gets_one_error() {
+        let docs = exchange(&vec![b'x'; MAX_LINE_BYTES + 1], &mut Script::default());
+        assert_eq!(docs.len(), 1);
+        assert!(!success(docs[0].root()));
+    }
+
+    #[test]
+    fn exact_size_limit_is_inclusive() {
+        let mut raw = STATE.as_bytes().to_vec();
+        raw.resize(MAX_LINE_BYTES, b' ');
+        assert!(success(exchange(&raw, &mut Script::default())[0].root()));
+    }
+
+    struct Bytes(Cursor<Vec<u8>>);
+    impl Read for Bytes {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> { self.0.read(&mut dst[..1]) }
+    }
+
+    #[test]
+    fn fragmented_utf8_crlf_and_no_final_lf() {
+        let input = format!("{{\"type\":\"prompt\",\"message\":\"🐈\\nβ\"}}\r\n{}", STATE);
+        let mut bytes = Vec::new();
+        let mut s = Script::default();
+        rpc(Bytes(Cursor::new(input.into_bytes())), &mut bytes, &mut s).unwrap();
+        assert_eq!(lines(&bytes).len(), 2);
+        assert!(s.requested[0].contains("🐈\\nβ"));
+    }
+
+    #[test]
+    fn command_order_across_channel_backpressure() {
+        let raw = (0..48).map(|i| format!("{{\"type\":\"get_state\",\"id\":{}}}\n", i)).collect::<String>();
+        let docs = send(&raw);
+        assert_eq!(docs.len(), 48);
+        for (i, d) in docs.iter().enumerate() {
+            assert_eq!(d.root().get("id").unwrap().unsigned(), Some(i as u64));
+        }
+    }
+
+    #[test]
+    fn null_id_and_absent_data_are_omitted() {
+        let docs = send(r#"{"id":null,"type":"prompt","message":"hi"}"#);
+        assert_eq!(docs[0].raw(), r#"{"type":"response","command":"prompt","success":true}"#);
+    }
+
+    #[test]
+    fn explicit_null_data_is_preserved() {
+        let docs = send(r#"{"type":"cycle_model"}"#);
+        assert_eq!(docs[0].root().get("data").unwrap().kind(), Kind::Null);
+    }
+
+    #[test]
+    fn arbitrary_non_null_ids_round_trip() {
+        for id in ["false", "12345678901234567890", r#"{"n":7}"#, "[0,\"k\"]"] {
+            let docs = send(&format!(r#"{{"id":{},"type":"get_state"}}"#, id));
+            assert_eq!(docs[0].root().get("id").unwrap().raw(), id);
+        }
+    }
+
+    #[test]
+    fn get_state_preserves_camel_case_fields() {
+        let docs = send(STATE);
+        let data = docs[0].root().get("data").unwrap();
+        assert_eq!(data.get("isStreaming").unwrap().boolean(), Some(false));
+        assert!(data.get("sessionActions").unwrap().get("followUps").unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_messages_response_has_messages() {
+        let docs = send(MESSAGES);
+        assert_eq!(docs[0].root().get("data").unwrap().raw(), r#"{"messages":[]}"#);
+    }
+
+    #[test]
+    fn backend_data_with_pretty_whitespace_is_one_line() {
+        let docs = send(r#"{"type":"get_commands"}"#);
+        assert!(docs[0].root().get("data").unwrap().get("commands").is_some());
+    }
+
+    #[test]
+    fn backend_error_is_structured() {
+        let docs = send(r#"{"id":5,"type":"bash"}"#);
+        assert_eq!(field(docs[0].root(), "error"), "unavailable\nin this session");
+        assert!(!success(docs[0].root()));
+    }
+
+    #[test]
+    fn prompt_family_requires_a_message() {
+        for verb in ["prompt", "steer", "follow_up"] {
+            let d = between(format!(r#"{{"type":"{}","id":1}}"#, verb).as_bytes());
+            assert_eq!(field(d.root(), "command"), verb);
+        }
+    }
+
+    #[test]
+    fn forwarding_keeps_images_and_queue_behavior() {
+        let raw = r#"{"type":"prompt","message":"hello","images":[{"type":"image","data":"QQ==","mimeType":"image/png"}],"streamingBehavior":"followUp"}"#;
+        let mut s = Script::default();
+        exchange(raw.as_bytes(), &mut s);
+        assert_eq!(s.requested[0], raw);
+    }
+
+    #[test]
+    fn steer_and_follow_up_are_dispatched_in_order() {
+        let mut s = Script::default();
+        exchange(b"{\"type\":\"steer\",\"message\":\"a\"}\n{\"type\":\"follow_up\",\"message\":\"b\"}", &mut s);
+        assert!(s.requested[0].contains("steer") && s.requested[1].contains("follow_up"));
+    }
+
+    #[test]
+    fn abort_and_cancel_reach_the_same_control_path() {
+        let mut s = Script::default();
+        let replies = exchange(b"{\"type\":\"abort\"}\n{\"type\":\"cancel\"}\n", &mut s);
+        assert_eq!(s.cancelled, 2);
+        assert!(s.requested.is_empty());
+        assert_eq!(field(replies[1].root(), "command"), "cancel");
+    }
+
+    #[test]
+    fn set_model_requires_both_provider_and_model_id() {
+        between(br#"{"type":"set_model","modelId":"m"}"#);
+        between(br#"{"type":"set_model","provider":"p","model":"m"}"#);
+        let docs = send(r#"{"type":"set_model","provider":"example","modelId":"small"}"#);
+        assert_eq!(field(docs[0].root().get("data").unwrap(), "id"), "small");
+    }
+
+    #[test]
+    fn compact_keeps_custom_instructions() {
+        let mut s = Script::default();
+        let raw = r#"{"type":"compact","customInstructions":"keep decisions"}"#;
+        exchange(raw.as_bytes(), &mut s);
+        assert_eq!(s.requested[0], raw);
+        between(br#"{"type":"compact","customInstructions":[]}"#);
+    }
+
+    #[test]
+    fn boolean_options_reject_non_booleans() {
+        for key in ["set_auto_compaction", "set_auto_retry"] {
+            between(format!(r#"{{"type":"{}","enabled":"true"}}"#, key).as_bytes());
+            assert!(success(send(&format!(r#"{{"type":"{}","enabled":true}}"#, key))[0].root()));
+        }
+    }
+
+    #[test]
+    fn invalid_queue_mode_and_missing_fields_are_local_errors() {
+        for cmd in ["switch_session","fork","set_session_name","set_thinking_level","set_follow_up_mode"] {
+            between(format!(r#"{{"type":"{}"}}"#, cmd).as_bytes());
+        }
+        between(br#"{"type":"set_steering_mode","mode":"unknown"}"#);
+    }
+
+    const PREFIX: [&str; 9] = ["agent_start", "turn_start", "message_start", "message_end", "message_start",
+        "message_end", "message_start", "message_update", "message_update"];
+
+    #[test]
+    fn recorded_json_stream_with_usage_and_header() {
+        let mut s = Script::with(recorded(false));
+        let mut bytes = Vec::new();
+        assert_eq!(json(&mut bytes, &mut s, &SessionRow::parse(HEADER).unwrap(), "hi", || false).unwrap(), 0);
+        let docs = lines(&bytes);
+        let names = types(&docs);
+        assert_eq!(docs[0].raw(), HEADER);
+        assert_eq!(&names[1..10], &PREFIX);
+        assert_eq!(&names[10..], &["message_update", "message_end", "turn_end", "agent_end"]);
+        let m = docs[11].root().get("message").unwrap();
+        assert_eq!(m.get("usage").unwrap().get("totalTokens").unwrap().unsigned(), Some(10));
+        assert!(docs[13].root().get("aborted").is_none());
+        assert_eq!(docs[13].root().get("messages").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn recorded_print_interrupt_ends_at_last_delta() {
+        let mut s = Script::with(recorded(true));
+        let mut bytes = Vec::new();
+        let mut emitted = 0;
+        let code = json(&mut bytes, &mut s, &SessionRow::parse(HEADER).unwrap(), "hi", || {
+            emitted += 1;
+            emitted > PREFIX.len() + 1
+        }).unwrap();
+        assert_eq!(code, 130);
+        assert_eq!(s.cancelled, 1);
+        assert_eq!(&types(&lines(&bytes))[1..], &PREFIX);
+    }
+
+    #[test]
+    fn recorded_rpc_stream_cancel_and_settle() {
+        let (input, mut sender) = pair();
+        let (output, mut reader) = pair();
+        let worker = thread::spawn(move || {
+            let mut events = recorded(true);
+            let rest = events.split_off(PREFIX.len());
+            let mut s = Cancelling { inner: Script::with(events), rest };
+            rpc(input, output, &mut s).unwrap();
+        });
+        writeln!(sender, "{}", PROMPT).unwrap();
+        let mut bytes = Vec::new();
+        let mut buf = [0; 1024];
+        while bytes.iter().filter(|b| **b == b'\n').count() < 10 {
+            let n = reader.read(&mut buf).unwrap();
+            assert!(n > 0);
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        sender.write_all(b"{\"id\":\"a\",\"type\":\"abort\"}\n").unwrap();
+        sender.shutdown(Shutdown::Write).unwrap();
+        reader.read_to_end(&mut bytes).unwrap();
+        let _ = worker.join();
+        let docs = lines(&bytes);
+        let names = types(&docs);
+        assert_eq!(docs[0].raw(), r#"{"id":"p","type":"response","command":"prompt","success":true}"#);
+        assert_eq!(&names[1..10], &PREFIX);
+        assert_eq!(&names[10..], &["response", "message_end", "turn_end", "agent_end"]);
+        assert_eq!(field(docs[10].root(), "command"), "abort");
+        let m = docs[11].root().get("message").unwrap();
+        assert_eq!(field(m, "stopReason"), "aborted");
+        assert_eq!(field(m, "errorMessage"), "Request was aborted");
+        assert_eq!(docs[13].root().get("aborted").unwrap().boolean(), Some(true));
+    }
+
+    struct Cancelling { inner: Script, rest: Vec<Event> }
+    impl Session for Cancelling {
+        fn submit(&mut self, command: Command) -> io::Result<()> {
+            let abort = command.operation() == "abort";
+            self.inner.submit(command)?;
+            if abort {
+                for (i, event) in std::mem::take(&mut self.rest).into_iter().enumerate() {
+                    self.inner.ready.push_back(Poll::Event(10 + i as u64, event));
+                }
+            }
+            Ok(())
+        }
+        fn poll(&mut self) -> io::Result<Poll> {
+            match self.inner.poll()? {
+                Poll::Idle if !self.rest.is_empty() => Ok(Poll::Busy),
+                step => Ok(step),
+            }
+        }
+    }
+
+    #[test]
+    fn eof_during_active_turn_waits_for_final_events() {
+        let mut s = Script::with(recorded(false));
+        for _ in 0..5 { s.next.push_front(Poll::Busy); }
+        let docs = exchange(PROMPT.as_bytes(), &mut s);
+        assert_eq!(docs.len(), 14);
+        assert_eq!(field(docs[0].root(), "type"), "response");
+        assert_eq!(field(docs.last().unwrap().root(), "type"), "agent_end");
+        assert!(s.ready.is_empty());
+    }
+
+    #[test]
+    fn bad_lines_do_not_interrupt_active_work() {
+        let mut s = Script::with(recorded(false));
+        let body = format!("{}\n{{broken\n{{\"type\":\"bad\"}}\n{}\n", PROMPT, MESSAGES);
+        let docs = exchange(body.as_bytes(), &mut s);
+        let replies: Vec<_> = docs.iter().filter(|d| field(d.root(), "type") == "response").collect();
+        assert_eq!(replies.len(), 4);
+        assert!(success(replies[0].root()) && success(replies[3].root()));
+        assert!(!success(replies[1].root()) && !success(replies[2].root()));
+        assert_eq!(docs.len(), 17);
+    }
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn cancellation_during_hold_closes_the_provider_before_eof() {
+        for verb in ["abort", "cancel"] {
+            let (input, mut sender) = pair();
+            let (upstream, mut provider) = pair();
+            let worker = thread::spawn(move || {
+                let mut script = Script { hold: Some(upstream), ..Script::default() };
+                rpc(input, io::sink(), &mut script).unwrap();
+            });
+            writeln!(sender, "{}", PROMPT).unwrap();
+            let mut byte = [0];
+            provider.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [b'R']);
+            let start = Instant::now();
+            writeln!(sender, r#"{{"id":"a","type":"{}"}}"#, verb).unwrap();
+            assert_eq!(provider.read(&mut byte).unwrap(), 0);
+            assert!(start.elapsed() < Duration::from_millis(100));
+            sender.shutdown(Shutdown::Write).unwrap();
+            let _ = worker.join();
+        }
+    }
+
+    #[test]
+    fn session_events_do_not_wait_for_the_next_stdin_line() {
+        let (input, mut sender) = pair();
+        let (output, mut reader) = pair();
+        let worker = thread::spawn(move || {
+            rpc(input, output, &mut Script::with(recorded(false))).unwrap();
+        });
+        writeln!(sender, "{}", PROMPT).unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0; 1024];
+        while data.iter().filter(|b| **b == b'\n').count() < 14 {
+            let n = reader.read(&mut buf).unwrap();
+            assert!(n > 0);
+            data.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(types(&lines(&data)).last().unwrap(), "agent_end");
+        sender.shutdown(Shutdown::Write).unwrap();
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn header_is_not_an_rpc_event() {
+        let event = Event::session(&SessionRow::parse(HEADER).unwrap()).unwrap();
+        let mut s = Script::with(vec![event]);
+        assert!(rpc(Cursor::new(PROMPT.as_bytes()), io::sink(), &mut s).is_err());
+    }
+
+    #[test]
+    fn session_header_retains_parent_git_and_depth() {
+        let meta = HEADER.replace(r#""rlmDepth":0"#, r#""parentSession":"base","rlmDepth":2,"git":{"branch":"test"}"#);
+        assert_eq!(Event::session(&SessionRow::parse(&meta).unwrap()).unwrap().raw(), meta);
+        assert!(Event::session(&row(USER)).is_err());
+    }
+
+    #[test]
+    fn text_deltas_are_slim_and_escaped() {
+        let m = row(TEXT);
+        let event = Event::update(m.message().unwrap(), 1, Delta::Text("a\nb\rβ")).unwrap();
+        let d = Document::parse(event.raw()).unwrap();
+        let nested = d.root().get("assistantMessageEvent").unwrap();
+        assert_eq!(nested.raw(), r#"{"type":"text_delta","contentIndex":1,"delta":"a\nb\rβ"}"#);
+        assert!(!event.raw().contains(['\n','\r']));
+    }
+
+    #[test]
+    fn thinking_triplet_and_content() {
+        let m = row(TEXT);
+        for (delta, kind) in [(Delta::ThinkingStart, "thinking_start"), (Delta::Thinking("x"), "thinking_delta"),
+            (Delta::ThinkingEnd("x"), "thinking_end")] {
+            let event = Event::update(m.message().unwrap(), 0, delta).unwrap();
+            let d = Document::parse(event.raw()).unwrap();
+            let nested = d.root().get("assistantMessageEvent").unwrap();
+            assert_eq!(field(nested, "type"), kind);
+            assert!(nested.get("partial").is_none());
+            if kind == "thinking_end" { assert_eq!(field(nested, "content"), "x"); }
+        }
+    }
+
+    #[test]
+    fn tool_deltas_keep_fragments_and_final_object() {
+        let m = row(TEXT);
+        let call = Document::parse(r#"{"type":"toolCall","id":"a","name":"look","arguments":{"k":7},"thoughtSignature":"s"}"#).unwrap();
+        for (delta, kind) in [(Delta::ToolStart, "toolcall_start"), (Delta::Tool("{\""), "toolcall_delta"),
+            (Delta::ToolEnd(call.root()), "toolcall_end")] {
+            let event = Event::update(m.message().unwrap(), 2, delta).unwrap();
+            let d = Document::parse(event.raw()).unwrap();
+            let nested = d.root().get("assistantMessageEvent").unwrap();
+            assert_eq!(field(nested, "type"), kind);
+            if kind == "toolcall_delta" { assert_eq!(field(nested, "delta"), "{\""); }
+            if kind == "toolcall_end" { assert_eq!(nested.get("toolCall").unwrap().raw(), call.raw()); }
+        }
+    }
+
+    #[test]
+    fn reject_wrong_role_and_broken_tool_shape() {
+        let user = row(USER);
+        let m = row(TEXT);
+        assert!(Event::update(user.message().unwrap(), 0, Delta::TextStart).is_err());
+        assert!(Event::update(m.message().unwrap(), 0, Delta::ToolEnd(user.value())).is_err());
+    }
+
+    #[test]
+    fn tool_execution_payloads() {
+        let a = Document::parse("{\n\"q\":1}").unwrap();
+        let r = Document::parse(r#"{"content":[{"type":"text","text":"answer"}]}"#).unwrap();
+        for (stage, key, expected) in [(Tool::Start(a.root()), "args", "{ \"q\":1}"),
+            (Tool::Progress(41), "elapsedMs", "41"), (Tool::Update(a.root(), r.root()), "partialResult", r.raw()),
+            (Tool::End(r.root(), true), "isError", "true")] {
+            let event = Event::execution("call_1", "lookup", stage).unwrap();
+            let d = Document::parse(event.raw()).unwrap();
+            assert_eq!(field(d.root(), "toolCallId"), "call_1");
+            assert_eq!(field(d.root(), "toolName"), "lookup");
+            assert_eq!(d.root().get(key).unwrap().raw(), expected);
+        }
+    }
+
+    #[test]
+    fn tool_results_are_array_of_messages() {
+        let tool = row(r#"{"role":"toolResult","toolCallId":"x","toolName":"read","content":[],"isError":false,"timestamp":3}"#);
+        let m = row(TEXT);
+        let event = Event::turn_end(m.message().unwrap(), &[tool.message().unwrap()]).unwrap();
+        let d = Document::parse(event.raw()).unwrap();
+        assert_eq!(field(d.root().get("toolResults").unwrap().at(0).unwrap(), "role"), "toolResult");
+    }
+
+    #[test]
+    fn no_response_or_ambiguous_frame_can_be_forwarded() {
+        for value in [r#"{"type":"response"}"#, r#"{"type":"agent_start","type":"turn_start"}"#,
+            r#"{"type":"message_end"}"#, r#"{"type":"turn_end","message":{}}"#, r#"{"type":"agent_end"}"#,
+            r#"{"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","partial":{},"contentIndex":0,"delta":"a"}}"#] {
+            assert!(Event::parse(value).is_err());
+        }
+    }
+
+    #[test]
+    fn compaction_order_and_flags_survive_forwarding() {
+        let first = Event::parse(r#"{"type":"compaction_start","reason":"requested"}"#).unwrap();
+        let last = Event::parse(r#"{"type":"compaction_end","reason":"requested","aborted":false,"willRetry":false}"#).unwrap();
+        let mut bytes = Vec::new();
+        let mut out = Output::new(&mut bytes);
+        out.emit(&first).unwrap();
+        out.emit(&last).unwrap();
+        assert_eq!(types(&lines(&bytes)), ["compaction_start", "compaction_end"]);
+    }
+
+    #[test]
+    fn duplicate_or_backwards_sequence_leaves_output_unchanged() {
+        let mut bytes = Vec::new();
+        let mut out = Output::new(&mut bytes);
+        let event = Event::agent_start().unwrap();
+        out.forward(41, &event).unwrap();
+        for seq in [41, 1, 0] { assert!(out.forward(seq, &event).is_err()); }
+        assert_eq!(out.last_seq(), Some(41));
+        assert_eq!(out.emit(&Event::turn_start().unwrap()).unwrap(), 42);
+        assert_eq!(types(&lines(&bytes)), ["agent_start", "turn_start"]);
+    }
+
+    #[test]
+    fn sequence_exhaustion_does_not_duplicate_a_line() {
+        let mut bytes = Vec::new();
+        let mut out = Output::new(&mut bytes);
+        let event = Event::agent_start().unwrap();
+        out.forward(u64::MAX, &event).unwrap();
+        assert!(out.emit(&event).is_err());
+        assert_eq!(lines(&bytes).len(), 1);
+    }
+
+    #[test]
+    fn duplicate_event_from_transport_stops_before_second_write() {
+        let mut s = Script::default();
+        s.next.push_back(Poll::Event(1, Event::agent_start().unwrap()));
+        s.next.push_back(Poll::Event(1, Event::turn_start().unwrap()));
+        let mut bytes = Vec::new();
+        assert!(rpc(Cursor::new(PROMPT.as_bytes()), &mut bytes, &mut s).is_err());
+        assert_eq!(lines(&bytes).len(), 2);
+    }
+
+    struct Short(Vec<u8>, usize);
+    impl Write for Short {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let n = b.len().min(2);
+            self.0.extend_from_slice(&b[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> { self.1 += 1; Ok(()) }
+    }
+
+    #[test]
+    fn short_writes_and_per_line_flush() {
+        let mut writer = Short(Vec::new(), 0);
+        rpc(Cursor::new(PROMPT.as_bytes()), &mut writer, &mut Script::with(recorded(false))).unwrap();
+        assert_eq!(writer.1, 14);
+        assert_eq!(lines(&writer.0).len(), 14);
+    }
+
+    struct Failed;
+    impl Write for Failed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(Error::other("closed")) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn writer_failure_does_not_commit_sequence() {
+        let mut out = Output::new(Failed);
+        assert!(out.emit(&Event::agent_start().unwrap()).is_err());
+        assert_eq!(out.last_seq(), None);
+    }
+
+    #[test]
+    fn crlf_is_not_charged_against_the_payload_limit() {
+        let mut raw = STATE.as_bytes().to_vec();
+        raw.resize(MAX_LINE_BYTES, b' ');
+        raw.extend_from_slice(b"\r\n");
+        let replies = exchange(&raw, &mut Script::default());
+        assert!(replies.len() == 1 && success(replies[0].root()));
+    }
+
+    #[test]
+    fn raw_newline_inside_a_command_does_not_capture_the_next_frame() {
+        let docs = send(&format!("{{\"message\":\"broken\n{}\n", STATE));
+        assert_eq!(docs.len(), 2);
+        assert!(!success(docs[0].root()) && success(docs[1].root()));
+    }
+
+    #[test]
+    fn zero_and_sparse_transport_sequences_stay_private() {
+        let mut bytes = Vec::new();
+        let mut out = Output::new(&mut bytes);
+        out.forward(0, &Event::agent_start().unwrap()).unwrap();
+        out.forward(5, &Event::turn_start().unwrap()).unwrap();
+        assert_eq!(out.last_seq(), Some(5));
+        assert_eq!(bytes, b"{\"type\":\"agent_start\"}\n{\"type\":\"turn_start\"}\n");
+    }
+
+    #[test]
+    fn an_unfinished_agent_cannot_claim_clean_eof() {
+        let mut s = Script::with(vec![Event::agent_start().unwrap()]);
+        assert!(rpc(Cursor::new(PROMPT.as_bytes()), io::sink(), &mut s).is_err());
+        let mut s = Script::with(vec![Event::agent_start().unwrap()]);
+        assert!(json(io::sink(), &mut s, &SessionRow::parse(HEADER).unwrap(), "hi", || false).is_err());
+    }
+
+    #[test]
+    fn early_events_wait_for_the_prompt_reply() {
+        struct Early(VecDeque<Poll>);
+        impl Session for Early {
+            fn submit(&mut self, command: Command) -> io::Result<()> {
+                self.0.push_back(Poll::Event(1, Event::agent_start()?));
+                self.0.push_back(Poll::Event(2, Event::agent_end(&[], false)?));
+                self.0.push_back(Poll::Response(command, Ok(None)));
+                Ok(())
+            }
+            fn poll(&mut self) -> io::Result<Poll> { Ok(self.0.pop_front().unwrap_or(Poll::Idle)) }
+        }
+        let mut data = Vec::new();
+        rpc(Cursor::new(PROMPT.as_bytes()), &mut data, &mut Early(VecDeque::new())).unwrap();
+        assert_eq!(types(&lines(&data)), ["response", "agent_start", "agent_end"]);
+    }
+
+    #[test]
+    fn cancellation_can_overtake_a_delayed_query() {
+        #[derive(Default)]
+        struct Delayed {
+            query: Option<Command>,
+            ready: VecDeque<Poll>,
+        }
+        impl Session for Delayed {
+            fn submit(&mut self, command: Command) -> io::Result<()> {
+                if command.operation() == "abort" {
+                    self.ready.push_back(Poll::Response(command, Ok(None)));
+                    self.ready.push_back(Poll::Response(self.query.take().unwrap(), Ok(None)));
+                } else {
+                    self.query = Some(command);
+                }
+                Ok(())
+            }
+            fn poll(&mut self) -> io::Result<Poll> {
+                if self.query.is_some() { return Ok(Poll::Busy); }
+                Ok(self.ready.pop_front().unwrap_or(Poll::Idle))
+            }
+        }
+        let input = format!("{}\n{{\"id\":\"c\",\"type\":\"cancel\"}}\n", STATE);
+        let mut data = Vec::new();
+        rpc(Cursor::new(input.into_bytes()), &mut data, &mut Delayed::default()).unwrap();
+        let docs = lines(&data);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(field(docs[0].root(), "command"), "cancel");
+        assert_eq!(field(docs[0].root(), "id"), "c");
+        assert_eq!(docs[1].root().get("id").unwrap().unsigned(), Some(7));
+    }
+}

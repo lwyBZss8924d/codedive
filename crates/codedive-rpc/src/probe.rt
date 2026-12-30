@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Exercise actual stdio against a loopback session fixture, never a provider.
+use codedive_json::{Document, Value};
+use codedive_message::SessionRow;
+use codedive_rpc::{Command, Event, Poll, Session, json, rpc};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Error, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Link {
+    socket: TcpStream,
+    rx: Receiver<Document>,
+    pending: VecDeque<(Instant, Command)>,
+    busy: bool,
+}
+
+fn receive(socket: TcpStream, tx: mpsc::SyncSender<Document>) {
+    let mut reader = BufReader::new(socket);
+    loop {
+        let mut line = Vec::new();
+        let mut chunk = reader.by_ref().take(8 * 1024 * 1024);
+        if chunk.read_until(b'\n', &mut line).is_err() || !line.ends_with(b"\n") { return; }
+        let Ok(doc) = Document::parse_bytes(&line) else { return; };
+        if tx.send(doc).is_err() { return; }
+    }
+}
+
+fn packet(v: Value<'_>) -> io::Result<Poll> {
+    if v.get("idle").and_then(Value::boolean) == Some(true) { return Ok(Poll::Idle); }
+    let seq = v.get("seq").and_then(Value::unsigned).ok_or_else(|| Error::other("missing sequence"))?;
+    let event = v.get("event").ok_or_else(|| Error::other("missing event"))?;
+    Ok(Poll::Event(seq, Event::parse(event.raw())?))
+}
+
+impl Link {
+    fn open(port: u16) -> io::Result<Self> {
+        let socket = TcpStream::connect(("127.0.0.1", port))?;
+        socket.set_nodelay(true)?;
+        socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let reader = socket.try_clone()?;
+        let (tx, rx) = mpsc::sync_channel(16);
+        thread::spawn(move || receive(reader, tx));
+        Ok(Self { socket, rx, pending: VecDeque::new(), busy: false })
+    }
+
+    fn next(&self) -> Result<Document, String> {
+        self.rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "session did not answer".to_string())
+    }
+
+    fn response(&mut self, v: Value<'_>, success: bool) -> io::Result<Poll> {
+        // Tagged fixture replies may overtake a slow request. Untagged replies are FIFO.
+        let index = match v.get("id").filter(|id| id.kind() != codedive_json::Kind::Null) {
+            Some(id) => self.pending.iter().position(|(_, cmd)| cmd.id().is_some_and(|k| k.raw() == id.raw()))
+                .ok_or_else(|| Error::other("unknown reply id"))?,
+            None => 0,
+        };
+        let (_, command) = self.pending.remove(index).ok_or_else(|| Error::other("unexpected reply"))?;
+        let reply = if success {
+            let starts = matches!(command.verb(), "prompt" | "steer" | "follow_up");
+            self.busy = v.get("busy").and_then(Value::boolean).unwrap_or(starts || self.busy);
+            let data = v.get("data").map(|x| Document::parse(x.raw())).transpose().map_err(Error::other)?;
+            Ok(data)
+        } else {
+            Err(v.get("error").and_then(Value::text).unwrap_or_else(|| "session refused command".to_string()))
+        };
+        Ok(Poll::Response(command, reply))
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) { let _ = self.socket.shutdown(Shutdown::Both); }
+}
+
+impl Session for Link {
+    fn submit(&mut self, command: Command) -> io::Result<()> {
+        if command.operation() == "abort" {
+            let id = command.id().map(|value| format!(r#","id":{}"#, value.raw())).unwrap_or_default();
+            writeln!(self.socket, r#"{{"type":"abort"{}}}"#, id)?;
+        } else {
+            writeln!(self.socket, "{}", command.payload().raw())?;
+        }
+        self.pending.push_back((Instant::now(), command));
+        Ok(())
+    }
+
+    fn poll(&mut self) -> io::Result<Poll> {
+        if self.pending.front().is_some_and(|(when, _)| when.elapsed() >= Duration::from_secs(3)) {
+            return Err(Error::other("session admission timed out"));
+        }
+        let active = self.busy || !self.pending.is_empty();
+        match self.rx.try_recv() {
+            Ok(doc) => {
+                let v = doc.root();
+                if let Some(ok) = v.get("success").and_then(Value::boolean) {
+                    return self.response(v, ok);
+                }
+                match packet(v)? {
+                    Poll::Idle => { self.busy = false; Ok(Poll::Busy) }
+                    event => Ok(event),
+                }
+            }
+            Err(TryRecvError::Disconnected) if active => Err(Error::other("session closed during turn")),
+            Err(_) => Ok(if active { Poll::Busy } else { Poll::Idle }),
+        }
+    }
+}
+
+fn run() -> io::Result<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let usage = || Error::other("expected --mode rpc PORT or --mode json PORT PROMPT");
+    if args.first().map(String::as_str) != Some("--mode") { return Err(usage()); }
+    let port = args.get(2).and_then(|s| s.parse().ok()).ok_or_else(usage)?;
+    match (args.get(1).map(String::as_str), args.len()) {
+        (Some("rpc"), 3) => {
+            rpc(io::stdin(), io::stdout(), &mut Link::open(port)?)?;
+            Ok(0)
+        }
+        (Some("json"), 4) => {
+            let mut session = Link::open(port)?;
+            let start = session.next().map_err(Error::other)?;
+            let row = SessionRow::parse(start.root().raw()).map_err(Error::other)?;
+            json(io::stdout(), &mut session, &row, &args[3], || false)
+        }
+        _ => Err(usage()),
+    }
+}
+
+fn main() {
+    let code = run().unwrap_or_else(|e| { eprintln!("{}", e); 1 });
+    std::process::exit(code);
+}

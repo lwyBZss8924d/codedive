@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::{Message, Role, SessionRow};
+use std::collections::BTreeSet;
+use std::io::{self, Error, ErrorKind};
+
+fn invalid() -> Error { Error::new(ErrorKind::InvalidData, "invalid session event") }
+
+/// Reject ambiguous keys at every depth, including escaped spellings.
+pub fn unique(root: Value<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        if v.kind() == Kind::Object {
+            let mut keys = BTreeSet::new();
+            for (key, value) in v.members() {
+                if !keys.insert(key) { return false; }
+                stack.push(value);
+            }
+        } else if v.kind() == Kind::Array {
+            stack.extend(v.items());
+        }
+    }
+    true
+}
+
+fn field(v: Value<'_>, key: &str) -> Option<String> { v.get(key).and_then(Value::text) }
+fn object(v: Value<'_>, key: &str) -> bool { v.get(key).is_some_and(|x| x.kind() == Kind::Object) }
+fn array(v: Value<'_>, key: &str) -> bool { v.get(key).is_some_and(|x| x.kind() == Kind::Array) }
+
+pub enum Delta<'a> {
+    TextStart,
+    Text(&'a str),
+    TextEnd(&'a str),
+    ThinkingStart,
+    Thinking(&'a str),
+    ThinkingEnd(&'a str),
+    ToolStart,
+    Tool(&'a str),
+    ToolEnd(Value<'a>),
+}
+
+impl Delta<'_> {
+    fn json(self, index: usize) -> String {
+        let (kind, key, value) = match self {
+            Self::TextStart => ("text_start", "", String::new()),
+            Self::Text(s) => ("text_delta", "delta", quote(s)),
+            Self::TextEnd(s) => ("text_end", "content", quote(s)),
+            Self::ThinkingStart => ("thinking_start", "", String::new()),
+            Self::Thinking(s) => ("thinking_delta", "delta", quote(s)),
+            Self::ThinkingEnd(s) => ("thinking_end", "content", quote(s)),
+            Self::ToolStart => ("toolcall_start", "", String::new()),
+            Self::Tool(s) => ("toolcall_delta", "delta", quote(s)),
+            Self::ToolEnd(call) => ("toolcall_end", "toolCall", call.raw().to_string()),
+        };
+        let extra = if key.is_empty() { String::new() } else { format!(",{}:{}", quote(key), value) };
+        format!(r#"{{"type":"{}","contentIndex":{}{}}}"#, kind, index, extra)
+    }
+}
+
+pub enum Tool<'a> {
+    Start(Value<'a>),
+    Progress(u64),
+    Update(Value<'a>, Value<'a>),
+    End(Value<'a>, bool),
+}
+
+/// A single unwrapped Prime event. Transport sequence numbers stay off stdout.
+#[derive(Debug)]
+pub struct Event {
+    kind: String,
+    body: String,
+}
+
+fn valid_delta(v: Value<'_>) -> bool {
+    if v.get("contentIndex").and_then(Value::unsigned).is_none() || v.get("partial").is_some() {
+        return false;
+    }
+    match field(v, "type").as_deref() {
+        Some("text_start" | "thinking_start" | "toolcall_start") => true,
+        Some("text_delta" | "thinking_delta" | "toolcall_delta") => field(v, "delta").is_some(),
+        Some("text_end" | "thinking_end") => field(v, "content").is_some(),
+        Some("toolcall_end") => v.get("toolCall").is_some_and(|c| {
+            field(c, "type").as_deref() == Some("toolCall") && field(c, "id").is_some()
+                && field(c, "name").is_some() && object(c, "arguments")
+        }),
+        _ => false,
+    }
+}
+
+impl Event {
+    pub fn kind(&self) -> &str { &self.kind }
+    pub fn raw(&self) -> &str { &self.body }
+
+    /// Forward an existing session event without losing extension fields or rounding numbers.
+    pub fn parse(source: &str) -> io::Result<Self> {
+        let doc = Document::parse(source).map_err(|_| invalid())?;
+        let v = doc.root();
+        let kind = field(v, "type").ok_or_else(invalid)?;
+        let valid = match kind.as_str() {
+            "session" => v.get("version").and_then(Value::unsigned) == Some(3)
+                && field(v, "id").is_some() && field(v, "timestamp").is_some() && field(v, "cwd").is_some(),
+            "agent_start" | "turn_start" => true,
+            "agent_end" => array(v, "messages") && v.get("aborted").is_none_or(|a| a.boolean() == Some(true)),
+            "turn_end" => object(v, "message") && array(v, "toolResults"),
+            "message_start" | "message_end" => v.get("message").and_then(|m| field(m, "role")).is_some(),
+            "message_update" => v.get("message").and_then(|m| field(m, "role")).as_deref() == Some("assistant")
+                && v.get("assistantMessageEvent").is_some_and(valid_delta),
+            "tool_execution_start" | "tool_execution_progress" | "tool_execution_update" | "tool_execution_end" => {
+                field(v, "toolCallId").is_some() && field(v, "toolName").is_some() && match kind.as_str() {
+                    "tool_execution_start" => v.get("args").is_some(),
+                    "tool_execution_progress" => v.get("elapsedMs").and_then(Value::unsigned).is_some(),
+                    "tool_execution_update" => v.get("args").is_some() && v.get("partialResult").is_some(),
+                    _ => v.get("result").is_some() && v.get("isError").and_then(Value::boolean).is_some(),
+                }
+            }
+            "compaction_start" | "compaction_end" | "auto_retry_start" | "auto_retry_end"
+            | "thinking_level_changed" | "model_changed" | "goal_changed" => true,
+            _ => false,
+        };
+        if !valid || !unique(v) { return Err(invalid()); }
+        Ok(Self { kind, body: v.raw().replace(['\n', '\r'], " ") })
+    }
+
+    pub fn session(row: &SessionRow) -> io::Result<Self> {
+        if row.kind().as_deref() != Some("session") { return Err(invalid()); }
+        Self::parse(row.raw())
+    }
+
+    pub fn agent_start() -> io::Result<Self> { Self::parse(r#"{"type":"agent_start"}"#) }
+    pub fn turn_start() -> io::Result<Self> { Self::parse(r#"{"type":"turn_start"}"#) }
+
+    pub fn message_start(m: Message<'_>) -> io::Result<Self> {
+        Self::parse(&format!(r#"{{"type":"message_start","message":{}}}"#, m.value().raw()))
+    }
+
+    pub fn update(m: Message<'_>, index: usize, delta: Delta<'_>) -> io::Result<Self> {
+        if m.role() != Some(Role::Assistant) { return Err(invalid()); }
+        Self::parse(&format!(r#"{{"type":"message_update","message":{},"assistantMessageEvent":{}}}"#,
+            m.value().raw(), delta.json(index)))
+    }
+
+    pub fn message_end(m: Message<'_>) -> io::Result<Self> {
+        Self::parse(&format!(r#"{{"type":"message_end","message":{}}}"#, m.value().raw()))
+    }
+
+    pub fn execution(id: &str, name: &str, stage: Tool<'_>) -> io::Result<Self> {
+        let (kind, tail) = match stage {
+            Tool::Start(args) => ("start", format!(r#""args":{}"#, args.raw())),
+            Tool::Progress(ms) => ("progress", format!(r#""elapsedMs":{}"#, ms)),
+            Tool::Update(args, part) => ("update", format!(r#""args":{},"partialResult":{}"#, args.raw(), part.raw())),
+            Tool::End(result, error) => ("end", format!(r#""result":{},"isError":{}"#, result.raw(), error)),
+        };
+        Self::parse(&format!(r#"{{"type":"tool_execution_{}","toolCallId":{},"toolName":{},{}}}"#,
+            kind, quote(id), quote(name), tail))
+    }
+
+    pub fn turn_end(m: Message<'_>, results: &[Message<'_>]) -> io::Result<Self> {
+        Self::parse(&format!(r#"{{"type":"turn_end","message":{},"toolResults":[{}]}}"#,
+            m.value().raw(), messages(results)))
+    }
+
+    pub fn agent_end(run: &[Message<'_>], aborted: bool) -> io::Result<Self> {
+        let marker = if aborted { r#","aborted":true"# } else { "" };
+        Self::parse(&format!(r#"{{"type":"agent_end","messages":[{}]{}}}"#, messages(run), marker))
+    }
+}
+
+fn messages(items: &[Message<'_>]) -> String {
+    items.iter().map(|m| m.value().raw()).collect::<Vec<_>>().join(",")
+}
