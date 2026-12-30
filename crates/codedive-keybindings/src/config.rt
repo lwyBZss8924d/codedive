@@ -1,0 +1,122 @@
+use codedive_json::{Document, Kind, Value, quote};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+const LIMIT: usize = 1024 * 1024;
+
+pub fn read(path: &Path) -> Result<String, String> {
+    let error = |e| format!("{}: {}", path.display(), e);
+    match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok("{}\n".to_string()),
+        Err(e) => return Err(error(e)),
+        Ok(m) if !m.is_file() || m.len() > LIMIT as u64 =>
+            return Err(format!("{}: expected a regular file up to 1 MiB", path.display())),
+        Ok(_) => {}
+    }
+    let mut text = String::new();
+    File::open(path).map_err(error)?.take(LIMIT as u64 + 1).read_to_string(&mut text).map_err(error)?;
+    if text.len() > LIMIT { return Err(format!("{}: too large", path.display())); }
+    Ok(text)
+}
+
+// As in the CLI config reader, mask comments and trailing commas without moving tokens.
+pub fn parse(source: &str) -> Result<Document, &'static str> {
+    let mut bytes = source.as_bytes().to_vec();
+    let mut i = 0;
+    let mut quoted = false;
+    let mut comma = None;
+    let mut previous = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quoted {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'"' { quoted = false; }
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
+            continue;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 >= bytes.len() { return Err("invalid JSONC"); }
+            i += 2;
+            bytes[start..i].fill(b' ');
+            continue;
+        } else if !c.is_ascii_whitespace() {
+            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err("invalid JSONC"); }
+            if let Some(index) = comma {
+                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
+            }
+            comma = if c == b',' { Some(i) } else { None };
+            previous = c;
+            if c == b'"' { quoted = true; }
+        }
+        i += 1;
+    }
+    Document::parse_bytes(&bytes).map_err(|_| "invalid JSONC")
+}
+
+pub fn object(text: &str) -> Result<Document, &'static str> {
+    let doc = parse(text)?;
+    if doc.root().kind() != Kind::Object { return Err("expected an object"); }
+    Ok(doc)
+}
+
+fn unique<'a>(parent: Value<'a>, key: &str) -> Result<Option<Value<'a>>, &'static str> {
+    if parent.kind() != Kind::Object { return Err("expected an object"); }
+    let mut matches = parent.members().filter(|(k, _)| k == key);
+    let first = matches.next();
+    if matches.next().is_some() { return Err("duplicate settings key"); }
+    Ok(first.map(|(_, v)| v))
+}
+
+// The masked document has the original byte offsets, even around UTF-8 comments.
+pub fn edit(text: &str, path: &str, token: &str) -> Result<String, &'static str> {
+    let doc = object(text)?;
+    let mut parent = doc.root();
+    let mut key = path;
+    let mut new = token.to_string();
+    if let Some((section, leaf)) = path.split_once('.') {
+        if let Some(group) = unique(parent, section)? {
+            parent = group;
+            key = leaf;
+        } else {
+            key = section;
+            new = format!("{{{}: {}}}", quote(leaf), token);
+        }
+    }
+    let offset = |v: Value<'_>| v.raw().as_ptr().addr() - doc.raw().as_ptr().addr();
+    let mut next = text.to_string();
+    if let Some(old) = unique(parent, key)? {
+        if matches!(old.kind(), Kind::Object | Kind::Array) { return Err("expected a scalar setting"); }
+        let start = offset(old);
+        next.replace_range(start..start + old.raw().len(), &new);
+    } else {
+        let comma = if parent.is_empty() { "" } else { "," };
+        next.insert_str(offset(parent) + 1, &format!("{}: {}{}", quote(key), new, comma));
+    }
+    if next.len() > LIMIT { return Err("settings exceed 1 MiB"); }
+    object(&next)?;
+    Ok(next)
+}
+
+pub fn save(dir: &Path, key: &str, token: &str) -> Result<(), String> {
+    let path = dir.join("settings.json");
+    let error = |e| format!("{}: {}", path.display(), e);
+    fs::create_dir_all(dir).map_err(error)?;
+    let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .open(dir.join("settings.json.lock")).map_err(error)?;
+    lock.try_lock().map_err(|_| format!("{}: cannot lock settings", path.display()))?;
+    let original = read(&path)?;
+    let next = edit(&original, key, token).map_err(|e| format!("{}: {}", path.display(), e))?;
+    if original == next { return Ok(()); }
+    let target = if path.is_symlink() { path.canonicalize().map_err(error)? } else { path.clone() };
+    let tmp = target.with_file_name(format!(".settings-{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(error)?;
+    let result = file.write_all(next.as_bytes()).and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&tmp, &target));
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result.map_err(error)
+}

@@ -1,0 +1,395 @@
+use super::*;
+use std::fs;
+use std::path::PathBuf;
+
+struct Tree {
+    root: PathBuf,
+    agent: PathBuf,
+    project: PathBuf,
+}
+
+impl Tree {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("bindings-{}-{}", name, std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let agent = root.join("user");
+        let project = root.join("project");
+        fs::create_dir(&agent).unwrap();
+        fs::create_dir(&project).unwrap();
+        Self { root, agent, project }
+    }
+    fn load(&self) -> Settings { Settings::load(&self.agent, &self.project).unwrap() }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) { fs::remove_dir_all(&self.root).unwrap(); }
+}
+
+#[test]
+fn every_action_and_legacy_name_can_be_rebound() {
+    let defaults = Bindings::default();
+    assert_eq!(defaults.resolved.len(), 104);
+    assert!(defaults.warnings.is_empty());
+    let mut aliases = BTreeSet::new();
+    let mut bindings = Bindings::default();
+    for &(id, raw, old, ..) in ACTIONS {
+        let keys: Vec<_> = raw.split_whitespace().map(|s| chord(s).unwrap()).collect();
+        assert_eq!(defaults.keys(id), keys);
+        for name in old.split_whitespace().chain(std::iter::once(id)) {
+            assert!(aliases.insert(name));
+            bindings.replace(&format!("{{\"{}\":\"f12\"}}", name)).unwrap();
+            assert_eq!(bindings.keys(id), &["f12"]);
+            assert!(bindings.warnings.is_empty());
+        }
+    }
+    assert_eq!(aliases.len(), 163);
+    assert!(defaults.matches("ctrl+c", "app.clear"));
+    assert!(defaults.matches("esc", "app.input.clear"));
+    assert!(defaults.matches("ctrl+D", "app.exit"));
+    assert!(defaults.keys("app.interrupt").is_empty());
+}
+
+#[test]
+fn normalized_ids_are_validated_before_dispatch() {
+    assert_eq!(chord("  SHIFT + CTRL + esc ").unwrap(), "ctrl+shift+escape");
+    assert_eq!(chord("super+alt+Ctrl+]").unwrap(), "ctrl+alt+super+]");
+    assert_eq!(chord("ALT+PAGEUP").unwrap(), "alt+pageUp");
+    assert_eq!(chord("ctrl+-").unwrap(), "ctrl+-");
+    for bad in ["", "+", "ctrl+", "shift++x", "ctrl+ctrl+w", "ctr+z", "ctrl",
+        "ctrl+returnx", "ctrl+f0", "ctrl+f01", "x+y", "ctrl+\u{1b}", "ab"] {
+        assert!(chord(bad).is_none(), "{:?}", bad);
+    }
+}
+
+#[test]
+fn failed_reload_retains_keys_and_diagnostics_then_removal_restores_defaults() {
+    let tree = Tree::new("reload");
+    let path = tree.agent.join("keybindings.json");
+    let mut bindings = Bindings::default();
+    fs::write(&path, "{ // override\n \"exit\": [\"CTRL+Q\", \"ctrl+q\",], }").unwrap();
+    bindings.reload(&tree.agent).unwrap();
+    assert!(bindings.matches("ctrl+q", "app.exit"));
+    assert!(!bindings.matches("ctrl+d", "app.exit"));
+    assert_eq!(bindings.warnings.len(), 1);
+    let before = bindings.hotkeys();
+    for bad in [r#"{"app.exit":"f1","x": "#, "[]", "null", "/*", "{,}", r#"{"x":[,]}"#,
+                r#"{"x":tr/**/ue}"#, r#"{"x":1,,}"#, "{}{}"] {
+        fs::write(&path, bad).unwrap();
+        assert!(bindings.reload(&tree.agent).unwrap_err().contains("keybindings.json"));
+        assert_eq!(bindings.hotkeys(), before);
+        assert_eq!(bindings.warnings.len(), 1);
+    }
+    fs::write(&path, [255]).unwrap();
+    assert!(bindings.reload(&tree.agent).is_err());
+    assert_eq!(bindings.hotkeys(), before);
+    fs::remove_file(path).unwrap();
+    bindings.reload(&tree.agent).unwrap();
+    assert_eq!(bindings, Bindings::default());
+}
+
+#[test]
+fn invalid_entries_are_isolated_and_emergency_defaults_survive() {
+    let mut kb = Bindings::default();
+    kb.replace(r#"{
+        "app.clear":[], "app.input.clear":["escape",false], "app.exit":"ctr+d",
+        "cursorUp":"ctrl+d", "cursorDown":"ctrl+c", "app.model.select":[],
+        "submit": "ctrl+enter", "tui.input.submit": "alt+enter",
+        "undo":"f1","un\u0064o":"f2","notAnAction":"ctrl+q"
+    }"#).unwrap();
+    assert!(kb.matches("ctrl+c", "app.clear"));
+    assert!(kb.matches("ctrl+d", "app.exit"));
+    assert!(kb.matches("esc", "app.input.clear"));
+    assert!(kb.matches("ctrl+d", "tui.editor.cursorUp"));
+    assert!(kb.matches("alt+enter", "tui.input.submit"));
+    assert!(!kb.matches("ctrl+enter", "tui.input.submit"));
+    assert!(kb.matches("ctrl+-", "tui.editor.undo"));
+    assert!(kb.keys("app.model.select").is_empty());
+    assert_eq!(kb.warnings.len(), 7);
+    assert!(kb.warnings.iter().any(|s| s.contains("duplicate action")));
+    assert!(kb.warnings.iter().any(|s| s.contains("reserved for app.exit")));
+}
+
+#[test]
+fn explicit_collisions_are_order_independent() {
+    let mut first = Bindings::default();
+    first.replace(r#"{"exit":["ctrl+shift+q","SHIFT+CTRL+q"], "app.interrupt":"shift+ctrl+q"}"#).unwrap();
+    let mut second = Bindings::default();
+    second.replace(r#"{"app.interrupt":"CTRL+SHIFT+Q", "app.exit":["shift+ctrl+q","ctrl+shift+q"]}"#).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.warnings.len(), 3);
+    assert!(first.warnings.iter().any(|s| s == "conflict ctrl+shift+q: app.exit, app.interrupt"));
+    assert_eq!(first.keys("app.exit"), &["ctrl+d"]);
+    assert!(first.matches("ctrl+shift+q", "app.interrupt"));
+}
+
+fn advertised<'a>(guide: &'a str, id: &str) -> &'a str {
+    guide.lines().find_map(|row| {
+        let (_, rest) = row.split_once(" | ")?;
+        let (label, action) = rest.split_once(" | ")?;
+        (action == id).then_some(label)
+    }).unwrap()
+}
+
+fn check_emergency_labels(kb: &Bindings, id: &str, interrupt: &str, exit: &str) {
+    let guide = kb.hotkeys();
+    let first = advertised(&guide, id);
+    let quit = advertised(&guide, "app.exit");
+    assert_ne!(first, quit);
+    assert_eq!((first, quit), (interrupt, exit));
+    let key = &kb.keys(id)[0];
+    assert_eq!(kb.emergency(first, None), Some(Emergency::Interrupt(key.clone())));
+    assert_eq!(kb.emergency(key, None), Some(Emergency::Interrupt(key.clone())));
+    assert_eq!(kb.emergency(quit, None), Some(Emergency::Quit));
+}
+
+#[test]
+fn unicode_interrupt_labels_remain_distinct_from_ascii_exit() {
+    let tree = Tree::new("unicode");
+    let path = tree.agent.join("keybindings.json");
+    for (raw, interrupt, exit) in [
+        (r#"{"app.interrupt":"ctrl+\u0131","app.exit":"ctrl+i"}"#, "Ctrl+ı", "Ctrl+I"),
+        (r#"{"app.interrupt":"ctrl+\u0130","app.exit":"ctrl+i"}"#, "Ctrl+İ", "Ctrl+I"),
+        (r#"{"app.interrupt":"ctrl+\u017f","app.exit":"ctrl+s"}"#, "Ctrl+ſ", "Ctrl+S"),
+        (r#"{"app.interrupt":"ctrl+\u212a","app.exit":"ctrl+k"}"#, "Ctrl+K", "Ctrl+K"),
+    ] {
+        let mut kb = Bindings::default();
+        fs::write(&path, raw).unwrap();
+        kb.reload(&tree.agent).unwrap();
+        assert!(kb.warnings.is_empty());
+        check_emergency_labels(&kb, "app.interrupt", interrupt, exit);
+        assert_eq!(kb.keys("app.interrupt")[0], interrupt.to_ascii_lowercase());
+        assert_eq!(kb.keys("app.exit")[0], exit.to_ascii_lowercase());
+
+        fs::write(&path, raw.replace("app.interrupt", "app.clear")).unwrap();
+        kb.reload(&tree.agent).unwrap();
+        assert!(kb.keys("app.interrupt").is_empty());
+        check_emergency_labels(&kb, "app.clear", interrupt, exit);
+        assert_eq!(kb.emergency(interrupt, Some(&kb.keys("app.clear")[0])), Some(Emergency::Quit));
+    }
+}
+
+#[test]
+fn emergency_labels_distinguish_named_keys_and_guide_separators() {
+    let mut kb = Bindings::default();
+    for (raw, interrupt, exit) in [
+        (r#"{"app.clear":"ctrl+up","app.exit":"ctrl+↑"}"#, "Ctrl+Up", "Ctrl+↑"),
+        (r#"{"app.clear":"ctrl+↑","app.exit":"ctrl+up"}"#, "Ctrl+↑", "Ctrl+Up"),
+        (r#"{"app.clear":"alt+|","app.exit":"super+/"}"#, "Alt+Pipe", "Super+Slash"),
+    ] {
+        kb.replace(raw).unwrap();
+        check_emergency_labels(&kb, "app.clear", interrupt, exit);
+    }
+}
+
+#[test]
+fn startup_and_live_reload_publish_reachable_emergency_chords() {
+    let tree = Tree::new("emergency");
+    for raw in [r#"{"app.clear":"ctrl+d"}"#, r#"{"app.exit":"ctrl+c"}"#] {
+        fs::write(tree.agent.join("keybindings.json"), raw).unwrap();
+        for prior in ["{}", r#"{"clear":"f6","exit":"ctrl+q"}"#] {
+            let mut kb = Bindings::default();
+            kb.replace(prior).unwrap();
+            kb.reload(&tree.agent).unwrap();
+            assert!(kb.warnings.iter().any(|s| s.starts_with("conflict ")));
+            assert_eq!(kb.hotkeys(), Bindings::default().hotkeys());
+            check_emergency_labels(&kb, "app.clear", "Ctrl+C", "Ctrl+D");
+            assert_eq!(kb.emergency("ctrl+c", Some("ctrl+c")), Some(Emergency::Quit));
+        }
+    }
+}
+
+#[test]
+fn swaps_partial_collisions_and_repeated_clear_use_effective_keys() {
+    let mut kb = Bindings::default();
+    kb.replace(r#"{"clear":["ctrl+d","f6"],"interrupt":"f5","exit":["f6","F5","ctrl+c"]}"#).unwrap();
+    assert_eq!(kb.keys("app.exit"), &["ctrl+c"]);
+    assert_eq!(kb.emergency("ctrl+c", None), Some(Emergency::Quit));
+    for key in ["ctrl+d", "f6", "f5"] {
+        assert_eq!(kb.emergency(key, None), Some(Emergency::Interrupt(key.into())));
+    }
+    assert_eq!(kb.emergency("F6", Some("ctrl+d")), Some(Emergency::Interrupt("f6".into())));
+    assert_eq!(kb.emergency("F6", Some("f6")), Some(Emergency::Quit));
+    assert_eq!(kb.emergency("F5", Some("f5")), Some(Emergency::Interrupt("f5".into())));
+    assert_eq!(policy::dispatch(true, true, false), (true, false));
+}
+
+#[test]
+fn added_claims_displace_only_within_their_scope() {
+    let mut kb = Bindings::default();
+    kb.replace(r#"{"expandTools":"CTRL+E", "cursorUp":["up","ctrl+b"],"agentsReply":"ctrl+n"}"#).unwrap();
+    assert_eq!(kb.keys("tui.editor.cursorLineEnd"), &["end", "super+right"]);
+    assert_eq!(kb.keys("tui.editor.cursorLeft"), &["left"]);
+    assert!(kb.matches("up", "tui.select.up"));
+    assert!(kb.keys("app.agents.new").is_empty());
+    assert!(kb.matches("ctrl+o", "app.agents.program"));
+    assert!(kb.warnings.is_empty());
+}
+
+#[test]
+fn hotkeys_show_only_effective_chords() {
+    let mut kb = Bindings::default();
+    kb.replace(r#"{"exit":["CTRL+q","F9"],"selectModel":[],"interrupt":"f2"}"#).unwrap();
+    let guide = kb.hotkeys();
+    assert!(guide.contains("Ctrl+Q/F9 | app.exit\n"));
+    assert!(!guide.contains("Ctrl+D | app.exit"));
+    assert!(!guide.contains("app.model.select"));
+    assert!(guide.contains("F2 | app.interrupt"));
+    assert!(guide.contains("Esc/Ctrl+C | tui.select.cancel"));
+    assert!(guide.contains("↑ | tui.editor.cursorUp"));
+}
+
+#[test]
+fn a_single_nested_value_changes_even_around_comments_and_equal_siblings() {
+    let tree = Tree::new("scopes");
+    let user = tree.agent.join("settings.json");
+    let project = tree.project.join("settings.json");
+    let original = "{/*雪*/ \"theme\":\"dark\", \"url\":\"https://x/\\\"/*\", \"nested\":false,\n\
+        \"terminal\": { \"showImages\": false, // keep\n \"clearOnShrink\":false, }, \"untouched\":false, }\n";
+    let local = r#"{"theme":"light", "terminal":{"showTerminalProgress":true}}"#;
+    fs::write(&user, original).unwrap();
+    fs::write(&project, local).unwrap();
+    let mut settings = tree.load();
+    assert_eq!(settings.value("theme"), Some("light"));
+    assert_eq!(settings.value("terminal-progress"), Some("true"));
+    settings.set("show-images", "true").unwrap();
+    assert_eq!(settings.value("show-images"), Some("true"));
+    let expected = original.replace("\"showImages\": false", "\"showImages\": true");
+    assert_eq!(fs::read_to_string(&user).unwrap(), expected);
+    assert_eq!(fs::read_to_string(project).unwrap(), local);
+    assert_eq!(tree.load().value("show-images"), Some("true"));
+}
+
+#[test]
+fn project_cannot_unblock_images_or_select_a_user_service() {
+    let tree = Tree::new("protected");
+    fs::write(tree.agent.join("settings.json"), r#"{"images":{"blockImages":true}}"#).unwrap();
+    fs::write(tree.project.join("settings.json"),
+        r#"{"images":{"blockImages":false},"harnessRefinements":false,"webSearchProvider":"eco"}"#).unwrap();
+    let settings = tree.load();
+    assert_eq!(settings.value("block-images"), Some("true"));
+    assert_eq!(settings.value("web-search-provider"), Some("serper"));
+    assert_eq!(settings.value("harness-refinements"), Some("true"));
+}
+
+#[test]
+fn each_menu_row_saves_one_typed_leaf_and_updates_immediately() {
+    let tree = Tree::new("all");
+    let mut settings = tree.load();
+    assert_eq!(ROWS.len(), 26);
+    let mut paths = BTreeSet::new();
+    for row in ROWS {
+        assert!(paths.insert(row.path));
+        let current = settings.value(row.id).unwrap();
+        let choice = settings.choices(row).into_iter().find(|v| v != current).unwrap();
+        settings.set(row.id, &choice).unwrap();
+        assert_eq!(settings.value(row.id), Some(choice.as_str()));
+        let reread = tree.load();
+        for other in ROWS { assert_eq!(settings.value(other.id), reread.value(other.id)); }
+    }
+    settings.set("idle-eviction-minutes", "180").unwrap();
+    let doc = config::object(&fs::read_to_string(tree.agent.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(doc.root().get("idleEvictionMinutes").unwrap().unsigned(), Some(180));
+    assert_eq!(doc.root().get("compaction").unwrap().get("enabled").unwrap().boolean(), Some(false));
+}
+
+#[test]
+fn rejected_edits_preserve_disk_and_menu() {
+    let tree = Tree::new("rejected");
+    let mut settings = tree.load();
+    let path = tree.agent.join("settings.json");
+    assert!(settings.set("editor-padding", "4").is_err());
+    assert!(settings.set("unknown", "true").is_err());
+    assert!(!path.exists());
+    for bad in ["{", r#"{"terminal":3}"#, r#"{"terminal":{"showImages":[]}}"#,
+                r#"{"terminal":{"showImages":true,"showImages":false}}"#] {
+        fs::write(&path, bad).unwrap();
+        assert!(settings.set("show-images", "false").is_err());
+        assert_eq!(settings.value("show-images"), Some("true"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
+}
+
+#[test]
+fn filtering_and_theme_preview_respect_remapped_navigation() {
+    let tree = Tree::new("preview");
+    fs::create_dir(tree.agent.join("themes")).unwrap();
+    fs::write(tree.agent.join("themes/dusk.json"),
+        r##"{"name":"Display name","vars":{"ink":"#123abc"},"colors":{"accent":"ink"}}"##).unwrap();
+    let mut settings = tree.load();
+    assert_eq!(Menu::search(None, "img").len(), 3);
+    assert_eq!(Menu::search(Some("Display"), "img BLK")[0].id, "block-images");
+    assert_eq!(Menu::search(None, "").len(), 26);
+    let mut menu = Menu::default();
+    let mut kb = Bindings::default();
+    kb.replace(r#"{"selectDown":"ctrl+j"}"#).unwrap();
+    for k in ["3", "t", "h", "enter", "down", "ctrl+j"] {
+        assert!(menu.handle(k, &kb, &mut settings).unwrap());
+    }
+    assert_eq!(menu.theme(&settings), "dark");
+    assert_eq!(settings.value("theme"), Some("prime"));
+    assert!(!tree.agent.join("settings.json").exists());
+    menu.handle("esc", &kb, &mut settings).unwrap();
+    assert_eq!(menu.theme(&settings), "prime");
+    for k in ["enter", "up", "enter"] { menu.handle(k, &kb, &mut settings).unwrap(); }
+    assert_eq!(settings.value("theme"), Some("dusk"));
+    assert!(menu.render(&settings).contains("#123abc"));
+    assert_eq!(tree.load().value("theme"), Some("dusk"));
+    assert!(!menu.handle("escape", &kb, &mut settings).unwrap());
+}
+
+#[test]
+fn tab_search_cycles_custom_threshold_and_keeps_other_tabs_independent() {
+    let tree = Tree::new("menu");
+    fs::write(tree.agent.join("settings.json"),
+        r#"{"compaction":{"thresholdPercent":92.5},"idleEvictionMinutes":45}"#).unwrap();
+    let mut settings = tree.load();
+    let kb = Bindings::default();
+    let mut menu = Menu::default();
+    for k in ["t","h","r","tab","shift+tab","right"] {
+        menu.handle(k, &kb, &mut settings).unwrap();
+    }
+    assert_eq!(settings.value("autocompact-threshold"), Some("95"));
+    assert_eq!(settings.value("idle-eviction-minutes"), Some("45"));
+    assert!(menu.render(&settings).contains("Search: thr"));
+}
+
+#[test]
+fn three_claims_produce_one_sorted_diagnostic() {
+    let mut keys = Bindings::default();
+    keys.replace(r#"{"submit":"f7","app.exit":"F7","interr\u0075pt":"f7"}"#).unwrap();
+    assert_eq!(keys.warnings[0], "conflict f7: app.exit, app.interrupt, tui.input.submit");
+    assert!(!keys.matches("F7", "app.exit"));
+    assert!(keys.matches("ctrl+d", "app.exit"));
+    for id in ["app.interrupt", "tui.input.submit"] {
+        assert!(keys.matches("F7", id));
+    }
+}
+
+#[test]
+fn lock_contention_does_not_change_live_settings_or_overwrite_another_writer() {
+    let tree = Tree::new("lock");
+    let mut settings = tree.load();
+    let path = tree.agent.join("settings.json");
+    fs::write(&path, "{\"other\":3}").unwrap();
+    let lock = fs::File::create(tree.agent.join("settings.json.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(settings.set("theme", "dark").is_err());
+    assert_eq!(settings.value("theme"), Some("prime"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{\"other\":3}");
+    drop(lock);
+    settings.set("theme", "light").unwrap();
+    assert_eq!(settings.value("theme"), Some("light"));
+    assert!(fs::read_to_string(&path).unwrap().contains("\"other\":3"));
+}
+
+#[test]
+fn saved_choices_and_live_overrides_are_distinct() {
+    let tree = Tree::new("override");
+    let local = tree.project.join("settings.json");
+    fs::write(&local, "{\"theme\":\"dark\"}").unwrap();
+    let mut settings = tree.load();
+    settings.set("theme", "light").unwrap();
+    assert_eq!(settings.value("theme"), Some("dark"));
+    fs::remove_file(local).unwrap();
+    assert_eq!(tree.load().value("theme"), Some("light"));
+}

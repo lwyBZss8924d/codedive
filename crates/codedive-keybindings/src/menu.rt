@@ -1,0 +1,357 @@
+use super::{Bindings, chord, config, policy};
+use codedive_json::{Document, Kind, Value, quote};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const TABS: &[&str] = &["General", "Models", "Display", "Editor", "Agents"];
+
+pub struct Row {
+    pub tab: &'static str,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub path: &'static str,
+    default: &'static str,
+    choices: &'static str,
+}
+
+pub const ROWS: &[Row] = &[
+    Row { tab: "General", id: "autocompact", label: "Auto-compact",
+          path: "compaction.enabled", default: "true", choices: "true false" },
+    Row { tab: "General", id: "steering-mode", label: "Steering mode",
+          path: "steeringMode", default: "all", choices: "one-at-a-time all" },
+    Row { tab: "General", id: "follow-up-mode", label: "Follow-up mode",
+          path: "followUpMode", default: "one-at-a-time", choices: "one-at-a-time all" },
+    Row { tab: "General", id: "quiet-startup", label: "Quiet startup",
+          path: "quietStartup", default: "false", choices: "true false" },
+    Row { tab: "General", id: "warnings", label: "Warnings",
+          path: "warnings.anthropicExtraUsage", default: "true", choices: "true false" },
+    Row { tab: "General", id: "autocompact-threshold", label: "Auto-compact threshold (%)",
+          path: "compaction.thresholdPercent", default: "95", choices: "5 10 15 20 25 30 35 40 45 50 55 60 65 70 75 80 85 90 95 100" },
+    Row { tab: "Models", id: "thinking", label: "Thinking level",
+          path: "defaultThinkingLevel", default: "off", choices: "off minimal low medium high xhigh max" },
+    Row { tab: "Models", id: "transport", label: "Transport",
+          path: "transport", default: "auto", choices: "sse websocket websocket-cached auto" },
+    Row { tab: "Models", id: "default-service-tier", label: "Default service tier",
+          path: "defaultServiceTier", default: "default", choices: "default flex priority auto" },
+    Row { tab: "Display", id: "theme", label: "Theme",
+          path: "theme", default: "prime", choices: "prime dark light" },
+    Row { tab: "Display", id: "terminal-progress", label: "Terminal progress",
+          path: "terminal.showTerminalProgress", default: "false", choices: "true false" },
+    Row { tab: "Display", id: "clear-on-shrink", label: "Clear on shrink",
+          path: "terminal.clearOnShrink", default: "false", choices: "true false" },
+    Row { tab: "Display", id: "show-images", label: "Show image metadata",
+          path: "terminal.showImages", default: "true", choices: "true false" },
+    Row { tab: "Display", id: "auto-resize-images", label: "Auto-resize images",
+          path: "images.autoResize", default: "true", choices: "true false" },
+    Row { tab: "Display", id: "block-images", label: "Block images",
+          path: "images.blockImages", default: "false", choices: "true false" },
+    Row { tab: "Display", id: "mermaid-rendering", label: "Mermaid diagrams",
+          path: "markdown.mermaid", default: "streaming", choices: "off final streaming" },
+    Row { tab: "Editor", id: "editor-padding", label: "Editor padding",
+          path: "editorPaddingX", default: "0", choices: "0 1 2 3" },
+    Row { tab: "Editor", id: "autocomplete-max-visible", label: "Autocomplete max items",
+          path: "autocompleteMaxVisible", default: "5", choices: "3 5 7 10 15 20" },
+    Row { tab: "Editor", id: "show-hardware-cursor", label: "Show hardware cursor",
+          path: "showHardwareCursor", default: "false", choices: "true false" },
+    Row { tab: "Editor", id: "emoji-shortcodes", label: "Emoji shortcodes",
+          path: "emojiShortcodes", default: "true", choices: "true false" },
+    Row { tab: "Agents", id: "skill-commands", label: "Skill commands",
+          path: "enableSkillCommands", default: "true", choices: "true false" },
+    Row { tab: "Agents", id: "builtin-skills", label: "Built-in skills",
+          path: "enableBuiltinSkills", default: "true", choices: "true false" },
+    Row { tab: "Agents", id: "idle-eviction-minutes", label: "Idle worker eviction",
+          path: "idleEvictionMinutes", default: "90", choices: "off 30 60 90 180 360" },
+    Row { tab: "Agents", id: "tree-filter-mode", label: "Tree filter mode",
+          path: "treeFilterMode", default: "user-only", choices: "default no-tools user-only labeled-only all" },
+    Row { tab: "Agents", id: "harness-refinements", label: "Harness refinements",
+          path: "harnessRefinements", default: "true", choices: "true false" },
+    Row { tab: "Agents", id: "web-search-provider", label: "Web search provider",
+          path: "webSearchProvider", default: "serper", choices: "serper eco" },
+];
+
+impl Row {
+    fn submenu(&self) -> bool {
+        matches!(self.id, "theme" | "thinking" | "warnings" | "default-service-tier")
+    }
+
+    fn numeric(&self, value: &str) -> bool {
+        matches!(self.id, "autocompact-threshold" | "autocomplete-max-visible" | "editor-padding")
+            || (self.id == "idle-eviction-minutes" && value != "off")
+    }
+
+    fn decode(&self, root: Value<'_>) -> Option<String> {
+        let v = self.path.split('.').try_fold(root, |v, key| v.get(key))?;
+        if self.choices == "true false" { return Some(v.boolean()?.to_string()); }
+        if v.kind() == Kind::Number && self.numeric(v.raw()) {
+            let number = v.raw().parse::<f64>().ok()?;
+            if !number.is_finite() { return None; }
+            return match self.id {
+                "autocompact-threshold" if (1.0..=100.0).contains(&number) => Some(number.to_string()),
+                "idle-eviction-minutes" if number > 0.0 => Some(number.to_string()),
+                "editor-padding" if v.unsigned()? <= 3 => Some(v.raw().to_string()),
+                "autocomplete-max-visible" if v.unsigned()? > 0 => Some(v.raw().to_string()),
+                _ => None,
+            };
+        }
+        let raw = v.text()?;
+        match (self.id, raw.as_str()) {
+            ("idle-eviction-minutes", "none") => Some("off".to_string()),
+            ("steering-mode" | "follow-up-mode", "oneAtATime") => Some("one-at-a-time".to_string()),
+            ("theme", _) | ("default-service-tier", "scale") => Some(raw),
+            _ if !self.numeric(&raw) && self.choices.split_whitespace().any(|c| c == raw) => Some(raw),
+            _ => None,
+        }
+    }
+
+    fn effective(&self, user: Option<String>, project: Option<String>) -> String {
+        let value = match self.id {
+            "harness-refinements" | "web-search-provider" => user,
+            "block-images" if user.as_deref() == Some("true") => user,
+            _ => project.or(user),
+        };
+        value.unwrap_or_else(|| self.default.to_string())
+    }
+}
+
+fn read_settings(dir: &Path) -> Result<Document, String> {
+    let path = dir.join("settings.json");
+    config::object(&config::read(&path)?).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+fn theme_accent(path: &Path) -> Option<String> {
+    let doc = config::object(&config::read(path).ok()?).ok()?;
+    let root = doc.root();
+    let colors = root.get("colors")?;
+    if colors.kind() != Kind::Object { return None; }
+    let Some(accent) = colors.get("accent") else { return Some(String::new()); };
+    if let Some(index) = accent.unsigned().filter(|n| *n < 256) {
+        return Some(format!("index-{}", index));
+    }
+    let mut color = accent.text()?;
+    if !color.is_empty() && !color.starts_with('#') { color = root.get("vars")?.get(&color)?.text()?; }
+    if color.is_empty() || (color.len() == 7 && color.starts_with('#')
+        && color[1..].bytes().all(|b| b.is_ascii_hexdigit())) { Some(color) } else { None }
+}
+
+pub struct Settings {
+    agent: PathBuf,
+    project: PathBuf,
+    values: BTreeMap<&'static str, String>,
+    themes: BTreeMap<String, String>,
+    pub warnings: Vec<String>,
+}
+
+impl Settings {
+    /// Both arguments are configuration directories containing settings.json.
+    pub fn load(agent: &Path, project: &Path) -> Result<Self, String> {
+        let user = read_settings(agent)?;
+        let local = read_settings(project)?;
+        let mut themes = BTreeMap::new();
+        let mut warnings = Vec::new();
+        for dir in [project, agent] {
+            let Ok(files) = fs::read_dir(dir.join("themes")) else { continue; };
+            for entry in files.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|v| v.to_str()) != Some("json") { continue; }
+                let Some(name) = path.file_stem().and_then(|v| v.to_str()).map(str::trim) else { continue; };
+                if name.is_empty() || name.contains(char::is_control) || matches!(name, "prime" | "dark" | "light")
+                    || themes.contains_key(name) { continue; }
+                match theme_accent(&path) {
+                    Some(color) => { themes.insert(name.to_string(), color); }
+                    None => warnings.push(format!("invalid theme file {:?}", path)),
+                }
+            }
+        }
+        let mut values = BTreeMap::new();
+        for row in ROWS {
+            let mut value = row.effective(row.decode(user.root()), row.decode(local.root()));
+            if row.id == "theme" && !row.choices.split_whitespace().any(|name| name == value)
+                && !themes.contains_key(&value) {
+                warnings.push(format!("unavailable theme {:?}, using prime", value));
+                value = "prime".to_string();
+            }
+            values.insert(row.id, value);
+        }
+        Ok(Self { agent: agent.to_owned(), project: project.to_owned(), values, themes, warnings })
+    }
+
+    pub fn value(&self, id: &str) -> Option<&str> { self.values.get(id).map(String::as_str) }
+
+    pub fn accent(&self, theme: &str) -> &str {
+        match theme {
+            "prime" => "#7c6faf",
+            "dark" => "#8abeb7",
+            "light" => "#5a8080",
+            name => self.themes.get(name).map(String::as_str).unwrap_or(""),
+        }
+    }
+
+    pub fn choices(&self, row: &Row) -> Vec<String> {
+        let mut list: Vec<String> = row.choices.split_whitespace().map(str::to_string).collect();
+        if row.id == "theme" { list.extend(self.themes.keys().cloned()); }
+        if matches!(row.id, "autocompact-threshold" | "idle-eviction-minutes") {
+            let value = &self.values[row.id];
+            if !list.contains(value) {
+                let n = value.parse::<f64>().unwrap();
+                let at = list.iter().position(|s| s.parse::<f64>().is_ok_and(|v| v > n)).unwrap_or(list.len());
+                list.insert(at, value.clone());
+            }
+        }
+        list
+    }
+
+    /// Re-read under the writer lock. Apply the one changed row only after publication.
+    pub fn set(&mut self, id: &str, value: &str) -> Result<(), String> {
+        let id = if id == "warnings-anthropic-extra-usage" { "warnings" } else { id };
+        let row = ROWS.iter().find(|r| policy::change(r.id == id,
+            self.choices(r).iter().any(|v| v == value)))
+            .ok_or("unknown setting or unsupported choice")?;
+        let token = if row.choices == "true false" || row.numeric(value) { value.to_string() }
+            else { quote(value) };
+        let local = read_settings(&self.project)?;
+        let current = row.effective(Some(value.to_string()), row.decode(local.root()));
+        config::save(&self.agent, row.path, &token)?;
+        self.values.insert(row.id, current);
+        Ok(())
+    }
+}
+
+// Prime ranks consecutive characters and word starts first. Scores are in tenths.
+fn score(query: &str, label: &str) -> Option<i32> {
+    let mut total = 0;
+    for word in query.split_whitespace() {
+        let mut position = 0;
+        let mut streak = 0;
+        for ch in word.chars() {
+            let gap = label[position..].find(ch)?;
+            if position > 0 && gap == 0 {
+                streak += 1;
+                total -= streak * 50;
+            } else {
+                streak = 0;
+                if position > 0 { total += 20 * gap as i32; }
+            }
+            position += gap;
+            if position == 0 || b" -_./:".contains(&label.as_bytes()[position - 1]) { total -= 100; }
+            total += position as i32;
+            position += ch.len_utf8();
+        }
+        if word == label { total -= 1000; }
+    }
+    Some(total)
+}
+
+fn step(index: usize, count: usize, backwards: bool) -> usize {
+    if backwards { (index + count - 1) % count } else { (index + 1) % count }
+}
+
+#[derive(Default)]
+pub struct Menu {
+    tab: usize,
+    queries: [String; 5],
+    selected: [usize; 5],
+    submenu: Option<(&'static Row, usize)>,
+}
+
+impl Menu {
+    pub fn search(tab: Option<&str>, query: &str) -> Vec<&'static Row> {
+        let query = query.to_lowercase();
+        let mut matches = Vec::new();
+        for row in ROWS {
+            if tab.is_some_and(|t| t != row.tab) { continue; }
+            if let Some(rank) = score(&query, &row.label.to_lowercase()) { matches.push((rank, row)); }
+        }
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches.into_iter().map(|(_, row)| row).collect()
+    }
+
+    fn rows(&self) -> Vec<&'static Row> {
+        Self::search(Some(TABS[self.tab]), &self.queries[self.tab])
+    }
+
+    pub fn theme(&self, settings: &Settings) -> String {
+        if let Some((row, index)) = self.submenu {
+            if row.id == "theme" {
+                if let Some(name) = settings.choices(row).get(index) { return name.clone(); }
+            }
+        }
+        settings.values["theme"].clone()
+    }
+
+    pub fn render(&self, settings: &Settings) -> String {
+        let theme = self.theme(settings);
+        let mut out = format!("Theme {}  Accent {}\n", theme, settings.accent(&theme));
+        if let Some((row, selected)) = self.submenu {
+            let title = if row.id == "warnings" { "Anthropic extra usage warnings" } else { row.label };
+            out.push_str(&format!("{}\n", title));
+            for (i, value) in settings.choices(row).iter().enumerate() {
+                out.push_str(&format!("{} {}\n", if i == selected { ">" } else { " " }, value));
+            }
+        } else {
+            for (i, name) in TABS.iter().enumerate() {
+                out.push_str(&format!("{}{} {} ", if i == self.tab { ">" } else { " " }, i+1, name));
+            }
+            out.push_str(&format!("\nSearch: {}\n", self.queries[self.tab]));
+            for (i, row) in self.rows().iter().enumerate() {
+                let current = if row.id == "warnings" { "configure" } else { &settings.values[row.id] };
+                let mark = if i == self.selected[self.tab] { ">" } else { " " };
+                out.push_str(&format!("{} {}  {}\n", mark, row.label, current));
+            }
+        }
+        out
+    }
+
+    /// Return false to close the menu. A submenu cancel restores the saved theme.
+    pub fn handle(&mut self, input: &str, kb: &Bindings, settings: &mut Settings) -> Result<bool, String> {
+        let Some(key) = chord(input) else { return Ok(true); };
+        let up = kb.matches(&key, "tui.select.up");
+        let down = kb.matches(&key, "tui.select.down");
+        let confirm = key == "space" || kb.matches(&key, "tui.select.confirm");
+        let cancel = kb.matches(&key, "tui.select.cancel") || kb.matches(&key, "app.clear");
+        if let Some((row, index)) = self.submenu {
+            let choices = settings.choices(row);
+            let index = index.min(choices.len() - 1);
+            if cancel {
+                self.submenu = None;
+            } else if up || down {
+                self.submenu = Some((row, step(index, choices.len(), up)));
+            } else if confirm {
+                self.submenu = None;
+                settings.set(row.id, &choices[index])?;
+            }
+            return Ok(true);
+        }
+        if cancel { return Ok(false); }
+        let tab = self.tab;
+        if key == "tab" || key == "shift+tab" {
+            self.tab = step(tab, TABS.len(), key == "shift+tab");
+            return Ok(true);
+        }
+        if self.queries[tab].is_empty() && matches!(key.as_str(), "1" | "2" | "3" | "4" | "5") {
+            self.tab = (key.as_bytes()[0] - b'1') as usize;
+            return Ok(true);
+        }
+        let rows = self.rows();
+        if up || down {
+            if !rows.is_empty() { self.selected[tab] = step(self.selected[tab], rows.len(), up); }
+        } else if confirm || key == "left" || key == "right" {
+            let Some(&row) = rows.get(self.selected[tab]) else { return Ok(true); };
+            let choices = settings.choices(row);
+            let index = choices.iter().position(|s| s == &settings.values[row.id]);
+            if row.submenu() {
+                if confirm { self.submenu = Some((row, index.unwrap_or(0))); }
+            } else {
+                let next = index.map_or(0, |i| step(i, choices.len(), key == "left"));
+                settings.set(row.id, &choices[next])?;
+            }
+        } else if kb.matches(&key, "tui.editor.deleteCharBackward") {
+            self.queries[tab].pop();
+            self.selected[tab] = 0;
+        } else if key.chars().count() == 1 {
+            self.queries[tab].push_str(&key);
+            self.selected[tab] = 0;
+        }
+        Ok(true)
+    }
+}
