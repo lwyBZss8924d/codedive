@@ -1,0 +1,314 @@
+#![dialect(Rust)]
+
+use crate::store::invalid;
+use crate::{Diagnostic, Issue, Store};
+use codedive_json::{Document, Kind, Value, quote};
+use std::collections::BTreeMap;
+use std::io;
+
+pub const APIS: [&str; 9] = [
+    "openai-completions", "openai-responses", "azure-openai-responses",
+    "openai-codex-responses", "anthropic-messages", "google-generative-ai",
+    "google-vertex", "mistral-conversations", "bedrock-converse-stream",
+];
+const EFFORTS: [&str; 6] = ["off", "minimal", "low", "medium", "high", "xhigh"];
+const TIERS: [&str; 4] = ["auto", "default", "flex", "priority"];
+
+#[derive(Clone)]
+pub struct Model {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub api: String,
+    pub base_url: String,
+    pub context: u64,
+    pub max_tokens: u64,
+    pub reasoning: bool,
+    pub images: bool,
+}
+
+fn label(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+fn identity_valid(provider: &str, id: &str, api: &str) -> bool {
+    label(provider) && !provider.contains('/') && label(id) && APIS.contains(&api)
+}
+
+fn string(v: Value<'_>, key: &str, out: &mut String) -> io::Result<()> {
+    if let Some(field) = v.get(key) {
+        *out = field.text().filter(|s| label(s)).ok_or_else(invalid)?;
+    }
+    Ok(())
+}
+
+impl Model {
+    pub fn new(provider: &str, id: &str, api: &str) -> io::Result<Self> {
+        if !identity_valid(provider, id, api) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            provider: provider.to_string(), id: id.to_string(), name: id.to_string(),
+            api: api.to_string(), base_url: String::new(), context: 128_000,
+            max_tokens: 16_384, reasoning: false, images: false,
+        })
+    }
+
+    pub fn reference(&self) -> String { format!("{}/{}", self.provider, self.id) }
+
+    fn configure(&mut self, fields: Value<'_>) -> io::Result<()> {
+        if fields.kind() != Kind::Object { return Err(invalid()); }
+        string(fields, "name", &mut self.name)?;
+        if let Some(v) = fields.get("reasoning") {
+            self.reasoning = v.boolean().ok_or_else(invalid)?;
+        }
+        if let Some(v) = fields.get("input") {
+            if v.kind() != Kind::Array || v.is_empty() { return Err(invalid()); }
+            self.images = false;
+            for input in v.items() {
+                match input.text().as_deref() {
+                    Some("image") => self.images = true,
+                    Some("text") => {}
+                    _ => return Err(invalid()),
+                }
+            }
+        }
+        for (field, out) in [("contextWindow", &mut self.context), ("maxTokens", &mut self.max_tokens)] {
+            if let Some(v) = fields.get(field) {
+                *out = v.unsigned().filter(|n| *n > 0).ok_or_else(invalid)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn alias(&self) -> bool {
+        !self.id.rsplit_once('-').is_some_and(|(_, tail)| {
+            tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit())
+        })
+    }
+}
+
+/// Catalog metadata only. Credentials do not participate in resolution or listing.
+#[derive(Clone)]
+pub struct Catalog {
+    entries: BTreeMap<(String, String), Model>,
+}
+
+fn key(provider: &str, id: &str) -> (String, String) {
+    (provider.to_lowercase(), id.to_lowercase())
+}
+
+impl Catalog {
+    /// Takes the host's installed catalog. Repeated identities have one final entry.
+    pub fn new(models: Vec<Model>) -> io::Result<Self> {
+        let mut entries = BTreeMap::new();
+        for m in models {
+            if !identity_valid(&m.provider, &m.id, &m.api) || !label(&m.name)
+                || m.context == 0 || m.max_tokens == 0 {
+                return Err(invalid());
+            }
+            entries.insert(key(&m.provider, &m.id), m);
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn models(&self) -> impl Iterator<Item = &Model> { self.entries.values() }
+
+    /// Validate the entire override document before making the new catalog visible.
+    pub fn with_custom(&self, doc: &Document) -> io::Result<Self> {
+        let mut next = self.clone();
+        if doc.root().kind() != Kind::Object { return Err(invalid()); }
+        let Some(providers) = doc.root().get("providers") else { return Ok(next) };
+        if providers.kind() != Kind::Object { return Err(invalid()); }
+        for (provider, config) in providers.members() {
+            if !label(&provider) || provider.contains('/') || config.kind() != Kind::Object {
+                return Err(invalid());
+            }
+            let mut api = String::new();
+            let mut url = String::new();
+            string(config, "api", &mut api)?;
+            string(config, "baseUrl", &mut url)?;
+            if !api.is_empty() && !APIS.contains(&api.as_str()) { return Err(invalid()); }
+            // Capture defaults before adding any siblings with per-model endpoints.
+            let defaults = self.models().find(|m| m.provider == provider);
+            let overrides = config.get("modelOverrides");
+            if overrides.is_some_and(|v| v.kind() != Kind::Object) { return Err(invalid()); }
+            for m in next.entries.values_mut() {
+                if m.provider != provider { continue; }
+                if !url.is_empty() { m.base_url = url.clone(); }
+                if let Some(fields) = overrides.and_then(|o| o.get(&m.id)) {
+                    m.configure(fields)?;
+                }
+            }
+            if let Some(models) = config.get("models") {
+                if models.kind() != Kind::Array { return Err(invalid()); }
+                for item in models.items() {
+                    let id = item.get("id").and_then(Value::text).ok_or_else(invalid)?;
+                    let identity = key(&provider, &id);
+                    let old = next.entries.get(&identity);
+                    let mut wire = api.clone();
+                    string(item, "api", &mut wire)?;
+                    let inherited = self.entries.get(&identity).or(defaults);
+                    let mut model = Model::new(&provider, &id, if wire.is_empty() {
+                        &inherited.ok_or_else(invalid)?.api
+                    } else { &wire })?;
+                    model.base_url = if url.is_empty() {
+                        inherited.map(|m| m.base_url.clone()).unwrap_or_default()
+                    } else { url.clone() };
+                    string(item, "baseUrl", &mut model.base_url)?;
+                    if let Some(m) = old {
+                        model.context = m.context;
+                        model.max_tokens = m.max_tokens;
+                    }
+                    model.configure(item)?;
+                    next.entries.insert(identity, model);
+                }
+            }
+        }
+        Ok(next)
+    }
+
+    pub fn resolve(&self, query: &str) -> Option<&Model> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() { return None; }
+        let split = q.split_once('/');
+        if let Some((p, id)) = split {
+            if let Some(m) = self.entries.get(&key(p.trim(), id.trim())) { return Some(m); }
+        }
+        let mut exact = self.models().filter(|m| m.id.to_lowercase() == q);
+        if let Some(m) = exact.next() {
+            return if exact.next().is_none() { Some(m) } else { None };
+        }
+        let (scope, pattern) = match split {
+            Some((p, id)) if self.models().any(|m| m.provider.to_lowercase() == p.trim()) =>
+                (Some(p.trim()), id.trim()),
+            _ => (None, q.as_str()),
+        };
+        if pattern.is_empty() { return None; }
+        self.models().filter(|m| {
+            scope.is_none_or(|p| m.provider.to_lowercase() == p)
+                && (m.id.to_lowercase().contains(pattern) || m.name.to_lowercase().contains(pattern))
+        }).max_by(|a, b| a.alias().cmp(&b.alias()).then(a.id.cmp(&b.id)))
+    }
+
+    pub fn list(&self) -> String {
+        if self.entries.is_empty() { return "No models available.\n".to_string(); }
+        let mut sorted: Vec<_> = self.models().collect();
+        sorted.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+        let mut rows = vec![["provider", "model", "context", "max-out", "thinking", "images"]
+            .map(|s| s.to_string())];
+        for m in sorted {
+            rows.push([m.provider.clone(), m.id.clone(), count(m.context), count(m.max_tokens),
+                yes(m.reasoning), yes(m.images)]);
+        }
+        let mut widths = [0; 6];
+        for row in &rows {
+            for (i, cell) in row.iter().enumerate() {
+                widths[i] = widths[i].max(cell.chars().count());
+            }
+        }
+        let mut out = String::new();
+        for row in &rows {
+            for (i, cell) in row.iter().enumerate() {
+                if i > 0 { out.push_str("  "); }
+                out.push_str(cell);
+                out.push_str(&" ".repeat(widths[i] - cell.chars().count()));
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The canonical provider and model, and the effective settings for the next request.
+    pub fn choice(&self, settings: &Document) -> Option<Choice> {
+        let root = settings.root();
+        let provider = root.get("defaultProvider").and_then(Value::text);
+        let id = root.get("defaultModel").and_then(Value::text);
+        let model = match (provider, id) {
+            (Some(p), Some(id)) => self.entries.get(&key(&p, &id))?,
+            (None, Some(id)) => self.resolve(&id)?,
+            (Some(p), None) => self.models().find(|m| m.provider == p)?,
+            (None, None) => self.models().next()?,
+        };
+        let effort = root.get("defaultThinkingLevel").and_then(Value::text)
+            .filter(|s| EFFORTS.contains(&s.as_str())).unwrap_or_else(|| "medium".to_string());
+        Some(Choice {
+            model: model.clone(),
+            effort: if model.reasoning { effort } else { "off".to_string() },
+            tier: tier(settings),
+        })
+    }
+}
+
+fn yes(value: bool) -> String { if value { "yes" } else { "no" }.to_string() }
+
+fn count(n: u64) -> String {
+    if n < 1000 { return n.to_string(); }
+    let (scale, unit) = if n < 1_000_000 { (1000, "K") } else { (1_000_000, "M") };
+    if n % scale == 0 { format!("{}{}", n / scale, unit) }
+    else { format!("{:.1}{}", n as f64 / scale as f64, unit) }
+}
+
+fn tier(doc: &Document) -> String {
+    doc.root().get("defaultServiceTier").and_then(Value::text)
+        .filter(|s| TIERS.contains(&s.as_str())).unwrap_or_else(|| "default".to_string())
+}
+
+pub struct Choice {
+    pub model: Model,
+    pub effort: String,
+    pub tier: String,
+}
+
+impl Choice {
+    pub fn fast(&self) -> bool { self.tier == "priority" }
+}
+
+impl Store {
+    pub fn catalog(&self, base: &Catalog, issues: &mut Vec<Diagnostic>) -> Catalog {
+        let (path, doc) = self.models(issues);
+        base.with_custom(&doc).unwrap_or_else(|_| {
+            issues.push(Diagnostic { path, line: 1, column: 1, issue: Issue::InvalidModels });
+            base.clone()
+        })
+    }
+
+    /// Both the Ctrl+L picker and /model commit a single selection.
+    pub fn select(&self, catalog: &Catalog, query: &str) -> io::Result<()> {
+        let model = catalog.resolve(query).ok_or_else(invalid)?;
+        self.transaction(|doc| {
+            let reference = model.reference();
+            let mut recent = vec![quote(&reference)];
+            if let Some(list) = doc.root().get("recentModels") {
+                for entry in list.items().filter_map(Value::text) {
+                    if entry != reference { recent.push(quote(&entry)); }
+                    if recent.len() == 20 { break; }
+                }
+            }
+            Ok(vec![
+                ("defaultProvider", quote(&model.provider)),
+                ("defaultModel", quote(&model.id)),
+                ("recentModels", format!("[{}]", recent.join(","))),
+            ])
+        })
+    }
+
+    pub fn command(&self, catalog: &Catalog, command: &str, argument: &str) -> io::Result<()> {
+        let arg = argument.trim();
+        match command {
+            "/model" => self.select(catalog, arg),
+            "/effort" if EFFORTS.contains(&arg) => self.set("defaultThinkingLevel", &quote(arg)),
+            "/tier" if TIERS.contains(&arg) => self.set("defaultServiceTier", &quote(arg)),
+            "/fast" => self.transaction(|doc| {
+                let fast = match arg {
+                    "" => tier(doc) != "priority",
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => return Err(invalid()),
+                };
+                Ok(vec![("defaultServiceTier", quote(if fast { "priority" } else { "default" }))])
+            }),
+            _ => Err(invalid()),
+        }
+    }
+}

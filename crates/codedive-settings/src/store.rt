@@ -1,0 +1,283 @@
+#![dialect(Rust)]
+
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_settings_policy::forbidden;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const LIMIT: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Issue {
+    InvalidJson,
+    ExpectedObject,
+    Unreadable,
+    BlockedProjectKey(String),
+    InvalidModels,
+}
+
+#[derive(Debug)]
+pub struct Diagnostic {
+    pub path: PathBuf,
+    pub line: usize,
+    pub column: usize,
+    pub issue: Issue,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}: {:?}", self.path.display(), self.line, self.column, self.issue)
+    }
+}
+
+// Scan in source order, even for repeated warnings about the same key.
+struct Position {
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+
+impl Position {
+    fn start() -> Self { Self { offset: 0, line: 1, column: 1 } }
+
+    fn at(&mut self, path: &Path, bytes: &[u8], offset: usize, issue: Issue) -> Diagnostic {
+        for i in self.offset..offset {
+            match bytes[i] {
+                b'\n' if i > 0 && bytes[i - 1] == b'\r' => {}
+                b'\r' | b'\n' => {
+                    self.line += 1;
+                    self.column = 1;
+                }
+                // Count Unicode scalar values by their leading bytes.
+                b if b & 0xc0 != 0x80 => self.column += 1,
+                _ => {}
+            }
+        }
+        self.offset = offset;
+        Diagnostic { path: path.to_path_buf(), line: self.line, column: self.column, issue }
+    }
+}
+
+fn diagnostic(path: &Path, bytes: &[u8], offset: usize, issue: Issue) -> Diagnostic {
+    Position::start().at(path, bytes, offset, issue)
+}
+
+pub(crate) fn invalid() -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, "invalid settings or model choice")
+}
+
+fn empty() -> Document { Document::parse("{}").unwrap() }
+
+fn parse(path: &Path, bytes: &[u8]) -> Result<Document, Diagnostic> {
+    let doc = Document::parse_bytes(bytes)
+        .map_err(|e| diagnostic(path, bytes, e.offset(), Issue::InvalidJson))?;
+    if doc.root().kind() != Kind::Object {
+        let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+        return Err(diagnostic(path, bytes, start, Issue::ExpectedObject));
+    }
+    Ok(doc)
+}
+
+fn open(path: &Path, lock: bool) -> io::Result<File> {
+    // Never wait on a FIFO or follow an untrusted leaf or lock symlink.
+    let flags = match std::env::consts::OS {
+        "linux" => 0o400000 | 0o4000,
+        "macos" => 0x100 | 4,
+        _ => return Err(invalid()),
+    };
+    let file = OpenOptions::new().read(true).write(lock).create(lock)
+        .mode(0o600).custom_flags(flags).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() > 1 { return Err(invalid()); }
+    Ok(file)
+}
+
+fn read(path: &Path) -> io::Result<Option<(Vec<u8>, u32)>> {
+    let file = match open(path, false) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mode = file.metadata()?.mode() & 0o777;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT { return Err(invalid()); }
+    Ok(Some((bytes, mode)))
+}
+
+fn load(path: &Path, issues: &mut Vec<Diagnostic>) -> Option<Document> {
+    let result = match read(path) {
+        Ok(None) => return None,
+        Ok(Some((bytes, _))) => parse(path, &bytes),
+        Err(_) => Err(diagnostic(path, &[], 0, Issue::Unreadable)),
+    };
+    Some(result.unwrap_or_else(|error| {
+        issues.push(error);
+        empty()
+    }))
+}
+
+// Walk only the validated outer object's punctuation. Value spans come from the
+// JSON parser, so identical values, nested keys and escaped names are unambiguous.
+fn members(doc: &Document) -> impl Iterator<Item = (String, usize, usize, Value<'_>)> {
+    let bytes = doc.raw().as_bytes();
+    let mut cursor = 0;
+    doc.root().members().map(move |(key, value)| {
+        while bytes[cursor] != b'"' { cursor += 1; }
+        let start = cursor;
+        cursor += 1;
+        while bytes[cursor] != b'"' {
+            if bytes[cursor] == b'\\' { cursor += 1; }
+            cursor += 1;
+        }
+        cursor += 1;
+        while bytes[cursor] == b':' || bytes[cursor].is_ascii_whitespace() { cursor += 1; }
+        let pos = cursor;
+        cursor += value.raw().len();
+        (key, start, pos, value)
+    })
+}
+
+// Only objects merge. Null in the overlay means "leave the inherited value".
+fn merge(user: Value<'_>, project: BTreeMap<String, Value<'_>>, out: &mut String) {
+    let mut base: BTreeMap<_, _> = user.members().collect();
+    out.push('{');
+    let mut first = true;
+    for (key, val) in project {
+        if val.kind() == Kind::Null { continue; }
+        if !first { out.push(','); }
+        first = false;
+        out.push_str(&quote(&key));
+        out.push(':');
+        match base.remove(&key) {
+            Some(old) if old.kind() == Kind::Object && val.kind() == Kind::Object =>
+                merge(old, val.members().collect(), out),
+            _ => out.push_str(val.raw()),
+        }
+    }
+    for (key, val) in base {
+        if !first { out.push(','); }
+        first = false;
+        out.push_str(&quote(&key));
+        out.push(':');
+        out.push_str(val.raw());
+    }
+    out.push('}');
+}
+
+pub struct Snapshot {
+    pub settings: Document,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    user: PathBuf,
+    project: PathBuf,
+}
+
+impl Store {
+    pub fn new(user_dir: &Path, project_root: &Path) -> Self {
+        Self { user: user_dir.to_path_buf(), project: project_root.to_path_buf() }
+    }
+
+    pub fn load(&self) -> Snapshot {
+        let mut diagnostics = Vec::new();
+        let user = load(&self.user.join("settings.json"), &mut diagnostics).unwrap_or_else(empty);
+        for dir in [".codedive", ".pi"] {
+            let folder = self.project.join(dir);
+            let path = folder.join("settings.json");
+            if folder.is_symlink() {
+                diagnostics.push(diagnostic(&path, &[], 0, Issue::Unreadable));
+                break;
+            }
+            let Some(doc) = load(&path, &mut diagnostics) else { continue };
+            let mut safe = BTreeMap::new();
+            let mut position = Position::start();
+            for (key, at, _, value) in members(&doc) {
+                if forbidden(&key) {
+                    diagnostics.push(position.at(&path, doc.raw().as_bytes(), at,
+                        Issue::BlockedProjectKey(key)));
+                } else {
+                    safe.insert(key, value);
+                }
+            }
+            let mut merged = String::new();
+            merge(user.root(), safe, &mut merged);
+            return Snapshot { settings: Document::parse(&merged).unwrap(), diagnostics };
+        }
+        Snapshot { settings: user, diagnostics }
+    }
+
+    pub(crate) fn models(&self, issues: &mut Vec<Diagnostic>) -> (PathBuf, Document) {
+        let path = self.user.join("models.json");
+        let doc = load(&path, issues).unwrap_or_else(empty);
+        (path, doc)
+    }
+
+    /// The replacement is one complete JSON value. Only the user file is writable.
+    pub fn set(&self, key: &str, json: &str) -> io::Result<()> {
+        self.transaction(|_| Ok(vec![(key, json.to_string())]))
+    }
+
+    pub(crate) fn transaction<'a>(&self, changes: impl FnOnce(&Document)
+        -> io::Result<Vec<(&'a str, String)>>) -> io::Result<()> {
+        fs::create_dir_all(&self.user)?;
+        // Keep this inode stable across renames and re-read only under its lock.
+        let lock = open(&self.user.join("settings.json.lock"), true)?;
+        lock.lock()?;
+        let path = self.user.join("settings.json");
+        let (bytes, mode) = read(&path)?.unwrap_or_else(|| (b"{}\n".to_vec(), 0o600));
+        let mut doc = parse(&path, &bytes).map_err(|_| invalid())?;
+        for (key, raw) in changes(&doc)? {
+            doc = replace(&doc, key, &raw)?;
+        }
+        if bytes != doc.raw().as_bytes() {
+            publish(&self.user, &path, mode, doc.raw().as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn replace(doc: &Document, key: &str, raw: &str) -> io::Result<Document> {
+    let value = Document::parse(raw).map_err(|_| invalid())?;
+    let mut text = doc.raw().to_string();
+    let token = value.root().raw();
+    if let Some((_, _, start, old)) = members(doc).filter(|(k, ..)| k == key).last() {
+        text.replace_range(start..start + old.raw().len(), token);
+    } else {
+        let end = text.rfind('}').ok_or_else(invalid)?;
+        let before = text[..end].trim_end();
+        let sep = if doc.root().is_empty() { "" } else { "," };
+        let indent = if text[..end].contains('\n') {
+            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            let pad = text.lines().nth(1).unwrap_or("").split('"').next().unwrap_or("");
+            format!("{}{}", newline, if pad.trim().is_empty() && !pad.is_empty() { pad } else { "  " })
+        } else { String::new() };
+        text.insert_str(before.len(), &format!("{}{}{}: {}", sep, indent, quote(key), token));
+    }
+    if text.len() as u64 > LIMIT { return Err(invalid()); }
+    Document::parse(&text).map_err(|_| invalid())
+}
+
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
+fn publish(dir: &Path, path: &Path, mode: u32, bytes: &[u8]) -> io::Result<()> {
+    let mut salt = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    let tmp = dir.join(format!(".settings-{:032x}", u128::from_be_bytes(salt)));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let guard = Temp(tmp);
+    file.write_all(bytes)?;
+    file.set_permissions(Permissions::from_mode(mode))?;
+    file.sync_all()?;
+    fs::rename(&guard.0, path)?;
+    File::open(dir)?.sync_all()
+}
