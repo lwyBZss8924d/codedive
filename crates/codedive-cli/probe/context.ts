@@ -17,6 +17,19 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   submitted = body.messages.slice(1).map((m: { role: string; content: string }) => m.role + ":" + m.content);
   const prompt = body.messages.at(-1).content;
   if (prompt === "provider error") return new Response("unavailable", { status: 500 });
+  if (prompt === "mixed tool") return Response.json({ choices: [{
+    message: { content: "do not reuse", tool_calls: [
+      { id: "1", function: { name: "example", arguments: "{}" } },
+    ] }, finish_reason: "stop",
+  }] });
+  if (prompt === "truncated") return Response.json({ choices: [
+    { message: { content: "unfinished" }, finish_reason: "truncated" },
+  ] });
+  if (prompt === "contradiction") {
+    return new Response('data: {"choices":[{"delta":{"content":"do not reuse"},"finish_reason":"incomplete"}]}\n\n' +
+      'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { headers: { "content-type": "text/event-stream" } });
+  }
   if (prompt === "filter" || prompt === "named error") {
     const last = prompt === "filter" ? 'data: {"choices":[{"finish_reason":"content_filter"}]}'
       : 'event: error\ndata: {"message":"declined"}';
@@ -50,7 +63,8 @@ try {
   }
   const messages = submitted.length, first = submitted[0];
   const all = JSON.stringify(submitted) === JSON.stringify(history.slice(0, -1));
-  for (const prompt of ["provider error", "stream cut", "filter", "named error"]) {
+  const failures = ["provider error", "stream cut", "filter", "named error", "mixed tool", "truncated", "contradiction"];
+  for (const prompt of failures) {
     const result = await run(prompt);
     assert(result.code !== 0 && !result.out);
     history.push("user:" + prompt);
@@ -64,7 +78,7 @@ try {
   assert(invalid.code !== 0 && !invalid.out);
   const named = invalid.err.includes(agent);
   console.log(JSON.stringify({ turns, messages, first, all, restored, named, requests }));
-  assert.equal(requests, turns + 5);
+  assert.equal(requests, turns + failures.length + 1);
   assert(all && restored && named, "lost context or directory diagnostic");
 } finally {
   server.stop(true);
