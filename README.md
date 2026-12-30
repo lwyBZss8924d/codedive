@@ -117,7 +117,7 @@ codedive list --json
 * Use `codedive stop ID` to stop one chat or `codedive shutdown --force` to end all live chats in the directory and stop the manager. Wait for saved completions first. These commands can interrupt an active turn and discard queued input. They leave the saved files in place.
 * The default management socket is `$CODEDIVE_HOME/door.sock`. Use `--socket /absolute/private/path` before the command to choose another socket for all clients. Only use a directory you control. Keep the same state directory for a given socket.
 * A client can start a missing manager automatically. For this mode, set up a local model in the provider files first. Command-line settings from an earlier manager are lost after a restart. Existing session processes survive the manager and appear again in `list`. An unresponsive chat may be absent until it responds.
-* When a profile names an environment variable, start the manager with that variable available. The automatically started manager carries only the selected profile credential into its workers, alongside basic runtime settings. A change to that profile's endpoint or key name requires restarting the manager. Restart it after rotating a credential. Use a trusted account and keep this directory private.
+* When a profile names an environment variable, start the manager with that variable available. The automatically started manager carries only the selected profile credential into its workers, alongside basic runtime settings. The manager keeps the selected provider directory separate from the session directory when you use Prime-compatible settings. A change to that profile's endpoint or key name requires restarting the manager. Restart it after rotating a credential. Use a trusted account and keep this directory private.
 
 ## Build and test
 
@@ -147,7 +147,9 @@ bun crates/codedive-cli/probe/events.ts "$bin" --extended
 bun crates/codedive-cli/probe/turn.ts "$bin"
 bun crates/codedive-cli/probe/queue.ts "$bin" --extended
 bun crates/codedive-cli/probe/coexist.ts "$bin"
-bun crates/codedive-cli/probe/profile.ts "$bin"
+for source in home state local compat fallback; do
+    bun crates/codedive-cli/probe/profile.ts "$bin" "$source"
+done
 ```
 
 Run the manager crash probes inside a disposable Linux container with an init process, a private PID namespace and read-only `/sys`. Run `bun crates/codedive-cli/probe/door-race.ts "$bin" --early-bind` directly under that init to check delayed socket readiness and response loss. A read-only list retries once if the connection closes without any reply bytes. A partial response or a failed mutation requires explicit reconciliation. Use `bun crates/codedive-cli/probe/door.ts "$bin" --extended` and `bun crates/codedive-cli/probe/restart.ts "$bin"`. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).
