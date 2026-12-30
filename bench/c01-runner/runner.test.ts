@@ -39,6 +39,7 @@ writeFileSync(bundle, brotliDecompressSync(Buffer.from(catalogFixture(), "base64
 
 // Compile once so the 1,848 real launches measure a small client without interpreter startup.
 const source = String.raw`#include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -168,6 +169,8 @@ static void daemon_loop(const char *sentinel) {
     for (int i = 0; ; i++) {
         int fd = accept(listener, NULL, NULL);
         assert(fd >= 0);
+        // Retain each connection in the daemon, without leaking it to the job.
+        assert(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
         if (i && FAULT("lost")) job = -1;
         if (i && FAULT("replace")) {
             assert(kill(job, SIGKILL) == 0 && waitpid(job, NULL, 0) == job);
@@ -186,7 +189,6 @@ static void daemon_loop(const char *sentinel) {
             assert(read(fd, &byte, 1) == 1);
             start_job(listener);
         }
-        if (!IS("cold")) close(fd);
     }
 }
 
@@ -226,8 +228,22 @@ int main(int argc, char **argv) {
         frame("0 (0%)");
         pause();
     }
-    while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
-    assert(read(fd, &job, sizeof job) == sizeof job);
+    if (FAULT("cached") && client) {
+        FILE *saved = fopen("cached-job", "r");
+        assert(saved && fscanf(saved, "%d", &job) == 1);
+        fclose(saved);
+    } else if (FAULT("offline") || (FAULT("one-offline") && client == 2)) {
+        job = -1;
+    } else {
+        while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
+        assert(read(fd, &job, sizeof job) == sizeof job);
+        if (FAULT("cached")) {
+            FILE *saved = fopen("cached-job", "w");
+            assert(saved);
+            fprintf(saved, "%d", job);
+            fclose(saved);
+        }
+    }
     if (FAULT("dead")) {
         assert(kill(job, SIGKILL) == 0 && waitpid(job, NULL, 0) == job);
         assert(access(addr.sun_path, F_OK) == 0);
@@ -250,10 +266,16 @@ int main(int argc, char **argv) {
             frame("[session:reconnect][tail:reconnect]");
             snprintf(text, sizeof text, "[event:1][job:%d:running]ready>", job);
         }
-        if (FAULT("static") || FAULT("command")) {
+        if ((!client && FAULT("before-detach")) ||
+            (client && (FAULT("duplicate-paint") || FAULT("added-event") || FAULT("transient") || FAULT("drift-paint")))) {
+            printf(BEGIN CLEAR "%s" END BEGIN "\033[2;1H[event:%d]" END "%s", text,
+                   FAULT("added-event") || FAULT("drift-paint") ? 2 : 1,
+                   FAULT("transient") || FAULT("drift-paint") ? BEGIN "\033[2K" END : "");
+        } else if (FAULT("static") || FAULT("command")) {
             frame("\033[30;1H[session:reconnect][event:1][job:build:running][tail:reconnect]");
             fputs(BEGIN "\033[34;1Hready>" END, stdout);
         } else frame(text);
+        if (client && FAULT("exit12")) return 12;
         if (client && FAULT("repeat")) frame(text);
         if (!client && FAULT("command")) {
             expect_keys("!sleep 777\r");
@@ -268,7 +290,8 @@ int main(int argc, char **argv) {
         if (delay) usleep(delay);
         frame(ready);
     } else if (IS("tui")) {
-        if (FAULT("bare") || FAULT("unrelated-highlight") || FAULT("highlight"))
+        if (FAULT("previous") || FAULT("previous-near")) frame("0 (0%)\033[2;1H› previous question");
+        else if (FAULT("bare") || FAULT("unrelated-highlight") || FAULT("highlight"))
             frame("0 (0%)\033[2;1Hsrc/");
         else frame(FAULT("stale") || FAULT("deselect") ? "0 (0%)\033[2;1H> src/" : ready);
         expect_keys("@");
@@ -280,7 +303,10 @@ int main(int argc, char **argv) {
         else if (FAULT("bare")) fputs("\033[36;1H› @", stdout);
         else if (FAULT("unrelated-highlight")) fputs("\033[3;1H› docs/", stdout);
         else if (FAULT("deselect")) fputs(CLEAR "› docs/\r\nsrc/", stdout);
-        else if (FAULT("menu")) fputs(CLEAR "› README.md\r\nsrc/", stdout);
+        else if (FAULT("previous")) fputs("\033[33;1Hsrc/\033[36;1H>  @", stdout);
+        else if (FAULT("previous-near")) fputs("\033[3;1Hsrc/\033[4;1H>  @", stdout);
+        else if (FAULT("distant")) fputs("\033[2;1H› README.md\033[33;1Hsrc/\033[34;1H› @", stdout);
+        else if (FAULT("menu")) fputs(CLEAR "\033[25;1H› README.md\033[26;1Hsrc/", stdout);
         else if (FAULT("highlight")) fputs("\033[2;1H› src/", stdout);
         else fputs(CLEAR "\033[2;1H> src/\033[36;1HEnter", stdout);
         if (FAULT("erased")) fputs("\033[2;3H\033[4X", stdout);
@@ -299,6 +325,7 @@ int main(int argc, char **argv) {
         else frame(ready);
         for (int i = 0; i < 25; i++) {
             expect_keys("\033[D");
+            if (FAULT("cross-input") && i == 24) fputs(CLEAR "[session:wrong][tail:wrong]" END, stdout);
             if (FAULT("overprint") && i) printf(BEGIN "%s" CLEAR "%sInactive (102)" END, text, text);
             else if (FAULT("intruder")) frame("[session:other][tail:other]Inactive (102)");
             else if (FAULT("initial") && IS("throughput")) {
@@ -330,12 +357,22 @@ int main(int argc, char **argv) {
                 if (exiting) usleep(160000);
             }
             snprintf(text, sizeof text, "[session:c01-%03d][tail:c01-%03d]", FAULT("wrong") && id == 27 ? 0 : id, id);
-            frame(text);
+            if (FAULT("header")) {
+                printf(BEGIN CLEAR "\033[8;1H%s" END BEGIN "\033[1;1Hsession c01-%03d  $0.00\033[8;1H%s" END, text, id, text);
+            } else if (FAULT("cross-input") && i == 23) printf(BEGIN CLEAR "%s" END BEGIN, text);
+            else frame(text);
             if (FAULT("sticky")) fputs(BEGIN "\033[36;1Hclock" END, stdout);
             if (FAULT("exit24") && i == 23 && !client) return 9;
             if (i == 24 && !client) {
                 if (FAULT("appended")) fputs(BEGIN "\033[2;1H[tail:c01-024]" END, stdout);
                 if (FAULT("unfinished")) fputs(BEGIN "\033[2;1H[tail:other]", stdout);
+                if (FAULT("open-key")) fputs(BEGIN "\033[1;14H999\033[1;28H999", stdout);
+                if (FAULT("open-erase")) fputs(BEGIN "\033[1;18H\033[14X", stdout);
+                if (FAULT("cursor-dup"))
+                    fputs(BEGIN "\033[1;10Hc01-024]\033[1;1H[session:\033[1;24Hc01-024]\033[1;18H[tail:" END, stdout);
+                if (FAULT("hidden")) fputs(BEGIN "\033[2;7Hother]\033[2;1H[tail:\033[2K" END, stdout);
+                if (FAULT("mask-key")) printf(BEGIN "\033[1;14H999\033[H\033[X" CLEAR "%s\033[36;1Hclock" END, text);
+                if (FAULT("clock-dup")) fputs(BEGIN "\033[36;1Hclock" END BEGIN "\033[1;14H024" END, stdout);
                 if (FAULT("late") || exiting) usleep(20000);
                 if (FAULT("double")) frame(text);
                 if (FAULT("split")) frame("[session:\033[1;10Hc01-024][tail:\033[1;24Hc01-024]");
@@ -490,6 +527,26 @@ test("observer applies ECH, insert/delete characters and insert/delete lines", (
   expect(paint("\x1b[2M")[1]).toBe("two");
 });
 
+test("marker writes use physical columns and follow edits, scrolling and alternate screens", () => {
+  const paints: string[][] = [];
+  const screen = new TerminalScreen((_, touched) => paints.push(touched));
+  const paint = (body: string) => {
+    screen.write(Buffer.from("\x1b[?2026h" + body + "\x1b[?2026l"));
+    return paints.shift();
+  };
+  const pair = ["[session:a]", "[tail:a]"];
+  expect(paint("\x1b[4;1H  界[session:a] [tail:a]")).toEqual(pair);
+  expect(paint("\x1b[4;16H ")).toEqual([]);
+  expect(paint("\x1b[4;17H[")).toEqual(["[tail:a]"]);
+  for (const op of ["@", "P", "L", "M"]) expect(paint("\x1b[4;1H\x1b[" + op)).toEqual(pair);
+  expect(paint("\x1b[36;1H\n")).toEqual(pair);
+  expect(paint("\x1b[?1049h")).toEqual([]);
+  expect(paint("\x1b[?1049l")).toEqual(pair);
+  expect(paint("\x1b[5;1H[tail:other\x1b[2K")).toEqual(["[tail:other"]);
+  screen.write(Buffer.from("\x1b[3;5H\x1b[11X\x1b["));
+  expect(() => screen.flush(true)).toThrow("unexpected extra tail");
+});
+
 test("wall-clock checks reject future, expired and reversed ages even with a fresh monotonic origin", async () => {
   const clock = Date.now;
   const snapshot = freezeCatalog(bundle)!;
@@ -509,6 +566,10 @@ for (const [scenario, fault, reason] of [
   ["throughput", "exit24", "early PTY exit"], ["throughput", "exit25", "early PTY exit"],
   ["throughput", "exit0", "early PTY exit"],
   ["throughput", "appended", "unexpected extra tail"], ["throughput", "unfinished", "unexpected extra tail"],
+  ["throughput", "open-key", "unexpected extra tail"], ["throughput", "open-erase", "unexpected extra tail"],
+  ["throughput", "cursor-dup", "unexpected extra tail"], ["throughput", "clock-dup", "unexpected extra tail"],
+  ["throughput", "hidden", "unexpected extra tail"],
+  ["throughput", "mask-key", "unexpected extra tail"], ["throughput", "cross-input", "unexpected extra tail"],
   ["throughput", "final", "unexpected extra tail"], ["throughput", "double", "unexpected extra tail"],
   ["throughput", "split", "unexpected extra tail"], ["throughput", "overprint", "unexpected extra tail"],
   ["throughput", "late", "unexpected extra tail"],
@@ -516,15 +577,33 @@ for (const [scenario, fault, reason] of [
   ["cold", "mismatch", "unexpected extra tail"], ["tui", "multiple", "unexpected extra tail"],
   ["cold", "dead", "missing live daemon attachment"], ["cold", "disconnected", "missing live daemon attachment"],
   ["cold", "unrelated", "missing live daemon attachment"],
+  ["tui", "offline", "missing live daemon attachment"], ["switch", "offline", "missing live daemon attachment"],
+  ["throughput", "offline", "missing live daemon attachment"], ["throughput", "one-offline", "missing live daemon attachment"],
+  ["reconnect", "disconnected", "missing live daemon attachment"], ["reconnect", "cached", "missing live daemon attachment"],
+  ["reconnect", "exit12", "early PTY exit"],
+  ["reconnect", "duplicate-paint", "lost job or duplicate event"], ["reconnect", "transient", "lost job or duplicate event"],
+  ["reconnect", "before-detach", "lost job or duplicate event"],
+  ["reconnect", "added-event", "reconnect discontinuity"],
+  ["reconnect", "drift-paint", "reconnect discontinuity"],
   ["reconnect", "appended", "unexpected extra tail"], ["reconnect", "foreign", "unexpected extra tail"],
   ["reconnect", "repeat", "unexpected extra tail"], ["reconnect", "vanished", "wrong session or tail"],
   ["reconnect", "static", "no live job under daemon"], ["reconnect", "replace", "reconnect discontinuity"],
 ] as const) {
   test("rejects " + scenario + " / " + fault, async () => {
     const row = await runTrial(config(), "prime", client(0, fault), scenario, Bun.nanoseconds(), 5000);
-    expect(row).toMatchObject({ status: "fail", issues: [reason], surviving_processes: 0 });
+    expect(row).toMatchObject({ status: "fail", surviving_processes: 0 });
+    if (fault === "exit12") expect([[reason], ["missing live daemon attachment"]]).toContainEqual(row.issues);
+    else expect(row.issues).toEqual([reason]);
     if (scenario === "throughput") expect(row).toHaveProperty("wrong_session_checks_passed", false);
+    if (scenario === "reconnect") expect(row).toHaveProperty("session_integrity_passed", false);
   }, 10_000);
+}
+
+for (const mode of ["previous", "previous-near", "distant"]) {
+  test("a bare src/ and an unrelated selection time out / " + mode, async () => {
+    const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 500);
+    expect(row).toMatchObject({ status: "timeout", issues: ["timeout"], catalog_cache_hit: true });
+  });
 }
 
 test("a new menu or highlighting the existing bare candidate makes it actionable", async () => {
@@ -533,6 +612,11 @@ test("a new menu or highlighting the existing bare candidate makes it actionable
     expect(row).toMatchObject({ status: "pass", issues: [] });
   }
 });
+
+test("Prime header repaint can rewrite the selected pair before the next input", async () => {
+  const row = await runTrial(config(), "prime", client(0, "header"), "throughput", Bun.nanoseconds(), 5000);
+  expect(row).toMatchObject({ status: "pass", verified_completions_per_client: [25, 25, 25, 25] });
+}, 10_000);
 
 test("Prime-style sticky search and footer redraws preserve just the current tail", async () => {
   const adapter = { ...client(0, "sticky"), clear: "\x15", roster: "navigate" };

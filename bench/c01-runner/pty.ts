@@ -287,11 +287,56 @@ class Processes {
   }
 }
 
+type MarkerSpan = { value: string; from: number; to: number };
+
 class Grid {
   lines = Array<string[] | undefined>(rows).fill(undefined);
   x = 0;
   y = 0;
   wrap = false;
+
+  // Both screens share this paint. 0 = inherited, 1 = erased or moved, 2 = written.
+  constructor(private writes: Uint8Array, private erased: string[]) {}
+
+  markers(from = 0, to = rows * cols) {
+    const spans: MarkerSpan[] = [];
+    for (let y = Math.floor(from / cols); y * cols < to; y++) {
+      const line = this.lines[y];
+      if (!line?.includes("[")) continue;
+      const row = line.join("");
+      for (const match of row.matchAll(/\[(?:session|tail):[^\s[\]]*\]?/g)) {
+        const start = y * cols + Bun.stringWidth(row.slice(0, match.index));
+        spans.push({ value: match[0], from: start, to: start + Bun.stringWidth(match[0]) });
+      }
+    }
+    return spans;
+  }
+
+  overwrite(from: number, to: number, written = false) {
+    // Keep evidence of a marker painted and removed before the frame closes.
+    if (!written || this.writes[from] === 2 || (to > from + 1 && this.writes.subarray(from, to).includes(2))) {
+      for (const span of this.markers(from, to)) {
+        if (span.from < to && from < span.to && this.writes.subarray(span.from, span.to).includes(2)) {
+          this.erased.push(span.value);
+          this.writes.fill(1, span.from, span.to);
+        }
+      }
+    }
+    this.writes.fill(written ? 2 : 1, from, to);
+  }
+
+  private shift(from: number, to: number, by: number) {
+    const n = Math.abs(by);
+    this.overwrite(by > 0 ? to - n : from, by > 0 ? to : from + n);
+    if (by > 0) {
+      this.writes.copyWithin(from + n, from, to - n);
+      this.writes.fill(1, from, from + n);
+    } else {
+      this.writes.copyWithin(from, from + n, to);
+      this.writes.fill(1, to - n, to);
+    }
+    for (let i = from; i < to; i++) if (!this.writes[i]) this.writes[i] = 1;
+  }
 
   move(x: number, y: number) {
     this.x = Math.min(cols - 1, Math.max(0, x));
@@ -301,26 +346,37 @@ class Grid {
 
   private down() {
     if (this.y === rows - 1) {
+      this.shift(0, rows * cols, -cols);
       this.lines.shift();
       this.lines.push(undefined);
     } else this.y++;
     this.wrap = false;
   }
 
-  private clear(from: number, to: number) {
+  private clear(from: number, to: number, written = false) {
     const line = this.lines[this.y];
-    if (!line) return;
     // A wide glyph owns both its leading cell and its empty continuation.
-    line.fill(" ", line[from] === "" ? from - 1 : from, line[to] === "" ? to + 1 : to);
+    if (line?.[from] === "") from--;
+    if (line?.[to] === "") to++;
+    this.overwrite(this.y * cols + from, this.y * cols + to, written);
+    line?.fill(" ", from, to);
   }
 
   erase(display: boolean, mode: number) {
     if (mode > 2) return; // ED 3 erases scrollback, which is outside the visible grid.
-    if (mode === 2) this.lines[this.y] = undefined;
-    else this.clear(mode === 0 ? this.x : 0, mode === 1 ? this.x + 1 : cols);
+    if (mode === 2) {
+      this.overwrite(this.y * cols, (this.y + 1) * cols);
+      this.lines[this.y] = undefined;
+    } else this.clear(mode === 0 ? this.x : 0, mode === 1 ? this.x + 1 : cols);
     if (display) {
-      if (mode !== 0) this.lines.fill(undefined, 0, this.y);
-      if (mode !== 1) this.lines.fill(undefined, this.y + 1);
+      if (mode !== 0) {
+        this.overwrite(0, this.y * cols);
+        this.lines.fill(undefined, 0, this.y);
+      }
+      if (mode !== 1) {
+        this.overwrite((this.y + 1) * cols, rows * cols);
+        this.lines.fill(undefined, this.y + 1);
+      }
     }
   }
 
@@ -328,6 +384,7 @@ class Grid {
     this.wrap = false;
     if (op === "L" || op === "M") {
       const n = Math.min(count, rows - this.y);
+      this.shift(this.y * cols, rows * cols, (op === "L" ? n : -n) * cols);
       this.lines.splice(op === "L" ? rows - n : this.y, n);
       this.lines.splice(op === "L" ? this.y : rows - n, 0, ...Array(n).fill(undefined));
       return;
@@ -339,10 +396,12 @@ class Grid {
     if (line[this.x] === "") this.clear(this.x, this.x + 1);
     if (op === "@") {
       if (line[cols - n] === "") this.clear(cols - n, cols);
+      this.shift(this.y * cols + this.x, (this.y + 1) * cols, n);
       line.copyWithin(this.x + n, this.x);
       line.fill(" ", this.x, this.x + n);
     } else {
       this.clear(this.x, this.x + n);
+      this.shift(this.y * cols + this.x, (this.y + 1) * cols, -n);
       line.copyWithin(this.x, this.x + n);
       line.fill(" ", cols - n);
     }
@@ -377,7 +436,7 @@ class Grid {
       this.x = 0;
       this.down();
     }
-    this.clear(this.x, this.x + width);
+    this.clear(this.x, this.x + width, ch !== " ");
     const line = this.lines[this.y] ??= Array<string>(cols).fill(" ");
     line[this.x] = ch;
     if (width === 2) line[this.x + 1] = "";
@@ -391,7 +450,10 @@ const tailMarker = /\[(?:session|tail):/;
 // One decoder and grid per PTY. Neither a read nor a synchronized paint resets the screen.
 export class TerminalScreen {
   private decoder = new TextDecoder();
-  private grid = new Grid();
+  private writes = new Uint8Array(rows * cols);
+  private erased: string[] = [];
+  private committed: MarkerSpan[] = [];
+  private grid = new Grid(this.writes, this.erased);
   private main?: Grid;
   private state: "text" | "escape" | "csi" | "osc" | "oscEscape" = "text";
   private params = "";
@@ -404,10 +466,15 @@ export class TerminalScreen {
   private pending = 0;
   private idle?: ReturnType<typeof setTimeout>;
 
-  constructor(private emit: (frame: string, printed: string) => void) {}
+  constructor(private emit: (frame: string, touchedMarkers: string[]) => void,
+              private inspectPrior?: (frame: Frame) => void) {}
 
   text() {
     return this.grid.lines.map(line => line?.join("").trim()).join("\n");
+  }
+
+  get incomplete() {
+    return this.sync || this.state !== "text";
   }
 
   input() {
@@ -420,14 +487,21 @@ export class TerminalScreen {
 
   flush(checkPending = false) {
     clearTimeout(this.idle);
-    if (this.sync || this.state !== "text") {
-      if (checkPending && tailMarker.test(this.printed)) throw new TrialError("unexpected extra tail");
+    const touched = (span: MarkerSpan) => this.writes.subarray(span.from, span.to).some(Boolean);
+    if (this.incomplete) {
+      if (checkPending && (this.erased.length || tailMarker.test(this.printed) ||
+          this.committed.some(touched) || this.grid.markers().some(touched)))
+        throw new TrialError("unexpected extra tail");
       return;
     }
-    if (this.dirty && !this.skip) {
-      const markers = this.printed.match(/\[(?:session|tail):[^\s[\]]+\]/g);
-      this.emit(this.text(), markers?.join("") ?? "");
+    if (this.dirty) {
+      this.committed = this.grid.markers();
+      const touchedMarkers = this.committed.filter(touched).map(span => span.value).concat(this.erased);
+      if (this.skip) this.inspectPrior?.({ text: this.text(), touchedMarkers });
+      else this.emit(this.text(), touchedMarkers);
     }
+    this.writes.fill(0);
+    this.erased.length = 0;
     this.printed = "";
     this.dirty = this.skip = false;
     this.pending = 0;
@@ -475,10 +549,11 @@ export class TerminalScreen {
           this.sync = on;
           if (!on) this.flush();
         } else if (mode === "1049" && on !== !!this.main) {
+          this.grid.overwrite(0, rows * cols);
           if (this.printed) this.printed += "\n";
           if (on) {
             this.main = this.grid;
-            this.grid = new Grid();
+            this.grid = new Grid(this.writes, this.erased);
           } else {
             this.grid = this.main!;
             this.main = undefined;
@@ -522,7 +597,7 @@ export class TerminalScreen {
   }
 }
 
-type Frame = { text: string; printed: string };
+type Frame = { text: string; touchedMarkers: string[] };
 
 function hasTail(text: string, key: string) {
   return text.includes("[session:" + key + "]") && text.includes("[tail:" + key + "]");
@@ -536,15 +611,16 @@ function extraMarker(text: string, key: string) {
 class Screen {
   private mode: "view" | "initial" | "strict";
   private shown?: string;
-  private repaint?: string;
+  private reconnectEvents?: string[];
+  private shownText?: string;
   private frames: Frame[] = [];
   private wake?: () => void;
   private failure?: Error;
-  private terminal = new TerminalScreen((text, printed) => {
+  private terminal = new TerminalScreen((text, touchedMarkers) => {
     if (this.frames.length >= 512) this.failure = new TrialError("too many PTY frames");
-    else this.frames.push({ text, printed });
+    else this.frames.push({ text, touchedMarkers });
     this.wake?.();
-  });
+  }, frame => this.validate(frame));
   readonly child: Bun.Subprocess;
 
   constructor(command: string[], cwd: string, env: Record<string, string>, private abort: AbortSignal, scenario: Scenario) {
@@ -582,29 +658,44 @@ class Screen {
     return this.terminal.text();
   }
 
-  private validate({ text, printed }: Frame, expected?: string) {
-    if (!printed && !tailMarker.test(text)) return;
+  private validate({ text, touchedMarkers }: Frame, expected?: string) {
+    // Ctrl-D can restore an empty primary screen as the original client exits.
+    if (this.reconnectEvents && (text.trim() || this.child.exitCode !== 0))
+      verifyEvents(this.reconnectEvents, eventIds(text));
+    const written = touchedMarkers.join("");
+    if (!written && !tailMarker.test(text)) return;
     if (this.mode !== "strict") {
       const key = text.match(/\[session:([^\s[\]]+)\]/)?.[1];
-      if (!key || !hasTail(text, key) || extraMarker(text, key) || extraMarker(printed, key) ||
+      if (!key || !hasTail(text, key) || extraMarker(text, key) || extraMarker(written, key) ||
           (this.mode === "initial" && /^c01-\d{3}$/.test(key))) throw new TrialError("unexpected extra tail");
       this.shown = key;
+      this.shownText = text;
       return;
     }
-    // A command or roster input can move the open transcript. A new response cannot repaint itself.
-    if (this.shown && (!printed || (!expected && this.repaint === this.shown)) &&
-        !extraMarker(text, this.shown) && !extraMarker(printed, this.shown)) return;
+    // Prime can repaint the same pair with a new header before the next key.
+    if (this.shown && !extraMarker(text, this.shown) && !extraMarker(written, this.shown)) {
+      if (written && (text === this.shownText || !hasTail(text, this.shown)))
+        throw new TrialError("unexpected extra tail");
+      if (hasTail(text, this.shown)) this.shownText = text;
+      return;
+    }
     if (!expected || this.shown === expected) throw new TrialError("unexpected extra tail");
-    if (extraMarker(text, expected) || extraMarker(printed, expected)) throw new TrialError("wrong session or tail");
+    if (extraMarker(text, expected) || extraMarker(written, expected)) throw new TrialError("wrong session or tail");
     if (hasTail(text, expected)) {
       this.shown = expected;
-      this.repaint = undefined;
+      this.shownText = text;
     }
   }
 
   startThroughput() {
     this.checkPending();
     this.mode = "strict";
+  }
+
+  async snapshot(prompt: string, launched: boolean) {
+    const view = continuity(await this.wait(prompt, "reconnect"), launched);
+    this.reconnectEvents = view.events;
+    return view;
   }
 
   checkPending() {
@@ -614,10 +705,11 @@ class Screen {
     this.frames.length = 0;
   }
 
-  send(keys: string) {
+  async send(keys: string) {
+    // A complete response and the start of a repaint can share one PTY read.
+    if (this.terminal.incomplete) await Bun.sleep(2);
     this.abort.throwIfAborted();
     this.checkPending();
-    this.repaint = this.shown;
     this.terminal.input();
     this.child.terminal!.write(keys);
   }
@@ -646,12 +738,21 @@ function single(frame: string, marker: string) {
   if (frame.split(marker).length !== 2) throw new TrialError("missing or duplicate marker");
 }
 
-function continuity(frame: string, launched: boolean) {
+function eventIds(frame: string) {
   const events = [...frame.matchAll(/\[event:([^\]]+)\]/g)].map(m => m[1]);
+  if (!events.length || new Set(events).size !== events.length) throw new TrialError("lost job or duplicate event");
+  return events;
+}
+
+function verifyEvents(before: string[], after: string[]) {
+  if (before.length !== after.length || !before.every((event, i) => event === after[i]))
+    throw new TrialError("reconnect discontinuity");
+}
+
+function continuity(frame: string, launched: boolean) {
   const jobs = [...frame.matchAll(/\[job:([^\]]+):running\]/g)];
-  if (!events.length || new Set(events).size !== events.length || jobs.length > 1 || (!launched && jobs.length !== 1))
-    throw new TrialError("lost job or duplicate event");
-  return { job: jobs[0]?.[1], events };
+  if (jobs.length > 1 || (!launched && jobs.length !== 1)) throw new TrialError("lost job or duplicate event");
+  return { job: jobs[0]?.[1], events: eventIds(frame) };
 }
 
 function descendants(tasks: Task[], daemon: number) {
@@ -687,9 +788,9 @@ export async function drive(
   };
   const ready = client.ready ?? "0 (0%)";
   const pick = async (screen: Screen, query: string, row: string) => {
-    screen.send("\x1b[D");
+    await screen.send("\x1b[D");
     await screen.wait(client.roster ?? "Inactive (");
-    screen.send((client.clear ?? "") + query);
+    await screen.send((client.clear ?? "") + query);
     single(await screen.wait(row), row);
   };
   let started = now();
@@ -713,6 +814,17 @@ export async function drive(
       }
     }
     const inode = live()?.ino;
+    const verifyAttachments = (screens: Screen[]) => {
+      const workers = processes.sample(!daemon);
+      const owner = daemon && taskInfo(daemon.pid);
+      if (daemon && !owner) throw new TrialError("daemon exited");
+      const servers = owner ? [owner, ...descendants(workers, owner.pid)] : workers;
+      for (const { child } of screens) {
+        if (child.exitCode !== null || child.signalCode || !taskInfo(child.pid)) throw new TrialError("early PTY exit");
+        const peer = connectedDaemon(socket, child.pid, servers);
+        if (!peer || !taskInfo(peer)) throw new TrialError("missing live daemon attachment");
+      }
+    };
     if (scenario === "throughput") {
       const counts = [0, 0, 0, 0];
       details.verified_completions_per_client = counts;
@@ -726,7 +838,7 @@ export async function drive(
         for (let j = 0; j < 25; j++) {
           const key = "c01-" + String(i * 25 + j).padStart(3, "0");
           await pick(screen, key, "session " + key);
-          screen.send("\r");
+          await screen.send("\r");
           await screen.wait("[tail:" + key + "]", key);
           counts[i]++;
         }
@@ -735,11 +847,8 @@ export async function drive(
       elapsed = now() - started;
       // Drain PTY callbacks already queued at the last client's endpoint.
       await Bun.sleep(1);
-      for (const screen of clients) {
-        screen.checkPending();
-        if (screen.child.exitCode !== null || screen.child.signalCode || !taskInfo(screen.child.pid))
-          throw new TrialError("early PTY exit");
-      }
+      for (const screen of clients) screen.checkPending();
+      verifyAttachments(clients);
       details.wrong_session_checks_passed = true;
     } else {
       if (scenario === "cold") started = now();
@@ -751,26 +860,28 @@ export async function drive(
         });
         elapsed = now() - started;
         if (!details.first_paint_ns) throw new TrialError("missing first paint");
-        const peer = connectedDaemon(socket, screen.child.pid, processes.sample(true));
-        if (!peer || !taskInfo(peer) || screen.child.exitCode !== null || screen.child.signalCode)
-          throw new TrialError("missing live daemon attachment");
+        verifyAttachments([screen]);
         details.daemon_attached = true;
       } else if (scenario === "tui") {
         await screen.wait(ready);
-        const selected = /^[>›][ \t]*src\/$/m, bare = /^src\/$/m;
+        const selected = /^[>›][ \t]*src\/$/m;
         const before = screen.text();
-        const alreadySelected = selected.test(before), alreadyListed = bare.test(before);
+        const previous = new Set(before.split("\n"));
+        const alreadySelected = selected.test(before);
         started = now();
-        screen.send("@");
+        await screen.send("@");
         await screen.wait(frame => !alreadySelected && (selected.test(frame) ||
-          (!alreadyListed && bare.test(frame) && /^›[ \t]+(?!@)\S/m.test(frame))));
+          (!previous.has("src/") && frame.split(/\n{2,}/).some(block => {
+            const items = block.split("\n");
+            return items.includes("src/") && items.some(row => !previous.has(row) && /^[>›][ \t]+(?!@)\S/.test(row));
+          }))));
       } else if (scenario === "switch") {
         const marker = "corpus switch marker ";
         const tail = (letter: string) => new RegExp(marker + letter + " " + seed.toString(16) + "\\b");
         await screen.wait(frame => tail("a").test(frame));
         await pick(screen, "target zqmark", "switch target zqmark");
         started = now();
-        screen.send("\r");
+        await screen.send("\r");
         await screen.wait(frame => {
           if (!frame.includes(marker)) return false;
           single(frame, marker);
@@ -779,14 +890,13 @@ export async function drive(
         });
       } else {
         details.session_integrity_passed = false;
-        const snapshot = async (s: Screen) =>
-          continuity(await s.wait(client.prompt ?? "ready>", "reconnect"), !!client.jobCommand);
-        const before = await snapshot(screen);
+        const prompt = client.prompt ?? "ready>", launched = !!client.jobCommand;
+        const before = await screen.snapshot(prompt, launched);
         const workers = () => descendants(processes.sample(), daemon!.pid);
         const initial = workers();
         let job = initial.find(p => String(p.pid) === before.job);
         if (client.jobCommand) {
-          screen.send(client.jobCommand + "\r");
+          await screen.send(client.jobCommand + "\r");
           do {
             cancel.signal.throwIfAborted();
             await Bun.sleep(10);
@@ -800,7 +910,8 @@ export async function drive(
         const sameJob = () => workers().some(p => p.pid === job.pid && p.birth === job.birth);
         details.job_pid = job.pid;
         details.job_start = job.birth;
-        screen.send("\x04");
+        verifyAttachments([screen]);
+        await screen.send("\x04");
         while (screen.child.exitCode === null && !screen.child.signalCode) {
           cancel.signal.throwIfAborted();
           await Bun.sleep(1);
@@ -809,13 +920,24 @@ export async function drive(
         if (screen.child.exitCode !== 0 || live()?.ino !== inode || !sameJob()) throw new TrialError("detach failed");
         started = now();
         const reattached = attach(1);
-        const after = await snapshot(reattached);
+        const after = await reattached.snapshot(prompt, launched);
         elapsed = now() - started;
         await Bun.sleep(1);
         reattached.checkPending();
-        if (!sameJob() || before.job !== after.job || !before.events.every((event, i) => event === after.events[i]))
+        verifyAttachments([reattached]);
+        const finalText = reattached.text();
+        const finalAfter = continuity(finalText, launched);
+        verifyEvents(before.events, after.events);
+        verifyEvents(before.events, finalAfter.events);
+        if (!sameJob() || !hasTail(finalText, "reconnect") || !finalText.includes(prompt) ||
+            before.job !== after.job || before.job !== finalAfter.job)
           throw new TrialError("reconnect discontinuity");
         details.session_integrity_passed = true;
+      }
+      if (scenario === "tui" || scenario === "switch") {
+        elapsed = now() - started;
+        screen.checkPending();
+        verifyAttachments([screen]);
       }
     }
     elapsed ??= now() - started;
