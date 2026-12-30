@@ -1,0 +1,234 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! A short-lived caller may disappear. Each independent service retains
+//! the original Child handle and drains the entire command group to exit.
+use codedive_subagents::{Birth, Exit, Runtime, Usage, Worker, published, task_path};
+use codedive_sys::{Child, Program, State, Stream, monitor_entry, service, terminal};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const MODE: &str = "--codedive-subagent-owner";
+const TICK: Duration = Duration::from_millis(5);
+const START: Duration = Duration::from_secs(10);
+const MAX_OUTPUT: usize = 1024 * 1024;
+
+fn bad() -> io::Error { io::Error::other("invalid worker identity or receipt") }
+
+/// Parse from the last closing parenthesis because comm may contain ')' or
+/// non-UTF8 bytes. Zombies and vanished owners cannot accept requests.
+pub fn observe(pid: u32) -> io::Result<Option<Birth>> {
+    if pid <= 1 { return Err(bad()); }
+    let data = match fs::read(format!("/proc/{pid}/stat")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let end = data.iter().rposition(|&b| b == b')').ok_or_else(bad)?;
+    let mut fields = std::str::from_utf8(&data[end + 1..]).map_err(|_| bad())?.split_whitespace();
+    if matches!(fields.next(), Some("Z" | "X" | "x")) { return Ok(None); }
+    let start_time = fields.nth(18).ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    if start_time == 0 { return Err(bad()); }
+    Ok(Some(Birth { pid, start_time }))
+}
+
+fn alive(birth: Birth) -> io::Result<bool> {
+    Ok(observe(birth.pid)?.is_some_and(|p| birth.matches(p)))
+}
+
+fn ticket(root: &Path, w: Worker, kind: &str) -> PathBuf {
+    root.join(format!("{}-{}-{}-{}-{}", kind, w.owner.pid, w.owner.start_time,
+        w.process.pid, w.process.start_time))
+}
+
+fn signal(root: &Path, w: Worker) -> io::Result<()> {
+    if alive(w.owner)? && alive(w.process)? {
+        // Never signal a numeric PID. Only the matching service consumes this.
+        let stop = ticket(root, w, "stop");
+        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(stop) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            other => other?.sync_all()?,
+        }
+    }
+    Ok(())
+}
+
+/// The worker reads one complete prompt on stdin. On success it returns
+/// "tokens micros\n" followed by its answer. Launch arguments are trusted.
+pub struct Linux {
+    program: PathBuf,
+    args: Vec<String>,
+    pending: Option<Startup>,
+}
+
+struct Startup {
+    id: usize,
+    child: service::Starting,
+    owner: Birth,
+    since: Instant,
+}
+
+impl Linux {
+    pub fn new(program: PathBuf, args: Vec<String>) -> Self { Self { program, args, pending: None } }
+
+    fn begin(&self, root: &Path, id: usize, shell: bool) -> io::Result<Startup> {
+        let mut args = vec![MODE.to_string(), id.to_string()];
+        if shell {
+            args.push("/bin/sh".into());
+            args.push("-s".into());
+        } else {
+            if !self.program.is_absolute() { return Err(bad()); }
+            args.push(self.program.to_str().ok_or_else(bad)?.to_string());
+            args.extend(self.args.iter().cloned());
+        }
+        let child = service::start(&args, root, &[])?;
+        let owner = observe(child.pid() as u32)?.ok_or_else(bad)?;
+        Ok(Startup { id, child, owner, since: Instant::now() })
+    }
+}
+
+impl Runtime for Linux {
+    fn start(&mut self, root: &Path, id: usize, shell: bool) -> io::Result<Worker> {
+        loop {
+            if let Some(w) = self.try_start(root, id, shell)? { return Ok(w); }
+            std::thread::sleep(TICK);
+        }
+    }
+
+    fn try_start(&mut self, root: &Path, id: usize, shell: bool) -> io::Result<Option<Worker>> {
+        let mut start = match self.pending.take() {
+            None => self.begin(root, id, shell)?,
+            Some(s) if s.id == id => s,
+            Some(s) => { self.pending = Some(s); return Err(bad()); }
+        };
+        let Some(line) = start.child.read()? else {
+            if start.since.elapsed() >= START { return Err(io::Error::other("worker did not start")); }
+            self.pending = Some(start);
+            return Ok(None);
+        };
+        let (pid, born) = line.split_once(' ').ok_or_else(bad)?;
+        let process = Birth { pid: pid.parse().map_err(|_| bad())?,
+            start_time: born.parse().map_err(|_| bad())? };
+        if !alive(process)? { return Err(bad()); }
+        // Drop transfers the exact wait to codedive-sys. The service
+        // survives losing its parent and leaves a durable receipt.
+        drop(start.child.finish()?);
+        Ok(Some(Worker { owner: start.owner, process }))
+    }
+
+    fn abort_start(&mut self, root: &Path, id: usize) -> io::Result<()> {
+        if !self.pending.as_ref().is_some_and(|s| s.id == id) { return Ok(()); }
+        let w = self.start(root, id, false)?;
+        signal(root, w)?;
+        let start = Instant::now();
+        while alive(w.owner)? || alive(w.process)? {
+            if start.elapsed() >= START { return Err(bad()); }
+            std::thread::sleep(TICK);
+        }
+        Ok(())
+    }
+
+    fn observe(&self, pid: u32) -> io::Result<Option<Birth>> { observe(pid) }
+
+    fn stop(&mut self, root: &Path, w: Worker) -> io::Result<()> { signal(root, w) }
+
+    fn poll(&mut self, root: &Path, w: Worker, shell: bool) -> io::Result<Option<Exit>> {
+        if alive(w.owner)? || alive(w.process)? { return Ok(None); }
+        let data = match fs::read(ticket(root, w, "exit")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(failure(-256))),
+            other => other?,
+        };
+        Ok(Some(receipt(&data, shell).unwrap_or_else(|| failure(-257))))
+    }
+}
+
+fn failure(code: i32) -> Exit { Exit { code, answer: String::new(), usage: None } }
+
+fn receipt(bytes: &[u8], shell: bool) -> Option<Exit> {
+    let split = bytes.iter().position(|&b| b == b'\n')?;
+    let code = std::str::from_utf8(&bytes[..split]).ok()?.parse().ok()?;
+    if code != 0 { return Some(failure(code)); }
+    let output = std::str::from_utf8(&bytes[split + 1..]).ok()?;
+    if shell { return Some(Exit { code, answer: output.to_string(), usage: None }); }
+    let (usage, answer) = output.split_once('\n')?;
+    let (tokens, micros) = usage.split_once(' ')?;
+    Some(Exit { code, answer: answer.to_string(), usage: Some(Usage {
+        tokens: tokens.parse().ok()?, micros: micros.parse().ok()?,
+    }) })
+}
+
+/// Call before handling normal commands, and return immediately on true.
+pub fn worker_entry() -> io::Result<bool> {
+    if monitor_entry()? { return Ok(true); }
+    let mut args = std::env::args_os().skip(1);
+    if !args.next().is_some_and(|s| s == MODE) { return Ok(false); }
+    let id = args.next().ok_or_else(bad)?.to_str().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    let path = PathBuf::from(args.next().ok_or_else(bad)?);
+    let mut words = Vec::new();
+    for s in args { words.push(s.into_string().map_err(|_| bad())?); }
+    let root = std::env::current_dir()?;
+    let program = Program { path, cwd: root.clone(), args: words,
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())], timeout: Duration::from_millis(u64::MAX) };
+    supervise(&root, id, Child::start(&program)?)?;
+    Ok(true)
+}
+
+fn supervise(root: &Path, id: usize, mut child: Child) -> io::Result<()> {
+    let owner = observe(std::process::id())?.ok_or_else(bad)?;
+    let process = observe(child.pid() as u32)?.ok_or_else(bad)?;
+    let w = Worker { owner, process };
+    let mut pipe = io::stdout();
+    writeln!(pipe, "{} {}", process.pid, process.start_time)?;
+    pipe.flush()?;
+    let stop = ticket(root, w, "stop");
+    let start = Instant::now();
+    let mut output = Vec::new();
+    let mut overflow = false;
+    let mut sent = 0;
+    let mut input = None;
+    let mut stopping = false;
+    loop {
+        let state = child.poll(|stream, data| {
+            if stream == Stream::Out {
+                if output.len() + data.len() > MAX_OUTPUT { overflow = true; }
+                else { output.extend_from_slice(data); }
+            }
+            Ok(())
+        })?;
+        if let State::Complete(exit) = state {
+            let code = if overflow { -258 } else {
+                exit.code.or_else(|| exit.signal.map(|n| -n)).ok_or_else(bad)?
+            };
+            let pending = ticket(root, w, "pending");
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pending)?;
+            writeln!(file, "{code}")?;
+            file.write_all(&output)?;
+            file.sync_all()?;
+            fs::rename(pending, ticket(root, w, "exit"))?;
+            return File::open(root)?.sync_all();
+        }
+        if !stopping && (overflow || stop.try_exists()? || (input.is_none() && start.elapsed() >= START)) {
+            child.stop()?;
+            stopping = true;
+        }
+        if !stopping {
+            if input.is_none() && published(root, id, w)? {
+                input = Some(fs::read(task_path(root, id))?);
+            }
+            if let Some(bytes) = &input {
+                if sent < bytes.len() {
+                    match child.write(&bytes[sent..]) {
+                        Ok(n) => sent += n,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e) if e.kind() == ErrorKind::BrokenPipe => sent = bytes.len(),
+                        Err(e) => return Err(e),
+                    }
+                    if sent == bytes.len() { child.close_input(); }
+                }
+            }
+        }
+        terminal::wait(&child.readers(), TICK)?;
+    }
+}

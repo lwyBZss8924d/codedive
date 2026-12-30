@@ -1,0 +1,155 @@
+//! The tree is the commit point for starts, notices and spend. Each issued
+//! ID has its own immutable input file. A supervisor must match both births
+//! in the published tree before it can release that input.
+use super::*;
+use codedive_json::{Document, quote};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::PathBuf;
+
+pub(super) struct Store {
+    pub root: PathBuf,
+    lock: File,
+}
+
+pub fn task_path(root: &Path, id: usize) -> PathBuf { root.join(format!("session-{id}")) }
+
+fn encode(row: &Session) -> String {
+    let zero = Birth { pid: 0, start_time: 0 };
+    let w = row.worker.unwrap_or(Worker { process: zero, owner: zero });
+    format!("[{},{},{},{},\"{:?}\",{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]\n",
+        row.id, row.parent, row.depth, quote(&row.name), row.state,
+        w.process.pid, w.process.start_time, w.owner.pid, w.owner.start_time,
+        row.shell, row.persistent, row.deleted, row.started_ms, row.ended_ms,
+        row.own.tokens, row.own.micros, row.total.tokens, row.total.micros, quote(&row.notice), 1)
+}
+
+fn decode(line: &str) -> Option<Session> {
+    let doc = Document::parse(line).ok()?;
+    let v = doc.root();
+    let n = |i| v.at(i)?.unsigned();
+    let process = Birth { pid: n(5)?.try_into().ok()?, start_time: n(6)? };
+    let owner = Birth { pid: n(7)?.try_into().ok()?, start_time: n(8)? };
+    let worker = if process.pid == 0 { None } else {
+        if !process.matches(process) || !owner.matches(owner) { return None; }
+        Some(Worker { process, owner })
+    };
+    let state = match v.at(4)?.text()?.as_str() {
+        "Queued" => State::Queued, "Running" => State::Running, "Stopping" => State::Stopping,
+        "Cancelled" => State::Cancelled, "Done" => State::Done, "Crashed" => State::Crashed,
+        _ => return None,
+    };
+    let row = Session {
+        id: n(0)?.try_into().ok()?, parent: n(1)?.try_into().ok()?, depth: n(2)?.try_into().ok()?,
+        name: v.at(3)?.text()?, worker, state, shell: v.at(9)?.boolean()?,
+        persistent: v.at(10)?.boolean()?, deleted: v.at(11)?.boolean()?,
+        started_ms: n(12)?, ended_ms: n(13)?,
+        own: Usage { tokens: n(14)?, micros: n(15)? },
+        total: Usage { tokens: n(16)?, micros: n(17)? },
+        notice: v.at(18)?.text()?,
+    };
+    if encode(&row) != line { return None; }
+    Some(row)
+}
+
+fn read(root: &Path) -> io::Result<(Vec<Session>, u32)> {
+    let data = fs::read_to_string(root.join("tree"))?;
+    let (header, body) = data.split_once('\n').ok_or_else(invalid)?;
+    let mut fields = header.split_whitespace();
+    if fields.next() != Some("subagents.v1") { return Err(invalid()); }
+    let depth = fields.next().ok_or_else(invalid)?.parse().map_err(|_| invalid())?;
+    let mut rows: Vec<Session> = Vec::new();
+    for line in body.split_inclusive('\n') {
+        let row = decode(line).ok_or_else(invalid)?;
+        if row.id != rows.len() || !valid_name(&row.name) || (row.persistent && !row.shell)
+            || (row.deleted && !row.state.settled()) { return Err(invalid()); }
+        if row.id == ROOT {
+            if row.parent != ROOT || row.depth != 0 || row.worker.is_some() || row.shell ||
+                !matches!(row.state, State::Running | State::Cancelled) { return Err(invalid()); }
+        } else {
+            if row.parent >= row.id || rows[row.parent].depth.checked_add(1) != Some(row.depth)
+                || rows[row.parent].shell || (row.state == State::Queued && row.worker.is_some())
+                || (matches!(row.state, State::Running | State::Stopping) && row.worker.is_none())
+                || (!row.deleted && rows.iter().skip(1).any(|s| !s.deleted && s.parent == row.parent && s.name == row.name)) {
+                return Err(invalid());
+            }
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() || active(&rows) > 8 || header != format!("subagents.v1 {depth} {}", rows.len()) {
+        return Err(invalid());
+    }
+    // Check inclusive totals bottom up, including tombstones.
+    let mut sums: Vec<Usage> = rows.iter().map(|r| r.own).collect();
+    for row in rows.iter().rev() {
+        if row.total != sums[row.id] { return Err(invalid()); }
+        if row.id != ROOT { sums[row.parent] = sums[row.parent].plus(row.total)?; }
+    }
+    Ok((rows, depth))
+}
+
+pub fn published(root: &Path, id: usize, w: Worker) -> io::Result<bool> {
+    let (rows, _) = read(root)?;
+    Ok(rows.get(id).is_some_and(|r| r.worker == Some(w) && r.state == State::Running))
+}
+
+fn write_file(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = root.join(".pending");
+    remove(&tmp)?;
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    fs::rename(tmp, path)
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> io::Result<(Self, Vec<Session>, u32)> {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => File::open(fs::canonicalize(path)?.parent().ok_or_else(invalid)?)?.sync_all()?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 { return Err(invalid()); }
+        let lock = File::open(path)?;
+        lock.try_lock().map_err(|_| io::Error::other("session pool already owned"))?;
+        let store = Self { root: fs::canonicalize(path)?, lock };
+        let (rows, depth) = match read(&store.root) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let initial = vec![Session::root()];
+                store.publish(&initial, DEFAULT_DEPTH)?;
+                store.sync()?;
+                (initial, DEFAULT_DEPTH)
+            }
+            other => other?,
+        };
+        Ok((store, rows, depth))
+    }
+
+    pub fn write_task(&self, id: usize, text: &str) -> io::Result<()> {
+        write_file(&self.root, &task_path(&self.root, id), text.as_bytes())
+    }
+
+    pub fn remove_task(&self, id: usize) -> io::Result<()> {
+        remove(&task_path(&self.root, id))?;
+        self.lock.sync_all()
+    }
+
+    // Once rename succeeds the new tree is visible. A later directory sync
+    // failure must never roll back inputs already released to supervisors.
+    pub fn publish(&self, rows: &[Session], depth: u32) -> io::Result<()> {
+        let mut data = format!("subagents.v1 {depth} {}\n", rows.len());
+        for row in rows { data.push_str(&encode(row)); }
+        write_file(&self.root, &self.root.join("tree"), data.as_bytes())
+    }
+
+    pub fn sync(&self) -> io::Result<()> { self.lock.sync_all() }
+}

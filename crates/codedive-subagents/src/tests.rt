@@ -1,0 +1,294 @@
+use super::*;
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Default)]
+struct TestHost {
+    starts: Vec<usize>,
+    stopped: Vec<u32>,
+    finished: Vec<(u32, i32)>,
+    fail: usize,
+    recycled: bool,
+    delayed: bool,
+    aborted: Vec<usize>,
+    usage: Option<Usage>,
+}
+
+fn birth(pid: u32) -> Birth { Birth { pid, start_time: pid as u64 + 200 } }
+
+impl Runtime for TestHost {
+    fn start(&mut self, _: &Path, id: usize, _: bool) -> io::Result<Worker> {
+        self.starts.push(id);
+        if id == self.fail { return Err(invalid()); }
+        Ok(Worker { process: birth(id as u32 + 10), owner: birth(id as u32 + 100) })
+    }
+
+    fn observe(&self, pid: u32) -> io::Result<Option<Birth>> {
+        let mut live = birth(pid);
+        if self.recycled { live.start_time += 1; }
+        Ok(Some(live))
+    }
+
+    fn try_start(&mut self, root: &Path, id: usize, shell: bool) -> io::Result<Option<Worker>> {
+        if self.delayed { return Ok(None); }
+        self.start(root, id, shell).map(Some)
+    }
+
+    fn abort_start(&mut self, _: &Path, id: usize) -> io::Result<()> {
+        self.aborted.push(id);
+        Ok(())
+    }
+
+    fn stop(&mut self, _: &Path, worker: Worker) -> io::Result<()> {
+        self.stopped.push(worker.process.pid);
+        Ok(())
+    }
+
+    fn poll(&mut self, _: &Path, worker: Worker, _: bool) -> io::Result<Option<Exit>> {
+        let pid = worker.process.pid;
+        let status = if self.stopped.contains(&pid) || self.recycled { Some(-15) } else {
+            self.finished.iter().find(|r| r.0 == pid).map(|r| r.1)
+        };
+        Ok(status.map(|code| Exit { code, answer: format!("answer {pid}\n二"), usage: self.usage }))
+    }
+}
+
+fn fixture(label: &str) -> (PathBuf, Pool<TestHost>) {
+    let path = std::env::temp_dir().join(format!("subagents-{label}-{}-{}", std::process::id(), now().unwrap()));
+    assert!(!path.exists());
+    let pool = Pool::open(&path, TestHost::default()).unwrap();
+    (path, pool)
+}
+
+fn spec(id: usize, name: &str) -> Spec { Spec::new(id, name, "task") }
+fn usage(tokens: u64, micros: u64) -> Usage { Usage { tokens, micros } }
+
+#[test]
+fn validation_precedes_all_effects() {
+    let (dir, mut pool) = fixture("validation");
+    let before = fs::read(dir.join("tree")).unwrap();
+    assert!(pool.spawn_many(&[]).is_err());
+    for bad in [spec(0, " "), spec(0, " a "), spec(9, "b"), spec(0, &"y".repeat(65)),
+        Spec::new(0, "other", " "), Spec::new(0, "other", "a\0b")] {
+        assert!(pool.spawn_many(&[spec(0, "a"), bad]).is_err());
+    }
+    assert!(pool.runtime.starts.is_empty());
+    assert_eq!(fs::read(dir.join("tree")).unwrap(), before);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    pool.runtime.fail = 2;
+    assert!(pool.spawn_many(&[spec(0, "a"), spec(0, "b")]).is_err());
+    assert_eq!(pool.runtime.stopped, vec![11]);
+    assert_eq!(fs::read(dir.join("tree")).unwrap(), before);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(pool.list(ROOT).unwrap().is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn strict_depth_and_distinct_parent_reservations() {
+    let (dir, mut pool) = fixture("depth");
+    assert_eq!(pool.max_depth(), 2);
+    let one = pool.spawn(spec(0, "root child")).unwrap();
+    let two = pool.spawn(spec(one, "root child")).unwrap();
+    let before = fs::read(dir.join("tree")).unwrap();
+    assert!(pool.spawn_many(&[spec(0, "legal"), spec(two, "too deep")]).is_err());
+    assert!(pool.spawn_many(&[spec(0, "legal"), spec(one, " root child ")]).is_err());
+    assert_eq!(pool.runtime.starts, vec![one, two]);
+    assert_eq!(fs::read(dir.join("tree")).unwrap(), before);
+    pool.set_max_depth(0).unwrap();
+    assert!(pool.spawn(spec(0, "no")).is_err());
+    pool.set_max_depth(3).unwrap();
+    assert!(pool.spawn(spec(two, "third")).is_ok());
+    drop(pool);
+    assert_eq!(Pool::open(&dir, TestHost::default()).unwrap().max_depth(), 3);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fifo_capacity_and_collection_boundaries() {
+    let (dir, mut pool) = fixture("fifo");
+    let batch: Vec<Spec> = (0..10).map(|i| spec(0, &i.to_string())).collect();
+    let ids = pool.spawn_many(&batch).unwrap();
+    assert_eq!(pool.active(), 8);
+    assert_eq!(pool.runtime.starts, ids[..8]);
+    assert_eq!(pool.get(9).unwrap().state, State::Queued);
+    assert!(pool.spawn(spec(0, "9")).is_err());
+    assert!(pool.rename(1, "8").is_err());
+    assert!(pool.collect(0, &[1, 99], Mode::All, DRAIN, || false).is_err());
+    assert!(pool.collect(0, &[1, 1], Mode::Any, DRAIN, || false).is_err());
+    let timed = pool.collect(0, &[], Mode::All, Duration::ZERO, || false).unwrap();
+    assert_eq!(timed.reason, Reason::Timeout);
+    let interrupted = pool.collect(0, &ids, Mode::Any, DRAIN, || true).unwrap();
+    assert_eq!(interrupted.reason, Reason::Interrupted);
+    pool.runtime.finished.push((13, 0));
+    let first = pool.collect(0, &[1, 3], Mode::Any, DRAIN, || false).unwrap();
+    assert_eq!(first.reason, Reason::Ready);
+    assert_eq!(first.rows[1].notice, "answer 13\n二");
+    pool.tick().unwrap();
+    assert_eq!(pool.runtime.starts, ids[..9]);
+    pool.cancel(10).unwrap();
+    pool.cancel(1).unwrap();
+    pool.tick().unwrap();
+    assert_eq!(pool.runtime.starts, ids[..9]);
+    assert_eq!(pool.get(10).unwrap().state, State::Cancelled);
+    pool.shutdown().unwrap();
+    assert_eq!(pool.active(), 0);
+    assert!(pool.spawn(spec(0, "late")).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn usage_is_inclusive_idempotent_and_never_wraps() {
+    let (dir, mut pool) = fixture("usage");
+    pool.spawn(spec(0, "first")).unwrap();
+    pool.spawn(spec(1, "second")).unwrap();
+    pool.spawn(spec(0, "sibling")).unwrap();
+    pool.account(0, usage(1, 2)).unwrap();
+    pool.account(1, usage(3, 5)).unwrap();
+    pool.account(2, usage(7, 11)).unwrap();
+    pool.account(2, usage(7, 11)).unwrap();
+    pool.account(2, usage(8, 13)).unwrap();
+    pool.account(3, usage(17, 19)).unwrap();
+    assert_eq!(pool.get(0).unwrap().total, usage(29, 39));
+    assert_eq!(pool.get(1).unwrap().total, usage(11, 18));
+    assert!(pool.account(1, usage(2, 6)).is_err());
+    assert!(pool.account(2, usage(u64::MAX, 13)).is_err());
+    assert!(pool.account(3, usage(17, u64::MAX)).is_err());
+    assert_eq!(pool.get(2).unwrap().own, usage(8, 13));
+    pool.delete(1).unwrap();
+    drop(pool);
+    let pool = Pool::open(&dir, TestHost::default()).unwrap();
+    assert_eq!(pool.get(0).unwrap().total, usage(29, 39));
+    assert_eq!(pool.list(0).unwrap().len(), 1);
+    assert!(pool.get(2).unwrap().deleted);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn crash_notice_survives_reopen_and_drains_subtree() {
+    let (dir, mut pool) = fixture("crash");
+    assert!(Pool::open(&dir, TestHost::default()).is_err());
+    pool.spawn(spec(0, "alpha")).unwrap();
+    pool.spawn(spec(1, "beta")).unwrap();
+    pool.rename(1, "gamma").unwrap();
+    pool.runtime.finished.push((11, -9));
+    pool.tick().unwrap();
+    assert_eq!(pool.runtime.stopped, vec![12]);
+    drop(pool);
+    let mut reopened = Pool::open(&dir, TestHost::default()).unwrap();
+    reopened.tick().unwrap();
+    let row = &reopened.list(ROOT).unwrap()[0];
+    assert_eq!(row.name, "gamma");
+    assert_eq!(row.state, State::Crashed);
+    assert_eq!(row.notice, "child 1 crashed (exit -9)");
+    assert_eq!(reopened.get(2).unwrap().state, State::Cancelled);
+    assert!(reopened.runtime.stopped.is_empty());
+    assert!(reopened.spawn(spec(0, "gamma")).is_err());
+    reopened.delete(1).unwrap();
+    assert_eq!(reopened.spawn(spec(0, "gamma")).unwrap(), 3);
+    assert!(reopened.rename(1, "deleted").is_err());
+    assert_eq!(reopened.get(1).unwrap().state, State::Crashed);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shutdown_is_birth_fenced_and_preserves_persistent_shells() {
+    for recycled in [true, false] {
+        let (dir, mut pool) = fixture("shutdown");
+        pool.spawn(spec(0, "normal")).unwrap();
+        pool.shell(spec(1, "keep"), true).unwrap();
+        pool.shell(spec(1, "end"), false).unwrap();
+        pool.runtime.recycled = recycled;
+        pool.shutdown().unwrap();
+        pool.shutdown().unwrap();
+        if recycled { assert!(pool.runtime.stopped.is_empty()); }
+        else {
+            assert_eq!(pool.runtime.stopped, vec![11, 13]);
+            assert_eq!(pool.get(2).unwrap().state, State::Running);
+        }
+        assert!(!reap(1, 55, 1, 55, false));
+        assert!(!reap(5, 0, 5, 0, false));
+        assert!(!reap(5, 10, 6, 10, false));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn reject_truncated_ledger() {
+    let (dir, mut pool) = fixture("corrupt");
+    pool.spawn(spec(0, "x")).unwrap();
+    drop(pool);
+    let path = dir.join("tree");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.pop();
+    fs::write(&path, bytes).unwrap();
+    assert!(Pool::open(&dir, TestHost::default()).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn wire_errors_preserve_original_bytes() {
+    let valid = r#"[{"prompt":"line\n\u03b1","name":"ok"}]"#;
+    let parsed = Spec::parse_many(4, valid).unwrap();
+    assert_eq!(parsed[0].parent, 4);
+    assert_eq!(parsed[0].prompt, "line\nα");
+    for raw in ["", "[]", "{}", "[null]", "[1e]", "[true,]", "[01]",
+        r#"[{"name":"first","prompt":"a"},{"name":"last","prompt":17}]"#,
+        r#"[{"name":"x","prompt":"ok","parent":1}]"#,
+        r#"[{"name":"x","na\u006de":"dup","prompt":"x"}]"#,
+        " [ {\n \"name\":\"α\", \"prompt\":\"a\" , } ] "] {
+        let err = Spec::parse_many(0, raw).err().unwrap();
+        let doc = codedive_json::Document::parse(&err).unwrap();
+        assert_eq!(doc.root().get("INVALID_JSON").unwrap().text().unwrap().as_bytes(), raw.as_bytes());
+    }
+}
+
+#[test]
+fn timeout_during_queued_start_never_admits_or_loses_the_waiter() {
+    let (dir, mut pool) = fixture("delayed");
+    let batch: Vec<Spec> = (0..10).map(|i| spec(0, &i.to_string())).collect();
+    pool.spawn_many(&batch).unwrap();
+    pool.runtime.finished.push((11, 0));
+    pool.runtime.delayed = true;
+    let timeout = pool.collect(0, &[9], Mode::Any, Duration::from_millis(15), || false).unwrap();
+    assert_eq!(timeout.reason, Reason::Timeout);
+    assert_eq!(timeout.rows[0].state, State::Queued);
+    assert_eq!(pool.active(), 7);
+    pool.delete(9).unwrap();
+    assert_eq!(pool.runtime.aborted, vec![9]);
+    pool.runtime.delayed = false;
+    pool.tick().unwrap();
+    assert_eq!(pool.runtime.starts.last(), Some(&10));
+    assert_eq!(pool.active(), 8);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rejected_final_spend_cannot_block_other_exits() {
+    let (dir, mut pool) = fixture("charge");
+    pool.spawn_many(&[spec(0, "x"), spec(0, "y")]).unwrap();
+    pool.account(0, usage(u64::MAX, 0)).unwrap();
+    pool.runtime.usage = Some(usage(1, 0));
+    pool.runtime.finished = vec![(11, 0), (12, 0)];
+    pool.tick().unwrap();
+    assert_eq!(pool.active(), 0);
+    assert_eq!(pool.get(0).unwrap().total, usage(u64::MAX, 0));
+    assert_eq!(pool.get(1).unwrap().total, Usage::default());
+    assert_eq!(pool.get(1).unwrap().state, State::Crashed);
+    assert_eq!(pool.get(2).unwrap().notice, "child 2 returned invalid usage");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn shutdown_never_starts_a_queued_persistent_shell() {
+    let (dir, mut pool) = fixture("unborn");
+    let batch: Vec<Spec> = (0..8).map(|i| spec(0, &i.to_string())).collect();
+    pool.spawn_many(&batch).unwrap();
+    let id = pool.shell(spec(0, "unborn"), true).unwrap();
+    assert_eq!(pool.get(id).unwrap().state, State::Queued);
+    pool.shutdown().unwrap();
+    pool.tick().unwrap();
+    assert_eq!(pool.get(id).unwrap().state, State::Cancelled);
+    assert_eq!(pool.runtime.starts.len(), 8);
+    fs::remove_dir_all(dir).unwrap();
+}
