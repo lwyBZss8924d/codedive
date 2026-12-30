@@ -57,6 +57,11 @@ fn connect(host: &str, route: SocketAddr, left: Duration) -> io::Result<Stream> 
   cell interface accepts `mcp.list_tools` with `[server]` and `mcp.call_tool`
   with `[server, tool, arguments]`. Invalid arguments return an `INVALID_JSON`
   object with the original string. Tool calls are never retried.
+* An authenticated 403 Bearer scope challenge returns `Error::ScopeRequired`
+  and displays `needs-sign-in`. Review the requested permissions and explicitly
+  sign in with the appropriate configured scopes. The current grant stays
+  intact. Other forbidden responses return `Error::Forbidden`. A 401 removes
+  only the matching grant and returns `Error::SignIn`.
 * `Disable` cancels login and keeps the grant. `Enable` allows reconnection.
   `SignOut` removes the local grant. The host owns menu registration, persistence
   of enabled preferences, and any remote revocation.
@@ -72,9 +77,10 @@ with services that delegate login to another origin. HTTP requires a literal
 loopback address and explicit `allow_loopback`. DNS answers are checked before
 connection. HTTP redirects are rejected.
 
-Each `mcp-<name>` directory is private (0700). Writers lock it, re-read the
-0600 grant, bind the endpoint, audience, issuer, client and exchange URL,
-and sync a new sibling before renaming. The store contains plaintext tokens
+Each `mcp-<name>` directory is private (0700). Writers lock it and validate the
+0600 grant file. Explicit sign-out or a new sign-in can replace a damaged
+record. Readers reject malformed contents and bind the endpoint, audience, issuer, client and exchange URL.
+Writers sync a new sibling before renaming. The store contains plaintext tokens
 and relies on OS file protection. Keep it out of repositories and logs.
 
 The total policy proves address ranges, admission, callback and binding

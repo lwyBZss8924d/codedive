@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use super::{Error, Result, object};
+use super::{Error, Result, object, valid};
 use codedive_http::response;
 use codedive_json::Document;
 use mcp_auth_policy::{Route, permit};
@@ -90,6 +90,73 @@ impl Url {
         if ips.iter().any(|a| !permit(classify(a.ip()), same, self.tls, dev)) { return Err(Error::Destination); }
         ips.first().copied().ok_or(Error::Transport)
     }
+}
+
+#[derive(Default)]
+pub(super) struct Bearer {
+    pub metadata: Option<String>,
+    scope: Option<String>,
+    error: Option<String>,
+}
+
+impl Bearer {
+    pub fn requires_scope(&self) -> bool {
+        match self.error.as_deref() {
+            Some(error) => error == "insufficient_scope",
+            None => self.scope.is_some() || self.metadata.is_some(),
+        }
+    }
+}
+
+pub(super) fn bearer(header: &str) -> Result<Bearer> {
+    let mut found = Bearer::default();
+    let mut active = false;
+    let mut seen = false;
+    let mut rest = header.trim();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([',', ' ', '\t']);
+        let n = rest.find([',', ' ', '\t', '=']).unwrap_or(rest.len());
+        if n == 0 { return Err(Error::Protocol); }
+        let key = &rest[..n];
+        rest = rest[n..].trim_start();
+        let Some(after) = rest.strip_prefix('=') else {
+            active = key.eq_ignore_ascii_case("Bearer");
+            if active && seen { return Err(Error::Protocol); }
+            seen |= active;
+            continue;
+        };
+        rest = after.trim_start();
+        let mut value = String::new();
+        if let Some(after) = rest.strip_prefix('"') {
+            let mut it = after.chars();
+            loop {
+                match it.next().ok_or(Error::Protocol)? {
+                    '"' => break,
+                    '\\' => value.push(it.next().ok_or(Error::Protocol)?),
+                    c => value.push(c),
+                }
+            }
+            rest = it.as_str().trim_start();
+            if !rest.is_empty() && !rest.starts_with(',') { return Err(Error::Protocol); }
+        } else {
+            let n = rest.find(',').unwrap_or(rest.len());
+            value.push_str(rest[..n].trim());
+            rest = &rest[n..];
+        }
+        if !active { continue; }
+        let slot = match key.to_ascii_lowercase().as_str() {
+            "resource_metadata" => &mut found.metadata,
+            "error" => &mut found.error,
+            "scope" => {
+                if !value.split(' ').all(|word| !word.is_empty() && word.bytes().all(|b|
+                    b.is_ascii_graphic() && b != b'"' && b != b'\\')) { return Err(Error::Protocol); }
+                &mut found.scope
+            }
+            _ => continue,
+        };
+        if !valid(&value) || slot.replace(value).is_some() { return Err(Error::Protocol); }
+    }
+    Ok(found)
 }
 
 pub struct Response {

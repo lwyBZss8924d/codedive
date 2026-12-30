@@ -3,7 +3,7 @@
 use super::{Error, Result, object, required, token};
 use codedive_json::quote;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ pub struct Store {
 pub struct Locked<'a> {
     store: &'a Store,
     directory: File,
-    pub grant: Option<Grant>,
+    current: Option<File>,
 }
 
 impl Store {
@@ -80,7 +80,7 @@ impl Store {
         // No other writer can be using the staging file under this directory lock.
         remove(&self.dir.join("grant.new"))?;
         let path = self.dir.join("grant");
-        let grant = match fs::symlink_metadata(&path) {
+        let current = match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(_) => return Err(Error::Storage),
             Ok(m) => {
@@ -89,23 +89,10 @@ impl Store {
                 let file = File::open(path)?;
                 let opened = file.metadata()?;
                 if (opened.dev(), opened.ino()) != (m.dev(), m.ino()) { return Err(Error::Storage); }
-                let mut bytes = Vec::new();
-                file.take(65537).read_to_end(&mut bytes)?;
-                let doc = object(&bytes).map_err(|_| Error::Storage)?;
-                let v = doc.root();
-                let binding = Binding {
-                    endpoint: required(v, "endpoint")?, resource: required(v, "resource")?,
-                    issuer: required(v, "issuer")?, token_url: required(v, "token_url")?,
-                    client: required(v, "client")?,
-                    registered: v.get("registered").and_then(|x| x.boolean()).ok_or(Error::Storage)?,
-                    protected: v.get("protected").and_then(|x| x.boolean()).ok_or(Error::Storage)?,
-                };
-                Some(Grant { binding, access: token(required(v, "access")?)?,
-                    refresh: v.get("refresh").and_then(|x| x.text()).ok_or(Error::Storage)?,
-                    renew_at: v.get("renew_at").and_then(|x| x.unsigned()).ok_or(Error::Storage)? })
+                Some(file)
             }
         };
-        Ok(Locked { store: self, directory, grant })
+        Ok(Locked { store: self, directory, current })
     }
 }
 
@@ -117,6 +104,26 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 impl Locked<'_> {
+    // Explicit sign-out and a new exchange need the validated lock, never an old token.
+    pub fn read(&self) -> Result<Option<Grant>> {
+        let Some(mut file) = self.current.as_ref() else { return Ok(None); };
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(65537).read_to_end(&mut bytes)?;
+        let doc = object(&bytes).map_err(|_| Error::Storage)?;
+        let v = doc.root();
+        let binding = Binding {
+            endpoint: required(v, "endpoint")?, resource: required(v, "resource")?,
+            issuer: required(v, "issuer")?, token_url: required(v, "token_url")?,
+            client: required(v, "client")?,
+            registered: v.get("registered").and_then(|x| x.boolean()).ok_or(Error::Storage)?,
+            protected: v.get("protected").and_then(|x| x.boolean()).ok_or(Error::Storage)?,
+        };
+        Ok(Some(Grant { binding, access: token(required(v, "access")?)?,
+            refresh: v.get("refresh").and_then(|x| x.text()).ok_or(Error::Storage)?,
+            renew_at: v.get("renew_at").and_then(|x| x.unsigned()).ok_or(Error::Storage)? }))
+    }
+
     pub fn clear(&self) -> Result<()> {
         remove(&self.store.dir.join("grant"))?;
         self.directory.sync_all()?;

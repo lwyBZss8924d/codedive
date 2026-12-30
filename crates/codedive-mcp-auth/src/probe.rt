@@ -40,7 +40,7 @@ fn serve(listener: TcpListener) {
             if let Some(n) = h.strip_prefix("Content-Length: ") { length = n.trim().parse().unwrap(); }
             if h.starts_with("Authorization:") {
                 assert_eq!(target, "/mcp");
-                let key = if grants == 2 { "device-test" } else if renewals == 0 { "initial-test" } else { "renewed-test" };
+                let key = if grants >= 2 { "device-test" } else if renewals == 0 { "initial-test" } else { "renewed-test" };
                 assert!(h.trim() == format!("Authorization: Bearer {key}"));
                 auth = true;
             }
@@ -125,6 +125,25 @@ fn serve(listener: TcpListener) {
                     "tools/list" if session => r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}"#.to_string(),
                     "tools/call" if session => {
                         calls += 1;
+                        match calls {
+                            2 => {
+                                status = 403;
+                                headers = format!("WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"echo more\", resource_metadata=\"{root}/meta\"\r\n");
+                            }
+                            3 => {
+                                status = 403;
+                                headers = "WWW-Authenticate: Basic realm=\"test\"\r\n".to_string();
+                            }
+                            4 => {
+                                status = 403;
+                                headers = "WWW-Authenticate: Bearer scope=\"more\", resource_metadata=\"https://other.invalid/meta\"\r\n".to_string();
+                            }
+                            5 => {
+                                status = 401;
+                                headers = "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n".to_string();
+                            }
+                            _ => assert_eq!(calls, 1),
+                        }
                         let params = rpc.get("params").unwrap();
                         assert_eq!(params.get("name").unwrap().text().unwrap(), "echo");
                         let text = params.get("arguments").unwrap().get("text").unwrap().raw();
@@ -137,7 +156,7 @@ fn serve(listener: TcpListener) {
         };
         write!(socket, "HTTP/1.1 {status} Mock\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
     }
-    assert_eq!((grants, renewals, calls), (2, 1, 1));
+    assert_eq!((grants, renewals, calls), (3, 1, 5));
 }
 
 fn local(dir: &Path, addr: SocketAddr, path: &str) -> Service<TcpStream> {
@@ -208,14 +227,29 @@ fn main() {
     assert!(matches!(svc.act("/mcp", Action::List), Err(Error::Disabled)));
     svc.act("/mcp", Action::Enable).unwrap();
     svc.act("/plugins", Action::Reconnect).unwrap();
-    svc.act("/mcp", Action::SignOut).unwrap();
+    let before = fs::read(&grant).unwrap();
+    let call = || Action::Call("echo", r#"{"text":"challenge"}"#);
+    assert!(matches!(svc.act("/mcp", call()), Err(Error::ScopeRequired)));
+    assert_eq!(menu("/plugins", &[&svc]).unwrap(), "mcp needs-sign-in\n");
+    assert!(matches!(svc.act("/mcp", call()), Err(Error::Forbidden)));
+    assert!(svc.state() == State::Failed);
+    assert!(matches!(svc.act("/mcp", call()), Err(Error::Destination)));
+    assert!(fs::read(&grant).unwrap() == before);
+    assert!(matches!(svc.act("/mcp", call()), Err(Error::SignIn)));
     assert!(!grant.exists() && svc.state() == State::NeedsSignIn);
-    let Output::Device { url, user_code } = svc.act("/plugins", Action::Device).unwrap() else { panic!() };
-    assert!(url.ends_with("/verify") && user_code == "LOCAL");
-    assert!(matches!(svc.act("/plugins", Action::Poll), Ok(Output::Pending)));
-    thread::sleep(Duration::from_millis(1050));
-    assert!(matches!(svc.act("/plugins", Action::Poll), Ok(Output::Tools(_))));
-    svc.act("/plugins", Action::SignOut).unwrap();
+    for damage in ["{", r#"{"access":"alone"}"#] {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&grant).unwrap()
+            .write_all(damage.as_bytes()).unwrap();
+        assert!(svc.act("/mcp", Action::List).is_err());
+        let Output::Device { url, user_code } = svc.act("/plugins", Action::Device).unwrap() else { panic!() };
+        assert!(url.ends_with("/verify") && user_code == "LOCAL");
+        assert!(matches!(svc.act("/plugins", Action::Poll), Ok(Output::Pending)));
+        thread::sleep(Duration::from_millis(1050));
+        assert!(matches!(svc.act("/plugins", Action::Poll), Ok(Output::Tools(_))));
+        svc.act("/plugins", Action::SignOut).unwrap();
+        assert!(!grant.exists());
+    }
     let mut hang = local(&root, addr, "hang");
     let start = Instant::now();
     let slow = thread::spawn(move || assert!(matches!(hang.act("/mcp", Action::SignIn), Err(Error::Timeout))));
@@ -227,5 +261,5 @@ fn main() {
     peer.join().unwrap();
     assert!(!grant.exists());
     fs::remove_dir_all(root).unwrap();
-    println!("PASS row61 callback S256 device echo 10 clients 1 renewal sign-out redirects timeout");
+    println!("PASS row61 callback S256 device echo 10 clients 1 renewal 403 scope/forbidden/origin 401 no-replay grant repair sign-out redirects timeout");
 }
