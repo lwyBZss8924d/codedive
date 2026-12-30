@@ -1,0 +1,220 @@
+#![dialect(Rust)]
+
+use super::{Api, Decoder, Delta, Model, Options, Reply, Stop, fixtures, request};
+use codedive_json::{Document, Value, quote};
+use codedive_message::{Content, Message, SessionRow, StopReason};
+
+const ALL: [Api; 3] = [Api::OpenAI, Api::Azure, Api::Codex];
+
+fn model(api: Api) -> Model {
+    let provider = match api {
+        Api::OpenAI => "openai", Api::Azure => "azure-openai-responses", Api::Codex => "openai-codex",
+    };
+    Model::new(api, provider, "fixture")
+}
+
+fn options() -> Options<'static> {
+    Options { account_id: Some("account"), ..Options::default() }
+}
+
+fn row(message: &str) -> SessionRow {
+    SessionRow::parse(&format!(r#"{{"type":"message","message":{}}}"#, message)).unwrap()
+}
+
+fn wire(api: Api) -> &'static str {
+    match api { Api::OpenAI => fixtures::OPENAI, Api::Azure => fixtures::AZURE, Api::Codex => fixtures::CODEX }
+}
+
+fn decode(model: &Model, data: &str, chunk: usize) -> (Reply, Vec<Delta>) {
+    let mut stream = Decoder::new(model, 42).stream();
+    let mut deltas = Vec::new();
+    for part in data.as_bytes().chunks(chunk) { deltas.extend(stream.push(part).unwrap()); }
+    (stream.finish().unwrap(), deltas)
+}
+
+fn exchange(api: Api) {
+    let model = model(api);
+    let user = row(r#"{"role":"user","content":"run print('a')"}"#);
+    let tool = row(r#"{"role":"toolResult","toolCallId":"call_7|fc_print","toolName":"execute","content":[{"type":"text","text":"a"}]}"#);
+    let initial = request(&model, &[user.message().unwrap()], &options(), "fixture").unwrap();
+    let full = initial.decoder(42).decode(fixtures::JSON.as_bytes()).unwrap();
+    let (reply, deltas) = decode(&model, wire(api), 1);
+    assert_eq!(reply.row.raw(), full.row.raw());
+    assert_eq!(reply.stop, Stop::ToolUse);
+    assert_eq!(reply.failure, None);
+    let msg = reply.row.message().unwrap();
+    assert_eq!(msg.text().as_deref(), Some("Hello 🌱\n"));
+    assert_eq!(msg.api().as_deref(), Some(api.name()));
+    assert_eq!(msg.response_id().as_deref(), Some("resp_a"));
+    assert_eq!(msg.response_model().as_deref(), Some("fixture-latest"));
+    assert_eq!(msg.stop_reason(), Some(StopReason::ToolUse));
+    let usage = msg.usage().unwrap();
+    assert_eq!(usage.input(), Some(1000));
+    assert_eq!(usage.cache_read(), Some(4000));
+    assert_eq!(usage.cache_write(), Some(7000));
+    assert_eq!(usage.output(), Some(100));
+    assert_eq!(usage.total_tokens(), Some(12100));
+    assert_eq!(reply.usage.unwrap().reasoning_tokens, 9);
+    assert_eq!(reply.usage.unwrap().input_tokens, 12000);
+    let Content::Blocks(blocks) = msg.content().unwrap() else { panic!("expected blocks"); };
+    assert_eq!(blocks.at(0).unwrap().thinking().as_deref(), Some("Plan 雪"));
+    assert_eq!(blocks.at(0).unwrap().thinking_signature().unwrap().as_bytes(), fixtures::REASON.as_bytes());
+    let call = blocks.at(2).unwrap().tool_call().unwrap();
+    assert_eq!(call.id().as_deref(), Some("call_7|fc_print"));
+    let args = call.arguments().unwrap();
+    assert_eq!(args.get("code").unwrap().text().as_deref(), Some("print('a')"));
+    assert_eq!(args.get("args").unwrap().at(1).unwrap().text().as_deref(), Some("雪"));
+    assert_eq!(deltas.first(), Some(&Delta::Start));
+    assert_eq!(deltas.last(), Some(&Delta::Done));
+    assert!(deltas.contains(&Delta::Thinking(0, "Plan 雪".to_string())));
+    assert!(deltas.contains(&Delta::Text(1, "🌱\n".to_string())));
+    assert_eq!(deltas.iter().filter(|d| matches!(d, Delta::InputJson(_, _))).count(), 1);
+    let restored = SessionRow::parse(reply.row.raw()).unwrap();
+    let next = request(&model, &[user.message().unwrap(), restored.message().unwrap(), tool.message().unwrap()],
+        &options(), "fixture").unwrap();
+    let input = next.body.root().get("input").unwrap();
+    assert_eq!(input.len(), 5);
+    assert_eq!(input.at(1).unwrap().raw().as_bytes(), fixtures::REASON.as_bytes());
+    assert_eq!(input.at(2).unwrap().get("phase").unwrap().text().as_deref(), Some("final_answer"));
+    assert_eq!(input.at(3).unwrap().get("id").unwrap().text().as_deref(), Some("fc_print"));
+    assert_eq!(input.at(3).unwrap().get("arguments").unwrap().text().as_deref(), Some(args.raw()));
+    assert_eq!(input.at(4).unwrap().get("call_id").unwrap().text().as_deref(), Some("call_7"));
+    assert_eq!(input.at(4).unwrap().get("output").unwrap().text().as_deref(), Some("a"));
+}
+
+#[test]
+fn openai_recording_and_json_replay() { exchange(Api::OpenAI); }
+#[test]
+fn azure_recording_and_json_replay() { exchange(Api::Azure); }
+#[test]
+fn codex_recording_and_json_replay() { exchange(Api::Codex); }
+
+#[test]
+fn read_size_and_all_sse_line_endings_preserve_events() {
+    for api in ALL {
+        let model = model(api);
+        let input = wire(api);
+        let (reference, events) = decode(&model, input, input.len());
+        for (ending, chunk) in [("\r\n", 1), ("\r", 3), ("\n", 17), ("\r\n", 256)] {
+            let data = format!("\u{feff}: comment\n\n{}", input).replace('\n', ending);
+            let (reply, actual) = decode(&model, &data, chunk);
+            assert_eq!(reply.row.raw(), reference.row.raw());
+            assert_eq!(actual, events);
+        }
+    }
+}
+
+fn arguments(model: &Model, args: &str, pieces: usize) -> Reply {
+    let mut wire = String::from("data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"name\":\"execute\",\"id\":\"fc_1\",\"call_id\":\"c\",\"arguments\":\"\"}}\n\n");
+    for n in 0..pieces {
+        let fragment = &args[n * args.len() / pieces..(n + 1) * args.len() / pieces];
+        wire.push_str(&format!("data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":{}}}\n\n",
+            quote(fragment)));
+    }
+    wire.push_str(&format!("data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":{}}}\n\n", quote(args)));
+    wire.push_str("data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"execute\",\"arguments\":\"\"}}\n\n");
+    wire.push_str("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n");
+    let (reply, events) = decode(model, &wire, 1);
+    let mut seen = 0;
+    let mut combined = String::new();
+    for event in events {
+        if let Delta::InputJson(0, data) = event { combined.push_str(&data); seen += 1; }
+    }
+    assert_eq!(seen, pieces);
+    assert_eq!(combined, args);
+    reply
+}
+
+#[test]
+fn one_hundred_fragments_and_one_byte_reads_match_single_argument_on_every_route() {
+    let args = format!(r#"{{"text":"{}\n\u96ea","nested":{{"items":[true,null,7]}}}}"#, "input".repeat(25));
+    for api in ALL {
+        let model = model(api);
+        let single = arguments(&model, &args, 1);
+        let many = arguments(&model, &args, 100);
+        assert_eq!(single.row.raw(), many.row.raw());
+        let Content::Blocks(blocks) = many.row.message().unwrap().content().unwrap() else { panic!("missing tool"); };
+        let parsed = blocks.at(0).unwrap().tool_call().unwrap().arguments().unwrap();
+        assert_eq!(parsed.raw(), args);
+        assert_eq!(parsed.get("nested").unwrap().get("items").unwrap().at(2).unwrap().unsigned(), Some(7));
+    }
+}
+
+// A Chat-style projection checks that an adapter switching back can still consume all rows.
+fn chat(history: &[Message<'_>]) -> Document {
+    let mut messages = Vec::new();
+    for msg in history {
+        let role = if msg.tool_result().is_some() { "tool".to_string() }
+            else { msg.value().get("role").unwrap().text().unwrap() };
+        let mut body = format!(r#"{{"role":{},"content":{}"#, quote(&role), quote(&msg.text().unwrap()));
+        if let Some(tool) = msg.tool_result() {
+            body.push_str(&format!(r#","tool_call_id":{}"#, quote(&tool.tool_call_id().unwrap())));
+        } else if let Some(Content::Blocks(blocks)) = msg.content() {
+            for block in blocks.iter() {
+                if let Some(call) = block.tool_call() {
+                    body.push_str(&format!(r#","tool_calls":[{{"id":{},"type":"function","function":{{"name":{},"arguments":{}}}}}]"#,
+                        quote(&call.id().unwrap()), quote(&call.name().unwrap()), quote(call.arguments().unwrap().raw())));
+                }
+            }
+        }
+        body.push('}');
+        messages.push(body);
+    }
+    Document::parse(&format!("[{}]", messages.join(","))).unwrap()
+}
+
+fn field(value: Value<'_>, key: &str) -> String { value.get(key).unwrap().text().unwrap() }
+
+#[test]
+fn foreign_chat_to_each_route_and_back_keeps_all_turns_without_opaque_signatures() {
+    for source in ["openai-completions", "anthropic-messages"] {
+        for api in ALL {
+            let model = model(api);
+            let a = row(r#"{"role":"user","content":"run print('a')"}"#);
+            let b = row(&r#"{"role":"assistant","api":"FOREIGN","provider":"other","model":"other","content":[{"type":"thinking","thinking":"visible plan","thinkingSignature":"private"},{"type":"thinking","thinking":"hidden","redacted":true},{"type":"text","text":"working"},{"type":"toolCall","id":"odd:id|abc","name":"execute","arguments":{"code":"print('a')"}}]}"#.replace("FOREIGN", source));
+            let c = row(r#"{"role":"toolResult","toolCallId":"odd:id|abc","content":[{"type":"text","text":"a"}]}"#);
+            let d = row(r#"{"role":"user","content":"continue"}"#);
+            let history = [a.message().unwrap(), b.message().unwrap(), c.message().unwrap(), d.message().unwrap()];
+            let original = b.raw().to_string();
+            let converted = request(&model, &history, &options(), "fixture").unwrap();
+            let input = converted.body.root().get("input").unwrap();
+            assert_eq!(input.len(), 6);
+            assert!(input.raw().contains("visible plan"));
+            assert!(input.raw().contains("working"));
+            assert!(!input.raw().contains("private") && !input.raw().contains("hidden"));
+            assert_eq!(field(input.at(3).unwrap(), "call_id"), "odd_id");
+            assert_eq!(field(input.at(3).unwrap(), "id"), "fc_y0biex7f9bbh");
+            assert_eq!(field(input.at(4).unwrap(), "call_id"), "odd_id");
+            let (reply, _) = decode(&model, wire(api), 1);
+            let result = row(r#"{"role":"toolResult","toolCallId":"call_7|fc_print","content":[{"type":"text","text":"a again"}]}"#);
+            let mut back = history.to_vec();
+            back.push(reply.row.message().unwrap());
+            back.push(result.message().unwrap());
+            let doc = chat(&back);
+            let messages = doc.root();
+            assert_eq!(messages.len(), 6);
+            assert_eq!(field(messages.at(0).unwrap(), "content"), "run print('a')");
+            assert_eq!(field(messages.at(1).unwrap(), "content"), "working");
+            assert_eq!(field(messages.at(2).unwrap(), "content"), "a");
+            assert_eq!(field(messages.at(3).unwrap(), "content"), "continue");
+            assert_eq!(field(messages.at(4).unwrap(), "content"), "Hello 🌱\n");
+            assert_eq!(field(messages.at(5).unwrap(), "content"), "a again");
+            assert!(!doc.raw().contains("opaque"));
+            assert_eq!(b.raw(), original);
+        }
+    }
+}
+
+#[test]
+fn different_route_or_model_never_replays_ciphertext() {
+    let a = model(Api::OpenAI);
+    let reply = Decoder::new(&a, 0).decode(fixtures::JSON.as_bytes()).unwrap();
+    for route in [Model::new(Api::OpenAI, "openai", "other"), model(Api::Azure), model(Api::Codex)] {
+        let req = request(&route, &[reply.row.message().unwrap()], &options(), "fixture").unwrap();
+        let input = req.body.root().get("input").unwrap();
+        assert!(input.raw().contains("Plan 雪"));
+        assert!(!input.raw().contains("encrypted_content"));
+        assert!(!input.raw().contains("opaque"));
+        if route.api == Api::OpenAI { assert!(input.at(2).unwrap().get("id").is_none()); }
+    }
+}
