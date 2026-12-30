@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+use super::{Error, Model, base64, string, supports, token};
+use codedive_json::quote;
+use codedive_message::{BlockKind, Content, Message, Role, StopReason};
+use std::collections::BTreeSet;
+
+fn text(value: &str) -> String { format!(r#"{{"text":{}}}"#, quote(value)) }
+
+fn user(msg: Message<'_>, images: bool) -> Result<Vec<String>, Error> {
+    let mut parts = Vec::new();
+    match msg.content().ok_or(Error::Invalid("content"))? {
+        Content::Text(s) => parts.push(text(&s)),
+        Content::Blocks(blocks) => for part in blocks.iter() {
+            parts.push(match part.kind() {
+                BlockKind::Text => text(&part.text().ok_or(Error::Invalid("text"))?),
+                BlockKind::Image if images => {
+                    let image = part.image().ok_or(Error::Invalid("image"))?;
+                    let format = match image.mime_type().as_deref() {
+                        Some("image/jpg" | "image/jpeg") => "jpeg",
+                        Some("image/png") => "png",
+                        Some("image/webp") => "webp",
+                        Some("image/gif") => "gif",
+                        _ => return Err(Error::Invalid("image format")),
+                    };
+                    let data = image.data().ok_or(Error::Invalid("image bytes"))?;
+                    if base64::decode(&data)?.is_empty() { return Err(Error::Invalid("empty image")); }
+                    format!(r#"{{"image":{{"format":{},"source":{{"bytes":{}}}}}}}"#, quote(format), quote(&data))
+                }
+                BlockKind::Image => text("(see attached image)"),
+                BlockKind::Video => text("(video omitted: this provider does not support video input)"),
+                _ => text(part.value().raw()),
+            });
+        },
+    }
+    Ok(parts)
+}
+
+fn call_id(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let id: String = raw.chars().take(64).map(|c| {
+        if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }
+    }).collect();
+    if !id.is_empty() && used.insert(id.clone()) { return id; }
+    let mut n = used.len();
+    loop {
+        let id = format!("call_{}", n);
+        if used.insert(id.clone()) { return id; }
+        n += 1;
+    }
+}
+
+fn result(id: &str, parts: Vec<String>, failed: bool) -> String {
+    let status = if failed { "error" } else { "success" };
+    let body = if parts.is_empty() { text("(no output)") } else { parts.join(",") };
+    format!(r#"{{"toolResult":{{"toolUseId":{},"status":"{}","content":[{}]}}}}"#, quote(id), status, body)
+}
+
+#[derive(Default)]
+struct History {
+    turns: Vec<(&'static str, Vec<String>)>,
+    pending: Vec<(String,String)>,
+    used: BTreeSet<String>,
+}
+
+impl History {
+    fn add(&mut self, role: &'static str, parts: Vec<String>) {
+        if parts.is_empty() { return; }
+        if let Some((last, content)) = self.turns.last_mut() {
+            if *last == role { content.extend(parts); return; }
+        }
+        self.turns.push((role, parts));
+    }
+
+    fn missing_results(&mut self) {
+        let missing = self.pending.drain(..).map(|(_,id)| result(&id, vec![text("No result provided")], true)).collect();
+        self.add("user", missing);
+    }
+
+    fn assistant(&mut self, model: &Model, msg: Message<'_>) -> Result<(), Error> {
+        let same = msg.api().as_deref().is_some_and(supports) && msg.provider().as_deref() == Some(&model.provider)
+            && msg.model().as_deref() == Some(&model.id);
+        let claude = model.label().contains("claude");
+        let Some(Content::Blocks(blocks)) = msg.content() else { return Err(Error::Invalid("assistant content")); };
+        let mut parts = Vec::new();
+        for block in blocks.iter() {
+            match block.kind() {
+                BlockKind::Text => {
+                    let s = block.text().ok_or(Error::Invalid("text"))?;
+                    if !s.trim().is_empty() { parts.push(text(&s)); }
+                }
+                BlockKind::Thinking => {
+                    let signature = block.thinking_signature().filter(|s| !s.trim().is_empty());
+                    if block.redacted() == Some(true) {
+                        if same {
+                            if let Some(s) = signature {
+                                base64::decode(&s)?;
+                                parts.push(format!(r#"{{"reasoningContent":{{"redactedContent":{}}}}}"#, quote(&s)));
+                            }
+                        }
+                        continue;
+                    }
+                    let s = block.thinking().unwrap_or_default();
+                    if !same || (claude && signature.is_none()) {
+                        if !s.trim().is_empty() { parts.push(text(&s)); }
+                    } else if !s.trim().is_empty() || signature.is_some() {
+                        let sig = signature.map(|v| format!(r#","signature":{}"#, quote(&v))).unwrap_or_default();
+                        parts.push(format!(r#"{{"reasoningContent":{{"reasoningText":{{"text":{}{}}}}}}}"#, quote(&s), sig));
+                    }
+                }
+                BlockKind::ToolCall => {
+                    let call = block.tool_call().ok_or(Error::Invalid("toolCall"))?;
+                    let Some(name) = call.name().filter(|s| !s.is_empty()) else { continue; };
+                    if !token(&name) { return Err(Error::Invalid("tool name")); }
+                    let raw = call.id().ok_or(Error::Invalid("tool id"))?;
+                    let id = call_id(&raw, &mut self.used);
+                    let args = call.arguments().ok_or(Error::Invalid("tool arguments"))?;
+                    parts.push(format!(r#"{{"toolUse":{{"name":{},"toolUseId":{},"input":{}}}}}"#,
+                        quote(&name), quote(&id), args.raw()));
+                    self.pending.push((raw,id));
+                }
+                _ => {}
+            }
+        }
+        self.add("assistant", parts);
+        Ok(())
+    }
+}
+
+pub(super) fn convert(model: &Model, history: &[Message<'_>], point: Option<&str>) -> Result<String, Error> {
+    let mut h = History::default();
+    for &msg in history {
+        if let Some(tool) = msg.tool_result() {
+            let key = tool.tool_call_id().ok_or(Error::Invalid("toolCallId"))?;
+            if let Some(pos) = h.pending.iter().position(|(raw,_)| raw == &key) {
+                let (_,id) = h.pending.remove(pos);
+                let block = result(&id, user(msg, model.images)?, tool.is_error().unwrap_or(false));
+                h.add("user", vec![block]);
+            }
+            continue;
+        }
+        let role = msg.role().ok_or(Error::Invalid("role"))?;
+        if role == Role::BashExecution && msg.value().get("excludeFromContext").is_some_and(|v| v.boolean() != Some(false)) {
+            continue;
+        }
+        if role == Role::Assistant && matches!(msg.stop_reason(), Some(StopReason::Error | StopReason::Aborted)) {
+            continue;
+        }
+        h.missing_results();
+        match role {
+            Role::User | Role::Custom => h.add("user", user(msg, model.images)?),
+            Role::Assistant => h.assistant(model, msg)?,
+            Role::CompactionSummary | Role::BranchSummary => h.add("user", vec![text(&string(msg.value(),"summary")?)]),
+            Role::BashExecution => h.add("user", vec![text(&format!("$ {}\n{}",
+                string(msg.value(),"command")?, string(msg.value(),"output")?))]),
+            _ => return Err(Error::Invalid("role")),
+        }
+    }
+    h.missing_results();
+    if let (Some(("user", parts)), Some(p)) = (h.turns.last_mut(), point) { parts.push(p.to_string()); }
+    Ok(h.turns.iter().map(|(role,parts)| format!(r#"{{"role":"{}","content":[{}]}}"#, role, parts.join(",")))
+        .collect::<Vec<_>>().join(","))
+}
