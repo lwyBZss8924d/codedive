@@ -1,0 +1,673 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_json::{Document, Kind, write_string};
+pub use key_policy::{Origin, Sink, Source, allow_command_exec, allow_emit, private_mode, select};
+use std::collections::BTreeMap;
+
+const MAX_KEY: usize = 8192;
+const MAX_FILE: usize = 1024 * 1024;
+const REDACTED: &str = "[REDACTED]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { Io, Permissions, InvalidStore, InvalidProvider, InvalidKey, NoPrompt }
+
+/// A serialized transaction on a dedicated user file. Read and inspect the
+/// same descriptor. Stage a fresh empty sibling and report its actual mode.
+/// Publish must sync and rename that same file or leave the old one intact.
+pub trait KeyStore {
+    fn read(&mut self) -> Result<Option<(u32, String)>, Error>;
+    fn stage(&mut self, mode: u32) -> Result<u32, Error>;
+    fn publish(&mut self, contents: &str) -> Result<(), Error>;
+    fn discard(&mut self);
+}
+
+/// Run from a trusted user directory with a clean environment. Return
+/// bounded stdout only on success. Never forward either stream.
+pub trait Helper {
+    fn run(&mut self, command: &str) -> Option<String>;
+}
+
+struct Secret(String);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
+}
+
+fn provider_id(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 &&
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_key(text: &str) -> bool {
+    !text.is_empty() && text.len() <= MAX_KEY && text.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn command(value: &str) -> Option<&str> {
+    let cmd = value.strip_prefix('!')?;
+    if cmd.len() > MAX_KEY || cmd.chars().any(|c| c.is_control()) { return None; }
+    let cmd = cmd.trim();
+    if cmd.is_empty() { None } else { Some(cmd) }
+}
+
+struct Entry {
+    value: Secret,
+    helper: bool,
+}
+
+type Entries = BTreeMap<String, Entry>;
+
+fn load(store: &mut impl KeyStore) -> Result<Entries, Error> {
+    let mut entries = Entries::new();
+    let Some((mode, data)) = store.read()? else { return Ok(entries); };
+    let data = Secret(data);
+    if !private_mode(mode) { return Err(Error::Permissions); }
+    if data.0.len() > MAX_FILE { return Err(Error::InvalidStore); }
+    let doc = Document::parse(&data.0).map_err(|_| Error::InvalidStore)?;
+    if doc.root().kind() != Kind::Object { return Err(Error::InvalidStore); }
+    for (name, row) in doc.root().members() {
+        if !provider_id(&name) || row.kind() != Kind::Object || row.len() != 2 {
+            return Err(Error::InvalidStore);
+        }
+        let field = |k: &str| row.get(k).and_then(|v| v.text()).ok_or(Error::InvalidStore);
+        let value = Secret(field("key")?);
+        let helper = match field("type")?.as_str() {
+            "api_key" => value.0.starts_with('!'),
+            "literal" => false,
+            _ => return Err(Error::InvalidStore),
+        };
+        if helper && command(&value.0).is_none() || !helper && !valid_key(&value.0) {
+            return Err(Error::InvalidStore);
+        }
+        if entries.insert(name, Entry { value, helper }).is_some() {
+            return Err(Error::InvalidStore);
+        }
+    }
+    Ok(entries)
+}
+
+fn save(store: &mut impl KeyStore, entries: &Entries) -> Result<(), Error> {
+    let mode = match store.stage(0o600) {
+        Ok(mode) => mode,
+        Err(error) => {
+            store.discard();
+            return Err(error);
+        }
+    };
+    if !private_mode(mode) || !allow_emit(Sink::Mode0600KeyFile) {
+        store.discard();
+        return Err(Error::Permissions);
+    }
+    let mut json = Secret(String::from("{"));
+    for (name, entry) in entries {
+        if json.0.len() > 1 { json.0.push(','); }
+        write_string(&mut json.0, name);
+        // A pasted leading '!' must remain data even after a restart.
+        if !entry.helper && entry.value.0.starts_with('!') {
+            json.0.push_str(":{\"type\":\"literal\",\"key\":");
+        } else {
+            json.0.push_str(":{\"type\":\"api_key\",\"key\":");
+        }
+        write_string(&mut json.0, &entry.value.0);
+        json.0.push('}');
+    }
+    json.0.push('}');
+    let result = if json.0.len() > MAX_FILE {
+        Err(Error::InvalidStore)
+    } else {
+        store.publish(&json.0)
+    };
+    if result.is_err() { store.discard(); }
+    result
+}
+
+/// Highest priority first, scoped to the selected provider only.
+pub fn env_names(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "openai" => &["OPENAI_API_KEY"],
+        "azure-openai-responses" => &["AZURE_OPENAI_API_KEY"],
+        "anthropic" => &["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
+        "google" | "gemini" => &["GEMINI_API_KEY", "GEMINI_ACCESS_TOKEN"],
+        "google-vertex" => &["GOOGLE_CLOUD_API_KEY"],
+        "prime-inference" | "prime" => &["PRIME_API_KEY"],
+        "github-copilot" => &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+        "huggingface" => &["HF_TOKEN"],
+        "deepseek" => &["DEEPSEEK_API_KEY"],
+        "groq" => &["GROQ_API_KEY"],
+        "cerebras" => &["CEREBRAS_API_KEY"],
+        "xai" => &["XAI_API_KEY"],
+        "openrouter" => &["OPENROUTER_API_KEY"],
+        "vercel-ai-gateway" => &["AI_GATEWAY_API_KEY"],
+        "zai" => &["ZAI_API_KEY"],
+        "mistral" => &["MISTRAL_API_KEY"],
+        "minimax" => &["MINIMAX_API_KEY"],
+        "minimax-cn" => &["MINIMAX_CN_API_KEY"],
+        "moonshotai" | "moonshotai-cn" => &["MOONSHOT_API_KEY"],
+        "fireworks" => &["FIREWORKS_API_KEY"],
+        "opencode" | "opencode-go" => &["OPENCODE_API_KEY"],
+        "kimi-coding" => &["KIMI_API_KEY"],
+        "cloudflare-workers-ai" | "cloudflare-ai-gateway" => &["CLOUDFLARE_API_KEY"],
+        "xiaomi" => &["XIAOMI_API_KEY"],
+        "xiaomi-token-plan-cn" => &["XIAOMI_TOKEN_PLAN_CN_API_KEY"],
+        "xiaomi-token-plan-ams" => &["XIAOMI_TOKEN_PLAN_AMS_API_KEY"],
+        "xiaomi-token-plan-sgp" => &["XIAOMI_TOKEN_PLAN_SGP_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// CLI and custom variable are explicit inputs for this provider. Preserve
+/// the config file's original scope when resolving a merged configuration.
+#[derive(Default)]
+pub struct Inputs<'a> {
+    pub cli: Option<&'a str>,
+    pub env_name: Option<&'a str>,
+    pub env: &'a [(&'a str, &'a str)],
+    pub helper: Option<(Origin, &'a str)>,
+}
+
+impl<'a> Inputs<'a> {
+    fn variable(&self, provider: &str) -> Option<&'a str> {
+        let find = |name: &str| self.env.iter().find(|(k, v)| *k == name && !v.is_empty()).map(|p| p.1);
+        if let Some(name) = self.env_name { return find(name); }
+        env_names(provider).iter().find_map(|name| find(name))
+    }
+}
+
+pub struct Keys {
+    provider: String,
+    active: Option<Secret>,
+    editing: Option<Secret>,
+    logged_out: bool,
+}
+
+impl Keys {
+    pub fn new(provider: &str) -> Result<Self, Error> {
+        if !provider_id(provider) { return Err(Error::InvalidProvider); }
+        Ok(Self { provider: provider.to_string(), active: None, editing: None, logged_out: false })
+    }
+
+    /// Resolve before dispatch. A failed lookup also revokes any old header.
+    pub fn resolve(&mut self, input: &Inputs<'_>, store: &mut impl KeyStore, runner: &mut impl Helper)
+        -> Result<Source, Error>
+    {
+        self.active = None;
+        let cli = input.cli.filter(|s| !s.is_empty());
+        let env = input.variable(&self.provider);
+        let blocked = self.logged_out || self.editing.is_some();
+        let entry = if !blocked && cli.is_none() && env.is_none() {
+            load(store)?.remove(&self.provider)
+        } else { None };
+        let stored = entry.as_ref().filter(|e| !e.helper);
+        let config = match &entry {
+            Some(e) if e.helper => Some((Origin::UserConfig, e.value.0.as_str())),
+            _ => input.helper,
+        };
+        let helper = config.filter(|(origin, _)| allow_command_exec(*origin))
+            .and_then(|(_, text)| command(text));
+        let source = select(blocked, cli.is_some(), env.is_some(), stored.is_some(), helper.is_some());
+        let key = match source {
+            Source::NeedsLogin => return Ok(source),
+            Source::Cli => Secret(cli.ok_or(Error::InvalidKey)?.to_string()),
+            Source::Environment => Secret(env.ok_or(Error::InvalidKey)?.to_string()),
+            Source::KeyFile => entry.ok_or(Error::InvalidStore)?.value,
+            Source::Command => {
+                let Some(output) = runner.run(helper.ok_or(Error::InvalidKey)?) else {
+                    return Ok(Source::NeedsLogin);
+                };
+                let output = Secret(output);
+                if output.0.trim().is_empty() { return Ok(Source::NeedsLogin); }
+                Secret(output.0.trim().to_string())
+            }
+        };
+        if !valid_key(&key.0) { return Err(Error::InvalidKey); }
+        self.active = Some(key);
+        Ok(source)
+    }
+
+    /// Only the transport gets this borrow. Absence means no request.
+    pub fn request_header(&self) -> Option<&str> {
+        if !allow_emit(Sink::RequestHeader) { return None; }
+        self.active.as_ref().map(|s| s.0.as_str())
+    }
+
+    pub fn prompt(&self) -> &'static str {
+        if self.editing.is_some() { "API key (hidden): " }
+        else if self.active.is_none() { "Use /login to enter an API key." }
+        else { "" }
+    }
+
+    pub fn login(&mut self) {
+        self.active = None;
+        self.editing = Some(Secret(String::with_capacity(MAX_KEY)));
+    }
+
+    /// Typed input and paste share this path. Only an explicit submit saves.
+    pub fn input(&mut self, text: &str) -> Result<(), Error> {
+        let draft = self.editing.as_mut().ok_or(Error::NoPrompt)?;
+        if text.len() > MAX_KEY - draft.0.len() || !text.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::InvalidKey);
+        }
+        draft.0.push_str(text);
+        Ok(())
+    }
+
+    pub fn backspace(&mut self) -> Result<(), Error> {
+        let draft = self.editing.as_mut().ok_or(Error::NoPrompt)?;
+        let len = draft.0.len();
+        if len > 0 {
+            draft.0.replace_range(len - 1.., "\0");
+            draft.0.pop();
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) { self.editing = None; }
+
+    pub fn submit(&mut self, store: &mut impl KeyStore) -> Result<(), Error> {
+        let draft = self.editing.as_ref().ok_or(Error::NoPrompt)?;
+        if !valid_key(&draft.0) { return Err(Error::InvalidKey); }
+        let mut entries = load(store)?;
+        entries.insert(self.provider.clone(), Entry { value: Secret(draft.0.clone()), helper: false });
+        save(store, &entries)?;
+        self.active = self.editing.take();
+        self.logged_out = false;
+        Ok(())
+    }
+
+    /// Revoke immediately even if durable removal subsequently fails.
+    pub fn logout(&mut self, store: &mut impl KeyStore) -> Result<(), Error> {
+        self.active = None;
+        self.editing = None;
+        self.logged_out = true;
+        let mut entries = load(store)?;
+        if entries.remove(&self.provider).is_some() { save(store, &entries)?; }
+        Ok(())
+    }
+
+    /// Scrub complete diagnostics before any truncation, formatting or logging.
+    pub fn scrub(&self, text: &str) -> String {
+        let Some(active) = &self.active else { return REDACTED.to_string(); };
+        let clean = text.replace(active.0.as_str(), REDACTED);
+        if clean.contains(active.0.as_str()) { String::new() } else { clean }
+    }
+
+    /// Supply the complete replacement environment to both command and cell
+    /// launchers. Exclude aliases containing the selected key as well.
+    pub fn child_env<'a>(&self, input: &Inputs<'a>) -> Vec<(&'a str, &'a str)> {
+        let mut clean = Vec::new();
+        if self.editing.is_some() || self.logged_out { return clean; }
+        let mut secrets = Vec::new();
+        if let Some(active) = &self.active { secrets.push(active.0.as_str()); }
+        if let Some(cli) = input.cli.filter(|s| !s.is_empty()) { secrets.push(cli); }
+        for &(name, value) in input.env {
+            if secret_name(name, input.env_name) && !value.is_empty() { secrets.push(value); }
+        }
+        for &(name, value) in input.env {
+            if secret_name(name, input.env_name) { continue; }
+            let pair = Secret(format!("{}={}", name, value));
+            if secrets.iter().any(|key| pair.0.contains(*key)) { continue; }
+            clean.push((name, value));
+        }
+        clean
+    }
+}
+
+fn secret_name(name: &str, custom: Option<&str>) -> bool {
+    let key = name.to_ascii_uppercase();
+    custom.is_some_and(|n| name.eq_ignore_ascii_case(n)) ||
+        key == "API_KEY" || key.ends_with("_API_KEY") || key.ends_with("_TOKEN") ||
+        key.ends_with("_SECRET") || key.ends_with("_SECRET_ACCESS_KEY") ||
+        matches!(key.as_str(), "AWS_ACCESS_KEY_ID" | "AWS_BEARER_TOKEN_BEDROCK" |
+            "GOOGLE_APPLICATION_CREDENTIALS" | "OPENAI_API_KEY_PATH")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MARKER: &str = "MARKER_ROW14_TEST_CRED_9911";
+    const SAVED: &str = r#"{"openai":{"type":"api_key","key":"from-file"}}"#;
+
+    #[derive(Default)]
+    struct File {
+        data: Option<(u32, String)>,
+        reads: usize,
+        stages: usize,
+        writes: usize,
+        discarded: usize,
+        wrong_mode: bool,
+        fail_stage: bool,
+        fail_publish: bool,
+    }
+
+    impl File {
+        fn with(json: &str) -> Self {
+            Self { data: Some((0o600, json.to_string())), ..Self::default() }
+        }
+    }
+
+    impl KeyStore for File {
+        fn read(&mut self) -> Result<Option<(u32, String)>, Error> {
+            self.reads += 1;
+            Ok(self.data.clone())
+        }
+
+        fn stage(&mut self, mode: u32) -> Result<u32, Error> {
+            assert_eq!(mode, 0o600);
+            self.stages += 1;
+            if self.fail_stage { return Err(Error::Io); }
+            Ok(if self.wrong_mode { 0o644 } else { mode })
+        }
+
+        fn publish(&mut self, json: &str) -> Result<(), Error> {
+            self.writes += 1;
+            if self.fail_publish { return Err(Error::Io); }
+            self.data = Some((0o600, json.to_string()));
+            Ok(())
+        }
+
+        fn discard(&mut self) { self.discarded += 1; }
+    }
+
+    #[derive(Default)]
+    struct Runner {
+        commands: Vec<String>,
+        stdout: Option<String>,
+    }
+
+    impl Helper for Runner {
+        fn run(&mut self, command: &str) -> Option<String> {
+            self.commands.push(command.to_string());
+            self.stdout.clone()
+        }
+    }
+
+    fn openai() -> Keys { Keys::new("openai").unwrap() }
+
+    #[test]
+    fn all_precedence_combinations_and_output_destinations() {
+        for mask in 0..32 {
+            let expected = if mask & 1 != 0 { Source::NeedsLogin }
+                else if mask & 2 != 0 { Source::Cli }
+                else if mask & 4 != 0 { Source::Environment }
+                else if mask & 8 != 0 { Source::KeyFile }
+                else if mask & 16 != 0 { Source::Command }
+                else { Source::NeedsLogin };
+            assert!(select(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0,
+                mask & 8 != 0, mask & 16 != 0) == expected);
+        }
+        assert!(allow_command_exec(Origin::UserConfig));
+        assert!(!allow_command_exec(Origin::ProjectConfig));
+        assert!(allow_emit(Sink::RequestHeader));
+        assert!(allow_emit(Sink::Mode0600KeyFile));
+        for sink in [Sink::ChildProcessEnv, Sink::TerminalScreen, Sink::SessionLog, Sink::ErrorText] {
+            assert!(!allow_emit(sink));
+        }
+    }
+
+    #[test]
+    fn higher_priority_sources_do_not_touch_disk_or_execute_commands() {
+        let mut keys = openai();
+        let mut file = File::with(SAVED);
+        let mut runner = Runner::default();
+        let mut input = Inputs {
+            cli: Some("!cli"),
+            env: &[("OPENAI_API_KEY", "!env")],
+            helper: Some((Origin::UserConfig, "!unneeded")),
+            ..Inputs::default()
+        };
+        assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::Cli);
+        assert_eq!(keys.request_header(), Some("!cli"));
+        input.cli = None;
+        assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::Environment);
+        assert_eq!(keys.request_header(), Some("!env"));
+        assert_eq!(file.reads, 0);
+        input.env = &[];
+        assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::KeyFile);
+        assert_eq!(keys.request_header(), Some("from-file"));
+        assert_eq!(file.reads, 1);
+        assert_eq!(file.stages, 0);
+        assert!(runner.commands.is_empty());
+    }
+
+    #[test]
+    fn environment_is_provider_scoped_and_ordered() {
+        let mut input = Inputs {
+            env: &[("ANTHROPIC_API_KEY", "a"), ("ANTHROPIC_OAUTH_TOKEN", "oauth"),
+                ("GEMINI_ACCESS_TOKEN", "bearer"), ("GEMINI_API_KEY", "gemini"),
+                ("PRIME_API_KEY", "prime"), ("MY_VARIABLE", "explicit"),
+                ("GITHUB_TOKEN", "fallback"), ("GH_TOKEN", "gh"), ("OPENAI_API_KEY", "")],
+            ..Inputs::default()
+        };
+        assert_eq!(input.variable("anthropic"), Some("oauth"));
+        assert_eq!(input.variable("google"), Some("gemini"));
+        assert_eq!(input.variable("prime-inference"), Some("prime"));
+        assert_eq!(input.variable("github-copilot"), Some("gh"));
+        assert_eq!(input.variable("openai"), None);
+        assert_eq!(input.variable("custom"), None);
+        input.env_name = Some("MY_VARIABLE");
+        assert_eq!(input.variable("anthropic"), Some("explicit"));
+    }
+
+    #[test]
+    fn project_config_never_executes_and_helper_output_is_not_interpreted_again() {
+        let mut keys = openai();
+        let mut file = File::default();
+        let mut runner = Runner { commands: Vec::new(), stdout: Some("  !value\n".to_string()) };
+        let mut input = Inputs::default();
+        for value in ["!project", "! ", "!bad\ncommand", "literal"] {
+            input.helper = Some((Origin::ProjectConfig, value));
+            assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::NeedsLogin);
+            assert!(keys.request_header().is_none());
+        }
+        input.helper = Some((Origin::UserConfig, "! console read  "));
+        assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::Command);
+        assert_eq!(runner.commands.len(), 1);
+        assert_eq!(runner.commands[0], "console read");
+        assert_eq!(keys.request_header(), Some("!value"));
+        assert!(file.data.is_none());
+        for output in [None, Some(" \n".to_string())] {
+            runner.stdout = output;
+            assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::NeedsLogin);
+            assert!(keys.request_header().is_none());
+        }
+        assert_eq!(runner.commands.len(), 3);
+    }
+
+    #[test]
+    fn user_store_commands_require_exact_permissions() {
+        let json = r#"{"openai":{"type":"api_key","key":"!user read"}}"#;
+        let mut keys = openai();
+        let mut runner = Runner { commands: Vec::new(), stdout: Some(MARKER.to_string()) };
+        let input = Inputs::default();
+        let mut file = File::with(json);
+        for mode in [0, 0o400, 0o604, 0o640, 0o644, 0o700, 0o4600] {
+            file.data = Some((mode, json.to_string()));
+            assert!(keys.resolve(&input, &mut file, &mut runner) == Err(Error::Permissions));
+            assert!(keys.request_header().is_none());
+            assert_eq!(keys.logout(&mut file), Err(Error::Permissions));
+            keys = openai();
+        }
+        assert!(runner.commands.is_empty());
+        file = File::with(json);
+        assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::Command);
+        assert_eq!(runner.commands.len(), 1);
+        assert_eq!(runner.commands[0], "user read");
+        assert_eq!(keys.request_header(), Some(MARKER));
+        assert_eq!(file.data.unwrap().1, json);
+    }
+
+    #[test]
+    fn login_stores_literals_in_sorted_order_and_logout_preserves_other_providers() {
+        let mut keys = Keys::new("anthropic").unwrap();
+        let mut file = File::with(SAVED);
+        keys.login();
+        keys.input("!quoted\"\\").unwrap();
+        keys.submit(&mut file).unwrap();
+        assert_eq!(file.data.as_ref().unwrap().1,
+            r#"{"anthropic":{"type":"literal","key":"!quoted\"\\"},"openai":{"type":"api_key","key":"from-file"}}"#);
+        let mut fresh = Keys::new("anthropic").unwrap();
+        let mut runner = Runner::default();
+        assert!(fresh.resolve(&Inputs::default(), &mut file, &mut runner).unwrap() == Source::KeyFile);
+        assert_eq!(fresh.request_header(), Some("!quoted\"\\"));
+        assert!(runner.commands.is_empty());
+        fresh.logout(&mut file).unwrap();
+        assert_eq!(file.data.as_ref().unwrap().1, SAVED);
+        fresh.logout(&mut file).unwrap();
+        assert_eq!(file.writes, 2);
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_data_is_never_overwritten() {
+        for json in ["", "null", "[]", "{", r#"{"p":"value"}"#,
+            r#"{"p":{"type":"api_key","key":"empty space"}}"#,
+            r#"{"p":{"type":"api_key","key":"!"}}"#,
+            r#"{"p":{"type":"other","key":"value"}}"#,
+            r#"{"p":{"type":"api_key","key":"a","key":"b"}}"#,
+            r#"{"p":{"type":"api_key","key":"a"},"\u0070":{"type":"api_key","key":"b"}}"#] {
+            let mut file = File::with(json);
+            let mut keys = openai();
+            keys.login();
+            keys.input(MARKER).unwrap();
+            assert_eq!(keys.submit(&mut file), Err(Error::InvalidStore));
+            assert_eq!(keys.logout(&mut file), Err(Error::InvalidStore));
+            assert_eq!(file.stages, 0);
+            assert_eq!(file.data.unwrap().1, json);
+        }
+        assert!(Keys::new("../project").is_err());
+    }
+
+    #[test]
+    fn failed_atomic_writes_revoke_access_and_preserve_the_old_file() {
+        for stage in 0..3 {
+            let mut keys = openai();
+            let mut file = File::with(SAVED);
+            file.fail_stage = stage == 0;
+            file.wrong_mode = stage == 1;
+            file.fail_publish = stage == 2;
+            keys.login();
+            keys.input(MARKER).unwrap();
+            let error = if stage == 1 { Error::Permissions } else { Error::Io };
+            assert_eq!(keys.submit(&mut file), Err(error));
+            assert!(keys.request_header().is_none());
+            assert_eq!(keys.scrub(MARKER), REDACTED);
+            assert_eq!(keys.logout(&mut file), Err(error));
+            assert_eq!(file.discarded, 2);
+            if stage != 2 { assert_eq!(file.writes, 0); }
+            assert!(keys.resolve(&Inputs::default(), &mut file, &mut Runner::default()).unwrap()
+                == Source::NeedsLogin);
+            assert_eq!(file.data.unwrap().1, SAVED);
+        }
+    }
+
+    #[test]
+    fn prompt_rejects_bad_input_without_exposing_a_partial_key() {
+        let mut keys = openai();
+        let mut file = File::default();
+        assert_eq!(keys.input("ignored"), Err(Error::NoPrompt));
+        keys.login();
+        keys.backspace().unwrap();
+        for text in ["x\ny", "x\ry", "x\0y", " ", "é"] {
+            assert_eq!(keys.input(text), Err(Error::InvalidKey));
+        }
+        assert_eq!(keys.submit(&mut file), Err(Error::InvalidKey));
+        keys.input(&"a".repeat(MAX_KEY)).unwrap();
+        assert_eq!(keys.input("b"), Err(Error::InvalidKey));
+        keys.cancel();
+        assert_eq!(keys.submit(&mut file), Err(Error::NoPrompt));
+        assert!(keys.editing.is_none() && keys.request_header().is_none());
+        assert_eq!(file.reads, 0);
+    }
+
+    #[test]
+    fn invalid_header_cannot_reuse_a_previous_key() {
+        let mut keys = openai();
+        let mut file = File::default();
+        let mut runner = Runner::default();
+        let mut input = Inputs { cli: Some(MARKER), ..Inputs::default() };
+        keys.resolve(&input, &mut file, &mut runner).unwrap();
+        input.cli = Some("value\r\nAnother: header");
+        assert!(keys.resolve(&input, &mut file, &mut runner) == Err(Error::InvalidKey));
+        assert!(keys.request_header().is_none());
+        assert!(!keys.scrub(MARKER).contains(MARKER));
+        input.cli = Some("REDACTED");
+        keys.resolve(&input, &mut file, &mut runner).unwrap();
+        assert!(!keys.scrub("REDACTED").contains("REDACTED"));
+    }
+
+    #[test]
+    fn both_cell_and_shell_receive_only_clean_environment_pairs() {
+        let mut keys = openai();
+        let input = Inputs {
+            cli: Some(MARKER),
+            env_name: Some("MY_VARIABLE"),
+            env: &[("PATH", "/bin"), ("LANG", "C"), ("MY_VARIABLE", "custom-value"),
+                ("OPENAI_API_KEY", "unused-value"), ("ANTHROPIC_API_KEY", "a-value"),
+                ("GEMINI_API_KEY", "g-value"), ("PRIME_API_KEY", "p-value"),
+                ("GH_TOKEN", "gh-value"), ("AWS_SECRET_ACCESS_KEY", "aws-value"),
+                ("AWS_BEARER_TOKEN_BEDROCK", "bedrock-value"), ("future_api_key", "other-value"),
+                ("ALIAS", MARKER), (MARKER, "data"), ("OTHER", "embedded:unused-value"),
+                ("COPY", "copy=custom-value")],
+            helper: None,
+        };
+        keys.resolve(&input, &mut File::default(), &mut Runner::default()).unwrap();
+        assert_eq!(keys.child_env(&input), vec![("PATH", "/bin"), ("LANG", "C")]);
+    }
+
+    #[test]
+    fn row14_marker_turn_401_crash_and_logout() {
+        let mut keys = openai();
+        let mut runner = Runner::default();
+        let mut file = File::default();
+        let mut term = String::new();
+        let input = Inputs { env: &[("PATH", "/bin"), ("COPY", MARKER)], ..Inputs::default() };
+        assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::NeedsLogin);
+        keys.login();
+        for text in ["M", "x"] {
+            keys.input(text).unwrap();
+            assert_eq!(keys.prompt(), "API key (hidden): ");
+            term.push_str(keys.prompt());
+        }
+        keys.backspace().unwrap();
+        keys.input(&MARKER[1..]).unwrap();
+        term.push_str(keys.prompt());
+        assert!(keys.request_header().is_none());
+        assert!(keys.child_env(&input).is_empty());
+        keys.submit(&mut file).unwrap();
+        assert!(keys.editing.is_none());
+        assert_eq!(file.data.as_ref().unwrap().0, 0o600);
+        assert!(file.data.as_ref().unwrap().1.contains(MARKER));
+        assert!(keys.resolve(&input, &mut file, &mut runner).unwrap() == Source::KeyFile);
+        let mut log = Vec::new();
+        if let Some(key) = keys.request_header() {
+            assert_eq!(key, MARKER);
+            assert_eq!(keys.child_env(&input), vec![("PATH", "/bin")]);
+            log.push(keys.scrub(&format!("Fail(401, {} {})", key, key)));
+            log.push(keys.scrub(&format!("panic: credential={}", key)));
+        }
+        assert_eq!(log, vec!["Fail(401, [REDACTED] [REDACTED])", "panic: credential=[REDACTED]"]);
+        term.push_str(keys.prompt());
+        keys.logout(&mut file).unwrap();
+        assert_eq!(file.data.as_ref().unwrap().1, "{}");
+        assert!(keys.active.is_none() && keys.editing.is_none());
+        let overrides = Inputs { cli: Some(MARKER), env: &[("OPENAI_API_KEY", MARKER)],
+            helper: Some((Origin::UserConfig, "!read")), ..Inputs::default() };
+        assert!(keys.resolve(&overrides, &mut file, &mut runner).unwrap() == Source::NeedsLogin);
+        if keys.request_header().is_some() { log.push("unexpected request".to_string()); }
+        assert_eq!(log.len(), 2);
+        assert!(runner.commands.is_empty() && keys.child_env(&input).is_empty());
+        assert_eq!(keys.scrub(MARKER), REDACTED);
+        assert!(keys.prompt().contains("/login"));
+        term.push_str(keys.prompt());
+        assert!(!term.contains(MARKER));
+        assert!(openai().resolve(&input, &mut file, &mut runner).unwrap() == Source::NeedsLogin);
+        keys.login();
+        keys.input("replacement").unwrap();
+        keys.submit(&mut file).unwrap();
+        assert_eq!(keys.request_header(), Some("replacement"));
+    }
+}
