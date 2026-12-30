@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use super::{Error, Model, base64, string, supports, token};
+use super::{Error, Model, base64, string, supports};
 use codedive_json::quote;
 use codedive_message::{BlockKind, Content, Message, Role, StopReason};
 use std::collections::BTreeSet;
@@ -10,6 +10,7 @@ fn text(value: &str) -> String { format!(r#"{{"text":{}}}"#, quote(value)) }
 fn user(msg: Message<'_>, images: bool) -> Result<Vec<String>, Error> {
     let mut parts = Vec::new();
     match msg.content().ok_or(Error::Invalid("content"))? {
+        Content::Text(s) if msg.tool_result().is_some() && s.is_empty() => {}
         Content::Text(s) => parts.push(text(&s)),
         Content::Blocks(blocks) => for part in blocks.iter() {
             parts.push(match part.kind() {
@@ -27,7 +28,8 @@ fn user(msg: Message<'_>, images: bool) -> Result<Vec<String>, Error> {
                     if base64::decode(&data)?.is_empty() { return Err(Error::Invalid("empty image")); }
                     format!(r#"{{"image":{{"format":{},"source":{{"bytes":{}}}}}}}"#, quote(format), quote(&data))
                 }
-                BlockKind::Image => text("(see attached image)"),
+                BlockKind::Image if msg.tool_result().is_some() => text("(tool image omitted: model does not support images)"),
+                BlockKind::Image => text("(image omitted: model does not support images)"),
                 BlockKind::Video => text("(video omitted: this provider does not support video input)"),
                 _ => text(part.value().raw()),
             });
@@ -51,7 +53,7 @@ fn call_id(raw: &str, used: &mut BTreeSet<String>) -> String {
 
 fn result(id: &str, parts: Vec<String>, failed: bool) -> String {
     let status = if failed { "error" } else { "success" };
-    let body = if parts.is_empty() { text("(no output)") } else { parts.join(",") };
+    let body = parts.join(",");
     format!(r#"{{"toolResult":{{"toolUseId":{},"status":"{}","content":[{}]}}}}"#, quote(id), status, body)
 }
 
@@ -79,7 +81,7 @@ impl History {
     fn assistant(&mut self, model: &Model, msg: Message<'_>) -> Result<(), Error> {
         let same = msg.api().as_deref().is_some_and(supports) && msg.provider().as_deref() == Some(&model.provider)
             && msg.model().as_deref() == Some(&model.id);
-        let claude = model.label().contains("claude");
+        let claude = model.claude();
         let Some(Content::Blocks(blocks)) = msg.content() else { return Err(Error::Invalid("assistant content")); };
         let mut parts = Vec::new();
         for block in blocks.iter() {
@@ -103,14 +105,13 @@ impl History {
                     if !same || (claude && signature.is_none()) {
                         if !s.trim().is_empty() { parts.push(text(&s)); }
                     } else if !s.trim().is_empty() || signature.is_some() {
-                        let sig = signature.map(|v| format!(r#","signature":{}"#, quote(&v))).unwrap_or_default();
+                        let sig = signature.filter(|_| claude).map(|v| format!(r#","signature":{}"#, quote(&v))).unwrap_or_default();
                         parts.push(format!(r#"{{"reasoningContent":{{"reasoningText":{{"text":{}{}}}}}}}"#, quote(&s), sig));
                     }
                 }
                 BlockKind::ToolCall => {
                     let call = block.tool_call().ok_or(Error::Invalid("toolCall"))?;
-                    let Some(name) = call.name().filter(|s| !s.is_empty()) else { continue; };
-                    if !token(&name) { return Err(Error::Invalid("tool name")); }
+                    let Some(name) = call.name().filter(|s| !s.trim().is_empty()) else { continue; };
                     let raw = call.id().ok_or(Error::Invalid("tool id"))?;
                     let id = call_id(&raw, &mut self.used);
                     let args = call.arguments().ok_or(Error::Invalid("tool arguments"))?;

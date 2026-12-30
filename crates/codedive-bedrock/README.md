@@ -30,12 +30,16 @@ transport supplies HTTP framing. Never log headers or forward them on redirects.
   and `parameters`. Results join the following user turn. Foreign signatures
   and redacted blocks stay out of the request. Preserve the original session
   rows when switching providers. Replayed signatures require a matching
-  provider and model.
+  provider and model. Only Claude receives reasoning text signatures.
 * `Cache::Short` places default checkpoints after system guidance and on
   the final user turn for supported Claude models. `Long` requests one hour.
   Use `Off` to disable them or `force_cache` for a known compatible profile.
-  `Thinking` selects adaptive effort or a token budget for Claude. Choose
-  a maximum output larger than a requested budget.
+  `AWS_BEDROCK_FORCE_CACHE=1` also enables checkpoints on opaque profiles.
+  Reasoning defaults to off. For budget-based Claude thinking, set
+  `Model::reasoning` and supply the model ceiling in `Model::max_tokens`
+  (catalog `maxTokens`). The request adds the thinking budget to the base
+  output allowance, then clamps to that ceiling. Adaptive effort does not
+  raise the allowance.
 
 ## Response
 

@@ -176,10 +176,10 @@ fn future_extensions_and_sparse_indices_do_not_discard_text() {
         text(),stop(),frame("futureEvent","{}"),
     ].concat();
     let (r,_) = replay(&wire,1).unwrap();
-    assert_eq!(r.row.message().unwrap().text().as_deref(),Some("answer!"));
+    assert_eq!(r.row.message().unwrap().text().as_deref(),Some("!answer"));
     assert_eq!(r.usage,None);
     let m = model();
-    let json = br#"{"stopReason":"end_turn","output":{"message":{"role":"assistant","content":[{"future":true},{"text":"answer"},{"text":"!"}]}}}"#;
+    let json = br#"{"stopReason":"end_turn","output":{"message":{"role":"assistant","content":[{"future":true},{"text":"!"},{"text":"answer"}]}}}"#;
     assert_eq!(Decoder::new(&m,17).decode(json).unwrap().row.raw(),r.row.raw());
 }
 
@@ -332,7 +332,8 @@ fn cache_points_only_on_system_and_final_user_turn() {
         assert_eq!(messages.at(0).unwrap().get("content").unwrap().len(),1);
         assert_eq!(messages.at(2).unwrap().get("content").unwrap().len(),1+count/2);
         let generic = Model::new("custom-profile","us-east-1");
-        assert!(!history(&generic,&turns,&opts).raw().contains("cachePoint"));
+        let env = std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1");
+        assert_eq!(history(&generic,&turns,&opts).raw().matches("cachePoint").count(),if env {count} else {0});
         let forced = Options {force_cache:true,..opts};
         assert_eq!(history(&generic,&turns,&forced).raw().matches("cachePoint").count(),count);
     }
@@ -429,7 +430,7 @@ fn same_model_unsigned_claude_thinking_falls_back_to_text() {
 }
 
 #[test]
-fn interleaved_calls_stay_independent_and_sorted() {
+fn interleaved_calls_stay_independent_in_start_order() {
     let wire = [
         frame("contentBlockStart",r#"{"contentBlockIndex":9,"start":{"toolUse":{"toolUseId":"b","name":"run"}}}"#),
         frame("contentBlockStart",r#"{"contentBlockIndex":4,"start":{"toolUse":{"toolUseId":"a","name":"run"}}}"#),
@@ -442,10 +443,10 @@ fn interleaved_calls_stay_independent_and_sorted() {
     let (reply,_) = replay(&wire,2).unwrap();
     assert!(reply.can_execute_tools());
     let Content::Blocks(parts) = reply.row.message().unwrap().content().unwrap() else { panic!("blocks"); };
-    for (i,key) in [(0,"a"),(1,"b")] {
+    for (i,key) in [(0,"b"),(1,"a")] {
         let call = parts.at(i).unwrap().tool_call().unwrap();
         assert_eq!(call.id().as_deref(),Some(key));
-        assert_eq!(call.arguments().unwrap().get(key).unwrap().unsigned(),Some((i+1) as u64));
+        assert_eq!(call.arguments().unwrap().get(key).unwrap().unsigned(),Some((2-i) as u64));
     }
 }
 
@@ -512,4 +513,68 @@ fn signatures_remain_byte_equal_after_persistence_and_model_change_strips_them()
     let other = Model::new("other","us-east-1");
     let next = request(&other,&chat,&Options::default(),Auth::Bearer("fixture")).unwrap();
     assert!(next.body.raw().contains("雪") && !next.body.raw().contains("signature"));
+}
+
+#[test]
+fn repeated_index_appends_distinct_text_and_tool_blocks() {
+    let wire = [
+        frame("contentBlockDelta",r#"{"delta":{"text":"answer"}}"#), frame("contentBlockStop","{}"),
+        frame("contentBlockDelta",r#"{"delta":{"text":"next"}}"#), frame("contentBlockStop","{}"),
+        frame("contentBlockStart",r#"{"start":{"toolUse":{"toolUseId":"one","name":"functions.python_repl"}}}"#),
+        frame("contentBlockDelta",r#"{"delta":{"toolUse":{"input":"{}"}}}"#), frame("contentBlockStop","{}"),
+        frame("contentBlockStart",r#"{"start":{"toolUse":{"toolUseId":"two","name":"t:call!"}}}"#),
+        frame("contentBlockDelta",r#"{"delta":{"toolUse":{"input":"  {\"a\":01}\n"}}}"#), frame("contentBlockStop","{}"),
+        frame("messageStop",r#"{"stopReason":"tool_use"}"#),
+    ].concat();
+    let (reply,_) = replay(&wire,1).unwrap();
+    assert!(!reply.can_execute_tools());
+    let msg = reply.row.message().unwrap();
+    let Content::Blocks(b) = msg.content().unwrap() else { panic!() };
+    assert_eq!(b.len(),4);
+    assert_eq!(b.at(1).unwrap().text().as_deref(),Some("next"));
+    let last = b.at(3).unwrap().tool_call().unwrap().arguments().unwrap();
+    assert_eq!(string(last,INVALID_JSON).unwrap(),"  {\"a\":01}\n");
+    let req = request(&model(),&[msg],&Options::default(),Auth::Bearer("fixture")).unwrap().body;
+    assert!(req.raw().contains("functions.python_repl"));
+}
+
+#[test]
+fn filtered_turns_and_null_usage_replay_as_errors() {
+    for reason in ["guardrail_intervened","content_filtered"] {
+        let json = format!(r#"{{"output":{{"message":{{"role":"assistant","content":[]}}}},"stopReason":{},"usage":null}}"#,quote(reason));
+        let r = Decoder::new(&model(),0).decode(json.as_bytes()).unwrap();
+        assert_eq!(r.usage,None);
+        assert_eq!(r.row.message().unwrap().stop_reason(),Some(StopReason::Error));
+        assert_eq!(r.row.message().unwrap().stop_reason_raw().as_deref(),Some(reason));
+    }
+}
+
+#[test]
+fn signatures_only_go_to_claude() {
+    for id in ["amazon.nova-lite","openai.gpt-oss-20b","anthropic.claude-4-sonnet"] {
+        let m = Model::new(id,"us-east-1");
+        let data = br#"{"output":{"message":{"role":"assistant","content":[{"reasoningContent":{"reasoningText":{"text":"a","signature":"proof"}}},{"reasoningContent":{"reasoningText":{"text":"b"}}}]}},"stopReason":"end_turn"}"#;
+        let r = Decoder::new(&m,1).decode(data).unwrap();
+        let req = request(&m,&[r.row.message().unwrap()],&Options::default(),Auth::Bearer("fixture")).unwrap();
+        let claude = id.contains("claude");
+        assert_eq!(req.body.raw().contains("signature"),claude);
+        assert_eq!(req.body.raw().matches("reasoningText").count(),if claude {1} else {2});
+    }
+}
+
+#[test]
+fn empty_results_and_role_specific_media_are_preserved() {
+    let mut m = model();
+    m.images = false;
+    let rows = [
+        row(r#"{"role":"user","content":[{"type":"image"}]}"#),
+        row(r#"{"role":"assistant","content":[{"type":"toolCall","name":"run","id":"a","arguments":{}},{"type":"toolCall","name":"run","id":"b","arguments":{}}]}"#),
+        row(r#"{"role":"toolResult","toolCallId":"a","content":[]}"#),
+        row(r#"{"role":"toolResult","toolCallId":"b","content":[{"type":"image"}]}"#),
+    ];
+    let history: Vec<_> = rows.iter().map(|r| r.message().unwrap()).collect();
+    let req = request(&m,&history,&Options::default(),Auth::Bearer("fixture")).unwrap();
+    assert!(req.body.raw().contains(r#""content":[]"#));
+    assert!(req.body.raw().contains("(image omitted: model does not support images)"));
+    assert!(req.body.raw().contains("(tool image omitted: model does not support images)"));
 }
