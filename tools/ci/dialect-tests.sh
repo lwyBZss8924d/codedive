@@ -11,21 +11,33 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
     bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 fi
 rustc "+$toolchain" --version
-for unit in json message; do
+for unit in json message cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
-    # The root directive selects the Rattle dialect. Keep every other line.
-    grep -Fxq '#![dialect(Rust)]' "$src/lib.rt"
+    root=lib
+    if [[ $unit == cli ]]; then root=main; fi
+    grep -Fxq '#![dialect(Rust)]' "$src/$root.rt"
     for path in "$src"/*.rt; do
         module=$(basename "$path" .rt)
         sed '1{/^#!\[dialect(Rust)\]$/d;}' "$path" > "$scratch/$unit/$module.rs"
     done
+    if [[ $unit == cli && $(uname -s) == Darwin ]]; then
+        # Only the external macOS control needs the Darwin open(2) flag.
+        sed -i '' -e 's/NONBLOCK: i32 = 0o4000;/NONBLOCK: i32 = 0x04;/' "$scratch/cli/input.rs"
+    fi
     name=codedive_$unit
-    args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/lib.rs")
-    if [[ "$unit" == message ]]; then
+    args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
+    if [[ $unit != json ]]; then
         args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib")
     fi
-    rustc "+$toolchain" "${args[@]}" --crate-type lib -o "$scratch/lib$name.rlib"
+    if [[ $unit == cli ]]; then
+        rustc "+$toolchain" "${args[@]}" -o "$scratch/print-control"
+    else
+        rustc "+$toolchain" "${args[@]}" --crate-type lib -o "$scratch/lib$name.rlib"
+    fi
     rustc "+$toolchain" "${args[@]}" --test -o "$scratch/test-$unit"
     "$scratch/test-$unit" --nocapture
 done
+bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
+bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
+bun crates/codedive-cli/probe/compat.ts "$scratch/print-control"
