@@ -1,0 +1,965 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MARKER: &str = "synthetic-marker-54";
+const INIT: &str = r#"{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"echo","version":"1"}}"#;
+const PAGE1: &str = r#"{"tools":[{"name":"ping","inputSchema":{}}],"nextCursor":"next ☀"}"#;
+const PAGE2: &str = r#"{"tools":[{"name":"echo","inputSchema":{"type":"object"}}],"nextCursor":null}"#;
+
+enum Answer {
+    Start,
+    Ready,
+    First,
+    Last,
+    Echo,
+    Raw(String),
+    Stall,
+}
+
+fn startup() -> Vec<Answer> { vec![Answer::Start, Answer::Ready, Answer::First, Answer::Last] }
+
+fn raw(input: &str) -> Answer { Answer::Raw(input.to_string()) }
+
+fn fixed(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: Application/JSON; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+fn header<'a>(head: &'a str, key: &str) -> Option<&'a str> {
+    head.lines().filter_map(|line| line.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim())
+}
+
+fn request(io: &mut impl Read, session: usize) -> Document {
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    let n = loop {
+        let count = io.read(&mut buf).unwrap();
+        assert!(count > 0 && bytes.len() < 32768);
+        bytes.extend_from_slice(&buf[..count]);
+        if let Some(n) = bytes.windows(4).position(|p| p == b"\r\n\r\n") { break n + 4; }
+    };
+    let head = std::str::from_utf8(&bytes[..n]).unwrap();
+    assert!(head.starts_with("POST /mcp?mode=test HTTP/1.1\r\nHost: 127.0.0.1:"));
+    assert!(header(head, "user-agent") == Some("codedive/0.1.0"));
+    assert!(header(head, "accept") == Some("application/json, text/event-stream"));
+    assert!(header(head, "content-type") == Some("application/json"));
+    assert!(header(head, "authorization") == Some(format!("Bearer {MARKER}").as_str()));
+    assert_eq!(head.matches(MARKER).count(), 1);
+    let length = header(head, "content-length").unwrap().parse::<usize>().unwrap();
+    let id = header(head, "mcp-session-id").map(|s| s.to_string());
+    let version = header(head, "mcp-protocol-version").map(|s| s.to_string());
+    let filled = bytes.len();
+    assert!(filled <= n + length && length < 2_000_000);
+    bytes.resize(n + length, 0);
+    io.read_exact(&mut bytes[filled..]).unwrap();
+    let doc = Document::parse_bytes(&bytes[n..]).unwrap();
+    assert!(!doc.raw().contains(MARKER));
+    let root = doc.root();
+    assert!(root.get("jsonrpc").unwrap().text().unwrap() == "2.0");
+    if root.get("method").unwrap().text().unwrap() == "initialize" {
+        assert!(id.is_none() && version.is_none());
+        assert!(root.get("params").unwrap().raw() == protocol::INIT);
+    } else {
+        assert!(id == Some(format!("channel-{session}")));
+        assert!(version.as_deref() == Some("2025-03-26"));
+    }
+    doc
+}
+
+fn answer(io: &mut (impl Read + Write), step: Answer, sse: bool, session: &mut usize) {
+    let doc = request(io, *session);
+    let root = doc.root();
+    let method = root.get("method").unwrap().text().unwrap();
+    let params = root.get("params").unwrap();
+    let mut extra = String::new();
+    let result = match step {
+        Answer::Start => {
+            assert!(method == "initialize");
+            *session += 1;
+            extra = format!("mCp-SeSsIoN-iD: channel-{session}\r\n");
+            INIT.to_string()
+        }
+        Answer::Ready => {
+            assert!(method == "notifications/initialized" && root.get("id").is_none());
+            io.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+            return;
+        }
+        Answer::First => {
+            assert!(method == "tools/list" && params.raw() == "{}");
+            PAGE1.to_string()
+        }
+        Answer::Last => {
+            assert!(method == "tools/list" && params.get("cursor").unwrap().text().unwrap() == "next ☀");
+            PAGE2.to_string()
+        }
+        Answer::Echo => {
+            assert!(method == "tools/call" && params.get("name").unwrap().text().unwrap() == "echo");
+            let args = params.get("arguments").unwrap();
+            let text = args.get("text").and_then(|v| v.text()).unwrap_or_default();
+            format!(r#"{{"content":[{{"type":"text","text":{}}}]}}"#, quote(&text))
+        }
+        Answer::Raw(text) => { let _ = io.write_all(text.as_bytes()); return; }
+        Answer::Stall => { thread::sleep(Duration::from_millis(260)); return; }
+    };
+    let id = root.get("id").unwrap().unsigned().unwrap();
+    let rpc = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#);
+    if !sse {
+        let reply = fixed(&rpc).replacen("Content-Type:", &format!("{extra}Content-Type:"), 1);
+        io.write_all(reply.as_bytes()).unwrap();
+        return;
+    }
+    let mut wire = format!("HTTP/1.1 200 OK\r\n{extra}Content-Type: text/event-stream; charset=UTF-8\r\nTransfer-Encoding: chunked\r\n\r\n").into_bytes();
+    let body = format!(": keepalive\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{{\"text\":\"ö\"}}}}\r\n\r\nevent: message\r\ndata: {rpc}\r\n\r\n");
+    let mut i = 0;
+    while i < body.len() {
+        let size = if i < 256 { 1 } else { 4093.min(body.len() - i) };
+        write!(wire, "{size:x};k=v\r\n").unwrap();
+        wire.extend_from_slice(&body.as_bytes()[i..i+size]);
+        wire.extend_from_slice(b"\r\n");
+        i += size;
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    io.write_all(&wire).unwrap();
+}
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    let stream = listener.accept().unwrap().0;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+}
+
+fn fixture(tls: bool, sse: bool, script: Vec<Answer>) -> (Client, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let port = if tls { tls_port(address.port(), script.len()) } else { address.port() };
+    let task = thread::spawn(move || {
+        let mut session = 0;
+        for step in script { answer(&mut accept(&listener), step, sse, &mut session); }
+    });
+    let scheme = if tls { "https" } else { "http" };
+    let config = Config::new(&format!("{scheme}://127.0.0.1:{port}/mcp?mode=test")).unwrap().bearer_env("MCP_FIXTURE").unwrap();
+    let mut client = Client::new(config);
+    client.lookup = |key| if key == "MCP_FIXTURE" { Some(MARKER.to_string()) } else { None };
+    if tls {
+        let ca = std::env::var_os("MCP_TEST_CA").unwrap();
+        client = client.with_trust(Context::with_extra_ca(Some(std::path::Path::new(&ca))).unwrap());
+    }
+    (client, task)
+}
+
+fn echo(tls: bool, sse: bool) {
+    let mut steps = startup();
+    steps.extend([Answer::Echo, Answer::First, Answer::Last, Answer::Echo]);
+    let (client, task) = fixture(tls, sse, steps);
+    let mut manager = McpManager::default();
+    manager.register("main", client).unwrap();
+    let list = manager.direct("mcp.list_tools", r#"{"server":"main"}"#).unwrap();
+    let tools = Document::parse(&list).unwrap();
+    assert_eq!(tools.root().len(), 2);
+    assert!(tools.root().at(0).unwrap().get("name").unwrap().text().unwrap() == "echo");
+    let text = format!("äöüßÄÖÜ中文🙂\n{}", "x".repeat(1_048_576));
+    let quoted = quote(&text);
+    let args = format!(r#"{{"server":"main","tool":"echo","arguments":{{"text":{quoted}}}}}"#);
+    assert!(manager.direct("mcp.call_tool", &args).unwrap() == quoted);
+    assert!(manager.cell("mcp.list_tools", r#"["main"]"#).unwrap() == list);
+    let args = format!(r#"["main","echo",{{"text":{quoted}}}]"#);
+    assert!(manager.cell("mcp.call_tool", &args).unwrap() == quoted);
+    let client = manager.server("main").unwrap();
+    assert!(client.snapshot().has_session);
+    assert!(!format!("{client:?}").contains("channel-"));
+    assert!(!format!("{client:?}").contains(MARKER));
+    task.join().unwrap();
+}
+
+#[test]
+fn http_json_echo() { echo(false, false); }
+#[test]
+fn http_sse_echo() { echo(false, true); }
+#[test]
+fn https_json_reply() {
+    let reply = fixed(r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#);
+    assert!(secure_post(&reply).is_ok());
+    if external_peer() { echo(true, false); }
+}
+#[test]
+fn https_sse_reply() {
+    let reply = "HTTP/1.1 200\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+    assert!(secure_post(reply).is_ok());
+    if external_peer() { echo(true, true); }
+}
+
+#[test]
+fn startup_times_out() {
+    let (mut client, task) = fixture(false, false, vec![Answer::Stall]);
+    client.config.startup = Duration::from_millis(80);
+    let start = Instant::now();
+    assert_eq!(client.list_tools(), Err(Error::Timeout));
+    assert!(start.elapsed() < Duration::from_millis(240));
+    task.join().unwrap();
+}
+
+fn no_leak(client: &Client, error: Error) {
+    let diagnostic = format!("{error} {error:?} {client:?} {:?}", client.snapshot());
+    assert!(!diagnostic.contains(MARKER));
+    assert!(!diagnostic.contains("channel-"));
+}
+
+fn recover(first: Answer, error: Error, tls: bool, sse: bool) {
+    let mut steps = startup();
+    steps.push(first);
+    steps.extend(startup());
+    steps.push(Answer::Echo);
+    let (mut client, task) = fixture(tls, sse, steps);
+    if error == Error::Timeout { client.config.call = Duration::from_millis(100); }
+    let failure = client.call_tool("echo", "{}").unwrap_err();
+    assert_eq!(failure, error);
+    assert!(!client.snapshot().initialized && !client.snapshot().has_session);
+    no_leak(&client, failure);
+    client.config.call = Duration::from_secs(5);
+    let response = client.call_tool("echo", r#"{"text":"fresh"}"#).unwrap();
+    assert_eq!(response, r#""fresh""#);
+    task.join().unwrap();
+}
+
+#[test]
+fn reset_before_response_never_replays_a_call() {
+    recover(raw(""), Error::Transport, false, false);
+}
+
+#[test]
+fn closed_mid_json_recovers() {
+    recover(raw("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 81\r\n\r\n{\"jsonrpc\":"),
+        Error::Transport, false, false);
+}
+
+#[test]
+fn truncated_close_delimited_json_recovers() {
+    recover(raw("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"result\":"),
+        Error::Transport, false, false);
+}
+
+#[test]
+fn lost_sse_mid_frame_recovers() {
+    recover(raw("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n:heartbeat\n\ndata: {\"id\":4"),
+        Error::Transport, false, true);
+}
+
+#[test]
+fn lost_tls_sse_chunk_recovers() {
+    let partial = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n80\r\ndata: {";
+    assert_eq!(secure_post(partial), Err(Error::Transport));
+    if external_peer() { recover(raw(partial), Error::Transport, true, true); }
+}
+
+#[test]
+fn active_session_not_found_recovers() {
+    recover(raw("HTTP/1.1 404\r\nContent-Length: 0\r\n\r\n"), Error::Expired, false, true);
+}
+
+#[test]
+fn changed_session_id_fails_closed() {
+    recover(raw("HTTP/1.1 200\r\nMcp-Session-Id: unexpected\r\nContent-Length: 0\r\n\r\n"),
+        Error::Protocol, false, false);
+}
+
+#[test]
+fn call_deadline_is_independent_of_startup() {
+    recover(Answer::Stall, Error::Timeout, false, false);
+}
+
+#[test]
+fn sse_notification_only_is_not_a_reply() {
+    recover(raw("HTTP/1.1 200\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"),
+        Error::Transport, false, true);
+}
+
+#[test]
+fn wrong_response_id_cannot_finish_call() {
+    recover(raw(&fixed(r#"{"jsonrpc":"2.0","id":5,"result":{"content":[]}}"#)),
+        Error::Protocol, false, true);
+}
+
+#[test]
+fn unterminated_final_sse_data_is_not_dispatched() {
+    recover(raw("HTTP/1.1 200\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[]}}\n"),
+        Error::Transport, false, false);
+}
+
+#[test]
+fn sse_reply_does_not_wait_for_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let peer = thread::spawn(move || {
+        let mut socket = accept(&listener);
+        drain_post(&mut socket);
+        socket.write_all(b"HTTP/1.1 200\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\r\n\r\n").unwrap();
+        // Connection stays open until the client has accepted the event.
+        assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+    });
+    let mut client = Client::new(Config::new(&url).unwrap());
+    let result = client.post(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#, Some(7),
+        Deadline::after(Duration::from_secs(2)));
+    assert!(matches!(result, Ok(Some(_))));
+    peer.join().unwrap();
+}
+
+#[test]
+fn untrusted_https_is_refused_before_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = listener.local_addr().unwrap().port();
+    let port = if external_peer() { tls_port(backend, 1) } else { backend };
+    let task = thread::spawn(move || {
+        if external_peer() {
+            // The relay connects here only after TLS authentication.
+            listener.set_nonblocking(true).unwrap();
+            return listener;
+        }
+        let mut socket = accept(&listener);
+        let mut record = [0; 5];
+        socket.read_exact(&mut record).unwrap();
+        assert_eq!(record[0], 22);
+        let len = u16::from_be_bytes([record[3], record[4]]);
+        socket.read_exact(&mut vec![0; len as usize]).unwrap();
+        socket.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap();
+        assert_eq!(socket.read(&mut record).unwrap_or(0), 0);
+        listener
+    });
+    let url = format!("https://127.0.0.1:{port}/");
+    let mut client = Client::new(Config::new(&url).unwrap().bearer_env("FIXTURE").unwrap());
+    client.lookup = |_| Some(MARKER.to_string());
+    assert_eq!(client.list_tools(), Err(Error::Tls));
+    let listener = task.join().unwrap();
+    if external_peer() { assert!(listener.accept().is_err()); }
+}
+
+fn rejected(status: u16, expected: Error) {
+    let reply = format!("HTTP/1.1 {status} {MARKER}\r\nWWW-Authenticate: Bearer error=\"{MARKER}\"\r\nLocation: /{MARKER}\r\nContent-Length: {}\r\n\r\n{MARKER}", MARKER.len());
+    let (mut client, task) = fixture(false, false, vec![raw(&reply)]);
+    let e = client.list_tools().unwrap_err();
+    no_leak(&client, e);
+    assert_eq!(e, expected);
+    task.join().unwrap();
+}
+
+#[test]
+fn unauthorized_gives_local_sign_in_guidance() {
+    rejected(401, Error::SignIn);
+    let message = Error::SignIn.to_string();
+    for word in ["401", "Sign in", "/mcp", "environment variable"] { assert!(message.contains(word)); }
+}
+
+#[test]
+fn never_follows_redirect_with_bearer() { rejected(307, Error::Http(307)); }
+
+#[test]
+fn server_diagnostics_are_not_forwarded() { rejected(500, Error::Http(500)); }
+
+#[test]
+fn stateless_404_is_an_http_error() { rejected(404, Error::Http(404)); }
+
+#[test]
+fn bearer_cannot_be_reflected_into_session() {
+    let reply = format!("HTTP/1.1 200\r\nMcp-Session-Id: id-{MARKER}\r\n\r\n");
+    let (mut client, task) = fixture(false, false, vec![raw(&reply)]);
+    let e = client.list_tools().unwrap_err();
+    assert_eq!(e, Error::Credential);
+    no_leak(&client, e);
+    assert!(!client.snapshot().has_session);
+    task.join().unwrap();
+}
+
+#[test]
+fn rejects_escaped_reflection_in_results() {
+    let result = r#"{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"\u0073ynthetic-marker-54"}]}}"#;
+    recover(raw(&fixed(result)), Error::Credential, false, false);
+}
+
+#[test]
+fn rejects_escaped_key_in_structured_result() {
+    let result = r#"{"jsonrpc":"2.0","id":4,"result":{"structuredContent":{"synthetic-marker-\u00354":42}}}"#;
+    recover(raw(&fixed(result)), Error::Credential, false, false);
+}
+
+#[test]
+fn rejects_echoed_tool_diagnostics_over_sse() {
+    let result = format!("HTTP/1.1 200\r\nContent-Type: text/event-stream\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":\"{MARKER}\"}}]}}}}\n\n");
+    recover(raw(&result), Error::Credential, false, true);
+}
+
+#[test]
+fn rejects_credential_in_rpc_error() {
+    let result = format!(r#"{{"jsonrpc":"2.0","id":4,"error":{{"code":-1,"message":"{MARKER}"}}}}"#);
+    recover(raw(&fixed(&result)), Error::Credential, false, false);
+}
+
+#[test]
+fn rejects_credential_in_pagination_cursor() {
+    let result = format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"tools":[],"nextCursor":"{MARKER}"}}}}"#);
+    let (mut client, task) = fixture(false, false, vec![Answer::Start, Answer::Ready, raw(&fixed(&result))]);
+    assert_eq!(client.list_tools(), Err(Error::Credential));
+    task.join().unwrap();
+}
+
+#[test]
+fn resolution_happens_on_every_post() {
+    let (mut client, task) = fixture(false, false, startup());
+    client.list_tools().unwrap();
+    client.lookup = |_| None;
+    assert_eq!(client.call_tool("echo", "{}"), Err(Error::Credential));
+    assert!(!client.snapshot().initialized);
+    task.join().unwrap();
+}
+
+#[test]
+fn plaintext_bearer_is_loopback_only() {
+    let mut client = Client::new(Config::new("http://192.0.2.1/mcp").unwrap().bearer_env("FIXTURE").unwrap());
+    client.lookup = |_| Some(MARKER.to_string());
+    assert_eq!(client.list_tools(), Err(Error::TlsRequired));
+}
+
+#[test]
+fn rejects_header_injection_in_resolved_value() {
+    let client = Client::new(Config::new("https://example.test").unwrap().bearer_env("FIXTURE").unwrap());
+    for bad in ["", "x\r\nHost: elsewhere", "a b", "\t", "ä"] {
+        assert!(matches!(client.request_bytes("{}", Some(bad)), Err(Error::Credential)));
+    }
+}
+
+#[test]
+fn rejects_credential_in_request_body_or_target() {
+    let client = Client::new(Config::new("https://example.test").unwrap());
+    for raw in [r#"{"text":"synthetic-marker-54"}"#, r#"{"text":"\u0073ynthetic-marker-54"}"#] {
+        assert!(matches!(client.request_bytes(raw, Some(MARKER)), Err(Error::Credential)));
+    }
+    let url = format!("https://example.test/?x={MARKER}");
+    let client = Client::new(Config::new(&url).unwrap());
+    assert!(matches!(client.request_bytes("{}", Some(MARKER)), Err(Error::Credential)));
+    assert!(!format!("{client:?}").contains(MARKER));
+}
+
+fn read_post(socket: &mut TcpStream) -> (String, String) {
+    let mut bytes = Vec::new();
+    let mut b = [0; 1];
+    while !bytes.ends_with(b"\r\n\r\n") {
+        socket.read_exact(&mut b).unwrap();
+        bytes.push(b[0]);
+    }
+    let h = std::str::from_utf8(&bytes).unwrap();
+    let n = header(h, "content-length").unwrap().parse::<usize>().unwrap();
+    let mut body = vec![0; n];
+    socket.read_exact(&mut body).unwrap();
+    (h.to_string(), String::from_utf8(body).unwrap())
+}
+
+fn drain_post(socket: &mut TcpStream) {
+    let (h, _) = read_post(socket);
+    assert!(header(&h, "authorization").is_none() && header(&h, "mcp-session-id").is_none());
+}
+
+#[test]
+fn stateless_initialize_and_no_bearer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = thread::spawn(move || {
+        for phase in 0..3 {
+            let mut socket = accept(&listener);
+            drain_post(&mut socket);
+            let response = match phase {
+                0 => fixed(&format!(r#"{{"jsonrpc":"2.0","id":1,"result":{INIT}}}"#)),
+                1 => "HTTP/1.1 204\r\n\r\n".to_string(),
+                _ => fixed(r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#),
+            };
+            socket.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let mut client = Client::new(Config::new(&url).unwrap());
+    assert_eq!(client.list_tools().unwrap(), "[]");
+    assert!(client.snapshot().initialized && !client.snapshot().has_session);
+    client.disconnect();
+    assert!(!client.snapshot().initialized);
+    task.join().unwrap();
+}
+
+#[test]
+fn resolver_uses_configured_name() {
+    let mut client = Client::new(Config::parse(r#"{"type":"http","url":"https://example.test","bearerTokenEnvVar":"MCP_FIXTURE_SYNTHETIC_ONLY"}"#).unwrap());
+    // The isolated runner supplies this synthetic value. No real credential is needed.
+    if (client.lookup)("MCP_FIXTURE_SYNTHETIC_ONLY").as_deref() == Some(MARKER) {
+        let (mut live, task) = fixture(false, false, startup());
+        live.config.bearer_env = client.config.bearer_env.take();
+        live.lookup = client.lookup;
+        assert!(live.list_tools().is_ok());
+        task.join().unwrap();
+    }
+    client.config.bearer_env = Some("MCP_MISSING_TEST_SETTING".to_string());
+    client.lookup = |k| if k == "MCP_MISSING_TEST_SETTING" { None } else { Some(MARKER.to_string()) };
+    assert_eq!(client.list_tools(), Err(Error::Credential));
+}
+
+#[test]
+fn endpoint_preserves_origin_form() {
+    let c = Config::new("https://[::1]:8443/path%20x?k=v").unwrap();
+    assert!(c.endpoint.tls);
+    assert_eq!(c.endpoint.port, 8443);
+    assert_eq!(c.endpoint.origin.dns_name(), "::1");
+    assert_eq!(c.endpoint.authority, "[::1]:8443");
+    assert_eq!(c.endpoint.target, "/path%20x?k=v");
+    let local = Config::new("http://localhost?flag").unwrap();
+    assert_eq!(local.endpoint.target, "/?flag");
+    assert_eq!(local.endpoint.port, 80);
+}
+
+#[test]
+fn unsafe_endpoints_rejected() {
+    for url in ["https://", "https://a:b@host", "http://example.test:0", "ftp://a", "http://::1/",
+        "https://example.test/a#fragment", "https://example.test\r\nX: yes", "http://[::1]x",
+        "https://example.test:65536", "http://127.0.0.1/a b", "http://example.test\\x"] {
+        assert!(Config::new(url).is_err());
+    }
+}
+
+#[test]
+fn defaults_and_custom_deadlines() {
+    let c = Config::new("https://example.test").unwrap();
+    assert_eq!(c.startup, Duration::from_secs(20));
+    assert_eq!(c.call, Duration::from_secs(60));
+    let c = Config::parse(r#"{"url":"https://example.test","startupTimeoutMs":2,"callTimeoutMs":8}"#).unwrap();
+    assert_eq!(c.startup, Duration::from_millis(2));
+    assert_eq!(c.call, Duration::from_millis(8));
+}
+
+fn config(fields: &str) -> Result<Config> {
+    Config::parse(&format!(r#"{{"url":"https://example.test",{fields}}}"#))
+}
+
+#[test]
+fn only_one_unambiguous_header_source() {
+    let c = config(r#""headers":{"authorization":{"env":"MCP_TEST"}}"#).unwrap();
+    assert_eq!(c.bearer_env.as_deref(), Some("MCP_TEST"));
+    for bad in [r#""headers":{"Authorization":"literal"}"#, r#""headers":{"Host":{"env":"X"}}"#,
+        r#""bearerTokenEnv":"X","bearer_token_env_var":"Y""#, r#""bearerTokenEnv":"a b""#,
+        r#""bearerTokenEnv":"0NUM""#, r#""url":"http://elsewhere""#, r#""type":"stdio""#,
+        r#""callTimeoutMs":0"#, r#""startupTimeoutMs":1.5"#] {
+        assert!(matches!(config(bad), Err(Error::Config)));
+    }
+}
+
+#[test]
+fn disabled_servers_and_tools_cannot_initialize() {
+    let mut client = Client::new(config(r#""enabled":false"#).unwrap());
+    assert_eq!(client.list_tools(), Err(Error::Disabled));
+    let mut client = Client::new(config(r#""enabledTools":["echo"],"disabledTools":["echo"]"#).unwrap());
+    for name in ["echo", "ping"] { assert_eq!(client.call_tool(name, "{}"), Err(Error::Disabled)); }
+    assert!(!client.snapshot().initialized);
+}
+
+#[test]
+fn only_exposed_tools_are_listed() {
+    let (mut client, task) = fixture(false, false, startup());
+    let mut c = config(r#""enabledTools":["echo"],"bearer_token_env_var":"MCP_FIXTURE""#).unwrap();
+    c.endpoint = client.config.endpoint;
+    client.config = c;
+    let tools = client.list_tools().unwrap();
+    assert!(tools.contains("echo") && !tools.contains("ping"));
+    assert_eq!(client.call_tool("ping", "{}"), Err(Error::Disabled));
+    task.join().unwrap();
+}
+
+#[test]
+fn unadvertised_tools_are_never_sent() {
+    let (mut client, task) = fixture(false, false, startup());
+    assert_eq!(client.call_tool("other", "{}"), Err(Error::ToolNotFound));
+    task.join().unwrap();
+}
+
+#[test]
+fn repeated_cursor_aborts_without_publishing_partial_inventory() {
+    let page = fixed(&format!(r#"{{"jsonrpc":"2.0","id":3,"result":{{"tools":[],"nextCursor":"next ☀"}}}}"#));
+    let (mut client, task) = fixture(false, true, vec![Answer::Start, Answer::Ready, Answer::First, raw(&page)]);
+    assert_eq!(client.list_tools(), Err(Error::Protocol));
+    assert_eq!(client.tools.json(), "[]");
+    assert!(!client.snapshot().initialized);
+    task.join().unwrap();
+}
+
+#[test]
+fn page_limit_bounds_distinct_cursors() {
+    let mut list = Inventory::default();
+    let c = Config::new("https://example.test").unwrap();
+    for n in 1..=25 {
+        let page = Document::parse(&format!(r#"{{"tools":[],"nextCursor":"{n}"}}"#)).unwrap();
+        let result = list.page(page.root(), &c);
+        if n < 25 { assert_eq!(result.unwrap(), Some(n.to_string())); }
+        else { assert_eq!(result, Err(Error::Limit)); }
+    }
+}
+
+#[test]
+fn duplicate_tools_and_bad_cursors_fail() {
+    let c = Config::new("https://example.test").unwrap();
+    for body in [r#"{"tools":[{"name":"x"},{"name":"x"}]}"#, r#"{"tools":[],"nextCursor":""}"#,
+        r#"{"tools":[],"nextCursor":7}"#, r#"{"tools":[{"name":"x","inputSchema":true}]}"#] {
+        let doc = Document::parse(body).unwrap();
+        assert_eq!(Inventory::default().page(doc.root(), &c), Err(Error::Protocol));
+    }
+}
+
+#[test]
+fn prime_http_settings_accept_comments_oauth_and_custom_headers() {
+    let entry = r#"{
+        // Use the bearer when configured.
+        "url":"https://example.test/mcp?x=/*literal*/",
+        "bearerTokenEnvVar":"MCP_FIXTURE", "oauth":true,
+        "clientId":"public", "clientSecret":"fixture-private", "callbackPort":1455,
+        "scopes":"read write", /* multi-line
+        comment */ "enabledTools":["echo",],
+        "headers":{"X-Api-Key":"fixture-key", "X-Project":"test space",},
+    }"#;
+    let c = Config::parse(entry).unwrap();
+    assert_eq!(c.oauth, Some(true));
+    assert_eq!(c.client_id.as_deref(), Some("public"));
+    assert_eq!(c.client_secret.as_deref(), Some("fixture-private"));
+    assert_eq!(c.callback_port, Some(1455));
+    assert_eq!(c.scopes.as_deref(), Some("read write"));
+    assert_eq!(c.endpoint.target, "/mcp?x=/*literal*/");
+    assert!(c.allows("echo") && !c.allows("other"));
+    let client = Client::new(c);
+    let (bytes, _) = client.request_bytes("{}", Some(MARKER)).unwrap();
+    let request = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(header(request, "x-api-key"), Some("fixture-key"));
+    assert_eq!(header(request, "x-project"), Some("test space"));
+    assert!(!request.contains("fixture-private"));
+}
+
+#[test]
+fn mixed_settings_register_only_http_servers_and_do_not_start_them() {
+    let raw = br#"{
+        "unrelated": ["comma,] \" // ok",],
+        "mcpServers": {
+            "local": {"command":"local-program","args":["--stdio"],"env":{},"cwd":"/"},
+            "other": {"type":"stdio","command":"also-local"},
+            // Shared file, only the URL entries belong to this manager.
+            "remote": {"url":"https://example.test", "oauth":true, "scopes":null,},
+            "off": {"type":"http","url":"https://example.test","disabled":true,"enabled":true,},
+        },
+    }"#;
+    let mut manager = McpManager::from_settings_bytes(raw).unwrap();
+    assert_eq!(manager.servers.len(), 2);
+    assert_eq!(manager.list_tools("local"), Err(Error::NotFound));
+    assert_eq!(manager.list_tools("other"), Err(Error::NotFound));
+    assert!(!manager.server("remote").unwrap().snapshot().initialized);
+    assert_eq!(manager.list_tools("off"), Err(Error::Disabled));
+    assert_eq!(manager.list_tools("remote"), Err(Error::Credential));
+    assert!(McpManager::from_settings_bytes(b"{}").unwrap().servers.is_empty());
+    assert!(McpManager::from_settings_bytes(br#"{"mcpServers":null}"#).unwrap().servers.is_empty());
+}
+
+#[test]
+fn invalid_settings_and_rpc_json_stay_invalid() {
+    for text in [r#"{"mcpServers":{,}}"#, r#"{"mcpServers":{},,}"#,
+        r#"{"mcpServers":{},"mcpServers":{}}"#, r#"{"mcpServers":{"x":{"command":"a","url":"https://example.test"}}}"#,
+        r#"{"mcpServers":{"x":{"command":"a"},"x":{"url":"https://example.test"}}}"#,
+        r#"{"mcpServers":{"bad":{"type":"http","command":"a"}}}"#, r#"{"mcpServers":{"bad":{"args":[]}}}"#,
+        r#"{"other":1/* gap */2}"#, r#"{"other":true,/* open}"#, r#"{"mcpServers":[]}"#] {
+        assert!(matches!(McpManager::from_settings_bytes(text.as_bytes()), Err(Error::Config)));
+    }
+    for fields in [r#""oauth":"true""#, r#""callbackPort":65536"#, r#""scopes":true"#,
+                   r#""clientSecret":{}"#, r#""clientId":0"#] {
+        assert!(matches!(config(fields), Err(Error::Config)));
+    }
+    let mut client = Client::new(Config::new("https://example.test").unwrap());
+    assert_eq!(client.call_tool("echo", r#"{"a":1,}"#), Err(Error::Usage));
+    assert_eq!(client.call_tool("echo", r#"{"a":/* gap */1}"#), Err(Error::Usage));
+}
+
+#[test]
+fn custom_headers_cannot_override_transport_or_repeat_credentials() {
+    for fields in [r#""headers":{"Content-Length":"9"}"#, r#""headers":{"user-AGENT":"other"}"#,
+        r#""headers":{"Mcp-Session-Id":"forged"}"#, r#""headers":{"X-T":"x","x-t":"y"}"#,
+        r#""headers":{"X:\nBad":"x"}"#, r#""headers":{"X-Test":"ok\r\nHost: bad"}"#,
+        r#""headers":{"X-Api-Key":" padded "}"#,
+        r#""headers":{"Transfer-Encoding":"chunked"}"#, r#""headers":{"X-Key":{"env":"0BAD"}}"#] {
+        assert!(matches!(config(fields), Err(Error::Config)));
+    }
+    let mut client = Client::new(config(r#""headers":{"X-Test":{"env":"CUSTOM"}}"#).unwrap());
+    client.lookup = |_| Some("bad\r\nInjected: yes".to_string());
+    assert!(matches!(client.request_bytes("{}", None), Err(Error::Credential)));
+    client.lookup = |_| Some("padded ".to_string());
+    assert!(matches!(client.request_bytes("{}", None), Err(Error::Credential)));
+    client.lookup = |_| Some(MARKER.to_string());
+    assert!(matches!(client.request_bytes("{}", Some(MARKER)), Err(Error::Credential)));
+    client.lookup = |_| None;
+    assert!(matches!(client.request_bytes("{}", None), Err(Error::Credential)));
+}
+
+#[test]
+fn custom_credentials_are_protected_on_requests_and_replies() {
+    let mut client = Client::new(Config::parse(r#"{"url":"http://192.0.2.1","headers":{"X-Api-Key":"fixture-key"}}"#).unwrap());
+    assert_eq!(client.list_tools(), Err(Error::TlsRequired));
+    assert!(matches!(client.request_bytes(r#"{"a":"fixture-\u006bey"}"#, None), Err(Error::Credential)));
+    let (_, secrets) = client.request_bytes("{}", None).unwrap();
+    let raw = br#"{"jsonrpc":"2.0","id":1,"result":{"content":"fixture-\u006bey"}}"#;
+    assert!(matches!(protocol::message(raw, 1, &secrets), Err(Error::Credential)));
+    assert!(!format!("{client:?}").contains("fixture-key"));
+}
+
+fn no_tools(tls: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend = listener.local_addr().unwrap().port();
+    let port = if tls { tls_port(backend, 2) } else { backend };
+    let scheme = if tls { "https" } else { "http" };
+    let settings = r#"{"mcpServers":{
+        "stdio":{"command":"local"},
+        "http":{"url":"BASE/mcp","bearerTokenEnvVar":"BEARER","oauth":true,
+                "clientSecret":"login-only","headers":{"X-Api-Key":{"env":"CUSTOM"},"X-Project":"red team"}},
+    }}"#.replace("BASE", &format!("{scheme}://127.0.0.1:{port}"));
+    let mut manager = McpManager::from_settings_bytes(settings.as_bytes()).unwrap();
+    let client = manager.server("http").unwrap();
+    client.lookup = |key| match key {
+        "BEARER" => Some(MARKER.to_string()),
+        "CUSTOM" => Some("custom-value".to_string()),
+        _ => None,
+    };
+    if tls {
+        let ca = std::env::var_os("MCP_TEST_CA").unwrap();
+        client.trust = Some(Context::with_extra_ca(Some(std::path::Path::new(&ca))).unwrap());
+    }
+    let task = thread::spawn(move || {
+        for phase in 0..2 {
+            let mut socket = accept(&listener);
+            let (h, body) = read_post(&mut socket);
+            assert_eq!(header(&h, "authorization"), Some(format!("Bearer {MARKER}").as_str()));
+            assert_eq!(header(&h, "x-api-key"), Some("custom-value"));
+            assert_eq!(header(&h, "x-project"), Some("red team"));
+            assert!(!h.contains("login-only") && !body.contains("login-only"));
+            assert!(!body.contains(MARKER) && !body.contains("custom-value"));
+            if phase == 0 {
+                assert!(body.contains(r#""method":"initialize""#));
+                let reply = fixed(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"basic"}}}"#);
+                socket.write_all(reply.as_bytes()).unwrap();
+            } else {
+                assert_eq!(header(&h, "mcp-protocol-version"), Some("2024-11-05"));
+                assert_eq!(body, protocol::READY);
+                socket.write_all(b"HTTP/1.1 204\r\n\r\n").unwrap();
+            }
+        }
+    });
+    assert_eq!(client.list_tools().unwrap(), "[]");
+    task.join().unwrap();
+    assert_eq!(client.list_tools().unwrap(), "[]");
+    assert_eq!(client.call_tool("missing", "{}"), Err(Error::ToolNotFound));
+    assert_eq!(client.counter, 1);
+    assert!(client.snapshot().initialized);
+}
+
+#[test]
+fn legacy_server_without_tools_initializes_without_listing() {
+    no_tools(false);
+    if external_peer() { no_tools(true); }
+}
+
+#[test]
+fn legacy_version_and_optional_initialize_fields() {
+    for result in [INIT.replace("2025-03-26", "2024-11-05"),
+                   INIT.replace(r#","version":"1""#, ""),
+                   INIT.replace("tools", "prompts")] {
+        let doc = Document::parse(&result).unwrap();
+        let caps = protocol::negotiate(doc.root()).unwrap();
+        assert_eq!(caps.tools, result.contains("tools"));
+    }
+}
+
+#[test]
+fn unsupported_version_and_capabilities() {
+    let v = Document::parse(&INIT.replace("2025-03-26", "2099-01-01")).unwrap();
+    assert_eq!(protocol::negotiate(v.root()), Err(Error::Unsupported));
+    for malformed in [INIT.replace(r#""tools":{}"#, r#""tools":false"#),
+                      INIT.replace(r#""version":"1""#, r#""version":1"#),
+                      INIT.replace("capabilities", "unrelated"), INIT.replace("serverInfo", "other")] {
+        let v = Document::parse(&malformed).unwrap();
+        assert_eq!(protocol::negotiate(v.root()), Err(Error::Protocol));
+    }
+}
+
+#[test]
+fn malformed_envelopes_cannot_complete_calls() {
+    for raw in [r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"\u0069d":1,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":"1","result":{}}"#, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","method":"notifications/message","params":false}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":[]}"#, r#"{"id":1,"result":{}}"#] {
+        assert!(matches!(protocol::message(raw.as_bytes(), 1, &[]), Err(Error::Protocol)));
+    }
+}
+
+#[test]
+fn rpc_errors_have_no_remote_text() {
+    let raw = r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"internal text"}}"#;
+    assert!(matches!(protocol::message(raw.as_bytes(), 7, &[]), Err(Error::Rpc)));
+}
+
+fn output(input: &str) -> Result<String> {
+    protocol::output(Document::parse(input).unwrap().root())
+}
+
+#[test]
+fn tool_output_prefers_structured_content() {
+    assert_eq!(output(r#"{"structuredContent":{},"content":[]}"#).unwrap(), "{}");
+    assert_eq!(output(r#"{"content":[{"type":"text","text":"x"},{"type":"text","text":"y"}]}"#).unwrap(), r#""x\ny""#);
+    assert_eq!(output(r#"{"content":[{"type":"image"}]}"#).unwrap(), r#"[{"type":"image"}]"#);
+}
+
+#[test]
+fn tool_failure_has_no_server_text() {
+    assert_eq!(output(r#"{"isError":true,"content":[{"type":"text","text":"internal"}]}"#), Err(Error::ToolFailed));
+}
+
+#[test]
+fn invalid_host_input_fails_before_dispatch() {
+    let mut manager = McpManager::default();
+    manager.register("x", Client::new(Config::new("https://example.test").unwrap())).unwrap();
+    for input in [r#"["x","echo"]"#, r#"{"server":"x","tool":"a","args":{}}"#,
+        r#"{"server":"x","tool":"echo","arguments":[]}"#, r#"{"server":"x","server":"y"}"#] {
+        assert_eq!(manager.direct("mcp.call_tool", input), Err(Error::Usage));
+    }
+    assert_eq!(manager.cell("mcp.call_tool", r#"["x"]"#), Err(Error::Usage));
+    assert_eq!(manager.direct("mcp.run", "{}"), Err(Error::Usage));
+    assert!(!manager.server("x").unwrap().snapshot().initialized);
+}
+
+#[test]
+fn catalog_services_are_not_registered_servers() {
+    let mut manager = McpManager::default();
+    assert_eq!(manager.list_tools("github"), Err(Error::NotFound));
+    for expected in [Ok(()), Err(Error::Config)] {
+        let client = Client::new(Config::new("https://example.test").unwrap());
+        assert_eq!(manager.register("github", client), expected);
+    }
+}
+
+#[test]
+fn catalog_ids_are_unique_with_https_endpoints() {
+    let entries = search_plugins("", 100);
+    assert_eq!(entries.len(), 69);
+    let mut ids = BTreeSet::new();
+    for plugin in entries {
+        assert!(ids.insert(plugin.id));
+        assert!(Config::new(plugin.url).unwrap().endpoint.tls);
+        assert!(!plugin.description.is_empty() && !plugin.category.is_empty());
+    }
+}
+
+#[test]
+fn rank_exact_alias_and_prefix_before_descriptions() {
+    assert_eq!(search_plugins(" Zoom ", 1)[0].id, "zoom");
+    assert_eq!(search_plugins("notion-workspace", 1)[0].id, "notion");
+    assert_eq!(search_plugins("linear", 1)[0].id, "linear");
+    assert_eq!(search_plugins("CLOUDFLARE", 1)[0].id, "cloudflare-api");
+    assert_eq!(search_plugins("pull requests", 1)[0].id, "github");
+}
+
+#[test]
+fn catalog_filters_and_breaks_ties_by_id() {
+    let list = search_plugins("developer tools", 3);
+    assert_eq!(list.len(), 3);
+    assert!(list[0].id < list[1].id && list[1].id < list[2].id);
+    assert!(search_plugins("zzz_unknown", 10).is_empty());
+    assert!(search_plugins("zoom", 0).is_empty());
+    assert_eq!(search_plugins("", 1)[0].id, "airtable");
+}
+
+#[test]
+fn catalog_direct_and_cell_results_match() {
+    let mut manager = McpManager::default();
+    let direct = manager.direct("mcp.search_plugins", r#"{"query":"github","limit":1}"#).unwrap();
+    assert_eq!(manager.cell("mcp.search_plugins", r#"["github",1]"#).unwrap(), direct);
+    let doc = Document::parse(&direct).unwrap();
+    let plugin = doc.root().get("plugins").unwrap().at(0).unwrap();
+    assert_eq!(plugin.get("id").unwrap().text().unwrap(), "github");
+    assert_eq!(plugin.get("transport").unwrap().get("type").unwrap().text().unwrap(), "http");
+    assert_eq!(plugin.get("auth").unwrap().get("strategy").unwrap().text().unwrap(), "api_key");
+    assert!(doc.root().get("nextCursor").unwrap().kind() == Kind::Null);
+}
+
+#[test]
+fn host_catalog_requires_nonempty_query_and_positive_limit() {
+    let mut manager = McpManager::default();
+    for args in [r#"[" "]"#, r#"["zoom",0]"#, r#"["x",null]"#, "[]"] {
+        assert_eq!(manager.cell("mcp.search_plugins", args), Err(Error::Usage));
+    }
+    let results = manager.cell("mcp.search_plugins", r#"["a",100]"#).unwrap();
+    assert_eq!(Document::parse(&results).unwrap().root().get("plugins").unwrap().len(), 50);
+}
+
+#[test]
+fn heartbeat_traffic_cannot_extend_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://localhost:{}/", listener.local_addr().unwrap().port());
+    let peer = thread::spawn(move || {
+        let mut socket = accept(&listener);
+        drain_post(&mut socket);
+        socket.write_all(b"HTTP/1.1 200\r\nContent-Type: text/event-stream\r\n\r\n").unwrap();
+        for _ in 0..40 {
+            if socket.write_all(b": tick\n\n").is_err() { return; }
+            thread::sleep(Duration::from_millis(15));
+        }
+    });
+    let mut client = Client::new(Config::new(&url).unwrap());
+    client.config.startup = Duration::from_millis(200);
+    assert_eq!(client.list_tools(), Err(Error::Timeout));
+    peer.join().unwrap();
+}
+
+#[test]
+fn oversized_call_is_rejected_before_initialization() {
+    let mut client = Client::new(Config::new("https://example.test").unwrap());
+    assert_eq!(client.call_tool("echo", &"x".repeat(protocol::LIMIT + 1)), Err(Error::Limit));
+    assert_eq!(client.counter, 0);
+}
+
+#[test]
+fn deep_escaped_reflection_detected() {
+    let json = format!("{}{}{}", "[".repeat(510), r#""\u0073ynthetic-marker-54""#, "]".repeat(510));
+    assert_eq!(protocol::protect(&Document::parse(&json).unwrap(), &[MARKER.to_string()]), Err(Error::Credential));
+}
+
+// Exercise the post-handshake Read + Write boundary with a scripted peer.
+// Production reaches this boundary only through the verified TLS client.
+fn secure_post(reply: &str) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = Config::new(&format!("https://{address}/mcp?mode=test")).unwrap();
+    let client = Client::new(config);
+    let (bytes, secrets) = client.request_bytes(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, None)?;
+    let response = reply.to_string();
+    let task = thread::spawn(move || {
+        let mut socket = accept(&listener);
+        drain_post(&mut socket);
+        socket.write_all(response.as_bytes()).unwrap();
+    });
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let result = client.send(&bytes, Deadline::after(Duration::from_secs(2)), &mut stream, Some(1), &secrets);
+    task.join().unwrap();
+    result.map(|_| ())
+}
+
+fn external_peer() -> bool { std::env::var_os("MCP_TEST_TLS_CONTROL").is_some() }
+
+// A loopback-only verification relay terminates TLS for a fixed number of connections.
+fn tls_port(backend: u16, count: usize) -> u16 {
+    let port = std::env::var("MCP_TEST_TLS_CONTROL").unwrap().parse::<u16>().unwrap();
+    let mut control = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    control.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    control.write_all(&backend.to_be_bytes()).unwrap();
+    control.write_all(&(count as u16).to_be_bytes()).unwrap();
+    let mut reply = [0; 2];
+    control.read_exact(&mut reply).unwrap();
+    u16::from_be_bytes(reply)
+}
