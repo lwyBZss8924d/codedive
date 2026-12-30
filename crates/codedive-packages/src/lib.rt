@@ -7,7 +7,7 @@ use package_policy::{active, auto_install, load_python_skill, reclaim};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const LIMIT: usize = 64 * 1024 * 1024;
@@ -82,6 +82,9 @@ fn snapshot(from: &Path, to: &Path, depth: usize, budget: &mut (usize, usize)) -
             File::open(&path)?.take(budget.1 as u64 + 1).read_to_end(&mut data)?;
             budget.1 = budget.1.checked_sub(data.len()).ok_or_else(|| error("package exceeds 64 MiB"))?;
             new_file(&dest, &data)?;
+            if meta.mode() & 0o100 != 0 {
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+            }
         } else {
             return Err(error("links and special files cannot be installed"));
         }
@@ -280,6 +283,8 @@ fn visible_skill(files: &BTreeSet<String>, file: &str, start: usize) -> bool {
 
 fn selected(files: &BTreeSet<String>, kind: &str, patterns: &[String]) -> io::Result<BTreeSet<String>> {
     let mut result = BTreeSet::new();
+    let mut forced = BTreeSet::new();
+    let mut off = BTreeSet::new();
     let ext = if kind == "themes" { ".json" } else { ".md" };
     for entry in patterns {
         let raw = entry.strip_prefix(['!', '+', '-']).unwrap_or(entry);
@@ -288,7 +293,12 @@ fn selected(files: &BTreeSet<String>, kind: &str, patterns: &[String]) -> io::Re
         if !root && (!relative(base) || raw.len() > 512) {
             return Err(error("invalid manifest path"));
         }
-        if entry.starts_with(['!', '+', '-']) { continue; }
+        if entry.starts_with('+') {
+            if base.ends_with(ext) && files.contains(base) { forced.insert(base.to_string()); }
+            continue;
+        }
+        if entry.starts_with('-') { off.insert(base); continue; }
+        if entry.starts_with('!') { continue; }
         for file in files {
             if !file.ends_with(ext) { continue; }
             if matches_path(base, file) { result.insert(file.clone()); continue; }
@@ -300,12 +310,9 @@ fn selected(files: &BTreeSet<String>, kind: &str, patterns: &[String]) -> io::Re
             }
         }
     }
-    result.retain(|s| {
-        let excluded = patterns.iter().any(|p| p.strip_prefix('!').is_some_and(|g| matches_path(g, s)));
-        let forced = patterns.iter().any(|p| p.strip_prefix('+') == Some(s.as_str()));
-        let off = patterns.iter().any(|p| p.strip_prefix('-') == Some(s.as_str()));
-        !off && (!excluded || forced)
-    });
+    result.retain(|s| !patterns.iter().any(|p| p.strip_prefix('!').is_some_and(|g| matches_path(g, s))));
+    result.extend(forced);
+    result.retain(|s| !off.contains(s.as_str()));
     Ok(result)
 }
 
@@ -777,6 +784,33 @@ mod tests {
         assert!(!f.store().root().exists());
         assert_eq!(read(&f.0.join("agent/chats/only")).unwrap(), "retain");
         assert_eq!(read(&a.join("AGENTS.md")).unwrap(), "A");
+    }
+
+    #[test]
+    fn snapshot_keeps_only_owner_execute_on_private_files() {
+        let f = Fixture::new("helper");
+        f.put("a/skills/demo/SKILL.md", GOOD);
+        f.put("a/skills/demo/helper", "#!/bin/sh\necho installed\n");
+        fs::set_permissions(f.0.join("a/skills/demo/helper"), fs::Permissions::from_mode(0o755)).unwrap();
+        f.cmd(&["package", "install", "a"]);
+        let inv = f.store().inventory(false).unwrap();
+        let skill = &inv.components[0].path;
+        assert_eq!(fs::metadata(skill).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(fs::metadata(skill.with_file_name("helper")).unwrap().permissions().mode() & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn exact_includes_need_no_other_match_and_minus_wins() {
+        let f = Fixture::new("forced");
+        f.put("a/package.json", r#"{"pi":{"prompts":["+custom/prompt.md","!custom/*","-custom/off.md","+./custom/off.md","+custom/*.md","+custom/other.json","+absent.md"]}}"#);
+        for file in ["prompt.md", "off.md", "other.md", "other.json"] {
+            f.put(&format!("a/custom/{}", file), "text");
+        }
+        f.cmd(&["package", "install", "a"]);
+        let inv = f.store().inventory(false).unwrap();
+        assert_eq!(inv.components.len(), 1);
+        assert_eq!(inv.components[0].key, "custom/prompt.md");
+        assert!(selected(&BTreeSet::new(), "prompts", &["+../escape.md".to_string()]).is_err());
     }
 
     #[test]
