@@ -170,7 +170,34 @@ try {
   }
   answer(await run(s => { s.end(jsonResponse({content:"answer", function_call:null}, "stop")); }));
   answer(await run(s => { s.end(headers + ok + chunk(event({function_call:null})) + done); }));
-  console.log("unexpected successes or outputs", refused.length, "of 42, plus 2 benign null calls");
+  // The frame carrying the stop may contain both envelopes, even if
+  // the initial text arrived in an earlier SSE event.
+  const payload = JSON.stringify(mixed.tool_calls);
+  const secondary = [
+    '{"message":{"tool_calls":' + payload + '},"delta":{"content":"partial"}}',
+    '{"delta":{"content":"partial"},"message":{"tool_calls":' + payload + '}}',
+    '{"delta":{"content":"partial","tool_calls":null},"message":{"tool_calls":' + payload + '}}',
+    '{"message":{"tool_calls":' + payload + '},"message":{"content":"partial"}}',
+    '{"delta":{"tool_calls":' + payload + '},"delta":{"content":"partial"}}',
+    '{"delta":{"content":"partial","tool_calls":' + payload + ',"tool_calls":[]}}',
+    '{"message":{"content":"partial","tool\\u005fcalls":' + payload + ',"tool_calls":null}}',
+    '{"message":{"content":"partial"},"delta":{"tool_calls":' + payload + '}}',
+  ];
+  for (const [i, raw] of secondary.entries()) {
+    const choice = '{"choices":[{"index":0,"finish_reason":"stop",' + raw.slice(1) + ']}';
+    await reject("modern-both-json-" + i, body("application/json", choice), /tool/i);
+    await reject("modern-both-sse-" + i, headers + chunk(prefix + "data: " + choice + "\n\n") + done, /tool/i);
+  }
+  const last = { index: 0, message: { role: "assistant", tool_calls: mixed.tool_calls }, finish_reason: "stop", delta: {} };
+  const wire = "data: " + JSON.stringify({ choices: [last] }) + "\n\n";
+  await reject("modern-empty-delta", headers + chunk(prefix) + chunk(wire) + done, /tool/i);
+  for (const harmless of [null, []]) {
+    const row = { delta: { content: "answer" }, message: { tool_calls: harmless }, finish_reason: "stop" };
+    const raw = JSON.stringify({choices:[row, {index:1, message:mixed}]});
+    answer(await run(s => { s.end(body("application/json", raw)); }));
+    answer(await run(s => { s.end(headers + chunk("data: " + raw + "\n\n") + done); }));
+  }
+  console.log("unexpected successes or outputs", refused.length, "of 59, plus 6 empty or null controls");
   assert.deepEqual(refused, []);
   const normalEnd = event({ content: "answer" }) + finish("end");
   const normal = [

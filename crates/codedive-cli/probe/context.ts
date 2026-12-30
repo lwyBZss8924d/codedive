@@ -22,6 +22,11 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
       { id: "1", function: { name: "example", arguments: "{}" } },
     ] }, finish_reason: "stop",
   }] });
+  if (prompt === "hidden tool") {
+    return new Response('data: {"choices":[{"delta":{"content":"hidden prefix"}}]}\n\n' +
+      'data: {"choices":[{"message":{"tool_calls":[{"id":"hidden","function":{"name":"lookup","arguments":"{}"}}]},"delta":{},"finish_reason":"stop"}]}\n\n' +
+      'data: [DONE]\n\n', {headers: {"content-type": "text/event-stream"}});
+  }
   if (prompt === "legacy call") return Response.json({ choices: [{
     message: { content: "ignore legacy text", function_call: { name: "lookup", arguments: "{}" } },
     finish_reason: "stop",
@@ -67,7 +72,7 @@ try {
   }
   const messages = submitted.length, first = submitted[0];
   const all = JSON.stringify(submitted) === JSON.stringify(history.slice(0, -1));
-  const failures = ["provider error", "stream cut", "filter", "named error", "mixed tool", "legacy call", "truncated", "contradiction"];
+  const failures = ["provider error", "stream cut", "filter", "named error", "mixed tool", "legacy call", "hidden tool", "truncated", "contradiction"];
   for (const prompt of failures) {
     const result = await run(prompt);
     assert(result.code !== 0 && !result.out);
