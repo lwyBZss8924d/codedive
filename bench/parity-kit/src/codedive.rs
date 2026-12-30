@@ -34,6 +34,9 @@ fn binary() -> PathBuf {
 // expected answer never changes tool permissions or interpreter choice.
 fn configure(mut settings: Value, python: Option<&str>, library: Option<&str>,
              shell: bool, edit: bool, children: bool) -> Result<Value, &'static str> {
+    if !settings.is_object() || settings.get("tools").is_some_and(|tools| !tools.is_object()) {
+        return Err("expected object settings and tool policy");
+    }
     match (python, library) {
         (None, None) => {}
         (Some(exe), Some(dir)) if Path::new(exe).is_absolute() && Path::new(dir).is_absolute()
@@ -51,8 +54,18 @@ fn configure(mut settings: Value, python: Option<&str>, library: Option<&str>,
     Ok(settings)
 }
 
-fn fixture_path(name: &str) -> Option<String> {
-    std::env::var_os(name).map(|path| path.into_string().expect("use UTF-8 fixture paths"))
+fn fixture_path(name: &'static str) -> Result<Option<String>, &'static str> {
+    // The original OsString can contain private host paths. Discard
+    // it here so no diagnostic can format its rejected bytes.
+    std::env::var_os(name).map(|value| value.into_string().map_err(|_| name)).transpose()
+}
+
+fn fixture_settings(settings: Value) -> Result<Value, &'static str> {
+    configure(settings, fixture_path("CODEDIVE_KIT_PYTHON")?.as_deref(),
+        fixture_path("CODEDIVE_KIT_LIBRARY")?.as_deref(),
+        std::env::var("CODEDIVE_KIT_SHELL").as_deref() == Ok("1"),
+        std::env::var("CODEDIVE_KIT_EDIT").as_deref() == Ok("1"),
+        std::env::var("CODEDIVE_KIT_CHILDREN").as_deref() == Ok("1"))
 }
 
 fn cell_process(words: &[std::borrow::Cow<'_, str>], python: Option<&str>) -> bool {
@@ -63,11 +76,13 @@ fn cell_process(words: &[std::borrow::Cow<'_, str>], python: Option<&str>) -> bo
 
 impl Product {
     pub fn new(name: &str, provider: &str, settings: Value) -> Self {
-        let settings = configure(settings, fixture_path("CODEDIVE_KIT_PYTHON").as_deref(),
-            fixture_path("CODEDIVE_KIT_LIBRARY").as_deref(),
-            std::env::var("CODEDIVE_KIT_SHELL").as_deref() == Ok("1"),
-            std::env::var("CODEDIVE_KIT_EDIT").as_deref() == Ok("1"),
-            std::env::var("CODEDIVE_KIT_CHILDREN").as_deref() == Ok("1")).expect("invalid Codedive fixture settings");
+        // The shared constructor returns Self. Invalid run inputs are a
+        // CLI usage error before installation, never a product verdict.
+        let settings = fixture_settings(settings).unwrap_or_else(|reason| {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "parity-kit: invalid Codedive fixture configuration: {reason}");
+            std::process::exit(2)
+        });
         let models = ["fake-1", "fake-2"].map(|id| json!({
             "provider": "parity", "id": id, "contextWindow": 200_000, "maxTokens": 8000
         }));
@@ -199,7 +214,8 @@ impl Product {
                         reply.extend_from_slice(record);
                         if newline.is_some() {
                             let response: Value = serde_json::from_slice(&reply).ok()?;
-                            if response["pid"].as_i64() != Some(i64::from(pid)) {
+                            if response["type"] == "error" || response.get("error").is_some() ||
+                                response["pid"].as_i64() != Some(i64::from(pid)) {
                                 return None;
                             }
                             return response["sessions"].as_array().cloned();
@@ -380,7 +396,7 @@ pub fn open_saved(term: &mut Term, name: &str, last_line: &str) -> Result<Instan
 
 pub fn role(words: &[std::borrow::Cow<'_, str>]) -> Role {
     if words.is_empty() { return Role::Other; }
-    if cell_process(words, fixture_path("CODEDIVE_KIT_PYTHON").as_deref()) ||
+    if cell_process(words, std::env::var("CODEDIVE_KIT_PYTHON").ok().as_deref()) ||
         (words.get(1).map(|s| s.as_ref()) == Some("-m") && words.get(2).map(|s| s.as_ref()) == Some("rlm.repl")) {
         return Role::Python;
     }
@@ -527,6 +543,83 @@ test "$#" = 4 && test "$1" = --socket && test "$2" = "$HOME"/door.sock &&
         assert!(p.list().is_empty() && !invocations.exists());
         assert!(p.attach("live42").unwrap().exit(3.0).unwrap().success());
         assert_eq!(std::fs::read_to_string(invocations).unwrap(), "attach\n");
+    }
+
+    #[test]
+    fn invalid_interpreter_inputs_fail_before_installation() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        // Run the actual infallible fixture constructor in an isolated
+        // test process. Never change the parent test suite's environment.
+        if std::env::args().nth(1).as_deref() == Some("fixture-path") {
+            let _product = Product::new("invalid", "http://127.0.0.1:1/v1", json!({}));
+            return;
+        }
+        for variable in ["CODEDIVE_KIT_PYTHON", "CODEDIVE_KIT_LIBRARY"] {
+            for malformed in [true, false] {
+                let path = if malformed {
+                    OsString::from_vec(b"/fixture-canary-\xff".to_vec())
+                } else { OsString::from("/fixture-canary") };
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["fixture-path", "--exact", "prime::tests::invalid_interpreter_inputs_fail_before_installation"])
+                    .env_remove("CODEDIVE_KIT_PYTHON").env_remove("CODEDIVE_KIT_LIBRARY")
+                    .env(variable, path).env("CODEDIVE_BIN", "/no-client-in-this-test")
+                    .output().unwrap();
+                let diagnostic = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(2));
+                assert!(diagnostic.contains(variable));
+                assert!(!diagnostic.contains("fixture-canary") && !diagnostic.contains("panicked"));
+                assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-canary"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_list_reply_cannot_supply_a_live_session() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::{net::UnixListener, process::CommandExt};
+        use std::time::Duration;
+
+        if std::env::args().nth(1).as_deref() == Some("serve") {
+            let listener = UnixListener::bind("door.sock").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            for failed in [false, true] {
+                let end = Instant::now() + Duration::from_secs(5);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((peer, _)) => break peer,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                            std::thread::sleep(Duration::from_millis(2)),
+                        Err(e) => panic!("fixture accept failed: {e}"),
+                    }
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = String::new();
+                BufReader::new(&socket).read_line(&mut request).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&request).unwrap()["op"], "list");
+                let mut reply = json!({"pid": std::process::id(), "sessions": [{"activeSessionId": "live-test"}]});
+                if failed {
+                    reply["type"] = json!("error");
+                    reply["message"] = json!("failed");
+                }
+                writeln!(socket, "{reply}").unwrap();
+            }
+            return;
+        }
+        let product = Product::new("failed-list", "http://127.0.0.1:1/v1", json!({}));
+        let mut peer = Command::new(std::env::current_exe().unwrap()).arg0(binary())
+            .args(["serve", "--exact", "prime::tests::failed_list_reply_cannot_supply_a_live_session"])
+            .current_dir(&product.root).stdout(Stdio::null()).spawn().unwrap();
+        let ready = until(3.0, || product.socket().exists());
+        let listed = product.list();
+        let failed = product.list();
+        let status = peer.wait().unwrap();
+        let _ = std::fs::remove_file(product.socket());
+        assert!(ready && status.success());
+        assert_eq!(listed, vec![json!({"activeSessionId": "live-test"})]);
+        assert!(failed.is_empty(), "an explicit error reported a live session");
     }
 
     #[test]
