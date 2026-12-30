@@ -1,0 +1,217 @@
+#![dialect(Rust)]
+
+use super::{Error, Model, document, name, string, token};
+use codedive_json::{Kind, quote};
+use codedive_message::{BlockKind, Content, Message, Role, StopReason};
+use std::collections::BTreeSet;
+
+// Prime's short identifier uses two wrapping accumulators over UTF-16 code units.
+fn short_id(text: &str) -> String {
+    fn digits(mut n: u32) -> String {
+        let mut s = String::new();
+        loop {
+            s.push(char::from_digit(n % 36, 36).unwrap());
+            n /= 36;
+            if n == 0 { return s.chars().rev().collect(); }
+        }
+    }
+    let mut a = 0xdead_beefu32;
+    let mut b = 0x41c6_ce57u32;
+    for unit in text.encode_utf16() {
+        a = (a ^ u32::from(unit)).wrapping_mul(2_654_435_761);
+        b = (b ^ u32::from(unit)).wrapping_mul(1_597_334_677);
+    }
+    let mix = |x: u32, y: u32| (x ^ (x >> 16)).wrapping_mul(2_246_822_507)
+        ^ (y ^ (y >> 13)).wrapping_mul(3_266_489_909);
+    a = mix(a, b);
+    b = mix(b, a);
+    format!("{}{}", digits(b), digits(a))
+}
+
+fn normalized(raw: &str) -> String {
+    let mut id: String = raw.chars().take(64).map(|c| {
+        if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }
+    }).collect();
+    while id.ends_with('_') { id.pop(); }
+    id
+}
+
+fn unique(preferred: String, prefix: &str, used: &mut BTreeSet<String>) -> String {
+    if token(&preferred) && used.insert(preferred.clone()) { return preferred; }
+    let mut index = used.len();
+    loop {
+        let id = format!("{}_{}", prefix, index);
+        if used.insert(id.clone()) { return id; }
+        index += 1;
+    }
+}
+
+fn input_text(s: &str) -> String {
+    format!(r#"{{"type":"input_text","text":{}}}"#, quote(s))
+}
+
+fn content(msg: Message<'_>, model: &Model, tool: bool) -> Result<String, Error> {
+    let mut parts = Vec::new();
+    let mut lines = Vec::new();
+    let mut image = false;
+    match msg.content().ok_or(Error::Invalid("content"))? {
+        Content::Text(s) => parts.push(input_text(&s)),
+        Content::Blocks(blocks) => for block in blocks.iter() {
+            if let Some(media) = block.image() {
+                if model.images {
+                    let mime = media.mime_type().filter(|s| s.starts_with("image/") && !s.contains(','))
+                        .ok_or(Error::Invalid("image mime"))?;
+                    let data = media.data().ok_or(Error::Invalid("image data"))?;
+                    let url = format!("data:{};base64,{}", mime, data);
+                    parts.push(format!(r#"{{"type":"input_image","detail":"auto","image_url":{}}}"#, quote(&url)));
+                    image = true;
+                    continue;
+                }
+            }
+            let text = match block.kind() {
+                BlockKind::Text => block.text().ok_or(Error::Invalid("text"))?,
+                BlockKind::Image => "(see attached image)".to_string(),
+                BlockKind::Video => "(video omitted: this provider does not support video input)".to_string(),
+                _ => block.value().raw().to_string(),
+            };
+            if tool { lines.push(text); } else { parts.push(input_text(&text)); }
+        }
+    }
+    if tool {
+        let text = lines.join("\n");
+        if !image { return Ok(quote(&text)); }
+        if !text.is_empty() { parts.insert(0, input_text(&text)); }
+    }
+    Ok(format!("[{}]", parts.join(",")))
+}
+
+fn assistant(text: &str, signature: Option<String>, used: &mut BTreeSet<String>, index: usize) -> String {
+    let mut id = format!("msg_{}", index);
+    let mut status = "completed".to_string();
+    let mut phase = String::new();
+    let mut content = format!(r#"[{{"type":"output_text","text":{},"annotations":[]}}]"#, quote(text));
+    if let Some(s) = signature {
+        if let Ok(doc) = document(&s) {
+            let v = doc.root();
+            if v.get("v").and_then(|n| n.unsigned()) == Some(1) {
+                if let Ok(value) = name(v, "id") { id = value; }
+                if let Ok(p) = string(v, "phase") {
+                    if matches!(p.as_str(), "commentary" | "final_answer") {
+                        phase = format!(r#","phase":{}"#, quote(&p));
+                    }
+                }
+                if let Some(parts) = v.get("content").filter(|p| p.kind() == Kind::Array && !p.is_empty()) {
+                    let mut joined = String::new();
+                    let valid = parts.items().all(|part| {
+                        let key = match string(part, "type").as_deref() {
+                            Ok("output_text") => "text",
+                            Ok("refusal") => "refusal",
+                            _ => return false,
+                        };
+                        if let Ok(value) = string(part, key) { joined.push_str(&value); true } else { false }
+                    });
+                    if valid && joined == text {
+                        content = parts.raw().to_string();
+                        if string(v, "status").as_deref() == Ok("incomplete") { status = "incomplete".to_string(); }
+                    }
+                }
+            }
+        } else if token(&s) { id = s; }
+    }
+    if id.len() > 64 { id = format!("msg_{}", short_id(&id)); }
+    let id = unique(id, "msg", used);
+    format!(r#"{{"type":"message","role":"assistant","id":{},"status":{},"content":{}{}}}"#,
+        quote(&id), quote(&status), content, phase)
+}
+
+fn result(id: &str, output: &str) -> String {
+    format!(r#"{{"type":"function_call_output","call_id":{},"output":{}}}"#, quote(id), output)
+}
+
+pub(super) fn append(items: &mut Vec<String>, model: &Model, history: &[Message<'_>]) -> Result<(), Error> {
+    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut call_ids = BTreeSet::new();
+    let mut item_ids = BTreeSet::new();
+    for (index, msg) in history.iter().enumerate() {
+        let role = msg.role().ok_or(Error::Invalid("role"))?;
+        if role == Role::BashExecution {
+            if let Some(flag) = msg.value().get("excludeFromContext").filter(|v| v.kind() != Kind::Null) {
+                if flag.boolean().ok_or(Error::Invalid("excludeFromContext"))? { continue; }
+            }
+        }
+        if let Some(tool) = msg.tool_result() {
+            let key = tool.tool_call_id().ok_or(Error::Invalid("toolCallId"))?;
+            if let Some(pos) = pending.iter().position(|(original, _)| original == &key) {
+                let (_, id) = pending.remove(pos);
+                items.push(result(&id, &content(*msg, model, true)?));
+            }
+            continue;
+        }
+        for (_, id) in pending.drain(..) { items.push(result(&id, &quote("No result provided"))); }
+        if role != Role::Assistant {
+            let parts = match role {
+                Role::User | Role::Custom => content(*msg, model, false)?,
+                Role::BranchSummary | Role::CompactionSummary =>
+                    format!("[{}]", input_text(&string(msg.value(), "summary")?)),
+                Role::BashExecution => format!("[{}]", input_text(&format!("$ {}\n{}",
+                    string(msg.value(), "command")?, string(msg.value(), "output")?))),
+                _ => return Err(Error::Invalid("role")),
+            };
+            if parts != "[]" { items.push(format!(r#"{{"role":"user","content":{}}}"#, parts)); }
+            continue;
+        }
+        if matches!(msg.stop_reason(), Some(StopReason::Error | StopReason::Aborted)) { continue; }
+        let same_route = msg.provider().as_deref() == Some(&model.provider) && msg.api().as_deref() == Some(model.api.name());
+        let same_model = same_route && msg.model().as_deref() == Some(&model.id);
+        let Some(Content::Blocks(blocks)) = msg.content() else { return Err(Error::Invalid("assistant content")); };
+        for block in blocks.iter() {
+            match block.kind() {
+                BlockKind::Thinking => {
+                    if same_model {
+                        if let Some(raw) = block.thinking_signature() {
+                            let doc = document(&raw)?;
+                            let item = doc.root();
+                            if string(item, "type")? != "reasoning" || item.members().filter(|(k, _)| k == "type").count() != 1 {
+                                return Err(Error::Invalid("reasoning signature"));
+                            }
+                            // Preserve the original token, including order, escapes, whitespace and future fields.
+                            items.push(item.raw().to_string());
+                        }
+                    } else if block.redacted() != Some(true) {
+                        if let Some(text) = block.thinking().filter(|s| !s.trim().is_empty()) {
+                            items.push(assistant(&text, None, &mut item_ids, index));
+                        }
+                    }
+                }
+                BlockKind::Text => {
+                    let text = block.text().ok_or(Error::Invalid("assistant text"))?;
+                    let sig = if same_route { block.text_signature() } else { None };
+                    items.push(assistant(&text, sig, &mut item_ids, index));
+                }
+                BlockKind::ToolCall => {
+                    let call = block.tool_call().ok_or(Error::Invalid("toolCall"))?;
+                    let Some(tool) = call.name().filter(|s| !s.trim().is_empty()) else { continue; };
+                    if !token(&tool) { return Err(Error::Invalid("tool name")); }
+                    let original = call.id().ok_or(Error::Invalid("tool id"))?;
+                    let (raw_id, item_id) = original.split_once('|').unwrap_or((&original, ""));
+                    let preferred = if same_model && token(raw_id) { raw_id.to_string() } else { normalized(raw_id) };
+                    let id = unique(preferred, "call", &mut call_ids);
+                    let mut extra = String::new();
+                    if !item_id.is_empty() && (same_model || !same_route) {
+                        let value = if !same_route { format!("fc_{}", short_id(item_id)) }
+                            else if item_id.starts_with("fc_") && token(item_id) { item_id.to_string() }
+                            else { normalized(&format!("fc_{}", item_id)) };
+                        extra = format!(r#","id":{}"#, quote(&unique(value, "fc", &mut item_ids)));
+                    }
+                    let args = call.arguments().ok_or(Error::Invalid("arguments"))?;
+                    items.push(format!(r#"{{"type":"function_call","call_id":{},"name":{},"arguments":{}{}}}"#,
+                        quote(&id), quote(&tool), quote(args.raw()), extra));
+                    pending.push((original, id));
+                }
+                _ => return Err(Error::Invalid("assistant block")),
+            }
+        }
+    }
+    for (_, id) in pending { items.push(result(&id, &quote("No result provided"))); }
+    Ok(())
+}

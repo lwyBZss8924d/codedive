@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+
+use super::{Api, Decoder, Error, document, history, name, object, optional, token};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::Message;
+
+pub struct Model {
+    pub api: Api,
+    pub provider: String,
+    pub id: String,
+    pub base_url: String,
+    pub reasoning: bool,
+    pub images: bool,
+}
+
+impl Model {
+    pub fn new(api: Api, provider: &str, id: &str) -> Self {
+        Self { api, provider: provider.to_string(), id: id.to_string(), base_url: String::new(),
+            reasoning: true, images: true }
+    }
+
+    pub fn select(config: Value<'_>, provider: &str, id: &str) -> Result<Self, Error> {
+        let entry = object(config, "providers")?.get(provider).ok_or(Error::Invalid("provider"))?;
+        let item = entry.get("models").ok_or(Error::Invalid("models"))?.items()
+            .find(|v| v.get("id").and_then(|x| x.text()).as_deref() == Some(id))
+            .ok_or(Error::Invalid("model"))?;
+        let api = item.get("api").or_else(|| entry.get("api")).and_then(|v| v.text()).ok_or(Error::UnsupportedApi)?;
+        let mut model = Self::new(Api::parse(&api)?, provider, id);
+        model.base_url = optional(item, "baseUrl")?.or(optional(entry, "baseUrl")?).unwrap_or_default();
+        model.reasoning = match item.get("reasoning") {
+            Some(v) => v.boolean().ok_or(Error::Invalid("reasoning"))?,
+            None => false,
+        };
+        model.images = match item.get("input") {
+            Some(v) if v.kind() == Kind::Array => v.items().any(|a| a.text().as_deref() == Some("image")),
+            None => false,
+            _ => return Err(Error::Invalid("input")),
+        };
+        Ok(model)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ToolChoice<'a> { Auto, None, Required, Function(&'a str) }
+
+pub struct Options<'a> {
+    pub system: Option<&'a str>,
+    pub tools: Option<Value<'a>>,
+    pub tool_choice: Option<ToolChoice<'a>>,
+    pub max_output_tokens: Option<u64>,
+    pub effort: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub prompt_cache_key: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub stream: bool,
+    pub account_id: Option<&'a str>,
+    pub deployment: Option<&'a str>,
+    pub api_version: Option<&'a str>,
+    pub entra: bool,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self {
+            system: None, tools: None, tool_choice: None, max_output_tokens: None, effort: None, summary: None,
+            prompt_cache_key: None, session_id: None, stream: true, account_id: None, deployment: None,
+            api_version: None, entra: false,
+        }
+    }
+}
+
+// Deliberately no Debug. Only the transport should see the headers.
+pub struct Request<'a> {
+    pub method: &'static str,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Document,
+    model: &'a Model,
+}
+
+impl<'a> Request<'a> {
+    pub fn decoder(&self, timestamp_ms: u64) -> Decoder<'a> { Decoder::new(self.model, timestamp_ms) }
+}
+
+fn visible(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| (33..=126).contains(&b))
+}
+
+// Produce only the origin-form target. The transport validates and connects to the configured origin.
+fn endpoint(model: &Model, options: &Options<'_>) -> Result<(String, bool), Error> {
+    let base = model.base_url.trim_end_matches('/');
+    if !base.is_empty() && (!visible(base) || base.contains(['?', '#', '\\', '@']) || base.starts_with("//")) {
+        return Err(Error::Invalid("baseUrl"));
+    }
+    let (host, path) = if let Some(rest) = base.strip_prefix("https://").or_else(|| base.strip_prefix("http://")) {
+        let end = rest.find('/').unwrap_or(rest.len());
+        if end == 0 { return Err(Error::Invalid("baseUrl")); }
+        (&rest[..end], &rest[end..])
+    } else if base.is_empty() || base.starts_with('/') {
+        ("", base)
+    } else { return Err(Error::Invalid("baseUrl")); };
+    if path.starts_with("//") || path.split('/').any(|p| p == "." || p == "..") {
+        return Err(Error::Invalid("baseUrl"));
+    }
+    let host = host.split(':').next().unwrap_or("").trim_end_matches('.').to_ascii_lowercase();
+    let azure = host.is_empty() || host.ends_with(".openai.azure.com") || host.ends_with(".cognitiveservices.azure.com");
+    let prefix = match model.api {
+        Api::Azure if azure && matches!(path, "" | "/openai") => "/openai/v1",
+        Api::OpenAI if base.is_empty() => "/v1",
+        Api::Codex if base.is_empty() => "/backend-api",
+        _ => path,
+    };
+    let mut result = prefix.to_string();
+    if model.api == Api::Codex && !prefix.ends_with("/codex") && !prefix.ends_with("/codex/responses") {
+        result.push_str("/codex");
+    }
+    if !result.ends_with("/responses") { result.push_str("/responses"); }
+    if model.api == Api::Azure {
+        let version = options.api_version.unwrap_or("v1");
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            return Err(Error::Invalid("api-version"));
+        }
+        result.push_str("?api-version=");
+        result.push_str(version);
+    }
+    let subscription = model.api == Api::Codex && result.to_ascii_lowercase().starts_with("/backend-api/")
+        && (host.is_empty() || host == "chatgpt.com" || host.ends_with(".chatgpt.com"));
+    Ok((result, subscription))
+}
+
+fn headers(api: Api, key: &str, opts: &Options<'_>, stream: bool) -> Result<Vec<(String, String)>, Error> {
+    if !visible(key) { return Err(Error::Invalid("credential")); }
+    let mut fields = Vec::new();
+    let mut add = |k: &str, v: &str| fields.push((k.to_string(), v.to_string()));
+    add("Content-Type", "application/json");
+    add("Accept", if stream { "text/event-stream" } else { "application/json" });
+    if api == Api::Azure && !opts.entra { add("api-key", key); }
+    else { add("Authorization", &format!("Bearer {}", key)); }
+    if api == Api::Codex {
+        let account = opts.account_id.filter(|s| visible(s)).ok_or(Error::Invalid("account"))?;
+        add("chatgpt-account-id", account);
+        add("originator", "codedive");
+        add("OpenAI-Beta", "responses=experimental");
+        add("User-Agent", &format!("codedive/0.1.0 ({}; {})", std::env::consts::OS, std::env::consts::ARCH));
+    }
+    if api != Api::Azure {
+        if let Some(id) = opts.session_id {
+            if !visible(id) { return Err(Error::Invalid("session")); }
+            add("session_id", id);
+            add("x-client-request-id", id);
+        }
+    }
+    Ok(fields)
+}
+
+fn developer_input(model: &str) -> bool {
+    let bare = model.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let Some(version) = bare.strip_prefix("gpt-") else { return false; };
+    let mut numbers = version.split(['-', '_']).next().unwrap_or("").split('.');
+    let major = numbers.next().unwrap_or("").parse::<u32>().unwrap_or(0);
+    let minor = numbers.next().unwrap_or("").parse::<u32>().unwrap_or(0);
+    major > 6 || (major == 6 && minor >= 2)
+}
+
+fn tools(body: &mut String, opts: &Options<'_>, codex: bool) -> Result<(), Error> {
+    let mut encoded = Vec::new();
+    let mut names = Vec::new();
+    if let Some(tools) = opts.tools {
+        if tools.kind() != Kind::Array { return Err(Error::Invalid("tools")); }
+        for tool in tools.items() {
+            let n = name(tool, "name")?;
+            if !token(&n) || names.contains(&n) { return Err(Error::Invalid("tool name")); }
+            let description = optional(tool, "description")?.unwrap_or_default();
+            let parameters = object(tool, "parameters")?;
+            let strict = match tool.get("strict") {
+                None => false,
+                Some(v) => v.boolean().ok_or(Error::Invalid("strict"))?,
+            };
+            encoded.push(format!(r#"{{"type":"function","name":{},"description":{},"parameters":{},"strict":{}}}"#,
+                quote(&n), quote(&description), parameters.raw(), strict));
+            names.push(n);
+        }
+    }
+    if !encoded.is_empty() { body.push_str(&format!(r#","tools":[{}]"#, encoded.join(","))); }
+    let choice = match opts.tool_choice {
+        Some(ToolChoice::Function(n)) if names.iter().any(|s| s == n) =>
+            format!(r#"{{"type":"function","name":{}}}"#, quote(n)),
+        Some(ToolChoice::Required) if !names.is_empty() => quote("required"),
+        Some(ToolChoice::Auto) => quote("auto"),
+        Some(ToolChoice::None) => quote("none"),
+        None if codex => quote("auto"),
+        None => return Ok(()),
+        _ => return Err(Error::Invalid("tool choice")),
+    };
+    body.push_str(&format!(r#","tool_choice":{}"#, choice));
+    Ok(())
+}
+
+pub fn request<'a>(model: &'a Model, messages: &[Message<'_>], opts: &Options<'_>, key: &str) -> Result<Request<'a>, Error> {
+    let (path, subscription) = endpoint(model, opts)?;
+    let codex = model.api == Api::Codex;
+    let stream = codex || opts.stream;
+    let headers = headers(model.api, key, opts, stream)?;
+    if model.api != Api::Azure && (opts.entra || opts.deployment.is_some() || opts.api_version.is_some()) {
+        return Err(Error::Invalid("Azure options"));
+    }
+    let wire_model = opts.deployment.unwrap_or(&model.id);
+    if model.provider.trim().is_empty() || model.id.trim().is_empty() || wire_model.trim().is_empty() {
+        return Err(Error::Invalid("model"));
+    }
+    let mut body = format!(r#"{{"model":{},"store":false,"stream":{},"include":["reasoning.encrypted_content"]"#,
+        quote(wire_model), stream);
+    let mut input = Vec::new();
+    if codex {
+        body.push_str(r#","text":{"verbosity":"low"},"parallel_tool_calls":true"#);
+        let guidance = quote(opts.system.unwrap_or("You are a helpful assistant."));
+        if developer_input(&model.id) {
+            input.push(format!(r#"{{"role":"developer","content":[{{"type":"input_text","text":{}}}]}}"#, guidance));
+        } else {
+            body.push_str(&format!(r#","instructions":{}"#, guidance));
+        }
+    } else if let Some(system) = opts.system {
+        let role = if model.reasoning { "developer" } else { "system" };
+        input.push(format!(r#"{{"role":"{}","content":{}}}"#, role, quote(system)));
+    }
+    history::append(&mut input, model, messages)?;
+    body.push_str(&format!(r#","input":[{}]"#, input.join(",")));
+    tools(&mut body, opts, codex)?;
+    if let Some(limit) = opts.max_output_tokens {
+        if limit == 0 { return Err(Error::Invalid("max_output_tokens")); }
+        if !codex { body.push_str(&format!(r#","max_output_tokens":{}"#, limit)); }
+    }
+    if let Some(cache) = opts.prompt_cache_key.or(opts.session_id) {
+        body.push_str(&format!(r#","prompt_cache_key":{}"#, quote(cache)));
+    }
+    if opts.effort.is_some() || opts.summary.is_some() {
+        let effort = opts.effort.unwrap_or("medium");
+        let summary = opts.summary.unwrap_or("auto");
+        if !token(effort) || !matches!(summary, "auto" | "concise" | "detailed") {
+            return Err(Error::Invalid("reasoning"));
+        }
+        let id = model.id.to_ascii_lowercase();
+        if !(subscription && effort.eq_ignore_ascii_case("none") && (id.contains("astra") || id.contains("sol"))) {
+            body.push_str(&format!(r#","reasoning":{{"effort":{},"summary":{}}}"#, quote(effort), quote(summary)));
+        }
+    }
+    body.push('}');
+    Ok(Request { method: "POST", path, headers, body: document(&body)?, model })
+}

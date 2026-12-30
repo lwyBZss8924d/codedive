@@ -1,0 +1,451 @@
+#![dialect(Rust)]
+
+//! Frame SSE independently of read boundaries and assemble indexed output items.
+
+use super::{Api, Decoder, Error, Reply, document, name, object, optional, response::Assembly, string, token};
+use codedive_json::{Kind, Value, quote};
+
+const EVENT_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delta {
+    Start,
+    Text(usize, String),
+    Thinking(usize, String),
+    ToolStart { index: usize, id: String, name: String },
+    InputJson(usize, String),
+    BlockStop(usize),
+    Error,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field { Text, Refusal, Summary, Reasoning, Arguments }
+
+impl Field {
+    fn item(self) -> &'static str {
+        match self {
+            Self::Text | Self::Refusal => "message",
+            Self::Summary | Self::Reasoning => "reasoning",
+            Self::Arguments => "function_call",
+        }
+    }
+}
+
+struct Part {
+    field: Field,
+    index: usize,
+    data: String,
+    done: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Item {
+    kind: String,
+    id: Option<String>,
+    pub call_id: Option<String>,
+    tool: Option<String>,
+    unfinished_tool: bool,
+    started: bool,
+    parts: Vec<Part>,
+    signature: Option<String>,
+    encrypted: bool,
+    closed: bool,
+}
+
+fn bind(slot: &mut Option<String>, value: Value<'_>, key: &'static str) -> Result<(), Error> {
+    if let Some(next) = optional(value, key)? {
+        if next.is_empty() || slot.as_ref().is_some_and(|old| *old != next) { return Err(Error::Invalid(key)); }
+        *slot = Some(next);
+    }
+    Ok(())
+}
+
+impl Item {
+    pub fn is_tool(&self) -> bool { self.kind == "function_call" }
+
+    fn expect(&mut self, kind: &str) -> Result<(), Error> {
+        if self.kind.is_empty() { self.kind = kind.to_string(); }
+        if self.kind != kind { return Err(Error::Invalid("output item type")); }
+        Ok(())
+    }
+
+    fn key(&self) -> Result<String, Error> {
+        let call = self.call_id.as_deref().ok_or(Error::Invalid("call_id"))?;
+        if call.contains('|') || self.id.as_ref().is_some_and(|s| s.contains('|')) {
+            return Err(Error::Invalid("compound id"));
+        }
+        Ok(match &self.id {
+            Some(id) => format!("{}|{}", call, id),
+            None => call.to_string(),
+        })
+    }
+
+    // A done event is a snapshot, never a second copy of the deltas.
+    fn update(&mut self, index: usize, field: Field, part: usize, text: String,
+        snapshot: bool, done: bool, out: &mut Vec<Delta>) -> Result<(), Error> {
+        self.expect(field.item())?;
+        let at = self.parts.iter().position(|p| p.index == part && p.field == field);
+        let pos = match at {
+            Some(i) => i,
+            None => {
+                self.parts.push(Part { field, index: part, data: String::new(), done: false });
+                self.parts.len() - 1
+            }
+        };
+        let current = &mut self.parts[pos];
+        let delta = if snapshot {
+            if text.is_empty() && !current.data.is_empty() {
+                current.done |= done;
+                return Ok(());
+            }
+            text.strip_prefix(&current.data).ok_or(Error::Invalid("inconsistent snapshot"))?.to_string()
+        } else { text };
+        if current.done && !delta.is_empty() { return Err(Error::Invalid("completed part")); }
+        current.done |= done;
+        if !delta.is_empty() {
+            current.data.push_str(&delta);
+            out.push(match field {
+                Field::Text | Field::Refusal => Delta::Text(index, delta),
+                Field::Summary | Field::Reasoning => Delta::Thinking(index, delta),
+                Field::Arguments => Delta::InputJson(index, delta),
+            });
+        }
+        Ok(())
+    }
+
+    // Some gateways omit indices. A new part advances only its own sequence.
+    fn position(&self, event: Value<'_>, summary: bool, added: bool) -> Result<usize, Error> {
+        let key = if summary { "summary_index" } else { "content_index" };
+        if let Some(n) = index(event, key)? { return Ok(n); }
+        match self.parts.iter().rev().find(|part| (part.field == Field::Summary) == summary) {
+            Some(last) if added => last.index.checked_add(1).ok_or(Error::Invalid(key)),
+            Some(last) => Ok(last.index),
+            None => Ok(0),
+        }
+    }
+
+    fn part(&mut self, index: usize, position: usize, value: Value<'_>, done: bool,
+        out: &mut Vec<Delta>) -> Result<(), Error> {
+        let field = match name(value, "type")?.as_str() {
+            "summary_text" => Field::Summary,
+            "reasoning_text" => Field::Reasoning,
+            "output_text" => Field::Text,
+            "refusal" => Field::Refusal,
+            _ => return Err(Error::Invalid("content part")),
+        };
+        let key = if field == Field::Refusal { "refusal" } else { "text" };
+        self.update(index, field, position, optional(value, key)?.unwrap_or_default(), true, done, out)
+    }
+
+    pub fn snapshot(&mut self, index: usize, value: Value<'_>, done: bool,
+        out: &mut Vec<Delta>) -> Result<(), Error> {
+        self.expect(&name(value, "type")?)?;
+        bind(&mut self.id, value, "id")?;
+        match self.kind.as_str() {
+            "message" | "reasoning" => {
+                let reasoning = self.kind == "reasoning";
+                if !reasoning && optional(value, "role")?.is_some_and(|s| s != "assistant") {
+                    return Err(Error::Invalid("assistant role"));
+                }
+                for key in ["summary", "content"] {
+                    let Some(parts) = value.get(key).filter(|v| v.kind() != Kind::Null) else { continue; };
+                    if parts.kind() != Kind::Array { return Err(Error::Invalid(key)); }
+                    for (n, part) in parts.items().enumerate() { self.part(index, n, part, done, out)?; }
+                }
+                if reasoning {
+                    let encrypted = optional(value, "encrypted_content")?.is_some();
+                    if (encrypted && !self.closed) || (!self.encrypted && (done || encrypted)) {
+                        self.signature = Some(value.raw().to_string());
+                        self.encrypted = encrypted;
+                    }
+                } else if let Some(id) = &self.id {
+                    let mut signature = format!(r#"{{"v":1,"id":{}"#, quote(id));
+                    for key in ["phase", "status", "content"] {
+                        if let Some(field) = value.get(key) {
+                            signature.push_str(&format!(",\"{}\":{}", key, field.raw()));
+                        }
+                    }
+                    signature.push('}');
+                    if !self.closed { self.signature = Some(signature); }
+                }
+            }
+            "function_call" => {
+                if done && optional(value, "status")?.is_some_and(|s| s != "completed") {
+                    self.unfinished_tool = true;
+                }
+                bind(&mut self.call_id, value, "call_id")?;
+                bind(&mut self.tool, value, "name")?;
+                if !self.started && self.call_id.is_some() {
+                    if let Some(tool) = &self.tool {
+                        out.push(Delta::ToolStart { index, id: self.key()?, name: tool.clone() });
+                        self.started = true;
+                    }
+                }
+                if let Some(args) = optional(value, "arguments")? {
+                    self.update(index, Field::Arguments, 0, args, true, done, out)?;
+                }
+            }
+            // Provider-managed items have no executable common tool call.
+            "web_search_call" | "file_search_call" | "code_interpreter_call" | "image_generation_call" => {}
+            _ => return Err(Error::Invalid("output item")),
+        }
+        if done && !self.closed {
+            self.closed = true;
+            out.push(Delta::BlockStop(index));
+        }
+        Ok(())
+    }
+
+    fn joined(&self, field: Field) -> String {
+        let parts: Vec<_> = self.parts.iter().filter(|p| p.field == field).map(|p| p.data.as_str()).collect();
+        parts.join("\n\n")
+    }
+
+    pub fn block(mut self) -> Result<Option<String>, Error> {
+        self.parts.sort_by_key(|p| p.index);
+        match self.kind.as_str() {
+            "message" | "reasoning" => {
+                let (kind, value, key) = if self.kind == "reasoning" {
+                    let summary = self.joined(Field::Summary);
+                    let text = if summary.is_empty() { self.joined(Field::Reasoning) } else { summary };
+                    ("thinking", text, "thinkingSignature")
+                } else {
+                    let mut text = String::new();
+                    for part in &self.parts { text.push_str(&part.data); }
+                    ("text", text, "textSignature")
+                };
+                let mut block = format!(r#"{{"type":"{}","{}":{}"#, kind, kind, quote(&value));
+                if let Some(signature) = self.signature {
+                    block.push_str(&format!(",\"{}\":{}", key, quote(&signature)));
+                }
+                block.push('}');
+                Ok(Some(block))
+            }
+            "function_call" => {
+                if self.unfinished_tool { return Err(Error::Invalid("unfinished function call")); }
+                let tool = self.tool.as_deref().filter(|s| token(s)).ok_or(Error::Invalid("tool name"))?;
+                let part = self.parts.first().ok_or(Error::Invalid("arguments"))?;
+                if !self.closed && !part.done { return Err(Error::Truncated); }
+                let args = document(&part.data)?;
+                if args.root().kind() != Kind::Object { return Err(Error::Invalid("arguments")); }
+                // Literal line feeds can occur only in whitespace of validated JSON.
+                Ok(Some(format!(r#"{{"type":"toolCall","id":{},"name":{},"arguments":{}}}"#,
+                    quote(&self.key()?), quote(tool), args.root().raw().replace('\n', " "))))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+fn index(value: Value<'_>, key: &'static str) -> Result<Option<usize>, Error> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(v) => v.unsigned().and_then(|n| usize::try_from(n).ok()).map(Some).ok_or(Error::Invalid(key)),
+    }
+}
+
+#[derive(Default)]
+struct Framing {
+    line: Vec<u8>,
+    cr: bool,
+    started: bool,
+    event: String,
+    data: String,
+}
+
+pub struct Stream<'a> {
+    decoder: Decoder<'a>,
+    sse: Framing,
+    state: Assembly,
+    last: Option<usize>,
+    in_progress: bool,
+    failing: bool,
+    terminal: bool,
+    ended: bool,
+    fault: Option<Error>,
+}
+
+impl<'a> Stream<'a> {
+    pub(super) fn new(decoder: Decoder<'a>) -> Self {
+        Self { decoder, sse: Framing::default(), state: Assembly::default(), last: None,
+            in_progress: false, failing: false, terminal: false, ended: false, fault: None }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, Error> {
+        if let Some(error) = self.fault { return Err(error); }
+        let mut out = Vec::new();
+        for &byte in bytes {
+            let skip = self.sse.cr && byte == b'\n';
+            self.sse.cr = byte == b'\r';
+            if skip { continue; }
+            let step = if self.sse.cr || byte == b'\n' {
+                self.line(&mut out)
+            } else if self.sse.line.len() >= EVENT_LIMIT + 9 {
+                Err(Error::Invalid("SSE line length"))
+            } else {
+                self.sse.line.push(byte);
+                Ok(())
+            };
+            if let Err(error) = step {
+                self.fault = Some(error);
+                return Err(error);
+            }
+        }
+        Ok(out)
+    }
+
+    fn line(&mut self, out: &mut Vec<Delta>) -> Result<(), Error> {
+        let bytes = std::mem::take(&mut self.sse.line);
+        let mut line = std::str::from_utf8(&bytes).map_err(|_| Error::Invalid("SSE UTF-8"))?;
+        if !self.sse.started {
+            self.sse.started = true;
+            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        }
+        if line.is_empty() {
+            let name = std::mem::take(&mut self.sse.event);
+            let data = std::mem::take(&mut self.sse.data);
+            return self.dispatch(&name, &data, out);
+        }
+        let (key, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        if key == "event" { self.sse.event = value.to_string(); }
+        if key == "data" {
+            if !self.sse.data.is_empty() { self.sse.data.push('\n'); }
+            if self.sse.data.len() + value.len() > EVENT_LIMIT { return Err(Error::Invalid("SSE event length")); }
+            self.sse.data.push_str(value);
+        }
+        Ok(())
+    }
+
+    /// Use this instead of push when the HTTP layer has already framed the events.
+    pub fn event(&mut self, name: &str, data: &str) -> Result<Vec<Delta>, Error> {
+        if let Some(error) = self.fault { return Err(error); }
+        let mut out = Vec::new();
+        if let Err(error) = self.dispatch(name, data, &mut out) {
+            self.fault = Some(error);
+            return Err(error);
+        }
+        Ok(out)
+    }
+
+    fn dispatch(&mut self, label: &str, data: &str, out: &mut Vec<Delta>) -> Result<(), Error> {
+        if data.trim().is_empty() { return Ok(()); }
+        if self.ended { return Err(Error::Invalid("data after DONE")); }
+        if data.trim() == "[DONE]" { self.ended = true; return Ok(()); }
+        if data.len() > EVENT_LIMIT { return Err(Error::Invalid("SSE event length")); }
+        let doc = document(data)?;
+        let event = doc.root();
+        let kind = name(event, "type")?;
+        if !label.is_empty() && label != "message" && label != kind { return Err(Error::Invalid("SSE event type")); }
+        if self.terminal || (self.failing && kind != "response.failed") { return Err(Error::Invalid("event after stop")); }
+        match kind.as_str() {
+            "response.created" | "response.queued" | "response.in_progress" => {
+                let response = object(event, "response")?;
+                let status = optional(response, "status")?;
+                let phase = status.as_deref().unwrap_or(&kind["response.".len()..]);
+                match phase {
+                    "created" if status.is_none() => {}
+                    "queued" if !self.in_progress && kind != "response.in_progress" => {}
+                    "in_progress" if kind != "response.queued" => self.in_progress = true,
+                    _ => return Err(Error::Invalid("response status")),
+                }
+                self.state.observe(response)?;
+                if kind == "response.created" { out.push(Delta::Start); }
+            }
+            "error" => {
+                self.state.failed(event, self.decoder.timestamp)?;
+                self.failing = true;
+                out.push(Delta::Error);
+            }
+            "response.completed" | "response.done" | "response.incomplete" | "response.failed" | "response.cancelled" => {
+                let response = object(event, "response")?;
+                let suffix = &kind["response.".len()..];
+                if suffix == "done" && self.decoder.model.api != Api::Codex {
+                    return Err(Error::Invalid("response.done"));
+                }
+                let reported = optional(response, "status")?;
+                // Codex aliases all three terminal labels. Its response carries the actual stop.
+                let status = if self.decoder.model.api == Api::Codex && matches!(suffix, "done" | "completed" | "incomplete") {
+                    reported.as_deref().unwrap_or(if suffix == "done" { "completed" } else { suffix })
+                }
+                    else if reported.as_deref().is_some_and(|s| s != suffix) { return Err(Error::Invalid("response status")); }
+                    else { suffix };
+                self.state.complete(response, status, self.decoder.timestamp, out)?;
+                self.terminal = true;
+                out.push(Delta::Done);
+            }
+            _ => self.fragment(event, &kind, out)?,
+        }
+        Ok(())
+    }
+
+    fn fragment(&mut self, event: Value<'_>, kind: &str, out: &mut Vec<Delta>) -> Result<(), Error> {
+        let explicit = index(event, "output_index")?;
+        let added = kind == "response.output_item.added";
+        let snapshot = added || kind == "response.output_item.done";
+        let mut id = None;
+        bind(&mut id, event, "item_id")?;
+        if snapshot { bind(&mut id, object(event, "item")?, "id")?; }
+        let found = id.as_ref().and_then(|id| self.state.items.iter()
+            .find(|(_, item)| item.id.as_ref() == Some(id)).map(|(i, _)| *i));
+        if explicit.is_some() && found.is_some() && explicit != found { return Err(Error::Invalid("output_index")); }
+        let i = match explicit.or(found) {
+            Some(i) => i,
+            None if added || (snapshot && self.last.and_then(|k| self.state.items.get(&k)).is_some_and(|v| v.closed)) =>
+                match self.state.items.keys().next_back() {
+                    Some(last) => last.checked_add(1).ok_or(Error::Invalid("output_index"))?,
+                    None => 0,
+                },
+            None => self.last.unwrap_or(0),
+        };
+        if snapshot {
+            let value = object(event, "item")?;
+            if added && self.state.items.contains_key(&i) { return Err(Error::Invalid("duplicate output item")); }
+            let item = self.state.items.entry(i).or_default();
+            if item.closed { return Err(Error::Invalid("duplicate item completion")); }
+            bind(&mut item.id, event, "item_id")?;
+            item.snapshot(i, value, !added, out)?;
+            self.last = Some(i);
+            return Ok(());
+        }
+        let done = kind.ends_with(".done");
+        let field = match kind {
+            "response.output_text.delta" | "response.output_text.done" => Field::Text,
+            "response.refusal.delta" | "response.refusal.done" => Field::Refusal,
+            "response.reasoning_summary_text.delta" | "response.reasoning_summary_text.done" => Field::Summary,
+            "response.reasoning_text.delta" | "response.reasoning_text.done" => Field::Reasoning,
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => Field::Arguments,
+            "response.content_part.added" | "response.content_part.done" |
+            "response.reasoning_summary_part.added" | "response.reasoning_summary_part.done" => {
+                let item = self.state.items.entry(i).or_default();
+                if item.closed { return Err(Error::Invalid("closed item")); }
+                bind(&mut item.id, event, "item_id")?;
+                self.last = Some(i);
+                let part = item.position(event, kind.contains("summary"), !done)?;
+                return item.part(i, part, object(event, "part")?, done, out);
+            }
+            _ if kind.starts_with("response.") || kind == "ping" || self.decoder.model.api == Api::Codex => return Ok(()),
+            _ => return Err(Error::Invalid("event type")),
+        };
+        let item = self.state.items.entry(i).or_default();
+        if item.closed { return Err(Error::Invalid("closed item")); }
+        bind(&mut item.id, event, "item_id")?;
+        let part = item.position(event, field == Field::Summary, false)?;
+        let key = match field {
+            _ if !done => "delta",
+            Field::Arguments => "arguments",
+            Field::Refusal => "refusal",
+            _ => "text",
+        };
+        self.last = Some(i);
+        item.update(i, field, part, string(event, key)?, done, done, out)
+    }
+
+    pub fn finish(self) -> Result<Reply, Error> {
+        if let Some(error) = self.fault { return Err(error); }
+        if !self.terminal && !self.failing { return Err(Error::Truncated); }
+        if !self.sse.line.is_empty() || !self.sse.data.is_empty() { return Err(Error::Truncated); }
+        self.state.reply(self.decoder)
+    }
+}

@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+use codedive_json::{Document, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind { Quota, RateLimit, Server, Timeout, Rejected, Unknown }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl Failure {
+    pub fn retryable(self) -> bool {
+        matches!(self.kind, FailureKind::RateLimit | FailureKind::Server | FailureKind::Timeout)
+    }
+
+    pub(super) fn merge(self, other: Self) -> Self {
+        let kind = if self.kind == FailureKind::Quota || other.kind == FailureKind::Unknown {
+            self.kind
+        } else { other.kind };
+        Self { kind, retry_after_ms: self.retry_after_ms.max(other.retry_after_ms) }
+    }
+}
+
+fn delay(raw: &str, scale: u64) -> Option<u64> {
+    let (whole, frac) = raw.trim().split_once('.').unwrap_or((raw.trim(), ""));
+    if !whole.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) { return None; }
+    let mut result = whole.parse::<u64>().ok()?.checked_mul(scale)?;
+    let mut place = scale;
+    for b in frac.bytes() {
+        place /= 10;
+        if place == 0 && b != b'0' { return result.checked_add(1); }
+        result = result.checked_add(u64::from(b - b'0') * place)?;
+    }
+    Some(result)
+}
+
+// IMF-fixdate. Use caller time so recorded retries are repeatable.
+fn date_ms(raw: &str) -> Option<u64> {
+    let fields: Vec<_> = raw.split_whitespace().collect();
+    if fields.len() != 6 || !fields[0].ends_with(',') || fields[5] != "GMT" { return None; }
+    let day = fields[1].parse::<u64>().ok()?;
+    let year = fields[3].parse::<u64>().ok()?;
+    let mut clock = fields[4].split(':');
+    let h = clock.next()?.parse::<u64>().ok()?;
+    let m = clock.next()?.parse::<u64>().ok()?;
+    let s = clock.next()?.parse::<u64>().ok()?;
+    if clock.next().is_some() || !(1970..=9999).contains(&year) || h >= 24 || m >= 60 || s >= 60 { return None; }
+    let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    let month = months.iter().position(|name| name.eq_ignore_ascii_case(fields[2]))?;
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let feb = 28 + leaps(year) - leaps(year - 1);
+    let lengths = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > lengths[month] { return None; }
+    let days = (year - 1970) * 365 + leaps(year - 1) - leaps(1969) + lengths[..month].iter().sum::<u64>() + day - 1;
+    Some((((days * 24 + h) * 60 + m) * 60 + s) * 1000)
+}
+
+pub fn retry_after_ms(headers: &[(&str, &str)], now_ms: u64) -> Option<u64> {
+    let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|p| p.1);
+    if let Some(ms) = header("retry-after-ms").and_then(|v| delay(v, 1)) { return Some(ms); }
+    let raw = header("retry-after")?;
+    delay(raw, 1000).or_else(|| date_ms(raw).map(|ms| ms.saturating_sub(now_ms)))
+}
+
+pub fn http_failure(status: u16, headers: &[(&str, &str)], body: &[u8], now_ms: u64) -> Failure {
+    let doc = Document::parse_bytes(body).ok();
+    let mut failure = classify(status as u64, doc.as_ref().map(Document::root), now_ms);
+    failure.retry_after_ms = failure.retry_after_ms.max(retry_after_ms(headers, now_ms));
+    failure
+}
+
+pub(super) fn classify(status: u64, event: Option<Value<'_>>, now_ms: u64) -> Failure {
+    use FailureKind::*;
+    let mut kind = match status {
+        429 => RateLimit,
+        408 | 409 => Timeout,
+        500..=599 => Server,
+        400..=499 => Rejected,
+        _ => Unknown,
+    };
+    let mut retry_after_ms = None;
+    if let Some(value) = event {
+        let err = value.get("error").unwrap_or(value);
+        for obj in [value, err] {
+            for key in ["code", "type"] {
+                let Some(code) = obj.get(key).and_then(|n| n.text()) else { continue; };
+                if matches!(code.as_str(), "insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached" |
+                    "usage_limit_reached" | "usage_not_included" | "billing_not_active") {
+                    kind = Quota;
+                } else if !matches!(kind, Quota | Rejected) {
+                    kind = match code.as_str() {
+                        "invalid_request_error" | "authentication_error" | "content_filter" | "invalid_api_key" => Rejected,
+                        "rate_limit_exceeded" | "rate_limit_error" => RateLimit,
+                        "server_error" | "api_error" | "overloaded_error" | "service_unavailable" => Server,
+                        "timeout" | "timeout_error" => Timeout,
+                        _ => kind,
+                    };
+                }
+            }
+            if let Some(t) = obj.get("resets_at").and_then(|n| n.unsigned()) {
+                retry_after_ms = retry_after_ms.max(Some(t.saturating_mul(1000).saturating_sub(now_ms)));
+            }
+        }
+    }
+    Failure { kind, retry_after_ms }
+}
