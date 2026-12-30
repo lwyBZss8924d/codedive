@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+use codedive_factory_runner::{Child, Dispatcher, Session, Source};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Error, ErrorKind, Result, Write};
+use std::path::Path;
+
+const TWO: &str = r#"{
+  "run":{},
+  "states":[
+    {"id":"first","entry":true,"subagent":{"prompt":"plan"},"outputs":[{"name":"note","type":"text"}]},
+    {"id":"second","subagent":{"prompt":"review {note}"},"inputs":[{"name":"note","type":"text","from":"first.note"}]}
+  ],
+  "transitions":[{"from":"first","to":"second"}]
+}"#;
+
+const FAN: &str = r#"{
+  "run":{"max_parallel":2},
+  "states":[
+    {"id":"source","entry":true,"subagent":{"prompt":"list"},"outputs":[{"name":"xs","type":"json"}]},
+    {"id":"map","inputs":[{"name":"x","type":"json","from":"source.xs"}],
+     "foreach":{"over":"x","max":3},"subagent":{"prompt":"item {x}"},"outputs":[{"name":"v","type":"json"}]},
+    {"id":"side","subagent":{"prompt":"check"}},
+    {"id":"join","subagent":{"prompt":"finish"},"inputs":[{"name":"vs","type":"json","from":"map.v"}]},
+    {"id":"loop","subagent":{"prompt":"repeat"},"max_entries":3,"outputs":[{"name":"again","type":"json"}]}
+  ],
+  "transitions":[{"from":"source","to":"map"},{"from":"source","to":"side"},
+    {"from":["map","side"],"to":"join"},{"from":"join","to":"loop"},
+    {"from":"loop","to":"loop","when":{"output":"again","op":"eq","value":true}}]
+}"#;
+
+struct Probe<'a> {
+    root: &'a Path,
+    mode: &'a str,
+    order: Vec<String>,
+    inflight: usize,
+    peak: usize,
+}
+
+impl Dispatcher for Probe<'_> {
+    fn submit(&mut self, child: &Child<'_>) -> Result<()> {
+        let state = child.state;
+        if state == "second" {
+            assert!(self.root.join("first").exists());
+            assert_eq!(child.prompt.as_deref(), Some("review ready"));
+        }
+        if state == "map" {
+            assert_eq!(child.prompt.as_deref(), Some(["item A", "item B", "item C"][child.index]));
+        }
+        if state == "join" {
+            assert_eq!(child.inputs.root().get("vs").unwrap().raw(), "[0,1,2]");
+            assert_eq!(self.inflight, 0);
+        }
+        if state == "first" || state == "second" {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(self.root.join(state))?;
+            file.write_all(child.key.as_bytes())?;
+            file.sync_all()?;
+        }
+        self.inflight += 1;
+        self.peak = self.peak.max(self.inflight);
+        self.order.push(state.to_string());
+        Ok(())
+    }
+
+    fn collect(&mut self, key: &str) -> Result<String> {
+        self.inflight -= 1;
+        let mut parts = key.split('/');
+        Ok(match parts.nth(1).unwrap() {
+            "first" => r#"{"note":"ready"}"#.to_string(),
+            "source" => r#"{"xs":["A","B","C"]}"#.to_string(),
+            "map" => format!(r#"{{"v":{}}}"#, parts.last().unwrap()),
+            "loop" => r#"{"again":true}"#.to_string(),
+            _ => "{}".to_string(),
+        })
+    }
+
+    fn settled(&mut self, state: &str, _: u64) -> Result<()> {
+        if state == "first" {
+            match self.mode {
+                "pause" => {
+                    println!("first committed");
+                    io::stdout().flush()?;
+                    io::stdin().read_line(&mut String::new())?;
+                }
+                "session" => return Err(Error::new(ErrorKind::Interrupted, "session stopped")),
+                "python" => self.mode = "detached",
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn exercise(root: &Path, mode: &str) -> Result<()> {
+    let mut host = Probe { root, mode, order: Vec::new(), inflight: 0, peak: 0 };
+    let mut session = Session::default();
+    session.settings(Source::Project, r#"{"factory":{"enabled":true}}"#);
+    let error = session.run(root, "m65", TWO, &mut host).err().unwrap();
+    assert!(error.to_string().contains("/factory on"));
+    assert!(host.order.is_empty());
+    session.command("/factory on")?;
+    if mode == "fan" {
+        let report = session.run(root, "fan", FAN, &mut host)?;
+        assert_eq!(host.order.join(","), "source,map,map,map,side,join,loop,loop,loop");
+        assert_eq!((report.entries, report.children, report.blocked, host.peak), (7, 9, 1, 2));
+        println!("fan-out 3, peak 2, join 1, bounded loop 3");
+        return Ok(());
+    }
+    if mode == "session" {
+        let error = session.run(root, "m65", TWO, &mut host).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+        assert_eq!(host.order.join(","), "first");
+        session = Session::default();
+        session.command("/factory on")?;
+    } else if mode != "resume" {
+        session.run(root, "m65", TWO, &mut host)?;
+        if mode == "python" {
+            assert_eq!(host.mode, "detached");
+        }
+    }
+    let report = session.resume(root, "m65", &mut host)?;
+    assert_eq!((report.entries, report.children), (2, 2));
+    assert_eq!(host.order.join(","), if mode == "resume" { "second" } else { "first,second" });
+    for state in ["first", "second"] {
+        assert_eq!(fs::read_to_string(root.join(state))?, format!("m65/{state}/0/0"));
+    }
+    println!("{mode} OFF refused, first and second once");
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.len() == 2 && matches!(args[0].as_str(), "pause" | "resume") {
+        return exercise(Path::new(&args[1]), &args[0]);
+    }
+    if !args.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "expected [pause|resume DIR]"));
+    }
+    for mode in ["python", "session", "fan"] {
+        let dir = std::env::temp_dir().join(format!("factory-probe-{}-{mode}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = exercise(&dir, mode);
+        fs::remove_dir_all(&dir)?;
+        result?;
+    }
+    Ok(())
+}

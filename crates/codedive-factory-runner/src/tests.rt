@@ -1,0 +1,325 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::quote;
+use std::fs;
+use std::path::PathBuf;
+
+const ONE: &str = r#"{"states":[{"id":"a","entry":true,"subagent":{"prompt":"work"}}]}"#;
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("factory-runner-{}-{name}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn session() -> Session {
+    let mut session = Session::default();
+    session.command("/factory on").unwrap();
+    session
+}
+
+#[derive(Default)]
+struct Host {
+    jobs: BTreeMap<String, String>,
+    order: Vec<String>,
+    prompts: Vec<String>,
+    outputs: BTreeMap<String, String>,
+    looked: usize,
+    fault: &'static str,
+}
+
+impl Dispatcher for Host {
+    fn submit(&mut self, child: &Child<'_>) -> Result<()> {
+        if self.fault == "before" {
+            return Err(invalid("stopped before admission"));
+        }
+        self.order.push(child.state.to_string());
+        self.prompts.push(child.prompt.clone().unwrap_or_default());
+        let result = self.outputs.get(child.state).cloned().unwrap_or_else(|| "{}".to_string());
+        assert!(self.jobs.insert(child.key.clone(), result).is_none());
+        if self.fault == "after" {
+            return Err(invalid("lost acknowledgement"));
+        }
+        Ok(())
+    }
+
+    fn lookup(&mut self, key: &str) -> Result<Admission> {
+        self.looked += 1;
+        if self.fault == "unknown" {
+            return Ok(Admission::Unknown);
+        }
+        Ok(if self.jobs.contains_key(key) { Admission::Accepted } else { Admission::Absent })
+    }
+
+    fn collect(&mut self, key: &str) -> Result<String> {
+        if self.fault == key {
+            return Err(invalid("lost result"));
+        }
+        Ok(self.jobs[key].clone())
+    }
+}
+
+#[test]
+fn authority_is_user_only_and_checked_before_io() {
+    let tmp = Temp::new("authority");
+    let mut host = Host::default();
+    let mut s = Session::default();
+    for raw in ["{", r#"{"factory":{"enabled":"true"}}"#, r#"{"factory":{"enabled":true,"enabled":true}}"#] {
+        s.settings(Source::User, raw);
+        s.settings(Source::Project, r#"{"factory":{"enabled":true}}"#);
+        let err = s.run(&tmp.0, "job", "malformed", &mut host).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("/factory on"));
+        assert!(!tmp.0.join("job").exists());
+    }
+    s.settings(Source::User, r#"{"factory":{"enabled":true}}"#);
+    s.settings(Source::Project, "{}");
+    s.run(&tmp.0, "job", ONE, &mut host).unwrap();
+    s.command("/factory off").unwrap();
+    assert_eq!(s.resume(&tmp.0, "job", &mut host).err().unwrap().kind(), ErrorKind::PermissionDenied);
+    assert!(s.command("/factory on extra").is_err());
+    assert_eq!(host.order.len(), 1);
+}
+
+#[test]
+fn interrupted_admission_must_be_reconciled_and_never_guessed() {
+    let tmp = Temp::new("retry");
+    for fault in ["before", "after", "lost/a/0/0"] {
+        let id = if fault.contains('/') { "lost" } else { fault };
+        let mut host = Host { fault, ..Host::default() };
+        assert!(session().run(&tmp.0, id, ONE, &mut host).is_err());
+        let dir = tmp.0.join(id);
+        assert!(fs::read_to_string(dir.join("1.step")).unwrap().contains("intent"));
+        assert!(!dir.join("2.step").exists());
+        host.fault = "unknown";
+        let attempts = host.order.len();
+        assert_eq!(session().resume(&tmp.0, id, &mut host).err().unwrap().kind(), ErrorKind::WouldBlock);
+        assert_eq!(host.order.len(), attempts);
+        host.fault = "";
+        assert_eq!(session().resume(&tmp.0, id, &mut host).unwrap().children, 1);
+        assert_eq!(host.looked, 2);
+        let bytes = fs::read(dir.join("2.step")).unwrap();
+        fs::write(dir.join(".staging"), "torn unpublished bytes").unwrap();
+        session().resume(&tmp.0, id, &mut host).unwrap();
+        assert_eq!(host.order.len(), 1);
+        assert_eq!(host.looked, 2);
+        assert_eq!(fs::read(dir.join("2.step")).unwrap(), bytes);
+        assert!(!dir.join(".staging").exists());
+    }
+}
+
+#[test]
+fn replay_rejects_missing_reordered_or_corrupt_records_and_duplicate_runs() {
+    let tmp = Temp::new("journal");
+    for id in ["gap", "swap", "damage", "tail"] {
+        let mut host = Host::default();
+        session().run(&tmp.0, id, ONE, &mut host).unwrap();
+        assert!(session().run(&tmp.0, id, ONE, &mut host).is_err());
+        let dir = tmp.0.join(id);
+        let result = dir.join("2.step");
+        match id {
+            "gap" => fs::remove_file(result).unwrap(),
+            "swap" => {
+                fs::copy(dir.join("1.step"), result).unwrap();
+            }
+            "damage" => fs::write(result, "aaa\n{}").unwrap(),
+            _ => fs::write(dir.join("5.step"), "extra").unwrap(),
+        }
+        assert!(session().resume(&tmp.0, id, &mut host).is_err());
+        assert_eq!(host.order.len(), 1);
+    }
+}
+
+#[test]
+fn private_session_lock_and_path_boundaries() {
+    let tmp = Temp::new("lock");
+    let mut host = Host::default();
+    for id in ["", "..", "../outside", "a/b", "/absolute"] {
+        assert!(session().run(&tmp.0, id, ONE, &mut host).is_err());
+    }
+    std::os::unix::fs::symlink(&tmp.0, tmp.0.join("link")).unwrap();
+    assert!(session().resume(&tmp.0, "link", &mut host).is_err());
+    session().run(&tmp.0, "job", ONE, &mut host).unwrap();
+    let lock = Journal::open(&tmp.0, "job", false).unwrap();
+    assert_eq!(session().resume(&tmp.0, "job", &mut host).err().unwrap().kind(), ErrorKind::WouldBlock);
+    drop(lock);
+    session().resume(&tmp.0, "job", &mut host).unwrap();
+    assert_eq!(host.order.len(), 1);
+}
+
+const FLOW: &str = r#"{
+    "run":{"max_parallel":2},"params":{"topic":"design"},
+    "states":[
+      {"id":"start","entry":true,"subagent":{"prompt":"Study {topic}"}},
+      {"id":"a","subagent":{"prompt":"write"},"outputs":[{"name":"note","type":"text"}]},
+      {"id":"b","subagent":{"prompt":"check"}},
+      {"id":"join","subagent":{"prompt":"read {note}"},"inputs":[{"name":"note","type":"text","from":"a.note"}],
+       "outputs":[{"name":"answer","type":"json"}],
+       "emit":{"outputs":[{"name":"answer","type":"verdict"}],"records":{"verdict":[["vote","enum(ok, no)"]]}}},
+      {"id":"end","subagent":{"prompt":"done"}}
+    ],
+    "transitions":[{"from":"start","to":"a"},{"from":"start","to":"b"},{"from":["a","b"],"to":"join"},
+      {"from":"join","to":"end","when":{"output":"answer","path":"vote","op":"eq","value":"ok"}},
+      {"from":"join","to":"start","when":{"output":"answer","path":"vote","op":"eq","value":"no"}}]
+}"#;
+
+#[test]
+fn nested_routes_join_once_and_check_emitted_types() {
+    let tmp = Temp::new("routes");
+    for vote in ["ok", "no", "bad"] {
+        let mut host = Host::default();
+        host.outputs.insert("a".into(), r#"{"note":"{topic}"}"#.into());
+        host.outputs.insert("join".into(), format!(r#"{{"answer":{{"vote":{}}}}}"#, quote(vote)));
+        let wrapped = format!(r#"{{"name":"example","spec":{FLOW}}}"#);
+        let result = session().run(&tmp.0, vote, &wrapped, &mut host);
+        match vote {
+            "ok" => assert_eq!(result.unwrap().entries, 5),
+            "no" => assert_eq!(result.unwrap().blocked, 1),
+            _ => assert!(result.is_err()),
+        }
+        assert_eq!(host.order.join(","), if vote == "ok" { "start,a,b,join,end" } else { "start,a,b,join" });
+        assert_eq!(host.prompts[0], "Study design");
+        assert_eq!(host.prompts[3], "read {topic}");
+    }
+}
+
+#[test]
+fn invalid_graphs_fail_before_dispatch() {
+    let tmp = Temp::new("bad");
+    let mut host = Host::default();
+    for graph in [
+        FLOW.replace(r#"["a","b"]"#, r#"["a","a"]"#),
+        FLOW.replace("a.note", "a.missing"),
+        FLOW.replace(r#""name":"answer","type":"verdict""#, r#""name":"missing","type":"verdict""#),
+        FLOW.replace(r#""to":"a""#, r#""to":"unknown""#),
+        FLOW.replace(r#""op":"eq""#, r#""op":"bad""#),
+        FLOW.replace(r#""entry":true"#, r#""entry":"true""#),
+        FLOW.replace(r#""entry":true"#, r#""entry":true,"max_entries":0"#),
+        FLOW.replace(r#""entry":true"#, r#""entry":false"#),
+    ] {
+        assert!(session().run(&tmp.0, "bad", &graph, &mut host).is_err());
+        assert!(!tmp.0.join("bad").exists());
+    }
+    assert!(host.order.is_empty());
+}
+
+#[test]
+fn guard_truth_table_preserves_json_types_and_integer_precision() {
+    for (a, op, b, expected) in [
+        ("9007199254740993", "gt", "9007199254740992", true),
+        ("1.0", "eq", "1", true),
+        ("true", "eq", "1", false),
+        ("null", "exists", "null", true),
+        ("-1.4", "lte", "-1.5", false),
+        ("0.001", "gte", "1e-3", true),
+        ("-1", "lt", "-0", true),
+        ("true", "ne", "false", true),
+        (r#"["a","b"]"#, "contains", r#"["b","a"]"#, true),
+        (r#""abc""#, "contains", r#"["a","bc"]"#, true),
+    ] {
+        let g = parse(&format!(r#"{{"output":"port","op":"{op}","value":{b}}}"#)).unwrap();
+        let v = parse(&format!(r#"{{"port":{a}}}"#)).unwrap();
+        assert_eq!(matches_guard(g.root(), v.root()).unwrap(), expected);
+        assert!(!matches_guard(g.root(), parse("{}").unwrap().root()).unwrap());
+    }
+}
+
+const MAP: &str = r#"{
+    "nodes":[
+      {"id":"s","subagent":"list","outputs":[{"name":"items","type":"json"}]},
+      {"id":"m","depends_on":["s"],"subagent":"do {x}","inputs":[{"name":"x","type":"json","from":"s.items"}],
+       "foreach":{"over":"x","max":2},"outputs":[{"name":"out","type":"text"},{"name":"nums","type":"json"}]},
+      {"id":"j","depends_on":["s","m"],"subagent":"join"}
+    ]}"#;
+
+#[test]
+fn fanout_recovers_partial_batch_and_keeps_item_order() {
+    let tmp = Temp::new("batch");
+    let mut host = Host { fault: "map/m/0/1", ..Host::default() };
+    host.outputs.insert("s".into(), r#"{"items":["first","second","third"]}"#.into());
+    host.outputs.insert("m".into(), r#"{"out":"a","nums":1}"#.into());
+    assert!(session().run(&tmp.0, "map", MAP, &mut host).is_err());
+    assert_eq!(host.order.join(","), "s,m,m");
+    host.jobs.insert("map/m/0/1".into(), r#"{"out":"b","nums":2}"#.into());
+    host.fault = "";
+    let r = session().resume(&tmp.0, "map", &mut host).unwrap();
+    assert_eq!(r.truncated, 1);
+    assert_eq!(host.order.join(","), "s,m,m,j");
+    assert_eq!(host.looked, 1);
+    assert_eq!(host.prompts[1], "do first");
+    assert_eq!(host.prompts[2], "do second");
+    let values = r.outputs["m"].root();
+    assert_eq!(values.get("out").unwrap().text().unwrap(), "a\n\nb");
+    assert_eq!(values.get("nums").unwrap().raw(), "[1,2]");
+}
+
+#[test]
+fn empty_fanout_is_settled_and_excess_children_never_launch() {
+    let tmp = Temp::new("empty");
+    let mut host = Host::default();
+    host.outputs.insert("s".into(), r#"{"items":[]}"#.into());
+    let r = session().run(&tmp.0, "empty", MAP, &mut host).unwrap();
+    assert_eq!(host.order.join(","), "s,j");
+    assert_eq!(r.outputs["m"].root().get("nums").unwrap().raw(), "[]");
+    host.outputs.insert("s".into(), r#"{"items":[1,2]}"#.into());
+    let capped = MAP.replace(r#""nodes""#, r#""run":{"max_children":2},"nodes""#);
+    assert!(session().run(&tmp.0, "limited", &capped, &mut host).is_err());
+    assert_eq!(host.order.join(","), "s,j,s");
+}
+
+#[test]
+fn join_waits_for_reentry_and_limits_count_initial_entry() {
+    let tmp = Temp::new("loop");
+    let graph = r#"{"states":[{"id":"a","entry":true,"subagent":"left"},
+        {"id":"b","entry":true,"max_entries":3,"subagent":"right"},{"id":"c","subagent":"done"}],
+        "transitions":[{"from":["a","b"],"to":"c"},{"from":"b","to":"b"}]}"#;
+    let mut host = Host::default();
+    let report = session().run(&tmp.0, "bounded", graph, &mut host).unwrap();
+    assert_eq!(host.order.join(","), "a,b,b,b,c");
+    assert_eq!((report.transitions, report.blocked), (3, 1));
+    let graph = graph.replace(r#""states""#, r#""run":{"max_transitions":1},"states""#);
+    let capped = session().run(&tmp.0, "cap", &graph, &mut host).unwrap();
+    assert_eq!((capped.transitions, capped.entries), (1, 3));
+    assert!(!capped.outputs.contains_key("c"));
+}
+
+#[test]
+fn intent_precedes_admission_and_previous_settlement_precedes_next_intent() {
+    struct Inspector(PathBuf);
+    impl Dispatcher for Inspector {
+        fn submit(&mut self, child: &Child<'_>) -> Result<()> {
+            let read = |seq| fs::read_to_string(self.0.join(format!("{seq}.step"))).unwrap();
+            let n = 1 + child.entry * 3;
+            let intent = read(n);
+            assert!(intent.contains(r#""kind":"intent""#) && intent.contains(&child.key));
+            assert!(!self.0.join(format!("{}.step", n + 1)).exists());
+            if child.entry == 0 {
+                assert_eq!(child.inputs.root().get("prev").unwrap().kind(), Kind::Null);
+            } else {
+                assert!(read(n - 2).contains(r#""kind":"result""#));
+                assert!(read(n - 1).contains(r#""kind":"settled""#));
+                assert_eq!(child.prompt.as_deref(), Some("last 42"));
+            }
+            Ok(())
+        }
+        fn collect(&mut self, _: &str) -> Result<String> {
+            Ok(r#"{"value":42}"#.into())
+        }
+    }
+    let tmp = Temp::new("intent");
+    let graph = r#"{"states":[{"id":"a","subagent":{"prompt":"last {prev}"},"entry":true,"max_entries":2,
+      "inputs":[{"name":"prev","type":"json","from":"a.value","optional":true}],
+      "outputs":[{"name":"value","type":"json"}]}],"transitions":[{"from":"a","to":"a"}]}"#;
+    let mut inspector = Inspector(tmp.0.join("job"));
+    let result = session().run(&tmp.0, "job", graph, &mut inspector).unwrap();
+    assert_eq!(result.children, 2);
+}

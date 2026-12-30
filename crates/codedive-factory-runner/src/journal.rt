@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+use super::{invalid, parse};
+use codedive_json::{Document, quote};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{Error, ErrorKind, Result, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+// One locked directory per run. The only replaceable bytes are unpublished staging data.
+pub struct Journal {
+    path: PathBuf,
+    directory: File,
+    cursor: u64,
+    count: u64,
+}
+
+fn checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |a, &b| (a ^ u64::from(b)).wrapping_mul(0x100000001b3))
+}
+
+impl Journal {
+    pub fn open(root: &Path, id: &str, new: bool) -> Result<Self> {
+        if !super::identifier(id) {
+            return Err(invalid("invalid factory run id"));
+        }
+        let path = root.join(id);
+        if new {
+            DirBuilder::new().mode(0o700).create(&path)?;
+            File::open(root)?.sync_all()?;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+            return Err(invalid("expected private run directory"));
+        }
+        let directory = File::open(&path)?;
+        match directory.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::new(ErrorKind::WouldBlock, "factory run busy")),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        let mut count = 0;
+        let mut last = 0;
+        for item in fs::read_dir(&path)? {
+            let item = item?;
+            let name = item.file_name().into_string().map_err(|_| invalid("bad journal filename"))?;
+            let meta = fs::symlink_metadata(item.path())?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(invalid("invalid journal file"));
+            }
+            if name == ".staging" {
+                fs::remove_file(item.path())?;
+                continue;
+            }
+            let index = name
+                .strip_suffix(".step")
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| invalid("unexpected journal entry"))?;
+            if name != format!("{index}.step") {
+                return Err(invalid("invalid journal index"));
+            }
+            count += 1;
+            last = last.max(index);
+        }
+        if (count > 0 && count - 1 != last) || (!new && count == 0) {
+            return Err(invalid("missing factory journal record"));
+        }
+        directory.sync_all()?;
+        Ok(Self { path, directory, cursor: 0, count })
+    }
+
+    pub fn position(&self) -> u64 {
+        self.cursor
+    }
+
+    pub fn take(&mut self, kind: &str, key: &str) -> Result<Option<Document>> {
+        if self.cursor == self.count {
+            return Ok(None);
+        }
+        let record = fs::read_to_string(self.path.join(format!("{}.step", self.cursor)))?;
+        let (sum, raw) = record.split_once('\n').ok_or_else(|| invalid("incomplete journal record"))?;
+        if sum != format!("{:016x}", checksum(raw.as_bytes())) {
+            return Err(invalid("journal checksum mismatch"));
+        }
+        let doc = parse(raw)?;
+        let v = doc.root();
+        if v.get("seq").and_then(|v| v.unsigned()) != Some(self.cursor)
+            || v.get("kind").and_then(|v| v.text()).as_deref() != Some(kind)
+            || v.get("key").and_then(|v| v.text()).as_deref() != Some(key)
+        {
+            return Err(invalid("factory journal does not match execution"));
+        }
+        let data = v.get("data").ok_or_else(|| invalid("missing journal data"))?;
+        self.cursor += 1;
+        parse(data.raw()).map(Some)
+    }
+
+    pub fn append(&mut self, kind: &str, key: &str, data: &str) -> Result<()> {
+        if self.cursor != self.count {
+            return Err(invalid("unconsumed journal records"));
+        }
+        let raw =
+            format!(r#"{{"seq":{},"kind":{},"key":{},"data":{}}}"#, self.cursor, quote(kind), quote(key), data);
+        let tmp = self.path.join(".staging");
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        writeln!(file, "{:016x}", checksum(raw.as_bytes()))?;
+        file.write_all(raw.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(tmp, self.path.join(format!("{}.step", self.cursor)))?;
+        self.directory.sync_all()?;
+        self.cursor += 1;
+        self.count += 1;
+        Ok(())
+    }
+
+    // Returns true only for a new record that has reached durable storage.
+    pub fn record(&mut self, kind: &str, key: &str, data: &str) -> Result<bool> {
+        if let Some(saved) = self.take(kind, key)? {
+            if saved.raw() != data {
+                return Err(invalid("factory replay diverged"));
+            }
+            return Ok(false);
+        }
+        self.append(kind, key, data)?;
+        Ok(true)
+    }
+
+    pub fn finish(&mut self, id: &str) -> Result<()> {
+        self.record("finished", id, "null")?;
+        if self.cursor != self.count {
+            return Err(invalid("records after factory completion"));
+        }
+        Ok(())
+    }
+}
