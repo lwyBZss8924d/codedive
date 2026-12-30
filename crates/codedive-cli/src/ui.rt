@@ -1,0 +1,466 @@
+//! The launcher supervises the tty and observes the manager. The foreground
+//! screen connects directly to its session, so manager loss cannot end a turn.
+
+use crate::{catalog, config, door, registry, viewport::View};
+use codedive_json::{Document, Value, quote};
+use codedive_sys::{guard, service, terminal};
+use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const FRAME: Duration = Duration::from_millis(16);
+const INPUT_ACK: Duration = Duration::from_secs(4);
+const MAX_EVENT: usize = 128 * 1024 * 1024;
+
+fn bad() -> io::Error { io::Error::other("invalid terminal session or options") }
+fn string(row: Value<'_>, field: &str) -> Option<String> { row.get(field)?.text() }
+
+struct Target {
+    root: PathBuf,
+    socket: PathBuf,
+    id: Option<String>,
+    defaults: Vec<String>,
+}
+
+impl Target {
+    fn attach(&self, mut remote: UnixStream) -> io::Result<()> {
+        // The screen acknowledges the actual first frame before any startup I/O.
+        remote.read_exact(&mut [0u8; 1])?;
+        let (record, mut manager) = match door::exchange(&self.socket, &self.root, "attach",
+                                                         self.id.as_deref(), &self.defaults) {
+            Ok(pair) => pair,
+            Err(error) => {
+                writeln!(remote, "{{\"error\":{}}}", quote(&error.to_string()))?;
+                return Ok(());
+            }
+        };
+        writeln!(remote, "{}", record)?;
+        manager.set_read_timeout(None)?;
+        let _ = manager.read(&mut [0u8; 1]);
+        Ok(())
+    }
+}
+
+pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
+    let (socket, words) = match args {
+        [flag, path, tail @ ..] if matches!(flag.as_str(), "--socket" | "--daemon-socket") =>
+            (Some(PathBuf::from(path)), tail),
+        _ => (None, args),
+    };
+    let explicit = words.first().is_some_and(|s| s == "ui");
+    let interactive = terminal::is_terminal(0) && terminal::is_terminal(1);
+    if !explicit {
+        if !interactive || words.iter().any(|s| matches!(s.as_str(), "--print" | "-p" | "--no-session")) {
+            return Ok(None);
+        }
+        if let Some(first) = words.first() {
+            if !matches!(first.as_str(), "--provider" | "--model" | "--resume" | "--base-url" | "--local" |
+                         "--sync" | "--catalog" | "--thinking" | "--offline" | "--system-prompt") {
+                return Ok(None);
+            }
+        }
+    }
+    if !interactive { return Err(io::Error::other("ui requires a terminal for input and output")); }
+    let mut tail = if explicit { &words[1..] } else { words };
+    let root = if explicit && tail.first().is_some_and(|s| !s.starts_with('-')) {
+        let path = PathBuf::from(&tail[0]);
+        tail = &tail[1..];
+        path
+    } else { config::session_dir()? };
+    let socket = socket.unwrap_or_else(|| root.join("door.sock"));
+    if !socket.is_absolute() || !root.is_absolute() { return Err(bad()); }
+    let mut screen = vec![String::from("__screen"), root.to_str().ok_or_else(bad)?.to_string()];
+    let mut id = None;
+    let mut options = Vec::new();
+    let mut args = tail.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--sync" | "--catalog" => screen.push(arg.clone()),
+            "--resume" if id.is_none() => id = Some(args.next().filter(|s| !s.is_empty()).ok_or_else(bad)?.clone()),
+            "--offline" => options.push(arg.clone()),
+            "--local" | "--model" | "--provider" | "--base-url" | "--thinking" | "--system-prompt" => {
+                options.push(arg.clone());
+                options.push(args.next().ok_or_else(bad)?.clone());
+            }
+            _ if !explicit => return Ok(None),
+            _ => return Err(bad()),
+        }
+    }
+    let target = Target { root, socket, id, defaults: door::options(&options)? };
+    guard::run(&screen, move |channel| { let _ = target.attach(channel); }).map(Some)
+}
+
+struct Link {
+    socket: UnixStream,
+    incoming: Vec<u8>,
+    outgoing: Vec<u8>,
+    written: usize,
+}
+
+impl Link {
+    fn from_guard(remote: &UnixStream) -> io::Result<Self> {
+        let line = registry::read_record(remote, 128 * 1024)?;
+        let doc = Document::parse(&line).map_err(|_| bad())?;
+        if let Some(reason) = string(doc.root(), "error") { return Err(io::Error::other(reason)); }
+        let path = string(doc.root(), "socket").ok_or_else(bad)?;
+        let socket = registry::address(Path::new(&path))?;
+        if doc.root().get("pid").and_then(Value::unsigned) != Some(service::peer_pid(&socket)? as u64) {
+            return Err(io::Error::other("session process changed"));
+        }
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket, incoming: Vec::new(), outgoing: Vec::new(), written: 0 })
+    }
+
+    fn send(&mut self, message: &str) -> io::Result<()> {
+        if message.len() >= 128 * 1024 || self.outgoing.len() > 256 * 1024 {
+            return Err(io::Error::other("prompt too long or session busy"));
+        }
+        self.outgoing.extend_from_slice(message.as_bytes());
+        self.outgoing.push(b'\n');
+        self.flush()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        while self.written < self.outgoing.len() {
+            match self.socket.write(&self.outgoing[self.written..]) {
+                Ok(0) => return Err(io::Error::other("session closed")),
+                Ok(n) => self.written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.outgoing.clear();
+        self.written = 0;
+        Ok(())
+    }
+
+    fn receive(&mut self, ui: &mut Ui) -> io::Result<()> {
+        let mut bytes = [0u8; 32768];
+        for _ in 0..16 {
+            let n = match self.socket.read(&mut bytes) {
+                Ok(0) => return Err(io::Error::other("session disconnected")),
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let mut start = 0;
+            for (i, &b) in bytes[..n].iter().enumerate() {
+                if b != b'\n' { continue; }
+                self.incoming.extend_from_slice(&bytes[start..i]);
+                let doc = Document::parse_bytes(&self.incoming).map_err(|_| bad())?;
+                ui.event(doc.root())?;
+                self.incoming.clear();
+                start = i + 1;
+            }
+            self.incoming.extend_from_slice(&bytes[start..n]);
+            if self.incoming.len() > MAX_EVENT { return Err(bad()); }
+        }
+        Ok(())
+    }
+}
+
+struct Ui {
+    root: PathBuf,
+    report: bool,
+    view: View,
+    draft: Editor,
+    pending: bool,
+    deadline: Option<Instant>,
+    keys: VecDeque<Action>,
+    turn: u64,
+    stop: bool,
+    quit: bool,
+    dirty: bool,
+}
+
+impl Ui {
+    fn new(root: PathBuf, report: bool) -> Self {
+        Self {
+            root, report, view: View::default(), draft: Editor::new(), pending: false, deadline: None,
+            keys: VecDeque::new(), turn: 0, stop: false, quit: false, dirty: true,
+        }
+    }
+
+    fn refused(&mut self, why: String) {
+        self.view.notice = format!("refused: {}", why);
+        self.deadline = None;
+        self.pending = false;
+        // Do not run any later line of an unmarked paste against a
+        // rejected prompt. Keep the first draft available for editing.
+        self.keys.clear();
+        self.dirty = true;
+    }
+
+    fn lost(&mut self, reason: String) {
+        self.view.notice = reason;
+        self.view.running = false;
+        self.view.detached = true;
+        self.deadline = None;
+        self.pending = false;
+        self.keys.clear();
+        self.dirty = true;
+    }
+
+    fn event(&mut self, event: Value<'_>) -> io::Result<()> {
+        self.dirty = true;
+        let turn = event.get("turn").and_then(Value::unsigned).unwrap_or(0);
+        match string(event, "type").as_deref() {
+            Some("snapshot") => {
+                if !self.view.ready {
+                    let model = string(event, "model").unwrap_or_default();
+                    let mut provider = string(event, "provider").unwrap_or_default();
+                    if provider == "custom" || provider.is_empty() {
+                        provider = config::preferred_provider(&self.root).ok().flatten().unwrap_or(provider);
+                    }
+                    match catalog::load(&self.root, &provider, &model, self.report) {
+                        Ok(window) => self.view.window = window,
+                        Err(e) => self.view.notice = format!("catalog: {}", e),
+                    }
+                    self.view.model = model;
+                }
+                self.view.ready = true;
+                self.view.running = string(event, "state").as_deref() != Some("idle");
+                self.turn = turn;
+                self.view.prompt = string(event, "prompt").unwrap_or_default();
+                self.view.answer = string(event, "text").unwrap_or_default();
+                if let Some(error) = string(event, "warning").or_else(|| string(event, "lastError")) {
+                    self.view.notice = error;
+                }
+            }
+            Some("accepted" | "queued") if self.pending => {
+                self.pending = false;
+                self.deadline = None;
+                self.draft.apply(Action::Enter);
+                self.view.notice.clear();
+            }
+            Some("start") => {
+                self.turn = turn;
+                self.view.prompt = string(event, "prompt").unwrap_or_default();
+                self.view.answer.clear();
+                self.view.notice.clear();
+                self.view.running = true;
+            }
+            Some("delta") => {
+                if let Some(piece) = string(event, "text") { self.view.answer.push_str(&piece); }
+            }
+            Some("done") => {
+                self.view.running = false;
+                if let Some(error) = string(event, "error") {
+                    self.view.notice = format!("incomplete: {}", error);
+                } else if event.get("truncated").and_then(Value::boolean) == Some(true) {
+                    self.view.notice = String::from("cut at token limit");
+                }
+            }
+            Some("error") => self.refused(string(event, "message").unwrap_or_else(|| String::from("session error"))),
+            Some("refused" | "warning") => {
+                self.view.notice = string(event, "message").unwrap_or_default();
+            }
+            Some("closing") => return Err(io::Error::other("session closed")),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn actions(&mut self, keys: Vec<Action>) {
+        self.keys.extend(keys);
+        self.apply();
+    }
+
+    fn apply(&mut self) {
+        while !self.pending {
+            let Some(key) = self.keys.pop_front() else { break; };
+            self.dirty = true;
+            match key {
+                Action::Quit if self.draft.text().is_empty() => { self.quit = true; return; }
+                Action::Stop => self.stop = self.view.running,
+                Action::Enter | Action::FollowUp => {
+                    if self.draft.text().trim().is_empty() { continue; }
+                    if self.view.detached {
+                        self.refused(String::from("session is offline, reconnect to check its state"));
+                    } else {
+                        self.pending = true;
+                        self.view.notice = String::from("sending");
+                    }
+                }
+                _ => { self.draft.apply(key); }
+            }
+        }
+    }
+
+    fn send(&mut self, link: &mut Link) -> io::Result<()> {
+        if self.stop {
+            self.stop = false;
+            link.send(&format!("{{\"type\":\"cancel\",\"turn\":{}}}", self.turn))?;
+        }
+        if self.view.ready && self.pending && self.deadline.is_none() {
+            let prompt = self.draft.text();
+            let text = format!("{{\"type\":\"prompt\",\"text\":{}}}", quote(prompt));
+            if text.len() >= 128 * 1024 { self.refused(String::from("prompt exceeds 128 KiB")); }
+            else {
+                link.send(&text)?;
+                self.deadline = Some(Instant::now() + INPUT_ACK);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Tty {
+    input: File,
+    output: File,
+    render: Renderer,
+    size: (u16, u16),
+    bytes: Vec<u8>,
+    offset: usize,
+    decoder: Decoder,
+    escape: Option<Instant>,
+    next: Instant,
+}
+
+impl Tty {
+    fn new(sync: bool) -> io::Result<Self> {
+        // Reopen only our own output descriptor so O_NONBLOCK does not
+        // change the description the invoking shell uses after exit.
+        let name = format!("/proc/{}/fd/1", std::process::id());
+        let output = OpenOptions::new().write(true).custom_flags(0o4000).open(name)?;
+        Ok(Self { input: io::stdin().as_fd().try_clone_to_owned()?.into(), output,
+                  render: Renderer::new(sync), size: (0, 0), bytes: Vec::new(), offset: 0,
+                  decoder: Decoder::new(), escape: None, next: Instant::now() })
+    }
+
+    fn read(&mut self, ui: &mut Ui) -> io::Result<()> {
+        let mut bytes = [0u8; 16384];
+        let count = match self.input.read(&mut bytes) {
+            Ok(0) => { ui.quit = true; return Ok(()); }
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut start = 0;
+        for (i, &byte) in bytes[..count].iter().enumerate() {
+            if !matches!(byte, 3 | 26) { continue; }
+            ui.actions(self.decoder.feed(&bytes[start..i]));
+            start = i + 1;
+            if self.decoder.in_paste() { ui.actions(self.decoder.feed(&[byte])); }
+            else if byte == 26 {
+                guard::suspend()?;
+                self.render.invalidate();
+                self.bytes.clear();
+                self.offset = 0;
+                ui.dirty = true;
+            } else if ui.view.running {
+                ui.stop = true;
+            } else if ui.draft.text().is_empty() { ui.quit = true; }
+        }
+        ui.actions(self.decoder.feed(&bytes[start..count]));
+        self.escape = self.decoder.awaiting_escape().then(|| Instant::now() + Duration::from_millis(45));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        while self.offset < self.bytes.len() {
+            match self.output.write(&self.bytes[self.offset..]) {
+                Ok(0) => return Err(io::Error::other("terminal output closed")),
+                Ok(n) => self.offset += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.bytes.clear();
+        self.offset = 0;
+        Ok(())
+    }
+
+    fn draw(&mut self, ui: &mut Ui) -> io::Result<()> {
+        let (rows, cols) = terminal::size(1).unwrap_or((24, 80));
+        let size = (rows.min(512), cols.min(2048));
+        if self.size != size {
+            self.size = size;
+            self.render.invalidate();
+            ui.dirty = true;
+        }
+        if !ui.dirty || !self.bytes.is_empty() || self.next > Instant::now() { return Ok(()); }
+        ui.view.draw(&mut self.render, &mut self.bytes, size, ui.draft.text(), ui.draft.cursor_byte())?;
+        self.next = Instant::now() + FRAME;
+        ui.dirty = false;
+        self.flush()
+    }
+}
+
+pub fn screen(args: &[String]) -> io::Result<()> {
+    let root = PathBuf::from(args.first().ok_or_else(bad)?);
+    let mut ui = Ui::new(root, args.iter().any(|s| s == "--catalog"));
+    let mut tty = Tty::new(args.iter().any(|s| s == "--sync"))?;
+    let mut parent = guard::channel()?;
+    let mut notified = false;
+    let mut connected = false;
+    let mut watching = true;
+    let mut link: Option<Link> = None;
+    loop {
+        ui.apply();
+        if ui.quit { return Ok(()); }
+        if let Some(room) = &mut link {
+            if let Err(error) = ui.send(room) { ui.lost(error.to_string()); link = None; }
+        }
+        tty.draw(&mut ui)?;
+        if !notified && tty.bytes.is_empty() {
+            parent.write_all(b"1")?;
+            notified = true;
+        }
+        let now = Instant::now();
+        let mut delay = Duration::from_millis(80);
+        if ui.dirty && tty.bytes.is_empty() { delay = delay.min(tty.next.saturating_duration_since(now)); }
+        if let Some(until) = tty.escape { delay = delay.min(until.saturating_duration_since(now)); }
+        if let Some(until) = ui.deadline { delay = delay.min(until.saturating_duration_since(now)); }
+        let fds = [
+            (0, true, false),
+            (tty.output.as_raw_fd(), false, !tty.bytes.is_empty()),
+            (if watching { parent.as_raw_fd() } else { -1 }, true, false),
+            link.as_ref().map_or((-1, false, false), |l| (l.socket.as_raw_fd(), true, !l.outgoing.is_empty())),
+        ];
+        let ready = terminal::multiplex(&fds, delay)?;
+        if ready[1].1 { tty.flush()?; }
+        if ready[2].0 {
+            if !connected {
+                match Link::from_guard(&parent) {
+                    Ok(session) => { connected = true; link = Some(session); }
+                    Err(error) => {
+                        watching = false;
+                        ui.lost(format!("cannot open session: {}", error));
+                    }
+                }
+            } else {
+                watching = false;
+                ui.view.notice = String::from("manager disconnected");
+                ui.dirty = true;
+            }
+        }
+        if let Some(room) = &mut link {
+            let result = if ready[3].0 { room.receive(&mut ui) } else { Ok(()) };
+            if let Err(e) = result.and_then(|_| if ready[3].1 { room.flush() } else { Ok(()) }) {
+                ui.lost(if ui.view.running { format!("interrupted: {}", e) } else { e.to_string() });
+                link = None;
+            }
+        }
+        if ui.deadline.is_some_and(|end| Instant::now() >= end) {
+            // The session could process this request after it resumes.
+            // Never re-send it or treat a late ack as the next submission.
+            ui.lost(String::from("no answer from session, check saved turns before retrying"));
+            link = None;
+        }
+        if ready[0].0 { tty.read(&mut ui)?; }
+        if tty.escape.is_some_and(|end| Instant::now() >= end) {
+            tty.escape = None;
+            ui.actions(tty.decoder.flush());
+        }
+    }
+}

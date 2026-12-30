@@ -51,7 +51,7 @@ fn environment() -> Vec<(String, String)> {
     env
 }
 
-fn options(args: &[String]) -> io::Result<Vec<String>> {
+pub fn options(args: &[String]) -> io::Result<Vec<String>> {
     let mut args = args.iter();
     let mut out = Vec::new();
     while let Some(name) = args.next() {
@@ -118,7 +118,7 @@ fn idle_socket(path: &Path) -> io::Result<Option<UnixStream>> {
     }
 }
 
-fn connect(path: &Path, root: &Path) -> io::Result<UnixStream> {
+fn connect(path: &Path, root: &Path, defaults: &[String]) -> io::Result<UnixStream> {
     if let Some(socket) = idle_socket(path)? { return Ok(socket); }
     files(root)?;
     // Only one caller attempts a launch. The lifetime lock belongs
@@ -136,8 +136,9 @@ fn connect(path: &Path, root: &Path) -> io::Result<UnixStream> {
         }
     }
     if let Some(socket) = idle_socket(path)? { return Ok(socket); }
-    let args = [String::from("--socket"), string(path)?, String::from("serve"), string(root)?];
-    let mut start = Launch::new(&args, root, &std::env::current_dir()?, &[])?;
+    let mut args = vec![String::from("--socket"), string(path)?, String::from("serve"), string(root)?];
+    args.extend_from_slice(defaults);
+    let mut start = Launch::new(&args, root, &std::env::current_dir()?, defaults)?;
     loop {
         match start.ready() {
             Ok(Some(_)) => {
@@ -170,8 +171,15 @@ fn connect(path: &Path, root: &Path) -> io::Result<UnixStream> {
 }
 
 pub fn request(path: &Path, root: &Path, operation: &str, id: Option<&str>) -> io::Result<String> {
+    exchange(path, root, operation, id, &[]).map(|r| r.0)
+}
+
+// The foreground UI keeps this attachment open to detect loss of
+// management separately from loss of its live session.
+pub fn exchange(path: &Path, root: &Path, operation: &str, id: Option<&str>,
+                defaults: &[String]) -> io::Result<(String, UnixStream)> {
     let cwd = string(&std::env::current_dir()?)?;
-    let mut socket = connect(path, root)?;
+    let mut socket = connect(path, root, defaults)?;
     let pid = service::peer_pid(&socket)?;
     let timeout = Some(STARTUP + Duration::from_secs(2));
     socket.set_read_timeout(timeout)?;
@@ -190,7 +198,7 @@ pub fn request(path: &Path, root: &Path, operation: &str, id: Option<&str>) -> i
     if operation == "list" && record.get("pid").and_then(|v| v.unsigned()) != Some(pid as u64) {
         return Err(io::Error::other("door PID changed"));
     }
-    Ok(text)
+    Ok((text, socket))
 }
 
 struct Door {
@@ -213,7 +221,7 @@ impl Door {
                 let rows = registry::rooms(&self.root)?.iter().map(|r| r.json()).collect::<Vec<_>>();
                 Ok(Response::Text(format!("{{\"pid\":{},\"sessions\":[{}]}}", std::process::id(), rows.join(","))))
             }
-            Some("open") => {
+            Some("open" | "attach") => {
                 let mut args = vec![String::from("worker")];
                 args.extend(self.defaults.iter().cloned());
                 if let Some(id) = id {
@@ -253,6 +261,7 @@ impl Door {
 // never prevents list from running for a different client.
 struct Client {
     peer: Peer,
+    attached: bool,
     issuer: Option<OwnedFd>,
     start: Option<Launch>,
     sending: bool,
@@ -260,7 +269,10 @@ struct Client {
 }
 
 impl Client {
+    fn watching(&self) -> bool { self.attached && self.sending && !self.peer.wants_write() }
+
     fn interest(&self) -> (i32, bool, bool) {
+        if self.watching() { return (self.peer.fd(), true, false); }
         if let Some(launch) = &self.start { return (launch.process.fd(), true, false); }
         (self.peer.fd(), !self.sending, self.sending)
     }
@@ -275,6 +287,8 @@ impl Client {
         let lines = self.peer.pull(Instant::now())?;
         if lines.len() > 1 { return Err(io::Error::other("one door request per connection")); }
         if let Some(command) = lines.first() {
+            self.attached = Document::parse_bytes(command).ok().and_then(|v| v.root().get("op")
+                .and_then(|op| op.text())).as_deref() == Some("attach");
             match door.reply(command)? {
                 Response::Text(text) => return Ok(Some(text)),
                 Response::Pending(start) => self.start = Some(start),
@@ -284,6 +298,7 @@ impl Client {
     }
 
     fn poll(&mut self, door: &mut Door, active: bool) -> io::Result<bool> {
+        if self.watching() { return Ok(!active); }
         let expired = Instant::now() >= self.until;
         if self.sending && expired { return Ok(false); }
         if !active && !expired { return Ok(true); }
@@ -300,7 +315,7 @@ impl Client {
             self.peer.reply(data)?;
         }
         self.peer.flush()?;
-        Ok(self.peer.wants_write())
+        Ok(self.attached || self.peer.wants_write())
     }
 }
 
@@ -332,7 +347,7 @@ fn listen(door: &mut Door, endpoint: &Endpoint) -> io::Result<()> {
         let now = Instant::now();
         for client in &clients {
             tasks.push(client.interest());
-            wait = wait.min(client.until.saturating_duration_since(now));
+            if !client.watching() { wait = wait.min(client.until.saturating_duration_since(now)); }
         }
         for worker in &door.workers {
             if worker.fd() != -1 { tasks.push((worker.fd(), true, false)); }
@@ -372,7 +387,8 @@ fn listen(door: &mut Door, endpoint: &Endpoint) -> io::Result<()> {
                     let _ = peer.flush();
                     continue;
                 }
-                clients.push(Client { peer, issuer, start: None, sending: false, until: Instant::now() + STARTUP });
+                clients.push(Client { peer, issuer, attached: false, start: None, sending: false,
+                                      until: Instant::now() + STARTUP });
             }
         }
     }
