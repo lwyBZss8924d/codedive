@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+//! Stateless routing. The transport supplies credentials and owns the connection.
+pub mod chat;
+mod recorded;
+
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::{Message, SessionRow};
+use codedive_anthropic as anthropic;
+pub use providers_policy::{Api, Format, Replay, admits, format, replay};
+pub use recorded::Recorded;
+
+pub const APIS: [(&str, Api); 9] = [
+    ("anthropic-messages", Api::Anthropic),
+    ("openai-completions", Api::Completions),
+    ("openai-responses", Api::Responses),
+    ("azure-openai-responses", Api::Azure),
+    ("openai-codex-responses", Api::Codex),
+    ("google-generative-ai", Api::Gemini),
+    ("google-vertex", Api::Vertex),
+    ("mistral-conversations", Api::Mistral),
+    ("bedrock-converse-stream", Api::Bedrock),
+];
+
+pub type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Copy)]
+pub struct Model<'a> {
+    api: Api,
+    pub provider: &'a str,
+    pub id: &'a str,
+    pub reasoning: bool,
+    pub tools: bool,
+}
+
+/// Descriptors use the same session boundary as the full sibling converters.
+pub trait Siblings {
+    fn decode(&self, model: Model<'_>, bytes: &[u8], now: u64) -> Result<SessionRow>;
+    fn follow_up(&self, model: Model<'_>, history: &[Message<'_>]) -> Result<Request>;
+}
+
+pub struct Request {
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Document,
+}
+
+impl<'a> Model<'a> {
+    pub fn new(api: &str, provider: &'a str, id: &'a str) -> Result<Self> {
+        let api = APIS.iter().find(|(name,_)| *name == api).ok_or("unknown API")?.1;
+        if provider.trim().is_empty() || id.trim().is_empty() { return Err("model identity"); }
+        Ok(Self { api, provider, id, reasoning:true, tools:true })
+    }
+
+    pub fn api(self) -> Api { self.api }
+
+    pub fn name(self) -> &'static str {
+        APIS.iter().find(|(_,api)| *api == self.api).unwrap().0
+    }
+
+    pub fn route(self, stream: bool, thinking: bool, calls: bool) -> Result<Format> {
+        if !admits(self.api, stream, thinking, self.reasoning, calls, self.tools) {
+            return Err("unsupported capability");
+        }
+        Ok(format(self.api))
+    }
+
+    fn identity(self, m: Message<'_>, redacted: bool) -> Replay {
+        replay(m.api().as_deref() == Some(self.name()), m.provider().as_deref() == Some(self.provider),
+            m.model().as_deref() == Some(self.id), redacted)
+    }
+
+    fn anthropic(self) -> anthropic::Model {
+        anthropic::Model { reasoning:self.reasoning, ..anthropic::Model::new(self.provider,self.id) }
+    }
+
+    pub fn decode(self, wire: &impl Siblings, bytes: &[u8], now: u64) -> Result<SessionRow> {
+        let row = match format(self.api) {
+            Format::Messages => anthropic::Decoder::new(&self.anthropic(), now).decode(bytes)
+                .map_err(|_| "messages response")?,
+            Format::Chat => chat::decode(self, bytes, now)?,
+            _ => wire.decode(self, bytes, now)?,
+        };
+        let m = row.message().ok_or("missing message")?;
+        if self.identity(m, false) != Replay::Original || m.role() != Some(codedive_message::Role::Assistant) {
+            return Err("wrong response identity");
+        }
+        Ok(row)
+    }
+
+    /// Build the streaming continuation after tool results. Siblings own their auth.
+    pub fn follow_up(self, wire: &impl Siblings, history: &[Message<'_>], key: &str) -> Result<Request> {
+        match self.route(true, false, history.iter().any(|m| m.tool_result().is_some()))? {
+            Format::Messages => {
+                let model = self.anthropic();
+                let mut req = anthropic::request(&model, history, &anthropic::Options::default(), key)
+                    .map_err(|_| "messages request")?;
+                Ok(Request { path:req.path.to_string(), headers:std::mem::take(&mut req.headers),
+                    body:std::mem::replace(&mut req.body,parse(b"{}")?) })
+            }
+            Format::Chat => chat::request(self,history,&chat::Options::default(),key),
+            _ => wire.follow_up(self,history),
+        }
+    }
+}
+
+fn parse(bytes: &[u8]) -> Result<Document> {
+    let doc = Document::parse_bytes(bytes).map_err(|_| "invalid JSON")?;
+    if doc.root().kind() != Kind::Object { return Err("expected object"); }
+    Ok(doc)
+}
+
+fn required<'a>(v: Value<'a>, key: &'static str) -> Result<Value<'a>> {
+    v.get(key).ok_or(key)
+}
+
+fn string(v: Value<'_>, key: &'static str) -> Result<String> {
+    required(v,key)?.text().ok_or(key)
+}
+
+fn optional(v: Value<'_>, key: &'static str) -> Result<Option<String>> {
+    v.get(key).filter(|s| s.kind()!=Kind::Null).map(|s| s.text().ok_or(key)).transpose()
+}
+
+fn count(v: Value<'_>, key: &'static str) -> Result<u64> {
+    v.get(key).map(|n| n.unsigned().ok_or(key)).unwrap_or(Ok(0))
+}
+
+fn text(s: &str) -> String { format!(r#"{{"type":"text","text":{}}}"#, quote(s)) }
+
+fn thought(s: &str, sig: &str) -> String {
+    format!(r#"{{"type":"thinking","thinking":{},"thinkingSignature":{}}}"#,quote(s),quote(sig))
+}
+
+fn call(id: &str, name: &str, raw: &str, sig: Option<String>, cut: bool) -> Result<String> {
+    if id.trim().is_empty() || name.trim().is_empty() { return Err("tool identity"); }
+    let args = match parse(raw.as_bytes()) {
+        Ok(d) if !cut => d.root().raw().replace(['\n','\r']," "),
+        _ => format!(r#"{{"INVALID_JSON":{}}}"#,quote(raw)),
+    };
+    let signature = sig.map(|s| format!(r#","thoughtSignature":{}"#,quote(&s))).unwrap_or_default();
+    Ok(format!(r#"{{"type":"toolCall","id":{},"name":{},"arguments":{}{}}}"#,
+        quote(id),quote(name),args,signature))
+}
+
+#[derive(Default)]
+struct Reply {
+    blocks: Vec<String>,
+    calls: bool,
+    usage: Option<[u64;4]>,
+    id: Option<String>,
+    model: Option<String>,
+}
+
+/// Authorization is separate. Reject cutoffs, malformed calls and empty tool turns.
+pub fn complete_calls(m: Message<'_>) -> bool {
+    if m.stop_reason()!=Some(codedive_message::StopReason::ToolUse) { return false; }
+    let Some(codedive_message::Content::Blocks(blocks)) = m.content() else { return false; };
+    let mut ids = std::collections::BTreeSet::new();
+    for c in blocks.iter().filter_map(|b| b.tool_call()) {
+        let (Some(id),Some(name),Some(args)) = (c.id(),c.name(),c.arguments()) else { return false; };
+        if id.trim().is_empty() || !ids.insert(id) || name.trim().is_empty() || args.get("INVALID_JSON").is_some() {
+            return false;
+        }
+    }
+    !ids.is_empty()
+}
+
+impl Reply {
+    fn finish(self, model: Model<'_>, now: u64, reason: &str, stop: &str) -> Result<SessionRow> {
+        let [input,output,read,write] = self.usage.unwrap_or_default();
+        let total = input.checked_add(output).and_then(|n| n.checked_add(read))
+            .and_then(|n| n.checked_add(write)).ok_or("token overflow")?;
+        let mut fields = format!(r#""api":{},"provider":{},"model":{},"timestamp":{},"content":[{}]"#,
+            quote(model.name()),quote(model.provider),quote(model.id),now,self.blocks.join(","));
+        for (key,value) in [("responseId",self.id),("responseModel",self.model)] {
+            if let Some(s) = value { fields.push_str(&format!(",{}:{}",quote(key),quote(&s))); }
+        }
+        let usage = format!(r#"{{"input":{},"output":{},"cacheRead":{},"cacheWrite":{},"totalTokens":{},"cost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}}"#,input,output,read,write,total);
+        let row = SessionRow::parse(&format!(r#"{{"type":"message","message":{{"role":"assistant",{},"stopReason":{},"stopReasonRaw":{},"usage":{},"usageKnown":{}}}}}"#,
+            fields,quote(stop),quote(reason),usage,self.usage.is_some())).map_err(|_| "session row")?;
+        let mut ids = std::collections::BTreeSet::new();
+        if let Some(codedive_message::Content::Blocks(blocks)) = row.message().and_then(|m| m.content()) {
+            for block in blocks.iter() {
+                if let Some(c) = block.tool_call() {
+                    if !ids.insert(c.id().ok_or("tool id")?) { return Err("duplicate tool id"); }
+                }
+            }
+        }
+        Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod tests;

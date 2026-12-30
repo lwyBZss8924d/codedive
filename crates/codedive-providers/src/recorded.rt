@@ -1,0 +1,259 @@
+#![dialect(Rust)]
+
+//! Final JSON envelopes for the sibling formats. Transport and signing belong to their adapters.
+use super::{Api, Format, Model, Replay, Reply, Request, Result, Siblings, call, chat, count, format, optional, parse, required, string, text, thought};
+use codedive_json::{Value, quote};
+use codedive_message::{BlockKind, Content, Message, Role, SessionRow, StopReason};
+
+pub struct Recorded;
+
+fn items(root: Value<'_>, r: &mut Reply) -> Result<()> {
+    if string(root,"status")? != "completed" { return Err("incomplete response"); }
+    r.id = optional(root,"id")?;
+    for v in required(root,"output")?.items() {
+        match string(v,"type")?.as_str() {
+            "reasoning" => {
+                let mut summary = Vec::new();
+                for part in required(v,"summary")?.items() { summary.push(string(part,"text")?); }
+                r.blocks.push(thought(&summary.join("\n"),v.raw()));
+            }
+            "message" if string(v,"role")?=="assistant" => {
+                for part in required(v,"content")?.items() {
+                    if string(part,"type")?!="output_text" { return Err("output text"); }
+                    r.blocks.push(text(&string(part,"text")?));
+                }
+            }
+            "function_call" => {
+                r.calls = true;
+                let mut id = string(v,"call_id")?;
+                if let Some(item) = optional(v,"id")? { id.push('|'); id.push_str(&item); }
+                r.blocks.push(call(&id,&string(v,"name")?,&string(v,"arguments")?,None,false)?);
+            }
+            _ => return Err("output item"),
+        }
+    }
+    let u = required(root,"usage")?;
+    let details = u.get("input_tokens_details");
+    let read = match details { Some(d) => count(d,"cached_tokens")?, None => 0 };
+    let write = match details { Some(d) => count(d,"cache_write_tokens")?, None => 0 };
+    let input = count(u,"input_tokens")?.checked_sub(read).and_then(|n| n.checked_sub(write)).ok_or("cache counts")?;
+    r.usage = Some([input,count(u,"output_tokens")?,read,write]);
+    Ok(())
+}
+
+fn parts(root: Value<'_>, r: &mut Reply) -> Result<()> {
+    let candidates = required(root,"candidates")?;
+    if candidates.len()!=1 { return Err("one candidate"); }
+    let c = candidates.at(0).ok_or("candidate")?;
+    if string(c,"finishReason")? != "STOP" { return Err("unfinished candidate"); }
+    let content = required(c,"content")?;
+    if string(content,"role")? != "model" { return Err("model turn"); }
+    for (i,v) in required(content,"parts")?.items().enumerate() {
+        let sig = optional(v,"thoughtSignature")?;
+        if let Some(f) = v.get("functionCall") {
+            r.calls = true;
+            let id = optional(f,"id")?.unwrap_or_else(|| format!("call_{}",i));
+            r.blocks.push(call(&id,&string(f,"name")?,required(f,"args")?.raw(),sig,false)?);
+        } else {
+            let s = string(v,"text")?;
+            if v.get("thought").and_then(|b| b.boolean()) == Some(true) {
+                r.blocks.push(thought(&s,&sig.unwrap_or_default()));
+            } else if let Some(sig) = sig {
+                r.blocks.push(format!(r#"{{"type":"text","text":{},"textSignature":{}}}"#,quote(&s),quote(&sig)));
+            } else { r.blocks.push(text(&s)); }
+        }
+    }
+    let u = required(root,"usageMetadata")?;
+    let read = count(u,"cachedContentTokenCount")?;
+    let input = count(u,"promptTokenCount")?.checked_sub(read).ok_or("cache counts")?
+        .checked_add(count(u,"toolUsePromptTokenCount")?).ok_or("token overflow")?;
+    let output = count(u,"candidatesTokenCount")?.checked_add(count(u,"thoughtsTokenCount")?).ok_or("token overflow")?;
+    r.usage = Some([input,output,read,0]);
+    Ok(())
+}
+
+fn converse(root: Value<'_>, r: &mut Reply) -> Result<()> {
+    let m = required(required(root,"output")?,"message")?;
+    if string(m,"role")?!="assistant" { return Err("assistant turn"); }
+    for v in required(m,"content")?.items() {
+        if let Some(c) = v.get("reasoningContent") {
+            let t = required(c,"reasoningText")?;
+            r.blocks.push(thought(&string(t,"text")?,&string(t,"signature")?));
+        } else if let Some(t) = v.get("toolUse") {
+            r.calls = true;
+            r.blocks.push(call(&string(t,"toolUseId")?,&string(t,"name")?,required(t,"input")?.raw(),None,false)?);
+        } else { r.blocks.push(text(&string(v,"text")?)); }
+    }
+    let u = required(root,"usage")?;
+    r.usage = Some([count(u,"inputTokens")?,count(u,"outputTokens")?,count(u,"cacheReadInputTokens")?,count(u,"cacheWriteInputTokens")?]);
+    Ok(())
+}
+
+impl Siblings for Recorded {
+    fn decode(&self, model: Model<'_>, bytes: &[u8], now: u64) -> Result<SessionRow> {
+        let doc = parse(bytes)?;
+        let root = doc.root();
+        if root.get("error").is_some() { return Err("provider error"); }
+        let mut r = Reply::default();
+        let reason = match format(model.api()) {
+            Format::Items => { items(root,&mut r)?; "completed".to_string() }
+            Format::Parts => { parts(root,&mut r)?; "STOP".to_string() }
+            Format::Converse => { converse(root,&mut r)?; string(root,"stopReason")? }
+            Format::Conversations => return chat::decode(model,bytes,now),
+            _ => return Err("builtin"),
+        };
+        if r.blocks.is_empty() { return Err("empty reply"); }
+        let calls = r.calls;
+        if model.api()==Api::Bedrock && reason!=if calls { "tool_use" } else { "end_turn" } {
+            return Err("bedrock stop");
+        }
+        r.finish(model,now,&reason,if calls { "toolUse" } else { "stop" })
+    }
+
+    fn follow_up(&self, model: Model<'_>, history: &[Message<'_>]) -> Result<Request> {
+        let path = match model.api() {
+            Api::Responses => "/v1/responses".to_string(),
+            Api::Azure => "/openai/v1/responses?api-version=v1".to_string(),
+            Api::Codex => "/backend-api/codex/responses".to_string(),
+            Api::Gemini => format!("/v1beta/models/{}:streamGenerateContent?alt=sse",segment(model.id)),
+            Api::Vertex => format!("/v1/projects/fixture/locations/global/publishers/google/models/{}:streamGenerateContent?alt=sse",segment(model.id)),
+            Api::Mistral => "/v1/chat/completions".to_string(),
+            Api::Bedrock => format!("/model/{}/converse-stream",segment(model.id)),
+            _ => return Err("builtin"),
+        };
+        let body = match format(model.api()) {
+            Format::Items => format!(r#"{{"model":{},"store":false,"stream":true,"instructions":"","input":[{}]}}"#,
+                quote(model.id),history_items(model,history)?),
+            Format::Parts => format!(r#"{{"contents":[{}]}}"#,history_items(model,history)?),
+            Format::Converse => format!(r#"{{"messages":[{}]}}"#,history_items(model,history)?),
+            Format::Conversations => format!(r#"{{"model":{},"stream":true,"messages":[{}]}}"#,
+                quote(model.id),chat::messages(model,history,None)?.join(",")),
+            _ => return Err("builtin"),
+        };
+        Ok(Request { path, headers:Vec::new(), body:parse(body.as_bytes())? })
+    }
+}
+
+fn segment(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_~.".contains(&b) { out.push(b as char); }
+        else { out.push_str(&format!("%{:02X}",b)); }
+    }
+    out
+}
+
+fn assistant_text(items: bool, s: &str) -> String {
+    if items {
+        format!(r#"{{"type":"message","role":"assistant","status":"completed","content":[{{"type":"output_text","text":{},"annotations":[]}}]}}"#,quote(s))
+    } else { format!(r#"{{"text":{}}}"#,quote(s)) }
+}
+
+fn signature(same: bool, sig: Option<String>) -> String {
+    sig.filter(|s| same && !s.is_empty()).map(|s| format!(r#","thoughtSignature":{}"#,quote(&s))).unwrap_or_default()
+}
+
+fn history_items(model: Model<'_>, history: &[Message<'_>]) -> Result<String> {
+    let items = format(model.api())==Format::Items;
+    let google = format(model.api())==Format::Parts;
+    let key = if google { "parts" } else { "content" };
+    let mut out = Vec::new();
+    let mut pending = std::collections::BTreeMap::new();
+    let mut results = Vec::new();
+    for &m in history {
+        if let Some(t) = m.tool_result() {
+            let raw = t.tool_call_id().ok_or("result id")?;
+            let (id,name): (String,String) = pending.remove(&raw).ok_or("orphan result")?;
+            if t.tool_name().is_some_and(|n| n!=name) { return Err("result name"); }
+            let s = quote(&m.text().ok_or("result text")?);
+            let failed = t.is_error()==Some(true);
+            if items {
+                out.push(format!(r#"{{"type":"function_call_output","call_id":{},"output":{}}}"#,quote(&id),s));
+            } else {
+                if google {
+                    let field = if failed { "error" } else { "output" };
+                    results.push(format!(r#"{{"functionResponse":{{"name":{},"response":{{"{}":{}}}}}}}"#,quote(&name),field,s));
+                } else {
+                    let status = if failed { "error" } else { "success" };
+                    results.push(format!(r#"{{"toolResult":{{"toolUseId":{},"status":"{}","content":[{{"text":{}}}]}}}}"#,quote(&id),status,s));
+                }
+                if pending.is_empty() {
+                    out.push(format!(r#"{{"role":"user","{}":[{}]}}"#,key,results.join(",")));
+                    results.clear();
+                }
+            }
+            continue;
+        }
+        if !pending.is_empty() { return Err("missing result"); }
+        if m.role()==Some(Role::User) {
+            let s = quote(&m.text().ok_or("user text")?);
+            let ty = if items { r#""type":"input_text","# } else { "" };
+            out.push(format!(r#"{{"role":"user","{}":[{{{}"text":{}}}]}}"#,key,ty,s));
+            continue;
+        }
+        if m.role()!=Some(Role::Assistant) { return Err("role"); }
+        if matches!(m.stop_reason(),Some(StopReason::Error | StopReason::Aborted)) { continue; }
+        let Some(Content::Blocks(blocks)) = m.content() else { return Err("assistant blocks"); };
+        let same = model.identity(m,false)==Replay::Original;
+        let mut parts = Vec::new();
+        for block in blocks.iter() {
+            match block.kind() {
+                BlockKind::Text => {
+                    let s = block.text().ok_or("text")?;
+                    if google {
+                        parts.push(format!(r#"{{"text":{}{}}}"#,quote(&s),signature(same,block.text_signature())));
+                    } else { parts.push(assistant_text(items,&s)); }
+                }
+                BlockKind::Thinking => {
+                    let hidden = block.redacted()==Some(true);
+                    let mode = model.identity(m,hidden);
+                    if mode==Replay::Omit || hidden { continue; }
+                    let s = block.thinking().unwrap_or_default();
+                    let sig = block.thinking_signature().unwrap_or_default();
+                    if mode==Replay::VisibleText || (sig.is_empty() && !google) {
+                        if !s.is_empty() { parts.push(assistant_text(items,&s)); }
+                    } else if items {
+                        let doc = parse(sig.as_bytes())?;
+                        if string(doc.root(),"type")?!="reasoning" || doc.root().members().filter(|(k,_)| k=="type").count()!=1 {
+                            return Err("reasoning item");
+                        }
+                        parts.push(sig);
+                    } else if google {
+                        parts.push(format!(r#"{{"thought":true,"text":{}{}}}"#,quote(&s),signature(true,Some(sig))));
+                    } else {
+                        let claude = model.id.to_ascii_lowercase().replace('/',".").contains("anthropic.claude");
+                        let field = if claude { format!(r#","signature":{}"#,quote(&sig)) } else { String::new() };
+                        parts.push(format!(r#"{{"reasoningContent":{{"reasoningText":{{"text":{}{}}}}}}}"#,quote(&s),field));
+                    }
+                }
+                BlockKind::ToolCall => {
+                    let c = block.tool_call().ok_or("call")?;
+                    let raw = c.id().ok_or("call id")?;
+                    let name = c.name().ok_or("call name")?;
+                    let args = c.arguments().ok_or("arguments")?.raw();
+                    let (id,item) = raw.split_once('|').unwrap_or((&raw,""));
+                    if id.is_empty() || name.is_empty() || pending.values().any(|(v,_)| v==id) { return Err("ambiguous id"); }
+                    if items {
+                        let extra = if same && !item.is_empty() { format!(r#","id":{}"#,quote(item)) } else { String::new() };
+                        parts.push(format!(r#"{{"type":"function_call","call_id":{},"name":{},"arguments":{}{}}}"#,
+                            quote(id),quote(&name),quote(args),extra));
+                    } else if google {
+                        parts.push(format!(r#"{{"functionCall":{{"name":{},"args":{}}}{}}}"#,
+                            quote(&name),args,signature(same,c.thought_signature())));
+                    } else {
+                        parts.push(format!(r#"{{"toolUse":{{"toolUseId":{},"name":{},"input":{}}}}}"#,quote(id),quote(&name),args));
+                    }
+                    pending.insert(raw.clone(),(id.to_string(),name));
+                }
+                _ => return Err("unsupported block"),
+            }
+        }
+        if items { out.extend(parts); }
+        else if !parts.is_empty() {
+            let role = if google { "model" } else { "assistant" };
+            out.push(format!(r#"{{"role":"{}","{}":[{}]}}"#,role,key,parts.join(",")));
+        }
+    }
+    if !pending.is_empty() { return Err("missing result"); }
+    Ok(out.join(","))
+}

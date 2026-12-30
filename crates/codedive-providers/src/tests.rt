@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+use super::*;
+use codedive_message::{Content, StopReason};
+
+#[test]
+fn row52() { fixtures::row52(); }
+
+#[test]
+fn registry_is_exact_and_capabilities_fail_closed() {
+    let names = ["anthropic-messages","openai-completions","openai-responses","azure-openai-responses",
+        "openai-codex-responses","google-generative-ai","google-vertex","mistral-conversations","bedrock-converse-stream"];
+    for (i,name) in names.iter().enumerate() {
+        let mut model = Model::new(name,"p","m").unwrap();
+        assert!(model.api()==APIS[i].1);
+        assert_eq!(model.route(false,false,false).is_err(),*name=="openai-codex-responses");
+        model.tools=false;
+        model.reasoning=false;
+        assert!(model.route(true,false,true).is_err());
+        assert!(model.route(true,true,false).is_err());
+        assert!(model.route(true,false,false).is_ok());
+    }
+    for bad in ["","OpenAI-Completions","amazon-bedrock","openai-responses "] {
+        assert!(Model::new(bad,"p","m").is_err());
+    }
+}
+
+fn chat_model() -> Model<'static> { Model::new("openai-completions","openai","m").unwrap() }
+
+#[test]
+fn stream_joins_interleaved_calls_and_trailing_usage_bytewise() {
+    let events = [
+        r#"{"choices":[{"delta":{"role":"assistant","reasoning_content":"why","reasoning":"duplicate","content":"好"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":4,"id":"a","function":{"name":"run","arguments":"{\"n\":"}},{"index":2,"id":"b","function":{"name":"other","arguments":"{"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"arguments":"}"}},{"index":4,"function":{"arguments":"7}"}}]},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":6,"cache_write_tokens":2}}}"#,
+        "[DONE]",
+    ];
+    let mut s = chat::Stream::default();
+    for event in events {
+        for b in format!("data: {}\r\n\r\n",event).bytes() { s.push(&[b]).unwrap(); }
+    }
+    let row = s.finish(chat_model(),0).unwrap();
+    let m = row.message().unwrap();
+    assert_eq!(m.text().unwrap(),"好");
+    assert!(!row.raw().contains("duplicate"));
+    let Some(Content::Blocks(b)) = m.content() else { panic!("blocks"); };
+    assert_eq!(b.at(2).unwrap().tool_call().unwrap().arguments().unwrap().raw(),r#"{"n":7}"#);
+    assert_eq!(b.at(3).unwrap().tool_call().unwrap().arguments().unwrap().raw(),"{}");
+    let u = m.usage().unwrap();
+    assert_eq!((u.input(),u.cache_read(),u.cache_write(),u.total_tokens()),(Some(5),Some(4),Some(2),Some(16)));
+}
+
+#[test]
+fn malformed_arguments_are_evidence_even_at_length_limit() {
+    for raw in ["", " \r\n{bad\t", "[]","{\"x\":01}","{}x","{ } { }","{\"x\":NaN}","{\"x\":1,}","\"abc\""] {
+        let body = fixtures::recording(Api::Completions).replace(&quote(r#"{"n":7}"#),&quote(raw));
+        let row = chat_model().decode(&Recorded,body.as_bytes(),0).unwrap();
+        let Some(Content::Blocks(b)) = row.message().unwrap().content() else { panic!("blocks"); };
+        assert!(!complete_calls(row.message().unwrap()));
+        let args = b.at(2).unwrap().tool_call().unwrap().arguments().unwrap();
+        assert_eq!(args.get("INVALID_JSON").unwrap().text().unwrap(),raw);
+    }
+    let data = fixtures::recording(Api::Completions).replace(r#""finish_reason":"tool_calls""#,r#""finish_reason":"length""#);
+    let row = chat_model().decode(&Recorded,data.as_bytes(),0).unwrap();
+    assert_eq!(row.message().unwrap().stop_reason(),Some(StopReason::Length));
+    assert!(row.raw().contains("INVALID_JSON"));
+}
+
+#[test]
+fn chat_request_forwards_definitions_and_rejects_bad_inputs() {
+    let question = fixtures::user();
+    let defs = Document::parse(r#"[{"name":"read","description":"file","parameters":{"type":"object"}}]"#).unwrap();
+    let opts = chat::Options { system:Some("guide"),tools:Some(defs.root()),effort:Some("medium"),max_tokens:Some(33),stream:true };
+    let history = [question.message().unwrap()];
+    let req = chat::request(chat_model(),&history,&opts,"fixture-key").unwrap();
+    assert_eq!(req.path,"/v1/chat/completions");
+    assert!(req.headers.iter().any(|(k,v)| k=="authorization" && v=="Bearer fixture-key"));
+    let v = req.body.root();
+    assert!(!v.raw().contains("fixture-key"));
+    assert_eq!(v.get("messages").unwrap().at(0).unwrap().get("content").unwrap().text().unwrap(),"guide");
+    assert_eq!(v.get("tools").unwrap().at(0).unwrap().get("function").unwrap().get("name").unwrap().text().unwrap(),"read");
+    assert_eq!(v.get("max_completion_tokens").unwrap().unsigned(),Some(33));
+    assert_eq!(v.get("stream_options").unwrap().get("include_usage").unwrap().boolean(),Some(true));
+    for key in ["","x\ninjected","x\r"] { assert!(chat::request(chat_model(),&history,&opts,key).is_err()); }
+    let mut model = chat_model();
+    model.reasoning=false;
+    assert!(chat::request(model,&history,&opts,"fixture").is_err());
+    let result = fixtures::result("absent");
+    assert!(model.follow_up(&Recorded,&[result.message().unwrap()],"fixture").is_err());
+}
+
+#[test]
+fn truncated_or_mixed_stream_never_yields_a_call() {
+    for data in [
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"id\":\"x\",\"choices\":[]}\n\ndata: {\"id\":\"y\",\"choices\":[]}\n\n",
+        "data: {\"choices\":[]}\n\ndata: bad\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\ndata: {}\n\n",
+    ] {
+        let mut s = chat::Stream::default();
+        let _ = s.push(data.as_bytes());
+        assert!(s.finish(chat_model(),0).is_err());
+    }
+}
+
+#[test]
+fn protected_reasoning_never_crosses_a_model_or_provider_boundary() {
+    let raw = r#"{"type":"message","message":{"role":"assistant","api":"openai-completions","provider":"openai","model":"m","content":[{"type":"thinking","thinking":"secret","thinkingSignature":"hidden","redacted":true},{"type":"thinking","thinking":"visible","thinkingSignature":"reasoning_text"},{"type":"text","text":"ok"}]}}"#;
+    let row = SessionRow::parse(raw).unwrap();
+    for (p,id) in [("openai","m"),("other","m"),("openai","other")] {
+        let model = Model::new("openai-completions",p,id).unwrap();
+        let req = model.follow_up(&Recorded,&[row.message().unwrap()],"fixture").unwrap();
+        assert!(!req.body.raw().contains("hidden") && !req.body.raw().contains("secret"));
+        assert!(req.body.raw().contains("visible"));
+        assert_eq!(req.body.raw().contains("reasoning_text"),p=="openai" && id=="m");
+    }
+    assert_eq!(row.raw(),raw);
+}
+
+#[test]
+fn incomplete_usage_and_duplicate_ids_fail_closed() {
+    let body = fixtures::recording(Api::Completions);
+    let valid = chat_model().decode(&Recorded,body.as_bytes(),1).unwrap();
+    assert!(complete_calls(valid.message().unwrap()));
+    let missing = body.replace(r#""completion_tokens":5,"#, "");
+    let row = chat_model().decode(&Recorded,missing.as_bytes(),0).unwrap();
+    assert_eq!(row.message().unwrap().value().get("usageKnown").unwrap().boolean(),Some(false));
+    let duplicate = body.replace(r#""tool_calls":["#,r#""tool_calls":[{"id":"lookup123","function":{"name":"a","arguments":"{}"}},"#);
+    assert!(chat_model().decode(&Recorded,duplicate.as_bytes(),0).is_err());
+    let overflow = body.replace(r#""prompt_tokens":11"#,r#""prompt_tokens":18446744073709551615"#);
+    assert!(chat_model().decode(&Recorded,overflow.as_bytes(),0).is_err());
+}
