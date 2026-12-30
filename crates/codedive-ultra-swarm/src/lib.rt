@@ -1,0 +1,374 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use ultra_swarm_policy as policy;
+mod execute;
+mod ledger;
+pub use ledger::replay_jsonl;
+pub use execute::{Cancel, Permit, Worker, replay, run};
+use execute::Driver;
+
+pub const ULTRA_SWARM_CODE_MODE: &str = "ULTRA_SWARM_CODE_MODE";
+const MAX_NODES: usize = 128;
+const MAX_DEPTH: usize = 12;
+const MAX_BYTES: usize = 65536;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub ms: u64,
+    pub tokens: u64,
+    pub micro_usd: u64,
+}
+
+impl Usage {
+    fn add(self, extra: Self, limit: Self) -> Option<Self> {
+        if !policy::fits(self.ms, self.tokens, self.micro_usd, extra.ms, extra.tokens, extra.micro_usd,
+            limit.ms, limit.tokens, limit.micro_usd) { return None; }
+        Some(Self { ms: self.ms + extra.ms, tokens: self.tokens + extra.tokens,
+            micro_usd: self.micro_usd + extra.micro_usd })
+    }
+
+    fn holds(self, reservation: Self, limit: Self) -> Option<Self> {
+        if reservation.ms == 0 { return None; }
+        self.add(reservation, limit)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub prompt: String,
+    pub ceiling: Usage,
+    pub prior: Usage,
+    pub ordinary: Usage,
+    pub plan: Usage,
+    pub reduce: Usage,
+    pub slots: usize,
+    pub retries: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Ordinary, Plan, Agent, ReadTool, Reduce }
+
+/// 'after' contains earlier sibling indices in this expansion. The parent is implicit.
+/// A prediction concerns the last listed sibling, never the entire blackboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Child {
+    pub kind: Kind,
+    pub prompt: String,
+    pub after: Vec<usize>,
+    pub prediction: Option<String>,
+    pub reserve: Usage,
+}
+
+impl Child {
+    pub fn agent(prompt: &str, reserve: Usage) -> Self {
+        Self { kind: Kind::Agent, prompt: prompt.to_string(), reserve, after: Vec::new(), prediction: None }
+    }
+}
+
+/// Immutable, source-labelled values. A speculative input is private to its call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub source: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub serial: usize,
+    pub node: usize,
+    pub kind: Kind,
+    pub prompt: String,
+    pub inputs: Vec<Value>,
+    pub attempt: u8,
+    pub guard: Option<Value>,
+    pub reserve: Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done(String, Vec<Child>),
+    Retry,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub usage: Usage,
+    pub outcome: Outcome,
+}
+
+impl Receipt {
+    pub fn answer(text: &str, usage: Usage) -> Self {
+        Self { usage, outcome: Outcome::Done(text.to_string(), Vec::new()) }
+    }
+
+    /// Map an observed set of independent subtasks, including an empty set.
+    pub fn split(context: &str, items: &[&str], reserve: Usage, usage: Usage) -> Self {
+        let children = items.iter().map(|item| Child::agent(item, reserve)).collect();
+        Self { usage, outcome: Outcome::Done(context.to_string(), children) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault { Budget, Deadline, Cancelled, InvalidPlan, Worker, UnknownUsage, Overrun, Replay }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Begin(Task, bool),
+    Clock(u64, bool),
+    Reserve(Call),
+    Returned(usize, Option<Receipt>),
+    Abort(usize),
+    Retry(usize),
+    Commit(usize, Value),
+    Fallback(Fault),
+    End(Result<String, Fault>, Usage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub result: Result<String, Fault>,
+    pub charged: Usage,
+    pub events: Vec<Event>,
+}
+
+struct Node {
+    job: Child,
+    deps: Vec<usize>,
+    depth: usize,
+    attempt: u8,
+    value: Option<Value>,
+}
+
+/// Only the coordinator can append nodes or publish to the blackboard.
+struct Board {
+    nodes: Vec<Node>,
+}
+
+impl Board {
+    fn new(task: &Task) -> Self {
+        let mut root = Child::agent(&task.prompt, task.plan);
+        root.kind = Kind::Plan;
+        Self { nodes: vec![Node { job: root, deps: vec![], depth: 0, attempt: 0, value: None }] }
+    }
+
+    fn publish(&mut self, id: usize, value: Value, children: Vec<Child>) -> Result<(), Fault> {
+        let start = self.nodes.len();
+        let depth = self.nodes[id].depth + 1;
+        if self.nodes[id].value.is_some() || value.text.len() > MAX_BYTES ||
+            children.len() > MAX_NODES - start ||
+            (!children.is_empty() && (depth > MAX_DEPTH || self.nodes[id].job.kind == Kind::ReadTool)) {
+            return Err(Fault::InvalidPlan);
+        }
+        let mut batch = Vec::new();
+        for (i, mut job) in children.into_iter().enumerate() {
+            if !matches!(job.kind, Kind::Agent | Kind::ReadTool) || job.prompt.is_empty() ||
+                job.prompt.len() > MAX_BYTES || job.reserve.ms == 0 || job.after.len() > i ||
+                job.prediction.as_ref().is_some_and(|s| s.len() > MAX_BYTES || job.after.is_empty()) {
+                return Err(Fault::InvalidPlan);
+            }
+            let mut deps = vec![id];
+            for local in job.after.drain(..) {
+                if !policy::edge(local, i) || deps.contains(&(start + local)) { return Err(Fault::InvalidPlan); }
+                deps.push(start + local);
+            }
+            if !policy::ranked(start + i, &deps) { return Err(Fault::InvalidPlan); }
+            batch.push(Node { job, deps, depth, attempt: 0, value: None });
+        }
+        self.nodes[id].value = Some(value);
+        self.nodes.extend(batch);
+        Ok(())
+    }
+
+    // Admit ready work before speculation. Do not strand a cheaper ready job
+    // just because a larger request is waiting for another reservation to settle.
+    fn wave(&self, task: &Task, mut held: Usage) -> Vec<Call> {
+        let mut calls: Vec<Call> = Vec::new();
+        for speculate in [false, true] {
+            for (id, node) in self.nodes.iter().enumerate() {
+                if calls.len() == task.slots { return calls; }
+                let state: Vec<bool> = node.deps.iter().map(|&d| self.nodes[d].value.is_some()).collect();
+                let pending = node.value.is_none();
+                let guard = if speculate {
+                    let Some(text) = node.job.prediction.as_ref() else { continue; };
+                    let Some((&source, others)) = node.deps.split_last() else { continue; };
+                    let front = policy::ready(pending, &state[..others.len()]);
+                    let launched = calls.iter().any(|c| c.node == source && c.guard.is_none());
+                    if !policy::predict(front, self.nodes[source].value.is_none(), launched) { continue; }
+                    Some(Value { source, text: text.clone() })
+                } else {
+                    if !policy::ready(pending, &state) { continue; }
+                    None
+                };
+                let Some(next) = held.holds(node.job.reserve, task.ceiling) else { continue; };
+                held = next;
+                let mut inputs: Vec<Value> = node.deps.iter().filter_map(|&d| self.nodes[d].value.clone()).collect();
+                if let Some(guess) = &guard { inputs.push(guess.clone()); }
+                calls.push(Call { serial: 0, node: id, kind: node.job.kind, prompt: node.job.prompt.clone(),
+                    inputs, attempt: node.attempt, guard, reserve: node.job.reserve });
+            }
+        }
+        calls
+    }
+}
+
+struct Coordinator<'a> {
+    task: &'a Task,
+    driver: Driver<'a>,
+    events: Vec<Event>,
+    charged: Usage,
+    elapsed: u64,
+    serial: usize,
+}
+
+impl Coordinator<'_> {
+    fn sample(&mut self) -> Result<Usage, Fault> {
+        let (elapsed, stopped) = self.driver.clock(self.events.len())?;
+        if elapsed < self.elapsed { return Err(Fault::Replay); }
+        self.events.push(Event::Clock(elapsed, stopped));
+        self.elapsed = elapsed;
+        if stopped { return Err(Fault::Cancelled); }
+        let wall = self.task.prior.ms.saturating_add(elapsed);
+        if wall >= self.task.ceiling.ms { return Err(Fault::Deadline); }
+        Ok(Usage { ms: wall.max(self.charged.ms), ..self.charged })
+    }
+
+    fn batch(&mut self, calls: &mut [Call]) -> Result<Vec<Outcome>, Fault> {
+        // Check the complete wave before any call can start. Never reuse a
+        // reservation until every worker has been accounted for.
+        let mut held = self.sample()?;
+        for call in calls.iter() {
+            held = held.holds(call.reserve, self.task.ceiling).ok_or(Fault::Budget)?;
+        }
+        for call in calls.iter_mut() {
+            call.serial = self.serial;
+            self.serial += 1;
+            self.events.push(Event::Reserve(call.clone()));
+        }
+        let receipts = self.driver.dispatch(calls, &mut self.events)?;
+        let mut fault = None;
+        let mut outcomes = Vec::new();
+        for (call, receipt) in calls.iter().zip(receipts) {
+            let limit = call.reserve;
+            let actual = match receipt {
+                Some(r) if Usage::default().add(r.usage, limit).is_some() => {
+                    outcomes.push(r.outcome);
+                    r.usage
+                }
+                other => {
+                    // Keep the raw receipt in the ledger. Burn the entire hold
+                    // and prohibit retries or fallback on an accounting fault.
+                    fault = Some(if other.is_none() { Fault::UnknownUsage } else { Fault::Overrun });
+                    limit
+                }
+            };
+            let used = self.charged;
+            self.charged = Usage {
+                ms: policy::settle(used.ms, limit.ms, actual.ms) as u64,
+                tokens: policy::settle(used.tokens, limit.tokens, actual.tokens) as u64,
+                micro_usd: policy::settle(used.micro_usd, limit.micro_usd, actual.micro_usd) as u64,
+            };
+        }
+        let status = self.sample();
+        if let Some(error) = fault.or(status.err()) {
+            for call in calls { self.events.push(Event::Abort(call.serial)); }
+            return Err(error);
+        }
+        Ok(outcomes)
+    }
+
+    fn single(&mut self, kind: Kind, inputs: Vec<Value>, reserve: Usage) -> Result<String, Fault> {
+        let mut calls = [Call { serial: 0, node: MAX_NODES, kind, prompt: self.task.prompt.clone(),
+            inputs, attempt: 0, guard: None, reserve }];
+        match self.batch(&mut calls)?.pop() {
+            Some(Outcome::Done(text, children)) if children.is_empty() => Ok(text),
+            Some(Outcome::Cancelled) => Err(Fault::Cancelled),
+            _ => Err(Fault::Worker),
+        }
+    }
+
+    fn swarm(&mut self) -> Result<String, Fault> {
+        if !(1..=32).contains(&self.task.slots) || self.task.retries > 8 ||
+            self.task.prompt.len() > MAX_BYTES { return Err(Fault::InvalidPlan); }
+        let mut board = Board::new(self.task);
+        while board.nodes.iter().any(|n| n.value.is_none()) {
+            let mut calls = board.wave(self.task, self.sample()?);
+            if calls.is_empty() { return Err(Fault::Budget); }
+            let outcomes = self.batch(&mut calls)?;
+            let mut failure = None;
+            let mut cancelled = false;
+            for (call, outcome) in calls.into_iter().zip(outcomes) {
+                // A fault fences publication, but later receipts can still veto recovery.
+                // A discarded prediction cancels only its own branch.
+                let id = call.node;
+                let applicable = call.guard.is_none_or(|guard| {
+                    let source = board.nodes[guard.source].value.as_ref();
+                    policy::commit(source.is_some(), &guard.text, source.map(|v| v.text.as_str()).unwrap_or(""))
+                });
+                cancelled = policy::wave_cancelled(cancelled, applicable, matches!(outcome, Outcome::Cancelled));
+                if !applicable { board.nodes[id].job.prediction = None; }
+                if !applicable || cancelled || failure.is_some() {
+                    self.events.push(Event::Abort(call.serial));
+                    continue;
+                }
+                match outcome {
+                    Outcome::Done(text, children) => {
+                        let value = Value { source: id, text };
+                        match board.publish(id, value.clone(), children) {
+                            Ok(()) => self.events.push(Event::Commit(call.serial, value)),
+                            Err(error) => failure = Some(error),
+                        }
+                    }
+                    Outcome::Retry if call.attempt < self.task.retries => {
+                        board.nodes[id].attempt += 1;
+                        self.events.push(Event::Retry(call.serial));
+                    }
+                    _ => failure = Some(Fault::Worker),
+                }
+                if failure.is_some() { self.events.push(Event::Abort(call.serial)); }
+            }
+            if cancelled { return Err(Fault::Cancelled); }
+            if let Some(error) = failure { return Err(error); }
+        }
+        // An ordered snapshot makes reduction independent of completion order.
+        let inputs = board.nodes.into_iter().filter_map(|n| n.value).collect();
+        self.single(Kind::Reduce, inputs, self.task.reduce)
+    }
+
+    fn process(&mut self, enabled: bool) -> Result<String, Fault> {
+        let task = self.task;
+        Usage::default().add(task.prior, task.ceiling).ok_or(Fault::Budget)?;
+        if enabled {
+            let reason = match self.swarm() {
+                Ok(text) => return Ok(text),
+                Err(error) => error,
+            };
+            let uncertain = matches!(reason, Fault::UnknownUsage | Fault::Overrun | Fault::Replay);
+            let stopped = matches!(reason, Fault::Cancelled | Fault::Deadline);
+            let room = self.charged.holds(task.ordinary, task.ceiling).is_some();
+            if !policy::fallback(room, stopped, uncertain) { return Err(reason); }
+            self.sample()?.holds(task.ordinary, task.ceiling).ok_or(Fault::Budget)?;
+            self.events.push(Event::Fallback(reason));
+        }
+        self.single(Kind::Ordinary, Vec::new(), task.ordinary)
+    }
+}
+
+fn drive(task: &Task, setting: Option<&str>, driver: Driver<'_>) -> Report {
+    let enabled = policy::enabled(setting.unwrap_or(""));
+    let mut engine = Coordinator { task, driver, events: vec![Event::Begin(task.clone(), enabled)],
+        charged: task.prior, elapsed: 0, serial: 0 };
+    let result = engine.process(enabled);
+    engine.events.push(Event::End(result.clone(), engine.charged));
+    Report { result, charged: engine.charged, events: engine.events }
+}
+
+pub fn from_env(task: &Task, worker: Worker, stop: Cancel) -> Report {
+    let value = std::env::var(ULTRA_SWARM_CODE_MODE).ok();
+    run(task, value.as_deref(), worker, stop)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,125 @@
+#![dialect(Rust)]
+
+// Versioned JSON Lines. Only receipts and clock observations are replay inputs.
+// Every other field must match the coordinator's recomputed bytes.
+use super::*;
+use codedive_json::{Document, Value as Json, quote};
+
+fn usage(u: Usage) -> String { format!("[{},{},{}]", u.ms, u.tokens, u.micro_usd) }
+fn value(v: &Value) -> String { format!("[{},{}]", v.source, quote(&v.text)) }
+
+fn child(c: &Child) -> String {
+    let deps = c.after.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+    let guess = c.prediction.as_deref().map(quote).unwrap_or_else(|| "null".to_string());
+    format!(r#"["{:?}",{},[{}],{},{}]"#, c.kind, quote(&c.prompt), deps, guess, usage(c.reserve))
+}
+
+fn receipt(r: &Receipt) -> String {
+    let outcome = match &r.outcome {
+        Outcome::Done(text, children) => {
+            let items = children.iter().map(child).collect::<Vec<_>>().join(",");
+            format!(r#"["done",{},[{}]]"#, quote(text), items)
+        }
+        Outcome::Retry => r#""retry""#.to_string(),
+        Outcome::Cancelled => r#""cancelled""#.to_string(),
+        Outcome::Failed => r#""failed""#.to_string(),
+    };
+    format!("[{},{}]", usage(r.usage), outcome)
+}
+
+impl Event {
+    fn line(&self) -> String {
+        match self {
+            Self::Begin(t, enabled) => format!(r#"["swarm.v1",{},{},{},{},{},{},{},{},{}]"#,
+                enabled, quote(&t.prompt), usage(t.ceiling), usage(t.prior), usage(t.ordinary),
+                usage(t.plan), usage(t.reduce), t.slots, t.retries),
+            Self::Clock(ms, stop) => format!(r#"["clock",{ms},{stop}]"#),
+            Self::Reserve(c) => {
+                let inputs = c.inputs.iter().map(value).collect::<Vec<_>>().join(",");
+                let guard = c.guard.as_ref().map(value).unwrap_or_else(|| "null".to_string());
+                format!(r#"["reserve",{},{},"{:?}",{},[{}],{},{},{}]"#, c.serial, c.node,
+                    c.kind, quote(&c.prompt), inputs, c.attempt, guard, usage(c.reserve))
+            }
+            Self::Returned(serial, r) => format!(r#"["return",{serial},{}]"#,
+                r.as_ref().map(receipt).unwrap_or_else(|| "null".to_string())),
+            Self::Abort(serial) => format!(r#"["abort",{serial}]"#),
+            Self::Retry(serial) => format!(r#"["retry",{serial}]"#),
+            Self::Commit(serial, v) => format!(r#"["commit",{serial},{}]"#, value(v)),
+            Self::Fallback(fault) => format!(r#"["fallback","{fault:?}"]"#),
+            Self::End(result, charged) => match result {
+                Ok(text) => format!(r#"["ok",{},{}]"#, quote(text), usage(*charged)),
+                Err(fault) => format!(r#"["halt","{fault:?}",{}]"#, usage(*charged)),
+            }
+        }
+    }
+}
+
+impl Report {
+    /// Contains prompts and private results. Persist only in trusted task storage.
+    pub fn jsonl(&self) -> String {
+        let mut log = String::new();
+        for event in &self.events {
+            log.push_str(&event.line());
+            log.push('\n');
+        }
+        log
+    }
+}
+
+fn read_usage(v: Json<'_>) -> Option<Usage> {
+    Some(Usage { ms: v.at(0)?.unsigned()?, tokens: v.at(1)?.unsigned()?, micro_usd: v.at(2)?.unsigned()? })
+}
+
+fn read_child(v: Json<'_>) -> Option<Child> {
+    let kind = match v.at(0)?.text()?.as_str() {
+        "Plan" => Kind::Plan,
+        "Reduce" => Kind::Reduce,
+        "Ordinary" => Kind::Ordinary,
+        "Agent" => Kind::Agent,
+        "ReadTool" => Kind::ReadTool,
+        _ => return None,
+    };
+    let mut after = Vec::new();
+    for item in v.at(2)?.items() { after.push(usize::try_from(item.unsigned()?).ok()?); }
+    Some(Child { kind, prompt: v.at(1)?.text()?, after, prediction: v.at(3)?.text(), reserve: read_usage(v.at(4)?)? })
+}
+
+fn read_receipt(v: Json<'_>) -> Option<Receipt> {
+    let usage = read_usage(v.at(0)?)?;
+    let out = v.at(1)?;
+    let outcome = match out.text().as_deref() {
+        Some("retry") => Outcome::Retry,
+        Some("cancelled") => Outcome::Cancelled,
+        Some("failed") => Outcome::Failed,
+        None if out.at(0)?.text()? == "done" => {
+            let mut children = Vec::new();
+            for item in out.at(2)?.items() { children.push(read_child(item)?); }
+            Outcome::Done(out.at(1)?.text()?, children)
+        }
+        _ => return None,
+    };
+    Some(Receipt { usage, outcome })
+}
+
+pub(super) fn observation(line: &str) -> Option<Event> {
+    let doc = Document::parse(line).ok()?;
+    let row = doc.root();
+    let n = row.at(1)?.unsigned()?;
+    match row.at(0)?.text()?.as_str() {
+        "clock" => Some(Event::Clock(n, row.at(2)?.boolean()?)),
+        "return" => {
+            let v = row.at(2)?;
+            let r = if v.raw() == "null" { None } else { Some(read_receipt(v)?) };
+            Some(Event::Returned(usize::try_from(n).ok()?, r))
+        }
+        _ => None,
+    }
+}
+
+/// The caller owns the integrity and provenance of the original observations.
+pub fn replay_jsonl(task: &Task, setting: Option<&str>, log: &str) -> Result<Report, Fault> {
+    let lines = log.lines().collect::<Vec<_>>();
+    let report = drive(task, setting, Driver::Journal(&lines));
+    if report.result == Err(Fault::Replay) || report.jsonl() != log { return Err(Fault::Replay); }
+    Ok(report)
+}

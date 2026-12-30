@@ -1,0 +1,276 @@
+#![dialect(Rust)]
+use super::*;
+
+#[test]
+fn aggregate_reservations_widen_before_adding() {
+    let max = Usage { ms: u64::MAX, tokens: u64::MAX, micro_usd: u64::MAX };
+    assert!(max.add(Usage::default(), max).is_some());
+    for extra in [Usage { ms: 1, ..Usage::default() }, Usage { tokens: 1, ..Usage::default() },
+        Usage { micro_usd: 1, ..Usage::default() }] {
+        assert!(max.add(extra, max).is_none());
+    }
+}
+
+fn units(n: u64) -> Usage { Usage { ms: 1500, tokens: n, micro_usd: n * 2 } }
+fn cost(n: u64) -> Usage { Usage { ms: 1, ..units(n) } }
+fn task() -> Task {
+    Task { prompt: "é\n\"task\"".to_string(), ceiling: Usage { ms: 30000, ..units(40) },
+        prior: cost(2), ordinary: units(5), plan: units(5), reduce: units(5), slots: 3, retries: 1 }
+}
+
+fn count(r: &Report) -> usize {
+    r.events.iter().filter(|e| matches!(e, Event::Reserve(_))).count()
+}
+
+fn ordinary(call: &Call, _: &Permit) -> Receipt {
+    assert_eq!(call.kind, Kind::Ordinary);
+    Receipt::answer(&call.prompt, cost(4))
+}
+
+#[test]
+fn strict_gate_bypasses_even_invalid_swarm_configuration() {
+    let mut t = task();
+    t.slots = 0;
+    t.retries = 255;
+    for mode in [None, Some(""), Some("on"), Some("yes"), Some("01"), Some("1\n"), Some("１")] {
+        let r = run(&t, mode, ordinary, Cancel::default());
+        assert_eq!(r.result.as_ref(), Ok(&t.prompt));
+        assert_eq!(count(&r), 1);
+        assert!(!r.events.iter().any(|e| matches!(e, Event::Fallback(_))));
+    }
+    let r = run(&t, Some("1"), ordinary, Cancel::default());
+    assert!(r.events.contains(&Event::Fallback(Fault::InvalidPlan)));
+    assert_eq!(count(&r), 1);
+}
+
+#[test]
+fn invalid_graphs_cannot_publish_a_prefix_or_inject_a_root_call() {
+    let t = task();
+    let mut board = Board::new(&t);
+    for (kind, deps) in [(Kind::Plan, vec![]), (Kind::Ordinary, vec![]), (Kind::Reduce, vec![]),
+        (Kind::Agent, vec![1]), (Kind::Agent, vec![2]), (Kind::Agent, vec![usize::MAX])] {
+        let mut invalid = Child::agent("invalid", units(1));
+        invalid.kind = kind;
+        invalid.after = deps;
+        let batch = vec![Child::agent("valid", units(1)), invalid];
+        let value = Value { source: 0, text: "pending".to_string() };
+        assert_eq!(board.publish(0, value, batch), Err(Fault::InvalidPlan));
+        assert!(board.nodes.len() == 1 && board.nodes[0].value.is_none());
+    }
+}
+
+#[test]
+fn speculative_guard_does_not_bypass_other_unsettled_dependencies() {
+    let t = task();
+    let mut board = Board::new(&t);
+    let mut guessed = Child::agent("candidate", units(1));
+    guessed.after = vec![0, 1];
+    guessed.prediction = Some("guess".to_string());
+    let batch = vec![Child::agent("a", units(1)), Child::agent("b", units(1)), guessed];
+    board.publish(0, Value { source: 0, text: String::new() }, batch).unwrap();
+    let calls = board.wave(&t, t.prior);
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|c| c.guard.is_none()));
+    assert!(!policy::commit(false, "", ""));
+    assert!(!policy::commit(true, "é", "e\u{301}"));
+    assert!(policy::commit(true, "", ""));
+}
+
+#[test]
+fn resource_selection_skips_unfunded_work_and_caps_each_wave() {
+    let mut t = task();
+    let mut board = Board::new(&t);
+    let batch = vec![Child::agent("large", units(39)), Child::agent("fit", units(25)),
+        Child::agent("too large together", units(14)), Child::agent("exact", units(13))];
+    board.publish(0, Value { source: 0, text: String::new() }, batch).unwrap();
+    let calls = board.wave(&t, t.prior);
+    assert_eq!(calls.iter().map(|c| c.node).collect::<Vec<_>>(), [2, 4]);
+    t.slots = 1;
+    assert_eq!(board.wave(&t, t.prior).len(), 1);
+}
+
+fn invalid_plan(call: &Call, permit: &Permit) -> Receipt {
+    if call.kind == Kind::Ordinary { return ordinary(call, permit); }
+    let children = vec![Child::agent("a", units(1)), Child { after: vec![1], ..Child::agent("b", units(1)) }];
+    Receipt { usage: cost(5), outcome: Outcome::Done("ignored".to_string(), children) }
+}
+
+#[test]
+fn fallback_receives_no_partial_context_and_must_fit_after_plan() {
+    let mut t = task();
+    t.ceiling.tokens = 12;
+    let r = run(&t, Some("1"), invalid_plan, Cancel::default());
+    assert_eq!(count(&r), 2);
+    assert_eq!(r.result.as_ref(), Ok(&t.prompt));
+    assert_eq!(r.charged.tokens, 11);
+    assert!(r.events.contains(&Event::Fallback(Fault::InvalidPlan)));
+    assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+    t.ceiling.tokens = 11;
+    let r = run(&t, Some("1"), invalid_plan, Cancel::default());
+    assert_eq!(count(&r), 1);
+    assert_eq!(r.result, Err(Fault::InvalidPlan));
+    assert_eq!(r.charged.tokens, 7);
+}
+
+fn dishonest(call: &Call, _: &Permit) -> Receipt {
+    if call.kind == Kind::Plan { return Receipt::split("root", &["a", "b"], units(6), cost(3)); }
+    Receipt::answer("discard", cost(if call.prompt == "a" { 7 } else { 3 }))
+}
+
+#[test]
+fn overrun_fences_results_without_losing_a_sibling_receipt() {
+    let t = task();
+    let r = run(&t, Some("1"), dishonest, Cancel::default());
+    assert_eq!(r.result, Err(Fault::Overrun));
+    assert_eq!(count(&r), 3);
+    assert_eq!((r.charged.tokens, r.charged.micro_usd), (14, 28));
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Commit(_, _))).count(), 1);
+    assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+}
+
+#[test]
+fn cancellation_or_elapsed_parent_deadline_never_dispatches() {
+    let mut t = task();
+    let stop = Cancel::default();
+    stop.stop();
+    let r = run(&t, Some("1"), ordinary, stop);
+    assert_eq!(r.result, Err(Fault::Cancelled));
+    assert_eq!(count(&r), 0);
+    t.prior.ms = t.ceiling.ms;
+    let r = run(&t, None, ordinary, Cancel::default());
+    assert_eq!(r.result, Err(Fault::Deadline));
+    assert_eq!(count(&r), 0);
+}
+
+#[test]
+fn replay_rejects_wrong_task_mode_order_bytes_and_truncation() {
+    let mut t = task();
+    let mut r = run(&t, None, ordinary, Cancel::default());
+    let log = r.jsonl();
+    assert_eq!(replay_jsonl(&t, None, &log).unwrap(), r);
+    assert_eq!(replay(&t, Some("1"), &r), Err(Fault::Replay));
+    let middle = log.find('\n').unwrap();
+    for bad in [log[..middle].to_string(), log.replace("reserve", "retry"),
+        log.replacen("task", "edit", 1), format!("{log}{log}"), log.trim_end().to_string()] {
+        assert_eq!(replay_jsonl(&t, None, &bad), Err(Fault::Replay));
+    }
+    r.events.swap(1, 2);
+    assert_eq!(replay(&t, None, &r), Err(Fault::Replay));
+    t.ceiling.tokens += 1;
+    assert_eq!(replay_jsonl(&t, None, &log), Err(Fault::Replay));
+}
+
+fn cancel_first(call: &Call, _: &Permit) -> Receipt {
+    match call.kind {
+        Kind::Plan => Receipt::split("root", &["stop", "sibling"], units(4), cost(1)),
+        Kind::Agent if call.prompt == "stop" => Receipt { usage: cost(2), outcome: Outcome::Cancelled },
+        Kind::Agent => Receipt::answer("discarded", cost(3)),
+        _ => panic!("cancellation must not start a reducer or fallback"),
+    }
+}
+
+#[test]
+fn cancellation_mid_wave_drains_charges_and_discards_late_writers() {
+    let t = task();
+    let r = run(&t, Some("1"), cancel_first, Cancel::default());
+    assert_eq!(r.result, Err(Fault::Cancelled));
+    assert_eq!(r.charged.tokens, 8);
+    assert_eq!(r.charged.micro_usd, 16);
+    assert!(r.events.contains(&Event::Abort(1)) && r.events.contains(&Event::Abort(2)));
+    assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+}
+
+fn sibling_worker(call: &Call, _: &Permit) -> Receipt {
+    let usage = Usage { ms: 1, tokens: 1, micro_usd: 1 };
+    match call.kind {
+        Kind::Plan => {
+            let items: Vec<_> = call.prompt.split_whitespace().collect();
+            Receipt::split("root", &items, call.reserve, usage)
+        }
+        Kind::Agent if call.prompt == "failed" => Receipt { usage, outcome: Outcome::Failed },
+        Kind::Agent if call.prompt == "cancelled" => Receipt { usage, outcome: Outcome::Cancelled },
+        Kind::Ordinary => Receipt::answer("ordinary", usage),
+        _ => panic!("unexpected sibling call"),
+    }
+}
+
+fn check_siblings(order: &str, expected: Result<&str, Fault>, ordinary: usize, charged: u64) {
+    let reserve = Usage { ms: 1000, tokens: 2, micro_usd: 2 };
+    let t = Task { prompt: order.to_string(), slots: 2, retries: 0, prior: Usage::default(),
+        plan: reserve, ordinary: reserve, ..task() };
+    let r = run(&t, Some("1"), sibling_worker, Cancel::default());
+    assert_eq!(r.result, expected.map(|text| text.to_string()));
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Reserve(c) if c.kind == Kind::Ordinary)).count(), ordinary);
+    assert_eq!(r.events.iter().filter(|e| matches!(e, Event::Fallback(_))).count(), ordinary);
+    assert_eq!(r.events.contains(&Event::Fallback(Fault::Worker)), ordinary == 1);
+    assert_eq!((r.charged.tokens, r.charged.micro_usd), (charged, charged));
+    assert!(r.events.contains(&Event::Abort(1)) && r.events.contains(&Event::Abort(2)));
+    assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+}
+
+#[test]
+fn siblings_failed_failed() {
+    check_siblings("failed failed", Ok("ordinary"), 1, 4);
+}
+
+#[test]
+fn siblings_cancelled_cancelled() {
+    check_siblings("cancelled cancelled", Err(Fault::Cancelled), 0, 3);
+}
+
+#[test]
+fn siblings_cancelled_failed() {
+    check_siblings("cancelled failed", Err(Fault::Cancelled), 0, 3);
+}
+
+#[test]
+fn siblings_failed_cancelled() {
+    check_siblings("failed cancelled", Err(Fault::Cancelled), 0, 3);
+}
+
+fn guarded_sibling(call: &Call, permit: &Permit) -> Receipt {
+    if call.kind == Kind::Plan {
+        let children = vec![Child::agent("source", units(2)), Child::agent("failed", units(2)),
+            Child { after: vec![0], prediction: Some(call.prompt.clone()), ..Child::agent("cancelled", units(2)) }];
+        return Receipt { usage: cost(1), outcome: Outcome::Done("root".to_string(), children) };
+    }
+    if call.kind == Kind::Agent && call.prompt == "source" { return Receipt::answer("actual", cost(1)); }
+    sibling_worker(call, permit)
+}
+
+#[test]
+fn only_a_matching_prediction_can_cancel_after_a_sibling_failure() {
+    for (guess, expected) in [("actual", Err(Fault::Cancelled)), ("stale", Ok("ordinary".to_string()))] {
+        let t = Task { prompt: guess.to_string(), ..task() };
+        let r = run(&t, Some("1"), guarded_sibling, Cancel::default());
+        assert_eq!(r.result, expected);
+        assert!(r.events.contains(&Event::Abort(3)));
+        assert_eq!(r.events.contains(&Event::Fallback(Fault::Worker)), guess == "stale");
+        assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+    }
+}
+
+#[test]
+fn lost_receipt_burns_reservation_and_blocks_fallback() {
+    let t = task();
+    let mut observed = run(&t, Some("1"), cancel_first, Cancel::default()).events;
+    for event in &mut observed {
+        if let Event::Returned(1, receipt) = event { *receipt = None; }
+    }
+    let r = drive(&t, Some("1"), Driver::Replay(&observed));
+    assert_eq!(r.result, Err(Fault::UnknownUsage));
+    assert_eq!(r.charged.tokens, 10);
+    assert_eq!(r.charged.micro_usd, 20);
+    assert!(r.charged.ms >= units(4).ms);
+    assert_eq!(replay_jsonl(&t, Some("1"), &r.jsonl()).unwrap(), r);
+}
+
+#[test]
+fn ranked_batch_rejects_a_late_back_edge_even_after_valid_entries() {
+    assert!(policy::ranked(5, &[0, 2, 4]));
+    assert!(!policy::ranked(5, &[0, 2, 5]));
+    assert!(!policy::ranked(5, &[0, 2, 6]));
+    assert!(!policy::predict(false, true, true));
+    assert!(!policy::predict(true, false, true));
+    assert!(!policy::predict(true, true, false));
+}
