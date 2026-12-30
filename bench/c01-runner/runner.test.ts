@@ -75,6 +75,58 @@ static void expect_keys(const char *keys) {
     while (*keys) assert(getchar() == *keys++);
 }
 
+static int connect_client(int *job) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
+    assert(read(fd, job, sizeof *job) == sizeof *job);
+    return fd;
+}
+
+static int transfer_fd(int link, int fd) {
+    char byte = 0;
+    struct iovec data = { &byte, 1 };
+    union { struct cmsghdr align; char buf[CMSG_SPACE(sizeof fd)]; } control = {0};
+    struct msghdr msg = { .msg_iov = &data, .msg_iovlen = 1, .msg_control = control.buf, .msg_controllen = sizeof control.buf };
+    if (fd >= 0) {
+        struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof fd);
+        memcpy(CMSG_DATA(header), &fd, sizeof fd);
+        assert(sendmsg(link, &msg, 0) == 1);
+    } else {
+        assert(recvmsg(link, &msg, 0) == 1);
+        assert(CMSG_FIRSTHDR(&msg) && CMSG_FIRSTHDR(&msg)->cmsg_type == SCM_RIGHTS);
+        memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof fd);
+    }
+    return fd;
+}
+
+static int replace_persistent(int stable, int queue[2], int *job) {
+    assert(close(stable) == 0);
+    // Return the other original pair, or open a completely new one.
+    return FAULT("alternate") ? transfer_fd(queue[1], -1) : connect_client(job);
+}
+
+// Pass client zero's live daemon socket to a second PTY over a private local socket.
+static void share_connection(int fd) {
+    struct sockaddr_un relay = { .sun_family = AF_UNIX, .sun_path = "relay" };
+    int link = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(link >= 0);
+    if (fd >= 0) {
+        assert(bind(link, (void *)&relay, sizeof relay) == 0 && listen(link, 1) == 0);
+        int other = accept(link, NULL, NULL);
+        assert(other >= 0);
+        transfer_fd(other, fd);
+        close(other);
+    } else {
+        while (connect(link, (void *)&relay, sizeof relay)) usleep(200);
+        transfer_fd(link, -1);
+    }
+    close(link);
+}
+
 static void cpu_worker(int detached) {
     int done[2];
     assert(pipe(done) == 0);
@@ -219,7 +271,10 @@ int main(int argc, char **argv) {
         }
         frame("▗▄▄█▀");
     }
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0), job;
+    int fd = -1, job;
+    int target = !IS("throughput") || client == 2;
+    int late = target && FAULT("late-attach");
+    int replace = target && (FAULT("reconnect-replace") || FAULT("replace-at-25"));
     if (FAULT("unrelated")) {
         int pair[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
@@ -232,16 +287,30 @@ int main(int argc, char **argv) {
         FILE *saved = fopen("cached-job", "r");
         assert(saved && fscanf(saved, "%d", &job) == 1);
         fclose(saved);
-    } else if (FAULT("offline") || (FAULT("one-offline") && client == 2)) {
+    } else if (late || FAULT("offline") || ((FAULT("one-offline") || FAULT("shared")) && client == 2)) {
         job = -1;
     } else {
-        while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
-        assert(read(fd, &job, sizeof job) == sizeof job);
+        fd = connect_client(&job);
         if (FAULT("cached")) {
             FILE *saved = fopen("cached-job", "w");
             assert(saved);
             fprintf(saved, "%d", job);
             fclose(saved);
+        }
+    }
+    if ((FAULT("shared") || FAULT("shared-extra")) && (client == 0 || client == 2))
+        share_connection(client == 0 ? fd : -1);
+    int dual = FAULT("dual") || FAULT("dual-reverse") || FAULT("dual-replace");
+    int handoff = FAULT("first-left");
+    int alternate = target && FAULT("alternate");
+    int stable = -1, queue[2] = {-1, -1};
+    if (dual || alternate) {
+        stable = connect_client(&job);
+        assert(fd < stable);
+        if (FAULT("dual-reverse")) {
+            int tmp = fd;
+            fd = stable;
+            stable = tmp;
         }
     }
     if (FAULT("dead")) {
@@ -290,11 +359,19 @@ int main(int argc, char **argv) {
         if (delay) usleep(delay);
         frame(ready);
     } else if (IS("tui")) {
-        if (FAULT("previous") || FAULT("previous-near")) frame("0 (0%)\033[2;1H› previous question");
+        if (FAULT("previous") || FAULT("previous-near") || FAULT("echo") || FAULT("echo-cursor") || FAULT("echo-middle"))
+            frame("0 (0%)\033[2;1H› previous question");
+        else if (FAULT("bare-prompt")) frame("0 (0%)\033[2;1H>");
         else if (FAULT("bare") || FAULT("unrelated-highlight") || FAULT("highlight"))
             frame("0 (0%)\033[2;1Hsrc/");
         else frame(FAULT("stale") || FAULT("deselect") ? "0 (0%)\033[2;1H> src/" : ready);
         expect_keys("@");
+        if (dual) {
+            close(fd);
+            fd = connect_client(&job);
+        }
+        if (replace) close(fd);
+        if (late || replace) fd = connect_client(&job);
         if (FAULT("orphan")) orphan(argv[3]);
         if (FAULT("reaped") || FAULT("detached")) cpu_worker(FAULT("detached"));
         if (FAULT("allocation")) assert(rename(argv[3], argv[4]) == 0);
@@ -305,6 +382,11 @@ int main(int argc, char **argv) {
         else if (FAULT("deselect")) fputs(CLEAR "› docs/\r\nsrc/", stdout);
         else if (FAULT("previous")) fputs("\033[33;1Hsrc/\033[36;1H>  @", stdout);
         else if (FAULT("previous-near")) fputs("\033[3;1Hsrc/\033[4;1H>  @", stdout);
+        else if (FAULT("echo")) fputs("@\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-cursor")) fputs(" @ _\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-middle")) fputs("\033[2;1H› previous@ question\033[3;1Hsrc/", stdout);
+        else if (FAULT("bare-prompt")) fputs(" draft @ _\033[3;1Hsrc/", stdout);
+        else if (FAULT("trailing-at")) fputs("\033[2;1H> draft@\033[3;1Hsrc/", stdout);
         else if (FAULT("distant")) fputs("\033[2;1H› README.md\033[33;1Hsrc/\033[34;1H› @", stdout);
         else if (FAULT("menu")) fputs(CLEAR "\033[25;1H› README.md\033[26;1Hsrc/", stdout);
         else if (FAULT("highlight")) fputs("\033[2;1H› src/", stdout);
@@ -325,6 +407,21 @@ int main(int argc, char **argv) {
         else frame(ready);
         for (int i = 0; i < 25; i++) {
             expect_keys("\033[D");
+            if (handoff) {
+                // Left closes the current chat. The first Left also creates the persistent roster.
+                assert(close(fd) == 0);
+                if (!i) stable = connect_client(&job);
+            }
+            if (alternate && i == (IS("switch") ? 0 : 1)) {
+                // Keep B alive in the socket queue, outside this client's descriptor table.
+                assert(socketpair(AF_UNIX, SOCK_STREAM, 0, queue) == 0);
+                transfer_fd(queue[0], fd);
+                close(fd);
+            }
+            if (i == 13 && target && (alternate || FAULT("dual-replace")))
+                stable = replace_persistent(stable, queue, &job);
+            if (IS("switch") && late) fd = connect_client(&job);
+            if (IS("throughput") && replace && i == (FAULT("replace-at-25") ? 24 : 0)) close(fd);
             if (FAULT("cross-input") && i == 24) fputs(CLEAR "[session:wrong][tail:wrong]" END, stdout);
             if (FAULT("overprint") && i) printf(BEGIN "%s" CLEAR "%sInactive (102)" END, text, text);
             else if (FAULT("intruder")) frame("[session:other][tail:other]Inactive (102)");
@@ -338,6 +435,13 @@ int main(int argc, char **argv) {
                 expect_keys("target zqmark");
                 frame("switch target zqmark");
                 expect_keys("\r");
+                if (dual) close(fd);
+                if (dual || handoff) fd = connect_client(&job);
+                if (alternate || FAULT("dual-replace")) stable = replace_persistent(stable, queue, &job);
+                if (replace) {
+                    close(fd);
+                    fd = connect_client(&job);
+                }
                 if (delay) usleep(delay);
                 if (FAULT("initial")) frame("[session:switch-b][tail:switch-b]corpus switch marker b 2a");
                 else frame(FAULT("switch") ? "corpus switch marker b 2aa" : "\033[10;1Hcorpus switch marker b 2a\033[36;1HLeft");
@@ -349,10 +453,19 @@ int main(int argc, char **argv) {
             if (FAULT("sticky") && i) printf(BEGIN "\033[35;1H%s" END, text);
             else frame(text);
             expect_keys("\r");
+            int rotate = dual || (target && !i && FAULT("replace-at-1"));
+            if (rotate) close(fd);
+            if (rotate || handoff) fd = connect_client(&job);
             if (FAULT("sticky") && i) fputs(BEGIN "\033[36;1Hloading" END, stdout);
             if (delay) usleep(delay / 25);
             int exiting = FAULT("exit25") || FAULT("exit0");
-            if (i == 24 && client == 3 && (FAULT("late") || exiting)) {
+            int drop = FAULT("drop-after-25") || FAULT("replace-after-25");
+            if (i == 24 && FAULT("offline-25")) {
+                if (client == 2) close(fd);
+                if (client == 3) pause(); // The per-client check must fail before the shared endpoint.
+            }
+            if (i == 24 && (late || replace)) fd = connect_client(&job);
+            if (i == 24 && client == 3 && (FAULT("late") || exiting || drop)) {
                 while (access("released", F_OK) != 0) usleep(1000);
                 if (exiting) usleep(160000);
             }
@@ -362,6 +475,14 @@ int main(int argc, char **argv) {
             } else if (FAULT("cross-input") && i == 23) printf(BEGIN CLEAR "%s" END BEGIN, text);
             else frame(text);
             if (FAULT("sticky")) fputs(BEGIN "\033[36;1Hclock" END, stdout);
+            if (i == 24 && client == 2 && drop) {
+                usleep(20000);
+                close(fd);
+                if (FAULT("replace-after-25")) fd = connect_client(&job);
+                FILE *release = fopen("released", "w");
+                assert(release);
+                fclose(release);
+            }
             if (FAULT("exit24") && i == 23 && !client) return 9;
             if (i == 24 && !client) {
                 if (FAULT("appended")) fputs(BEGIN "\033[2;1H[tail:c01-024]" END, stdout);
@@ -372,6 +493,7 @@ int main(int argc, char **argv) {
                     fputs(BEGIN "\033[1;10Hc01-024]\033[1;1H[session:\033[1;24Hc01-024]\033[1;18H[tail:" END, stdout);
                 if (FAULT("hidden")) fputs(BEGIN "\033[2;7Hother]\033[2;1H[tail:\033[2K" END, stdout);
                 if (FAULT("mask-key")) printf(BEGIN "\033[1;14H999\033[H\033[X" CLEAR "%s\033[36;1Hclock" END, text);
+                if (FAULT("mask-printable")) printf(BEGIN "\033[1;28H999\033[1;18HX" CLEAR "%s\033[36;1Hclock" END, text);
                 if (FAULT("clock-dup")) fputs(BEGIN "\033[36;1Hclock" END BEGIN "\033[1;14H024" END, stdout);
                 if (FAULT("late") || exiting) usleep(20000);
                 if (FAULT("double")) frame(text);
@@ -547,6 +669,29 @@ test("marker writes use physical columns and follow edits, scrolling and alterna
   expect(() => screen.flush(true)).toThrow("unexpected extra tail");
 });
 
+test("dirty tail survives masks at inherited prefix, key, closing and wide cells", () => {
+  for (const [col, mask] of [[18, "X"], [19, "X"], [23, "X"], [31, "X"], [29, "X"],
+                             [18, " "], [19, "\x1b[X"], [17, "界"], [18, "界"]] as const) {
+    const paints: string[][] = [];
+    const screen = new TerminalScreen((_, markers) => paints.push(markers));
+    const pair = "[session:c01-024][tail:c01-024]";
+    screen.write(Buffer.from("\x1b[?2026h" + pair + "\x1b[?2026l"));
+    screen.write(Buffer.from("\x1b[?2026h\x1b[1;28H999\x1b[1;" + col + "H" + mask +
+      "\x1b[2J\x1b[H" + pair + "\x1b[36;1Hclock\x1b[?2026l"));
+    expect(paints[1]).toContain("[tail:c01-999]");
+  }
+});
+
+test("one contiguous multi-digit key update emits no intermediate sessions", () => {
+  const paints: string[][] = [];
+  const screen = new TerminalScreen((_, markers) => paints.push(markers));
+  screen.write(Buffer.from("\x1b[?2026h[session:c01-009][tail:c01-009]\x1b[?2026l"));
+  screen.write(Buffer.from("\x1b[?2026h\x1b[1;14H010\x1b[1;28H010\x1b[?2026l"));
+  expect(paints[1]).toEqual(["[session:c01-010]", "[tail:c01-010]"]);
+  screen.write(Buffer.from("\x1b[?2026h\x1b[1;28H99\x1b[1;30H界\x1b[2K\x1b[?2026l"));
+  expect(paints[2]).toContain("[tail:c01-990]");
+});
+
 test("wall-clock checks reject future, expired and reversed ages even with a fresh monotonic origin", async () => {
   const clock = Date.now;
   const snapshot = freezeCatalog(bundle)!;
@@ -570,6 +715,7 @@ for (const [scenario, fault, reason] of [
   ["throughput", "cursor-dup", "unexpected extra tail"], ["throughput", "clock-dup", "unexpected extra tail"],
   ["throughput", "hidden", "unexpected extra tail"],
   ["throughput", "mask-key", "unexpected extra tail"], ["throughput", "cross-input", "unexpected extra tail"],
+  ["throughput", "mask-printable", "unexpected extra tail"],
   ["throughput", "final", "unexpected extra tail"], ["throughput", "double", "unexpected extra tail"],
   ["throughput", "split", "unexpected extra tail"], ["throughput", "overprint", "unexpected extra tail"],
   ["throughput", "late", "unexpected extra tail"],
@@ -579,6 +725,17 @@ for (const [scenario, fault, reason] of [
   ["cold", "unrelated", "missing live daemon attachment"],
   ["tui", "offline", "missing live daemon attachment"], ["switch", "offline", "missing live daemon attachment"],
   ["throughput", "offline", "missing live daemon attachment"], ["throughput", "one-offline", "missing live daemon attachment"],
+  ["throughput", "shared", "missing live daemon attachment"],
+  ["throughput", "shared-extra", "missing live daemon attachment"],
+  ["switch", "dual-replace", "missing live daemon attachment"], ["throughput", "dual-replace", "missing live daemon attachment"],
+  ["switch", "alternate", "missing live daemon attachment"], ["throughput", "alternate", "missing live daemon attachment"],
+  ["tui", "late-attach", "missing live daemon attachment"], ["switch", "late-attach", "missing live daemon attachment"],
+  ["tui", "reconnect-replace", "missing live daemon attachment"], ["switch", "reconnect-replace", "missing live daemon attachment"],
+  ["throughput", "late-attach", "missing live daemon attachment"], ["throughput", "reconnect-replace", "missing live daemon attachment"],
+  ["throughput", "replace-at-1", "missing live daemon attachment"],
+  ["throughput", "replace-at-25", "missing live daemon attachment"],
+  ["throughput", "drop-after-25", "missing live daemon attachment"], ["throughput", "replace-after-25", "missing live daemon attachment"],
+  ["throughput", "offline-25", "missing live daemon attachment"],
   ["reconnect", "disconnected", "missing live daemon attachment"], ["reconnect", "cached", "missing live daemon attachment"],
   ["reconnect", "exit12", "early PTY exit"],
   ["reconnect", "duplicate-paint", "lost job or duplicate event"], ["reconnect", "transient", "lost job or duplicate event"],
@@ -595,11 +752,18 @@ for (const [scenario, fault, reason] of [
     if (fault === "exit12") expect([[reason], ["missing live daemon attachment"]]).toContainEqual(row.issues);
     else expect(row.issues).toEqual([reason]);
     if (scenario === "throughput") expect(row).toHaveProperty("wrong_session_checks_passed", false);
+    if (scenario === "throughput" && ["shared", "shared-extra", "late-attach", "one-offline"].includes(fault))
+      expect(row).toHaveProperty("verified_completions_per_client", [0, 0, 0, 0]);
+    if (scenario === "throughput" && ["offline-25", "replace-at-25", "dual-replace", "alternate"].includes(fault))
+      expect(row).toHaveProperty("verified_completions_per_client.2", 25);
+    if (scenario === "throughput" && fault === "reconnect-replace")
+      expect(row).toHaveProperty("verified_completions_per_client.2", 0);
+    if (fault === "replace-at-1") expect(row).toHaveProperty("verified_completions_per_client.2", 1);
     if (scenario === "reconnect") expect(row).toHaveProperty("session_integrity_passed", false);
   }, 10_000);
 }
 
-for (const mode of ["previous", "previous-near", "distant"]) {
+for (const mode of ["previous", "previous-near", "distant", "echo", "echo-cursor", "echo-middle", "bare-prompt", "trailing-at"]) {
   test("a bare src/ and an unrelated selection time out / " + mode, async () => {
     const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 500);
     expect(row).toMatchObject({ status: "timeout", issues: ["timeout"], catalog_cache_hit: true });
@@ -617,6 +781,26 @@ test("Prime header repaint can rewrite the selected pair before the next input",
   const row = await runTrial(config(), "prime", client(0, "header"), "throughput", Bun.nanoseconds(), 5000);
   expect(row).toMatchObject({ status: "pass", verified_completions_per_client: [25, 25, 25, 25] });
 }, 10_000);
+
+for (const scenario of ["tui", "switch", "throughput"] as const) {
+  test("Prime-style dual connections in either descriptor order / " + scenario, async () => {
+    for (const mode of ["dual", "dual-reverse"]) {
+      const row = await runTrial(config(), "prime", client(0, mode), scenario, Bun.nanoseconds(), 5000);
+      expect(row).toMatchObject({ scenario, status: "pass", issues: [] });
+      if (scenario === "throughput") expect(row).toHaveProperty("verified_completions_per_client", [25, 25, 25, 25]);
+    }
+  }, 12_000);
+}
+
+for (const scenario of ["switch", "throughput"] as const) {
+  test("Prime first Left replaces the initial chat with a persistent roster / " + scenario, async () => {
+    const row = await runTrial(config(), "prime", client(0, "first-left"), scenario, Bun.nanoseconds(), 5000);
+    expect(row).toMatchObject({ status: "pass", issues: [] });
+    if (scenario === "throughput") expect(row).toMatchObject({
+      verified_completions_per_client: [25, 25, 25, 25], wrong_session_checks_passed: true,
+    });
+  }, 10_000);
+}
 
 test("Prime-style sticky search and footer redraws preserve just the current tail", async () => {
   const adapter = { ...client(0, "sticky"), clear: "\x15", roster: "navigate" };

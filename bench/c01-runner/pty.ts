@@ -142,25 +142,34 @@ function unixPeer(fd: number, inode: number) {
   if (peer) return { peer, path };
 }
 
-// Check the existing attachment without connecting a second client to the measured daemon.
+type Connection = { pid: number; client: string; server: string; pair: string };
+
+function macPeers(pid: number, path?: string) {
+  const fds = new Int32Array(8192);
+  const info = Buffer.alloc(792); // PROC_PIDFDSOCKETINFO, socket_fdinfo
+  const peers = new Map<string, string>();
+  const bytes = mac!.proc_pidinfo(pid, 1, 0, fds, fds.byteLength);
+  for (let i = 0; i < bytes / 4; i += 2) {
+    if (fds[i + 1] !== 2 || mac!.proc_pidfdinfo(pid, fds[i], 3, info, info.length) !== info.length) continue;
+    if (info.readInt32LE(184) !== 1 || !(info.readUInt16LE(192) & 2)) continue;
+    if (path && info.toString("utf8", 537, 641).split("\0")[0] !== path) continue;
+    const handle = info.readBigUInt64LE(160), peer = info.readBigUInt64LE(264);
+    if (handle && peer) peers.set(handle.toString(16), peer.toString(16));
+  }
+  return peers;
+}
+
+// A persistent daemon connection can coexist with a changing chat connection.
 function connectedDaemon(socket: string, client: number, workers: Task[]) {
+  const matches: Connection[] = [];
+  const record = (pid: number, client: string, server: string) =>
+    matches.push({ pid, client, server, pair: client + ":" + server + ":" + pid });
   if (mac) {
-    const fds = new Int32Array(8192);
-    const info = Buffer.alloc(792); // PROC_PIDFDSOCKETINFO, socket_fdinfo
-    const peers = new Map<bigint, bigint>();
-    for (const pid of [client, ...workers.map(p => p.pid)]) {
-      const bytes = mac.proc_pidinfo(pid, 1, 0, fds, fds.byteLength);
-      for (let i = 0; i < bytes / 4; i += 2) {
-        if (fds[i + 1] !== 2 || mac.proc_pidfdinfo(pid, fds[i], 3, info, info.length) !== info.length) continue;
-        if (info.readInt32LE(184) !== 1 || !(info.readUInt16LE(192) & 2)) continue;
-        const handle = info.readBigUInt64LE(160), peer = info.readBigUInt64LE(264);
-        if (!handle || !peer) continue;
-        if (pid === client) {
-          if (info.toString("utf8", 537, 641).split("\0")[0] === socket) peers.set(peer, handle);
-        } else if (peers.get(handle) === peer) return pid;
-      }
+    const peers = macPeers(client, socket);
+    for (const { pid } of workers) {
+      for (const [handle, peer] of macPeers(pid)) if (peers.get(peer) === handle) record(pid, peer, handle);
     }
-    return;
+    return matches;
   }
   const fd = linux!.socket(16, 3 | 0x80000, 4); // AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG
   if (fd < 0) throw new TrialError("socket diagnostic unavailable");
@@ -169,9 +178,11 @@ function connectedDaemon(socket: string, client: number, workers: Task[]) {
       const remote = unixPeer(fd, inode)?.peer;
       if (!remote) continue;
       const server = unixPeer(fd, remote);
-      if (server?.path === socket && server.peer === inode)
-        return workers.find(p => socketInodes(p.pid).has(remote))?.pid;
+      if (server?.path !== socket || server.peer !== inode) continue;
+      const owner = workers.find(p => socketInodes(p.pid).has(remote));
+      if (owner) record(owner.pid, String(inode), String(remote));
     }
+    return matches;
   } finally {
     linux!.close(fd);
   }
@@ -294,6 +305,8 @@ class Grid {
   x = 0;
   y = 0;
   wrap = false;
+  private runFrom = -1;
+  private runTo = 0;
 
   // Both screens share this paint. 0 = inherited, 1 = erased or moved, 2 = written.
   constructor(private writes: Uint8Array, private erased: string[]) {}
@@ -312,9 +325,19 @@ class Grid {
     return spans;
   }
 
+  // A contiguous key replacement (009 to 010) is one write, not an emission of 019.
+  finishRun() {
+    if (this.runFrom < 0) return;
+    this.writes.fill(2, this.runFrom, this.runTo);
+    this.runFrom = -1;
+  }
+
   overwrite(from: number, to: number, written = false) {
-    // Keep evidence of a marker painted and removed before the frame closes.
-    if (!written || this.writes[from] === 2 || (to > from + 1 && this.writes.subarray(from, to).includes(2))) {
+    if (!written || from !== this.runTo) this.finishRun();
+    if (from >= to) return;
+    // The overwritten cell may be inherited even when the rest of its marker changed.
+    const affectedRows = this.writes.subarray(Math.floor(from / cols) * cols, Math.ceil(to / cols) * cols);
+    if (affectedRows.includes(2)) {
       for (const span of this.markers(from, to)) {
         if (span.from < to && from < span.to && this.writes.subarray(span.from, span.to).includes(2)) {
           this.erased.push(span.value);
@@ -322,7 +345,10 @@ class Grid {
         }
       }
     }
-    this.writes.fill(written ? 2 : 1, from, to);
+    if (written) {
+      if (this.runFrom < 0) this.runFrom = from;
+      this.runTo = to;
+    } else this.writes.fill(1, from, to);
   }
 
   private shift(from: number, to: number, by: number) {
@@ -436,8 +462,9 @@ class Grid {
       this.x = 0;
       this.down();
     }
-    this.clear(this.x, this.x + width, ch !== " ");
     const line = this.lines[this.y] ??= Array<string>(cols).fill(" ");
+    if (ch !== "]" && (line[this.x] === "]" || line[this.x + width - 1] === "]")) this.finishRun();
+    this.clear(this.x, this.x + width, ch !== " ");
     line[this.x] = ch;
     if (width === 2) line[this.x + 1] = "";
     this.wrap = autowrap && this.x + width === cols;
@@ -487,6 +514,7 @@ export class TerminalScreen {
 
   flush(checkPending = false) {
     clearTimeout(this.idle);
+    this.grid.finishRun();
     const touched = (span: MarkerSpan) => this.writes.subarray(span.from, span.to).some(Boolean);
     if (this.incomplete) {
       if (checkPending && (this.erased.length || tailMarker.test(this.printed) ||
@@ -814,16 +842,26 @@ export async function drive(
       }
     }
     const inode = live()?.ino;
-    const verifyAttachments = (screens: Screen[]) => {
+    const verifyAttachments = (screens: Screen[], expected?: Connection[][]): Connection[][] => {
       const workers = processes.sample(!daemon);
       const owner = daemon && taskInfo(daemon.pid);
       if (daemon && !owner) throw new TrialError("daemon exited");
       const servers = owner ? [owner, ...descendants(workers, owner.pid)] : workers;
-      for (const { child } of screens) {
+      const clientsSeen = new Set<string>(), serversSeen = new Set<string>();
+      return screens.map(({ child }, i) => {
         if (child.exitCode !== null || child.signalCode || !taskInfo(child.pid)) throw new TrialError("early PTY exit");
-        const peer = connectedDaemon(socket, child.pid, servers);
-        if (!peer || !taskInfo(peer)) throw new TrialError("missing live daemon attachment");
-      }
+        const matches = connectedDaemon(socket, child.pid, servers).filter(conn => taskInfo(conn.pid));
+        if (matches.some(conn => clientsSeen.has(conn.client) || serversSeen.has(conn.server)))
+          throw new TrialError("missing live daemon attachment");
+        for (const conn of matches) {
+          clientsSeen.add(conn.client);
+          serversSeen.add(conn.server);
+        }
+        // Descriptor order can change. Only pairs present at every check remain eligible.
+        const surviving = expected ? matches.filter(conn => expected[i].some(prev => prev.pair === conn.pair)) : matches;
+        if (!surviving.length) throw new TrialError("missing live daemon attachment");
+        return surviving;
+      });
     };
     if (scenario === "throughput") {
       const counts = [0, 0, 0, 0];
@@ -831,6 +869,11 @@ export async function drive(
       details.wrong_session_checks_passed = false;
       const clients = counts.map((_, i) => attach(i));
       await Promise.all(clients.map(screen => screen.wait(ready)));
+      verifyAttachments(clients);
+      const attachedPairs: Connection[][] = clients.map(() => []);
+      const checkClient = (i: number) => {
+        attachedPairs[i] = verifyAttachments([clients[i]], [attachedPairs[i]])[0];
+      };
       for (const screen of clients) screen.startThroughput();
       started = now();
       const exits = clients.map(screen => screen.child.exited.then(() => { throw new TrialError("early PTY exit"); }));
@@ -838,21 +881,28 @@ export async function drive(
         for (let j = 0; j < 25; j++) {
           const key = "c01-" + String(i * 25 + j).padStart(3, "0");
           await pick(screen, key, "session " + key);
+          // The first Left can replace the startup chat socket with a persistent roster socket.
+          if (j === 0) attachedPairs[i] = verifyAttachments([screen])[0];
           await screen.send("\r");
           await screen.wait("[tail:" + key + "]", key);
           counts[i]++;
+          if (counts[i] === 1 || counts[i] === 13) checkClient(i);
         }
+        const finished = now();
+        checkClient(i);
+        return finished;
       });
-      await Promise.race([Promise.all(work), ...exits]);
-      elapsed = now() - started;
+      const finishes = await Promise.race([Promise.all(work), ...exits]);
+      elapsed = Math.max(...finishes) - started;
       // Drain PTY callbacks already queued at the last client's endpoint.
       await Bun.sleep(1);
       for (const screen of clients) screen.checkPending();
-      verifyAttachments(clients);
+      verifyAttachments(clients, attachedPairs);
       details.wrong_session_checks_passed = true;
     } else {
       if (scenario === "cold") started = now();
       const screen = attach();
+      let attached: Connection[][] | undefined;
       if (scenario === "cold") {
         await screen.wait(frame => {
           if (frame.includes(client.paint ?? "▗▄▄█▀")) details.first_paint_ns ??= now() - started;
@@ -864,22 +914,30 @@ export async function drive(
         details.daemon_attached = true;
       } else if (scenario === "tui") {
         await screen.wait(ready);
+        attached = verifyAttachments([screen]);
         const selected = /^[>›][ \t]*src\/$/m;
         const before = screen.text();
-        const previous = new Set(before.split("\n"));
+        const beforeLines = before.split("\n");
+        const previous = new Set(beforeLines);
+        const indicators = beforeLines.map(row => row.trimEnd()).filter(row => /^[>›]/.test(row));
+        const newSelection = (row: string) => !previous.has(row) && /^[>›][ \t]+(?!@)\S/.test(row) &&
+          !row.trimEnd().endsWith("@") && !indicators.some(old =>
+            row.startsWith(old) || row.replaceAll("@", "") === old.replaceAll("@", ""));
         const alreadySelected = selected.test(before);
         started = now();
         await screen.send("@");
         await screen.wait(frame => !alreadySelected && (selected.test(frame) ||
           (!previous.has("src/") && frame.split(/\n{2,}/).some(block => {
             const items = block.split("\n");
-            return items.includes("src/") && items.some(row => !previous.has(row) && /^[>›][ \t]+(?!@)\S/.test(row));
+            return items.includes("src/") && items.some(newSelection);
           }))));
       } else if (scenario === "switch") {
         const marker = "corpus switch marker ";
         const tail = (letter: string) => new RegExp(marker + letter + " " + seed.toString(16) + "\\b");
         await screen.wait(frame => tail("a").test(frame));
+        verifyAttachments([screen]);
         await pick(screen, "target zqmark", "switch target zqmark");
+        attached = verifyAttachments([screen]);
         started = now();
         await screen.send("\r");
         await screen.wait(frame => {
@@ -910,7 +968,7 @@ export async function drive(
         const sameJob = () => workers().some(p => p.pid === job.pid && p.birth === job.birth);
         details.job_pid = job.pid;
         details.job_start = job.birth;
-        verifyAttachments([screen]);
+        const [original] = verifyAttachments([screen]);
         await screen.send("\x04");
         while (screen.child.exitCode === null && !screen.child.signalCode) {
           cancel.signal.throwIfAborted();
@@ -918,13 +976,17 @@ export async function drive(
         }
         screen.checkPending();
         if (screen.child.exitCode !== 0 || live()?.ino !== inode || !sameJob()) throw new TrialError("detach failed");
+        // Darwin may recycle both socket handles. Check for their release before the new client exists.
+        const unreleased = original.filter(conn => !mac || macPeers(conn.pid).get(conn.server) === conn.client);
         started = now();
         const reattached = attach(1);
         const after = await reattached.snapshot(prompt, launched);
         elapsed = now() - started;
         await Bun.sleep(1);
         reattached.checkPending();
-        verifyAttachments([reattached]);
+        const [fresh] = verifyAttachments([reattached]);
+        if (fresh.some(conn => unreleased.some(prev => prev.pair === conn.pair)))
+          throw new TrialError("missing live daemon attachment");
         const finalText = reattached.text();
         const finalAfter = continuity(finalText, launched);
         verifyEvents(before.events, after.events);
@@ -934,10 +996,10 @@ export async function drive(
           throw new TrialError("reconnect discontinuity");
         details.session_integrity_passed = true;
       }
-      if (scenario === "tui" || scenario === "switch") {
+      if (attached) {
         elapsed = now() - started;
         screen.checkPending();
-        verifyAttachments([screen]);
+        verifyAttachments([screen], attached);
       }
     }
     elapsed ??= now() - started;
