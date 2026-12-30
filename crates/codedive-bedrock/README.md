@@ -39,7 +39,7 @@ transport supplies HTTP framing. Never log headers or forward them on redirects.
   `Model::reasoning` and supply the model ceiling in `Model::max_tokens`
   (catalog `maxTokens`). The request adds the thinking budget to the base
   output allowance, then clamps to that ceiling. Adaptive effort does not
-  raise the allowance.
+  raise the allowance. Active thinking suppresses sampling overrides.
 
 ## Response
 
