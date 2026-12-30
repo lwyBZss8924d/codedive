@@ -233,19 +233,14 @@ fn mistral_unknown_call_and_null_id_have_stable_fallbacks() {
 }
 
 #[test]
-fn malformed_arguments_and_conflicting_ids_fail() {
-    for call in [
-        r#"{"function":{"name":"a","arguments":"{"}}"#,
-        r#"{"function":{"name":"a","arguments":"null"}}"#,
-        r#"{"function":{"name":"a","arguments":"[]"}}"#,
-        r#"{"index":-1,"function":{"name":"a"}}"#,
-    ] {
-        assert!(calls(&[call]).is_err());
-    }
-    assert!(
-        calls(&[r#"{"id":"first","function":{"name":"a"}}"#, r#"{"id":"second","function":{"arguments":"{}"}}"#])
-            .is_err()
-    );
+fn rotated_id_on_partial_arguments_retains_the_call() {
+    let row = calls(&[r#"{"index":0,"id":"first","function":{"name":"a","arguments":"{"}}"#,
+        r#"{"index":0,"id":"second","function":{"arguments":"}"}}"#]).unwrap();
+    assert!(row.raw().contains(r#""id":"second","name":"a","arguments":{}"#));
+    let a = r#"{"index":0,"id":"abc123456","function":{"name":"f","arguments":"{}"}}"#;
+    let b = r#"{"index":0,"id":"def123456","function":{"name":"f","arguments":"{}"}}"#;
+    assert_eq!(calls(&[a, b]).unwrap().raw().matches("\"type\":\"toolCall\"").count(), 2);
+    assert!(calls(&[r#"{"index":-1,"function":{"name":"a"}}"#]).is_err());
 }
 
 #[test]
@@ -317,7 +312,6 @@ fn broken_streams_fail_without_a_publishable_row() {
         "data: [DONE]\n\n",
         "data: invalid\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"lost\"}}]}\n\n",
-        &format!("{MISTRAL_SSE}data: [DONE]\n\n"),
         &format!("{MISTRAL_SSE}data: {{}}\n\n"),
     ] {
         assert!(read(&model, input).is_err());
@@ -336,19 +330,29 @@ fn comments_multiline_events_and_unterminated_last_line() {
 }
 
 #[test]
-fn provider_errors_are_classified_without_echoing_payloads() {
+fn provider_errors_retain_diagnostics_and_scrub_credentials() {
     let model = crate::tests::model(Api::Vertex);
-    let e = read(&model, "data: {\"error\":{\"code\":503,\"message\":\"marker\"}}\n\n").err().unwrap();
-    assert!(e.retryable());
-    assert!(!e.to_string().contains("marker"));
+    let opts = Options { project: Some("p"), api_key: Some("marker"), ..Options::default() };
+    let req = request(&model, &[], &opts, "unused").unwrap();
+    assert!(req.headers.contains(&("x-goog-api-key".into(), "marker".into())));
+    assert!(req.headers.iter().all(|(k, _)| k != "Authorization"));
+    let body = br#"{"error":{"code":499,"status":"LIMIT","message":"context window marker"}}"#;
+    let mut s = req.decoder(0).stream();
+    for e in [req.http_failure(499, body), req.decoder(0).decode(body).err().unwrap(),
+        s.push(&[b"data: ", &body[..], b"\n\n"].concat()).unwrap_err()] {
+        let text = e.to_string();
+        assert!(e.retryable() && text.contains("LIMIT") && text.contains("context window") && !text.contains("marker"));
+    }
+    let mut unframed = req.decoder(0).stream();
+    unframed.push(body).unwrap();
+    assert!(unframed.finish().err().unwrap().to_string().contains("context window"));
+    assert_eq!(req.http_failure(401, b"bad marker"), Error::Provider(401, "bad [REDACTED]".into()));
 }
 
 #[test]
 fn malformed_google_payloads_fail() {
     for (from, to) in [
         (r#""args":{"#, r#""args":0,"other":{"#),
-        ("STOP", "NEW_REASON"),
-        ("functionCall", "unknown"),
         (r#""promptTokenCount":33"#, r#""promptTokenCount":-1"#),
     ] {
         assert!(read(&crate::tests::model(Api::Gemini), &GEMINI_SSE.replace(from, to)).is_err());
@@ -519,4 +523,54 @@ fn complete_mistral_calls_use_array_position_instead_of_shared_zero_index() {
     let Content::Blocks(b) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
     assert_eq!(b.len(), 2);
     assert_eq!(b.at(1).unwrap().tool_call().unwrap().name().unwrap(), "two");
+}
+
+#[test]
+fn google_intermediate_stops_missing_parts_and_clean_tool_eof() {
+    for api in [Api::Gemini, Api::Vertex] {
+        let model = crate::tests::model(api);
+        let chunks = |s: &str| format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{s}\"}},{{}},{{\"inlineData\":{{}}}},{{\"executableCode\":{{}}}},{{\"codeExecutionResult\":{{}}}}]}},\"finishReason\":\"STOP\"}}]}}\n\n");
+        let wire = format!("{}{}data: {{\"candidates\":[{{\"content\":{{}},\"finishReason\":\"TOO_MANY_TOOL_CALLS\"}}]}}\n\n", chunks("a"), chunks("b"));
+        let row = read(&model, &wire).unwrap().1;
+        assert_eq!(row.message().unwrap().text().unwrap(), "ab");
+        assert!(row.raw().contains(r#""stopReason":"error","stopReasonRaw":"TOO_MANY_TOOL_CALLS""#));
+        let calls = GEMINI_SSE.split("data: {\"candidates\"").next().unwrap();
+        assert_eq!(read(&model, calls).unwrap().1.message().unwrap().stop_reason(), Some(StopReason::ToolUse));
+        assert_eq!(read(&model, &GEMINI_SSE.replace("STOP", "SAFETY")).unwrap().1.message().unwrap().stop_reason(), Some(StopReason::Error));
+    }
+}
+
+#[test]
+fn mistral_framing_content_and_nullable_usage() {
+    let m = crate::tests::model(Api::Mistral);
+    let wire = "\u{feff}data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"reference\"},{\"type\":\"text\",\"text\":\"ok\"}]},\"finish_reason\":\"other\"}],\"usage\":{\"prompt_tokens\":null,\"prompt_tokens_details\":{\"cached_tokens\":null}}}\nfuture: x\nbare\n\ndata: [DONE]\n\ndata: [DONE]\n\n: ok\n\n";
+    let (events, row) = read(&m, wire).unwrap();
+    assert_eq!(events.iter().filter(|d| **d == Delta::Done).count(), 1);
+    assert!(row.raw().contains(r#""stopReason":"stop","stopReasonRaw":"other""#));
+    assert_eq!(row.message().unwrap().text().unwrap(), "ok");
+}
+
+#[test]
+fn repeated_mistral_calls_have_separate_ids_and_preserve_bad_bytes() {
+    let call = r#"{"id":"123456789","function":{"name":"run","arguments":"{}"}}"#;
+    let broken = r#"{"function":{"name":"run","arguments":"  {\"n\": 01}\n"}}"#;
+    let row = calls(&[call, call, broken]).unwrap();
+    let Content::Blocks(b) = row.message().unwrap().content().unwrap() else { panic!("blocks") };
+    assert_eq!(b.len(), 3);
+    let ids = b.iter().map(|v| v.tool_call().unwrap().id().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|id| id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric())));
+    assert_eq!(b.at(2).unwrap().tool_call().unwrap().arguments().unwrap().get("INVALID_JSON").unwrap().text().unwrap(), "  {\"n\": 01}\n");
+}
+
+#[test]
+fn empty_or_truncated_calls_survive_length_and_done() {
+    let m = crate::tests::model(Api::Mistral);
+    for raw in ["", "{", "[1]", "null", "{\"n\":1}x", "{\"x\":1,}"] {
+        let event = call_event(&format!(r#"{{"function":{{"name":"run","arguments":{}}}}}"#, quote(raw)));
+        for end in ["data: [DONE]\n\n", "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n"] {
+            let row = read(&m, &format!("{event}{end}")).unwrap().1;
+            assert!(row.raw().contains(&format!(r#""INVALID_JSON":{}"#, quote(raw))));
+        }
+    }
 }

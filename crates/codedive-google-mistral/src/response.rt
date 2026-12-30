@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use super::history::mistral_id;
-use super::{Error, Kind, Model, Stream, Value, document, field, json, name, optional, quote, string};
+use super::{Error, Kind, Model, Stream, Value, document, field, json, name, optional, quote};
 use codedive_message::SessionRow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,10 +15,15 @@ enum Channel {
 pub struct Decoder<'a> {
     pub(super) model: &'a Model,
     timestamp: u64,
+    key: &'a str,
 }
 impl<'a> Decoder<'a> {
     pub fn new(model: &'a Model, timestamp_ms: u64) -> Self {
-        Self { model, timestamp: timestamp_ms }
+        Self { model, timestamp: timestamp_ms, key: "" }
+    }
+    pub fn with_key(mut self, key: &'a str) -> Self {
+        self.key = key;
+        self
     }
     pub fn stream(self) -> Stream<'a> {
         Stream::new(self)
@@ -27,7 +32,7 @@ impl<'a> Decoder<'a> {
         let doc = document(bytes)?;
         let mut response = State::new(self);
         response.consume(doc.root(), false, &mut vec![])?;
-        response.finish()
+        response.finish(false)
     }
 }
 
@@ -56,7 +61,7 @@ struct Usage {
     total: Option<u64>,
 }
 fn number(v: Value<'_>, key: &'static str) -> Result<Option<u64>, Error> {
-    v.get(key).map(|n| n.unsigned().ok_or(Error::Invalid(key))).transpose()
+    v.get(key).filter(|n| n.kind() != Kind::Null).map(|n| n.unsigned().ok_or(Error::Invalid(key))).transpose()
 }
 impl Usage {
     fn update(&mut self, v: Value<'_>, mistral: bool) -> Result<(), Error> {
@@ -181,6 +186,7 @@ impl<'a> State<'a> {
     }
 
     fn google_part(&mut self, v: Value<'_>, out: &mut Vec<Delta>) -> Result<(), Error> {
+        if v.kind() != Kind::Object { return Err(Error::Invalid("Google part")); }
         let sig = optional(v, "thoughtSignature")?.filter(|s| !s.is_empty());
         let thought =
             v.get("thought").map(|b| b.boolean().ok_or(Error::Invalid("thought"))).transpose()?.unwrap_or(false);
@@ -210,8 +216,6 @@ impl<'a> State<'a> {
             self.content(token, thought, sig, out)?;
         } else if sig.is_some() && v.members().all(|(k, _)| matches!(k.as_str(), "thoughtSignature" | "thought")) {
             self.text(String::new(), thought, sig, out);
-        } else {
-            return Err(Error::Invalid("Google part"));
         }
         Ok(())
     }
@@ -222,7 +226,7 @@ impl<'a> State<'a> {
             if content.kind() != Kind::Object || optional(content, "role")?.is_some_and(|s| s != "model") {
                 return Err(Error::Invalid("content role"));
             }
-            if content.get("parts").is_some() || reason.is_none() {
+            if content.get("parts").is_some() {
                 for part in field(content, "parts", Kind::Array)?.items() {
                     self.google_part(part, out)?;
                 }
@@ -234,44 +238,47 @@ impl<'a> State<'a> {
     }
 
     fn mistral_call(&mut self, v: Value<'_>, position: Option<u64>, out: &mut Vec<Delta>) -> Result<(), Error> {
-        let slot = position.unwrap_or(number(v, "index")?.unwrap_or(0));
+        let slot = position.or(number(v, "index")?);
         let f = if v.get("function").is_some() { Some(field(v, "function", Kind::Object)?) } else { None };
         let id = optional(v, "id")?.filter(|id| !id.is_empty() && id != "null");
         if f.is_none() && (id.is_none() || position.is_some()) {
             return Err(Error::Invalid("function"));
         }
         let label = f.map(|f| optional(f, "name")).transpose()?.flatten().filter(|s| !s.trim().is_empty());
-        let fragment = match f.and_then(|v| v.get("arguments")) {
-            Some(a) if a.kind() == Kind::Object => a.raw().to_string(),
-            Some(a) => self.fragment(a, Channel::Tool(slot))?,
-            None => String::new(),
-        };
-        let index = match self.parts.iter().position(|p| matches!(p,Part::Tool{slot:s,..} if *s==slot)) {
+        let value = f.and_then(|f| f.get("arguments"));
+        // Indices may be reused. Keep an unfinished call together even if its ID rotates.
+        let mut previous = self.parts.iter().rposition(|part| match part {
+            Part::Tool { slot: n, .. } => slot.is_none_or(|i| i == *n),
+            _ => false,
+        });
+        if let Some(id) = id.as_ref().filter(|_| slot.is_none()) {
+            previous = self.parts.iter().rposition(|p| matches!(p, Part::Tool { id: old, .. } if old == id)).or(previous);
+        }
+        let continued = previous.filter(|&i| {
+            let Part::Tool { id: old, name, args, .. } = &self.parts[i] else { return false };
+            let different = id.as_ref().is_some_and(|s| !old.is_empty() && s != old);
+            let named = label.is_some() && !name.is_empty();
+            let next = value.is_some_and(|v| v.kind() == Kind::Object
+                || v.text().is_some_and(|s| s.trim_start().starts_with('{')));
+            if named && (label.as_ref() != Some(name) || next && (slot.is_none() || different)) { return false; }
+            !((different || named || next) && args.trim_end().ends_with('}') && json(args).is_ok())
+        });
+        let index = match continued {
             Some(i) => i,
             None => {
-                self.parts.push(Part::Tool {
-                    slot,
-                    id: String::new(),
-                    name: String::new(),
-                    args: String::new(),
-                    signature: None,
-                });
+                let slot = slot.unwrap_or(self.parts.len() as u64);
+                self.parts.push(Part::Tool { slot, id: String::new(), name: String::new(), args: String::new(), signature: None });
                 self.parts.len() - 1
             }
         };
+        let fragment = match value {
+            Some(a) if a.kind() == Kind::String => self.fragment(a, Channel::Tool(index as u64))?,
+            Some(a) => a.raw().to_string(),
+            None => String::new(),
+        };
         if let Part::Tool { id: old, name, args, .. } = &mut self.parts[index] {
-            if let Some(new) = &id {
-                if !old.is_empty() && old != new {
-                    return Err(Error::Invalid("tool id changed"));
-                }
-                old.clone_from(new);
-            }
-            if let Some(new) = &label {
-                if !name.is_empty() && name != new {
-                    return Err(Error::Invalid("tool name changed"));
-                }
-                name.clone_from(new);
-            }
+            if let Some(new) = &id { old.clone_from(new); }
+            if let Some(new) = &label { name.clone_from(new); }
             args.push_str(&fragment);
         }
         out.push(Delta::Tool { index, id, name: label, arguments: fragment });
@@ -300,14 +307,16 @@ impl<'a> State<'a> {
                             self.content(item, false, None, out)?;
                             continue;
                         }
-                        match string(item, "type")?.as_str() {
+                        match optional(item, "type")?.unwrap_or_default().as_str() {
                             "text" => self.content(field(item, "text", Kind::String)?, false, None, out)?,
                             "thinking" => {
                                 for part in field(item, "thinking", Kind::Array)?.items() {
-                                    self.content(field(part, "text", Kind::String)?, true, None, out)?;
+                                    if let Some(text) = part.get("text").filter(|v| v.kind() == Kind::String) {
+                                        self.content(text, true, None, out)?;
+                                    }
                                 }
                             }
-                            _ => return Err(Error::Invalid("Mistral content")),
+                            _ => continue,
                         }
                     }
                 }
@@ -324,9 +333,10 @@ impl<'a> State<'a> {
 
     pub fn consume(&mut self, v: Value<'_>, stream: bool, out: &mut Vec<Delta>) -> Result<(), Error> {
         let mistral = self.decoder.model.mistral();
-        if let Some(error) = v.get("error") {
-            let code = number(error, "code")?.and_then(|n| u16::try_from(n).ok()).unwrap_or(400);
-            return Err(Error::Provider(code));
+        if let Some(error) = v.get("error").filter(|e| e.kind() != Kind::Null) {
+            let code = error.get("code").and_then(|n| n.unsigned().or_else(|| n.text()?.parse().ok()))
+                .and_then(|n| u16::try_from(n).ok()).unwrap_or(400);
+            return Err(Error::provider(code, v.raw().as_bytes(), self.decoder.key));
         }
         let (id, model, usage, list) = if mistral {
             ("id", "model", "usage", "choices")
@@ -345,7 +355,7 @@ impl<'a> State<'a> {
         }
         let first = if v.get(list).is_some() { field(v, list, Kind::Array)?.at(0) } else { None };
         let reason = if let Some(choice) = first {
-            if self.reason.is_some() {
+            if mistral && self.reason.is_some() {
                 return Err(Error::Invalid("data after finish"));
             }
             if mistral { self.mistral(choice, stream, out)? } else { self.google(choice, out)? }
@@ -363,44 +373,30 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<SessionRow, Error> {
+    pub fn finish(self, done: bool) -> Result<SessionRow, Error> {
         let model = self.decoder.model;
         if !self.high.is_empty() {
             return Err(Error::Invalid("incomplete Unicode pair"));
         }
-        let reason = self.reason.ok_or(Error::Truncated)?;
         let has_tools = self.parts.iter().any(|p| matches!(p, Part::Tool { .. }));
         let named = self.parts.iter().any(|p| matches!(p,Part::Tool{name,..} if !name.is_empty()));
+        let inferred = self.reason.is_none() && has_tools && (done || !model.mistral());
+        let reason = if inferred { String::new() } else { self.reason.ok_or(Error::Truncated)? };
         let stop = if model.mistral() {
             match reason.as_str() {
+                "error" | "content_filter" | "safety" | "SAFETY" => "error",
+                "tool_calls" if !has_tools => return Err(Error::Invalid("missing tool")),
+                _ if has_tools => "toolUse",
                 "length" | "model_length" => "length",
-                "error" | "content_filter" => "error",
-                "tool_calls" if has_tools => "toolUse",
-                "tool_calls" => return Err(Error::Invalid("missing tool")),
-                "stop" => "stop",
-                _ => return Err(Error::Invalid("finish_reason")),
+                _ => "stop",
             }
         } else {
             match reason.as_str() {
+                _ if inferred => "toolUse",
                 "STOP" | "MAX_TOKENS" if has_tools => "toolUse",
                 "STOP" => "stop",
                 "MAX_TOKENS" => "length",
-                "SAFETY"
-                | "RECITATION"
-                | "BLOCKLIST"
-                | "PROHIBITED_CONTENT"
-                | "SPII"
-                | "IMAGE_SAFETY"
-                | "IMAGE_PROHIBITED_CONTENT"
-                | "IMAGE_RECITATION"
-                | "IMAGE_OTHER"
-                | "FINISH_REASON_UNSPECIFIED"
-                | "OTHER"
-                | "LANGUAGE"
-                | "MALFORMED_FUNCTION_CALL"
-                | "UNEXPECTED_TOOL_CALL"
-                | "NO_IMAGE" => "error",
-                _ => return Err(Error::Invalid("finishReason")),
+                _ => "error",
             }
         };
         let mut blocks = vec![];
@@ -420,18 +416,13 @@ impl<'a> State<'a> {
                         }
                         name = "unknown_tool".into();
                     }
-                    let wire = if id.is_empty() {
+                    let wire = if model.mistral() && (id.is_empty() || !used.insert(id.clone())) {
                         mistral_id(&format!("toolcall:{slot}"), &mut used)
-                    } else if used.insert(id.clone()) {
-                        id
-                    } else {
-                        return Err(Error::Invalid("duplicate call id"));
+                    } else { id };
+                    let compact = match json(&args) {
+                        Ok(doc) if doc.root().kind() == Kind::Object => doc.root().raw().replace('\n', " ").replace('\r', " "),
+                        _ => format!(r#"{{"INVALID_JSON":{}}}"#, quote(&args)),
                     };
-                    let args = json(if args.is_empty() { "{}" } else { &args })?;
-                    if args.root().kind() != Kind::Object {
-                        return Err(Error::Invalid("tool arguments"));
-                    }
-                    let compact = args.root().raw().replace('\n', " ").replace('\r', " ");
                     let sig = signature.map(|s| format!(r#","thoughtSignature":{}"#, quote(&s))).unwrap_or_default();
                     format!(
                         r#"{{"type":"toolCall","id":{},"name":{},"arguments":{compact}{sig}}}"#,

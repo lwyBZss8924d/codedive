@@ -2,95 +2,18 @@
 
 //! Service account assertions. The caller supplies HTTPS and the current Unix time.
 use super::{Error, credential, document, name, quote};
-use std::ffi::{c_char, c_int, c_void};
-use std::ptr::null_mut;
 use std::sync::Mutex;
 
-type Handle = *mut c_void;
-type Password = unsafe extern "C" fn(*mut c_char, c_int, c_int, Handle) -> c_int;
-unsafe extern "C" {
-    fn BIO_new_mem_buf(buf: *const c_void, len: c_int) -> Handle;
-    fn BIO_free(bio: Handle) -> c_int;
-    fn PEM_read_bio_PrivateKey(bio: Handle, key: *mut Handle, cb: Password, data: Handle) -> Handle;
-    fn EVP_PKEY_is_a(key: Handle, name: *const c_char) -> c_int;
-    fn EVP_PKEY_get_bits(key: Handle) -> c_int;
-    fn EVP_PKEY_free(key: Handle);
-    fn EVP_MD_CTX_new() -> Handle;
-    fn EVP_MD_CTX_free(ctx: Handle);
-    fn EVP_sha256() -> *const c_void;
-    fn EVP_DigestSignInit(ctx: Handle, pctx: *mut Handle, md: *const c_void, engine: Handle, key: Handle) -> c_int;
-    fn EVP_DigestSign(ctx: Handle, signature: *mut u8, len: *mut usize, data: *const u8, size: usize) -> c_int;
-    fn EVP_EncodeBlock(out: *mut u8, input: *const u8, len: c_int) -> c_int;
-}
-
-// Encrypted or invalid credentials must never trigger a terminal prompt.
-unsafe extern "C" fn reject_password(_: *mut c_char, _: c_int, _: c_int, _: Handle) -> c_int {
-    -1
-}
-
-struct Key(Handle);
-impl Drop for Key {
-    fn drop(&mut self) {
-        unsafe {
-            EVP_PKEY_free(self.0);
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+fn url64(data: &[u8]) -> String {
+    let mut out = String::new();
+    for bytes in data.chunks(3) {
+        let bits = u32::from_be_bytes([0, bytes[0], *bytes.get(1).unwrap_or(&0), *bytes.get(2).unwrap_or(&0)]);
+        for i in 0..=bytes.len() {
+            out.push(ALPHABET[((bits >> (18 - i * 6)) & 63) as usize] as char);
         }
     }
-}
-struct Digest(Handle);
-impl Drop for Digest {
-    fn drop(&mut self) {
-        unsafe {
-            EVP_MD_CTX_free(self.0);
-        }
-    }
-}
-
-fn sign(pem: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
-    let size = c_int::try_from(pem.len()).map_err(|_| Error::Signing)?;
-    // The memory BIO borrows pem until the parse completes. The returned key owns its data.
-    unsafe {
-        let bio = BIO_new_mem_buf(pem.as_ptr().cast(), size);
-        if bio.is_null() {
-            return Err(Error::Signing);
-        }
-        let key = Key(PEM_read_bio_PrivateKey(bio, null_mut(), reject_password, null_mut()));
-        BIO_free(bio);
-        if key.0.is_null() || EVP_PKEY_is_a(key.0, b"RSA\0".as_ptr().cast()) != 1 || EVP_PKEY_get_bits(key.0) < 2048 {
-            return Err(Error::Signing);
-        }
-        let ctx = Digest(EVP_MD_CTX_new());
-        let mut len = 0;
-        if ctx.0.is_null()
-            || EVP_DigestSignInit(ctx.0, null_mut(), EVP_sha256(), null_mut(), key.0) != 1
-            || EVP_DigestSign(ctx.0, null_mut(), &mut len, data.as_ptr(), data.len()) != 1
-        {
-            return Err(Error::Signing);
-        }
-        let mut out = vec![0; len];
-        if EVP_DigestSign(ctx.0, out.as_mut_ptr(), &mut len, data.as_ptr(), data.len()) != 1 {
-            return Err(Error::Signing);
-        }
-        out.truncate(len);
-        Ok(out)
-    }
-}
-
-fn url64(data: &[u8]) -> Result<String, Error> {
-    if data.len() > (c_int::MAX as usize / 4) * 3 {
-        return Err(Error::Signing);
-    }
-    // EVP_EncodeBlock writes four bytes per triple plus a NUL.
-    let mut encoded = vec![0; 4 * data.len().div_ceil(3) + 1];
-    let n = unsafe { EVP_EncodeBlock(encoded.as_mut_ptr(), data.as_ptr(), data.len() as c_int) };
-    if n < 0 {
-        return Err(Error::Signing);
-    }
-    encoded.truncate(n as usize);
-    Ok(String::from_utf8(encoded)
-        .map_err(|_| Error::Signing)?
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_"))
+    out
 }
 
 const GRANT: &str = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=";
@@ -145,9 +68,9 @@ impl ServiceAccount {
         })
     }
 
-    fn assertion(&self, now: u64) -> Result<String, Error> {
+    fn assertion(&self, now: u64, sign: impl FnOnce(&[u8], &[u8]) -> Result<Vec<u8>, Error>) -> Result<String, Error> {
         let exp = now.checked_add(3600).ok_or(Error::Invalid("clock"))?;
-        let header = url64(br#"{"alg":"RS256","typ":"JWT"}"#)?;
+        let header = url64(br#"{"alg":"RS256","typ":"JWT"}"#);
         let claims = format!(
             r#"{{"iss":{},"scope":{},"aud":{},"iat":{},"exp":{}}}"#,
             quote(&self.email),
@@ -156,44 +79,45 @@ impl ServiceAccount {
             now,
             exp
         );
-        let input = format!("{}.{}", header, url64(claims.as_bytes())?);
+        let input = format!("{}.{}", header, url64(claims.as_bytes()));
         let signed = sign(self.key.as_bytes(), input.as_bytes())?;
-        Ok(format!("{}.{}", input, url64(&signed)?))
+        if signed.len() < 256 { return Err(Error::Signing); }
+        Ok(format!("{}.{}", input, url64(&signed)))
     }
 
-    /// POST (URI, content type, body). Return only a successful response body.
+    /// Sign the exact RS256 input with the supplied PEM, then POST the form without redirects.
     pub fn access_token(
         &self,
         now: u64,
-        post: impl FnOnce(&str, &str, &str) -> Result<Vec<u8>, Error>,
+        sign: impl FnOnce(&[u8], &[u8]) -> Result<Vec<u8>, Error>,
+        post: impl FnOnce(&str, &str, &str) -> Result<(u16, Vec<u8>), Error>,
     ) -> Result<String, Error> {
         // The refresh, including the exchange, has a single owner. Waiters recheck the cache.
-        let mut cached = self.cached.lock().map_err(|_| Error::Exchange)?;
+        let invalid = || Error::Exchange(0, "invalid token response".into());
+        let mut cached = self.cached.lock().map_err(|_| invalid())?;
         if let Some((refresh, token)) = &*cached {
-            if now < *refresh {
-                return Ok(token.clone());
-            }
+            if now < *refresh { return Ok(token.clone()); }
         }
-        let form = format!("{GRANT}{}", self.assertion(now)?);
-        let bytes = post(&self.uri, "application/x-www-form-urlencoded", &form)?;
-        let body = document(&bytes)?;
+        let assertion = self.assertion(now, sign)?;
+        let form = format!("{GRANT}{assertion}");
+        let (status, bytes) = post(&self.uri, "application/x-www-form-urlencoded", &form)?;
+        let body = document(&bytes);
+        if !(200..300).contains(&status) || body.as_ref().is_ok_and(|b| b.root().get("error").is_some()) {
+            let detail = super::diagnostic(&bytes, &[&self.key, &assertion, &self.email]);
+            return Err(Error::Exchange(status, detail));
+        }
+        let body = body.map_err(|_| invalid())?;
         let root = body.root();
-        if root.get("error").is_some()
-            || (root.get("token_type").is_some() && !name(root, "token_type")?.eq_ignore_ascii_case("bearer"))
-        {
-            return Err(Error::Exchange);
+        if root.get("token_type").is_some() && !name(root, "token_type")?.eq_ignore_ascii_case("bearer") {
+            return Err(invalid());
         }
         for key in ["access_token", "token_type", "expires_in"] {
-            if root.members().filter(|(field, _)| field == key).count() > 1 {
-                return Err(Error::Exchange);
-            }
+            if root.members().filter(|(field, _)| field == key).count() > 1 { return Err(invalid()); }
         }
         let token = name(root, "access_token")?;
-        if !credential(&token) {
-            return Err(Error::Exchange);
-        }
-        let ttl = root.get("expires_in").and_then(|v| v.unsigned()).filter(|n| *n > 0).ok_or(Error::Exchange)?;
-        let expiry = now.checked_add(ttl).ok_or(Error::Exchange)?;
+        if !credential(&token) { return Err(invalid()); }
+        let ttl = root.get("expires_in").and_then(|v| v.unsigned()).filter(|n| *n > 0).ok_or_else(invalid)?;
+        let expiry = now.checked_add(ttl).ok_or_else(invalid)?;
         *cached = Some((expiry - 60.min(ttl / 2), token.clone()));
         Ok(token)
     }
@@ -209,92 +133,25 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    unsafe extern "C" {
-        fn EVP_PKEY_CTX_new_id(id: c_int, engine: Handle) -> Handle;
-        fn EVP_PKEY_keygen_init(ctx: Handle) -> c_int;
-        fn EVP_PKEY_CTX_set_rsa_keygen_bits(ctx: Handle, bits: c_int) -> c_int;
-        fn EVP_PKEY_keygen(ctx: Handle, key: *mut Handle) -> c_int;
-        fn EVP_PKEY_CTX_free(ctx: Handle);
-        fn BIO_s_mem() -> *const c_void;
-        fn BIO_new(method: *const c_void) -> Handle;
-        fn BIO_read(bio: Handle, data: Handle, len: c_int) -> c_int;
-        fn PEM_write_bio_PrivateKey(
-            bio: Handle,
-            key: Handle,
-            cipher: Handle,
-            bytes: Handle,
-            len: c_int,
-            cb: Password,
-            data: Handle,
-        ) -> c_int;
-        fn PEM_write_bio_PUBKEY(bio: Handle, key: Handle) -> c_int;
-        fn PEM_read_bio_PUBKEY(bio: Handle, key: *mut Handle, cb: Password, data: Handle) -> Handle;
-        fn EVP_DigestVerifyInit(
-            ctx: Handle,
-            pctx: *mut Handle,
-            md: *const c_void,
-            engine: Handle,
-            key: Handle,
-        ) -> c_int;
-        fn EVP_DigestVerify(ctx: Handle, sig: *const u8, len: usize, data: *const u8, size: usize) -> c_int;
-        fn EVP_DecodeBlock(out: *mut u8, input: *const u8, len: c_int) -> c_int;
-    }
-
-    fn keys() -> (String, String) {
-        // EVP_RSA_gen is a variadic macro. Use the equivalent fixed-signature EVP calls.
-        unsafe {
-            let ctx = EVP_PKEY_CTX_new_id(6, null_mut());
-            assert!(!ctx.is_null());
-            assert_eq!(EVP_PKEY_keygen_init(ctx), 1);
-            assert_eq!(EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048), 1);
-            let mut raw = null_mut();
-            assert_eq!(EVP_PKEY_keygen(ctx, &mut raw), 1);
-            EVP_PKEY_CTX_free(ctx);
-            let key = Key(raw);
-            let export = |public| {
-                let bio = BIO_new(BIO_s_mem());
-                assert!(!bio.is_null());
-                let ok = if public {
-                    PEM_write_bio_PUBKEY(bio, key.0)
-                } else {
-                    PEM_write_bio_PrivateKey(bio, key.0, null_mut(), null_mut(), 0, reject_password, null_mut())
-                };
-                assert_eq!(ok, 1);
-                let mut data = vec![0u8; 4096];
-                let len = BIO_read(bio, data.as_mut_ptr().cast(), 4096);
-                BIO_free(bio);
-                assert!(len > 0 && len < 4096);
-                data.truncate(len as usize);
-                String::from_utf8(data).unwrap()
-            };
-            (export(false), export(true))
-        }
+    fn sign(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Error> {
+        if key != b"fixture" { return Err(Error::Signing); }
+        assert!(data.starts_with(b"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9."));
+        Ok(vec![7; 256])
     }
 
     fn decode64(value: &str) -> Vec<u8> {
-        assert!(value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
-        let mut padded = value.replace('-', "+").replace('_', "/");
-        while padded.len() % 4 != 0 {
-            padded.push('=');
+        let mut out = vec![];
+        let mut bits = 0u32;
+        let mut count = 0;
+        for b in value.bytes() {
+            bits = (bits << 6) | ALPHABET.iter().position(|&v| v == b).unwrap() as u32;
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                out.push((bits >> count) as u8);
+            }
         }
-        let mut bytes = vec![0; padded.len()];
-        let n = unsafe { EVP_DecodeBlock(bytes.as_mut_ptr(), padded.as_ptr(), padded.len() as c_int) };
-        assert!(n > 0);
-        bytes.truncate(n as usize - (padded.len() - value.len()));
-        bytes
-    }
-
-    fn verified(public: &str, input: &[u8], sig: &[u8]) -> bool {
-        unsafe {
-            let bio = BIO_new_mem_buf(public.as_ptr().cast(), public.len() as c_int);
-            assert!(!bio.is_null());
-            let key = Key(PEM_read_bio_PUBKEY(bio, null_mut(), reject_password, null_mut()));
-            BIO_free(bio);
-            let ctx = Digest(EVP_MD_CTX_new());
-            assert!(!key.0.is_null() && !ctx.0.is_null());
-            assert_eq!(EVP_DigestVerifyInit(ctx.0, null_mut(), EVP_sha256(), null_mut(), key.0), 1);
-            EVP_DigestVerify(ctx.0, sig.as_ptr(), sig.len(), input.as_ptr(), input.len()) == 1
-        }
+        out
     }
 
     fn fixture(key: &str, uri: &str) -> String {
@@ -305,11 +162,11 @@ mod tests {
         )
     }
 
-    fn token(public: &str, n: usize) -> String {
-        format!("test-{}-{n}", public.lines().nth(2).unwrap())
+    fn token(n: usize) -> String {
+        format!("test-{n}")
     }
 
-    fn serve(listener: TcpListener, public: String, url: String) {
+    fn serve(listener: TcpListener, url: String) {
         for (count, now) in [1000, 4540, 9000].iter().enumerate() {
             let (mut socket, _) = listener.accept().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -330,9 +187,7 @@ mod tests {
             let jwt = form.strip_prefix("grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=").unwrap();
             let (input, signature) = jwt.rsplit_once('.').unwrap();
             let sig = decode64(signature);
-            assert_eq!(sig.len(), 256);
-            assert!(verified(&public, input.as_bytes(), &sig));
-            assert!(!verified(&public, b"wrong", &sig));
+            assert_eq!(sig, vec![7; 256]);
             let (header, claims) = input.split_once('.').unwrap();
             let h = document(&decode64(header)).unwrap();
             assert_eq!(name(h.root(), "alg").unwrap(), "RS256");
@@ -346,7 +201,7 @@ mod tests {
             assert_eq!(c.get("exp").unwrap().unsigned(), Some(now + 3600));
             let body = format!(
                 r#"{{"token_type":"Bearer","access_token":{},"expires_in":3600}}"#,
-                quote(&token(&public, count))
+                quote(&token(count))
             );
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
                 .unwrap();
@@ -355,7 +210,7 @@ mod tests {
 
     fn fetch(account: &ServiceAccount, addr: SocketAddr, now: u64) -> String {
         account
-            .access_token(now, |uri, mime, form| {
+            .access_token(now, sign, |uri, mime, form| {
                 assert_eq!(uri, format!("http://{addr}/token"));
                 let mut socket = TcpStream::connect(addr).unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -367,23 +222,22 @@ mod tests {
                 .unwrap();
                 let mut reply = String::new();
                 socket.read_to_string(&mut reply).unwrap();
-                Ok(reply.split_once("\r\n\r\n").unwrap().1.as_bytes().to_vec())
+                Ok((200, reply.split_once("\r\n\r\n").unwrap().1.as_bytes().to_vec()))
             })
             .unwrap()
     }
 
     #[test]
-    fn loopback_checks_public_key_and_one_refresh_at_each_boundary() {
-        let (private, public) = keys();
+    fn loopback_checks_assertion_and_one_refresh_at_each_boundary() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/token");
-        let account = Arc::new(ServiceAccount::from_json(fixture(&private, &url).as_bytes()).unwrap());
+        let account = Arc::new(ServiceAccount::from_json(fixture("fixture", &url).as_bytes()).unwrap());
         assert_eq!(account.project_id.as_deref(), Some("project"));
-        let expected = [token(&public, 0), token(&public, 1), token(&public, 2)];
-        let server = thread::spawn(move || serve(listener, public, url));
+        let expected = [token(0), token(1), token(2)];
+        let server = thread::spawn(move || serve(listener, url));
         assert!(fetch(&account, addr, 1000) == expected[0]);
-        assert!(account.access_token(4539, |_, _, _| panic!("warm hit")).unwrap() == expected[0]);
+        assert!(account.access_token(4539, sign, |_, _, _| panic!("warm hit")).unwrap() == expected[0]);
         for (now, want) in [(4540, &expected[1]), (9000, &expected[2])] {
             let start = Arc::new(Barrier::new(6));
             let mut clients = vec![];
@@ -399,7 +253,7 @@ mod tests {
             }
         }
         server.join().unwrap();
-        let token = account.access_token(9001, |_, _, _| panic!("unexpected renewal")).unwrap();
+        let token = account.access_token(9001, sign, |_, _, _| panic!("unexpected renewal")).unwrap();
         assert!(token == expected[2]);
         let model = crate::tests::model(crate::Api::Vertex);
         let opts = crate::Options { project: account.project_id.as_deref(), ..crate::Options::default() };
@@ -426,22 +280,26 @@ mod tests {
     #[test]
     fn invalid_key_never_reaches_transport() {
         let account = ServiceAccount::from_json(fixture("broken", "https://example.invalid/token").as_bytes()).unwrap();
-        assert_eq!(account.access_token(45, |_, _, _| panic!("sent")), Err(Error::Signing));
+        assert_eq!(account.access_token(45, sign, |_, _, _| panic!("sent")), Err(Error::Signing));
     }
 
     #[test]
     fn failed_exchange_does_not_cache_or_reuse_expired_tokens() {
-        let (key, _) = keys();
-        let a = ServiceAccount::from_json(fixture(&key, "https://example.invalid/token").as_bytes()).unwrap();
-        let ok = |_: &str, _: &str, _: &str| Ok(br#"{"access_token":"ok","expires_in":30}"#.to_vec());
-        assert!(a.access_token(1, ok).is_ok());
+        let a = ServiceAccount::from_json(fixture("fixture", "https://example.invalid/token").as_bytes()).unwrap();
+        let ok = |_: &str, _: &str, _: &str| Ok((200, br#"{"access_token":"ok","expires_in":30}"#.to_vec()));
+        assert!(a.access_token(1, sign, ok).is_ok());
         for bad in [
             r#"{"access_token":"bad","expires_in":0}"#,
             r#"{"access_token":"bad\nx","expires_in":3}"#,
             r#"{"error":"denied"}"#,
         ] {
-            assert!(a.access_token(50, |_, _, _| Ok(bad.as_bytes().to_vec())).is_err());
+            assert!(a.access_token(50, sign, |_, _, _| Ok((200, bad.as_bytes().to_vec()))).is_err());
         }
-        assert!(a.access_token(50, ok).is_ok());
+        let e = a.access_token(50, sign, |_, _, form| {
+            Ok((499, format!("denied fixture {form}").into_bytes()))
+        }).unwrap_err();
+        assert!(e.retryable() && e.to_string().contains("denied"));
+        assert!(!e.to_string().contains("fixture") && !e.to_string().contains("eyJ"));
+        assert!(a.access_token(50, sign, ok).is_ok());
     }
 }

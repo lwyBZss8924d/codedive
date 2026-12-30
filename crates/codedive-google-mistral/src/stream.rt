@@ -10,17 +10,18 @@ pub struct Stream<'a> {
     line: Vec<u8>,
     data: Vec<u8>,
     cr: bool,
+    first: bool,
     failure: Option<Error>,
 }
 
 impl<'a> Stream<'a> {
     pub(super) fn new(decoder: Decoder<'a>) -> Self {
-        Self { state: Some(State::new(decoder)), row: None, line: vec![], data: vec![], cr: false, failure: None }
+        Self { state: Some(State::new(decoder)), row: None, line: vec![], data: vec![], cr: false, first: true, failure: None }
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Delta>, Error> {
-        if let Some(e) = self.failure {
-            return Err(e);
+        if let Some(e) = &self.failure {
+            return Err(e.clone());
         }
         let mut out = vec![];
         for &b in chunk {
@@ -31,7 +32,7 @@ impl<'a> Stream<'a> {
             }
             if self.cr || b == b'\n' {
                 if let Err(e) = self.end_line(&mut out) {
-                    self.failure = Some(e);
+                    self.failure = Some(e.clone());
                     return Err(e);
                 }
                 self.line.clear();
@@ -43,21 +44,20 @@ impl<'a> Stream<'a> {
     }
 
     fn end_line(&mut self, out: &mut Vec<Delta>) -> Result<(), Error> {
-        if self.line.is_empty() {
-            return self.dispatch(out);
-        }
         let line = std::str::from_utf8(&self.line).map_err(|_| Error::Invalid("SSE encoding"))?;
-        if line.starts_with(':') {
-            return Ok(());
-        }
-        let (key, value) = line.split_once(':').ok_or(Error::Invalid("SSE field"))?;
-        match key {
-            "data" => {
-                self.data.extend_from_slice(value.strip_prefix(' ').unwrap_or(value).as_bytes());
-                self.data.push(b'\n');
+        let line = if std::mem::take(&mut self.first) { line.strip_prefix('\u{feff}').unwrap_or(line) } else { line };
+        if line.is_empty() { return self.dispatch(out); }
+        if line.trim_start().starts_with('{') {
+            let doc = document(line.as_bytes())?;
+            if doc.root().get("error").is_some() {
+                return self.state.as_mut().ok_or(Error::Truncated)?.consume(doc.root(), true, out);
             }
-            "id" | "retry" | "event" => {}
-            _ => return Err(Error::Invalid("SSE field")),
+            return Err(Error::Invalid("unframed JSON"));
+        }
+        let (key, value) = line.split_once(':').unwrap_or((line, ""));
+        if key == "data" {
+            self.data.extend_from_slice(value.strip_prefix(' ').unwrap_or(value).as_bytes());
+            self.data.push(b'\n');
         }
         Ok(())
     }
@@ -69,8 +69,10 @@ impl<'a> Stream<'a> {
             return Ok(());
         }
         if data == b"[DONE]" {
-            self.row = Some(self.state.take().ok_or(Error::Invalid("duplicate DONE"))?.finish()?);
-            out.push(Delta::Done);
+            if let Some(state) = self.state.take() {
+                self.row = Some(state.finish(true)?);
+                out.push(Delta::Done);
+            }
         } else {
             let doc = document(data)?;
             self.state.as_mut().ok_or(Error::Invalid("data after DONE"))?.consume(doc.root(), true, out)?;
@@ -79,7 +81,7 @@ impl<'a> Stream<'a> {
         Ok(())
     }
 
-    /// Google ends at EOF. A terminal reason is required with or without a DONE sentinel.
+    /// Only a complete tool call can stand in for a missing Google finish reason.
     pub fn finish(mut self) -> Result<SessionRow, Error> {
         if let Some(e) = self.failure {
             return Err(e);
@@ -91,7 +93,7 @@ impl<'a> Stream<'a> {
         self.dispatch(&mut out)?;
         match self.row {
             Some(row) => Ok(row),
-            None => self.state.ok_or(Error::Truncated)?.finish(),
+            None => self.state.ok_or(Error::Truncated)?.finish(false),
         }
     }
 }
