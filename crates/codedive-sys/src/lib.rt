@@ -5,6 +5,7 @@
 //! normal arguments. See the package README for the supervision protocol.
 
 pub mod guard;
+mod job;
 mod monitor;
 pub mod service;
 mod spawn;
@@ -64,13 +65,22 @@ pub enum State { Running, Stopping, Complete(Exit) }
 /// exit immediately. Normal invocations return false.
 pub fn monitor_entry() -> io::Result<bool> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|s| s == monitor::MODE) {
-        let with_channel = match args.next() {
-            None => false,
-            Some(mode) if mode == monitor::CHANNEL_MODE && args.next().is_none() => true,
+    let mode = args.next();
+    if mode.as_ref().is_some_and(|s| s == job::GATE) {
+        if args.next().is_some() { return Err(invalid()); }
+        job::enter()?;
+        return Ok(true);
+    }
+    if mode.is_some_and(|s| s == monitor::MODE) {
+        let (with_channel, shell) = match args.next() {
+            None => (false, None),
+            Some(mode) if mode == monitor::CHANNEL_MODE => (true, None),
+            Some(mode) if mode == job::LOCAL => (false, Some(true)),
+            Some(mode) if mode == job::NORMAL => (false, Some(false)),
             Some(_) => return Err(invalid()),
         };
-        monitor::run(with_channel)?;
+        if args.next().is_some() { return Err(invalid()); }
+        monitor::run(with_channel, shell)?;
         return Ok(true);
     }
     Ok(false)
@@ -147,7 +157,7 @@ impl Child {
     /// Spawn the same executable in monitor mode. It uses posix_spawn to
     /// start the trusted workload after reading the exact bounded request.
     pub fn start(command: &Program) -> io::Result<Self> {
-        Self::start_inner(command, None)
+        Self::start_inner(command, None, None)
     }
 
     /// Start with a private application stream on the target's fd 3.
@@ -156,11 +166,21 @@ impl Child {
     /// inherited endpoint before launching another executable.
     pub fn start_channel(command: &Program) -> io::Result<(Child, UnixStream)> {
         let (owner, application) = UnixStream::pair()?;
-        let child = Self::start_inner(command, Some(application))?;
+        let child = Self::start_inner(command, Some(application), None)?;
         Ok((child, owner))
     }
 
-    fn start_inner(command: &Program, application: Option<UnixStream>) -> io::Result<Self> {
+    /// Merge stdout and stderr in one kernel pipe, close stdin and use
+    /// five seconds for a graceful stop. The caller has already synced the
+    /// parent of the new private record. Only the monitor appends to it.
+    pub fn start_job(command: &Program, record: std::fs::File, offline: bool) -> io::Result<Self> {
+        let mut child = Self::start_inner(command, None, Some((record, offline)))?;
+        child.close_input();
+        Ok(child)
+    }
+
+    fn start_inner(command: &Program, application: Option<UnixStream>,
+                   job: Option<(std::fs::File, bool)>) -> io::Result<Self> {
         let request = monitor::encode(command)?;
         // Resolve our own executable at spawn even after a package update.
         let image = format!("/proc/{}/exe", std::process::id());
@@ -183,7 +203,13 @@ impl Child {
             args.push(monitor::CHANNEL_MODE.to_string());
             fds.push(stream.as_raw_fd());
         }
-        let pid = spawn::spawn(exe, &args, Path::new("/"), &[], &fds)?;
+        if let Some((file, offline)) = &job {
+            // Two duplicates of one writer preserve the actual write order.
+            fds[2] = output.as_raw_fd();
+            fds.push(file.as_raw_fd());
+            args.push(if *offline { job::LOCAL } else { job::NORMAL }.into());
+        }
+        let pid = spawn::spawn(exe, &args, Path::new("/"), &[], &fds, false)?;
         let mut control = Monitor { channel, pid, starting: true };
         drop(application);
         drop(monitor_end);
@@ -197,6 +223,7 @@ impl Child {
         let leader = i32::from_be_bytes(first);
         if leader < 0 { return Err(startup_error(command, leader.saturating_neg())); }
         if leader <= 1 { return Err(invalid()); }
+        if job.is_some() { control.channel.write_all(&[job::RELEASE])?; }
         control.channel.set_nonblocking(true)?;
         control.starting = false;
         Ok(Self { control, leader, input: Some(input), out: Some(out), err: Some(err),

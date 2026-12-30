@@ -40,6 +40,63 @@ fn collect(mut child: Child) -> io::Result<(Exit, Vec<u8>, Vec<u8>)> {
     }
 }
 
+fn shell_jobs() -> io::Result<()> {
+    use std::fs::{self, DirBuilder, File, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let folder = std::env::temp_dir().join(format!("codedive-jobs-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&folder)?;
+    let result = (|| {
+        let fresh = |name: &str| OpenOptions::new().create_new(true).write(true).mode(0o600).open(folder.join(name));
+        let launch = |line: &str, record: File| {
+            let mut spec = shell(line);
+            spec.cwd = folder.clone();
+            Child::start_job(&spec, record, true)
+        };
+        let job = launch("test -s ready || exit 44; printf a; printf b >&2; printf c; exit 3", fresh("ready")?)?;
+        let group = job.pid();
+        let (status, bytes, errors) = collect(job)?;
+        assert_eq!(String::from_utf8_lossy(&bytes), "abc");
+        assert!(errors.is_empty());
+        assert_eq!(status.code, Some(3));
+        let saved = fs::read_to_string(folder.join("ready"))?;
+        assert!(saved.starts_with(&format!("group {} ", group)));
+        assert!(saved.ends_with("reaped 768 false\n"));
+        assert!(!saved.contains("printf"));
+        drop(fresh("readonly")?);
+        assert!(launch("touch unexpected", File::open(folder.join("readonly"))?).is_err());
+        assert!(!folder.join("unexpected").exists());
+        let (status, bytes, _) = collect(launch("sleep 300 & echo x", fresh("held")?)?)?;
+        assert_eq!(bytes, b"x\n");
+        assert_eq!(status.code, Some(0));
+        // A job leads a session of its own, so it has no terminal: field 6 of its stat line is its own PID.
+        let (status, _, _) = collect(launch("read -r _ _ _ _ _ sid _ < /proc/$$/stat; test \"$sid\" = $$", fresh("session")?)?)?;
+        assert_eq!(status.code, Some(0));
+        println!("PASS enrollment before shell, merged abc, status 3, readonly record refused, inherited writer collected, own session");
+
+        let mut job = launch("trap '' TERM; sleep 300 & echo $!; wait", fresh("kill")?)?;
+        let mut line = Vec::new();
+        let start = Instant::now();
+        while !line.contains(&b'\n') {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            let _ = job.poll(|_, bytes| { line.extend_from_slice(bytes); Ok(()) })?;
+            terminal::wait(&job.readers(), Duration::from_millis(10))?;
+        }
+        let descendant: i32 = String::from_utf8_lossy(&line).trim().parse().unwrap();
+        let leader = job.pid();
+        let since = Instant::now();
+        job.stop()?;
+        let (exit, _, _) = collect(job)?;
+        let ms = since.elapsed().as_millis();
+        println!("stop in {}ms, signal {:?}, forced {}", ms, exit.signal, exit.forced);
+        assert!((5000..6000).contains(&ms));
+        assert_eq!(exit.reason, Reason::Cancelled);
+        assert!(exit.forced && exit.signal == Some(9));
+        for pid in [leader, descendant] { assert!(!PathBuf::from(format!("/proc/{}/stat", pid)).exists()); }
+        Ok(())
+    })();
+    result.and(fs::remove_dir_all(&folder))
+}
+
 fn smoke() -> io::Result<()> {
     let (exit, out, err) = collect(Child::start(&shell("printf a; printf b >&2; exit 3"))?)?;
     assert_eq!(out, b"a");
@@ -561,6 +618,7 @@ fn run() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("smoke") => smoke(),
+        Some("jobs") => shell_jobs(),
         Some("idle") => idle(),
         Some("abandoned") => abandoned(),
         Some("readiness") => readiness(),

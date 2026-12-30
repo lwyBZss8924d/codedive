@@ -2,7 +2,7 @@
 //! control connection is inherited from the process owner at launch.
 //! Stdout and stderr go directly to the owner, bypassing the monitor.
 
-use crate::{spawn, terminal, Program};
+use crate::{job, spawn, terminal, Program};
 use std::ffi::{c_int, c_uint, c_void};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -48,7 +48,7 @@ pub(super) fn peer_pid(fd: i32) -> io::Result<i32> {
     Ok(pid)
 }
 
-fn inherited(fd: i32) -> io::Result<UnixStream> {
+pub(super) fn inherited(fd: i32) -> io::Result<UnixStream> {
     // Linux SOL_SOCKET options SO_DOMAIN and SO_TYPE.
     // Refuse a manual invocation without the parent's connected socket.
     let mut words = [0u32; 3];
@@ -90,7 +90,7 @@ pub(super) fn encode(command: &Program) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
-fn receive(channel: &mut UnixStream) -> io::Result<Program> {
+pub(super) fn receive(channel: &mut UnixStream) -> io::Result<Program> {
     let mut header = [0; 4];
     channel.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header) as usize;
@@ -145,13 +145,14 @@ impl Drop for Group {
     }
 }
 
-pub(super) fn run(with_channel: bool) -> io::Result<()> {
+pub(super) fn run(with_channel: bool, shell: Option<bool>) -> io::Result<()> {
     let mut channel = inherited(CONTROL_FD)?;
     let application = if with_channel {
         Some(inherited(APPLICATION_FD)?)
     } else { None };
     channel.set_read_timeout(Some(Duration::from_secs(10)))?;
     channel.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut record = if shell.is_some() { Some(job::record(APPLICATION_FD)?) } else { None };
     let cmd = receive(&mut channel)?;
     let deadline = Instant::now().checked_add(cmd.timeout).ok_or_else(bad)?;
     spawn::reset_child_signal()?;
@@ -162,7 +163,14 @@ pub(super) fn run(with_channel: bool) -> io::Result<()> {
         // The application descriptor replaces fd 3 only in the target.
         fds.push(socket.as_raw_fd());
     }
-    let launched = spawn::spawn(&cmd.path, &cmd.args, &cmd.cwd, &cmd.env, &fds);
+    let mut gate = None;
+    let launched = if shell.is_some() {
+        let (owner, child) = UnixStream::pair()?;
+        gate = Some(owner);
+        fds.push(child.as_raw_fd());
+        let image = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+        spawn::spawn(&image, &[job::GATE.into()], &cmd.cwd, &[], &fds, true)
+    } else { spawn::spawn(&cmd.path, &cmd.args, &cmd.cwd, &cmd.env, &fds, true) };
     drop(application);
     let pid = match launched {
         Ok(pid) => pid,
@@ -173,7 +181,17 @@ pub(super) fn run(with_channel: bool) -> io::Result<()> {
     };
     let mut group = Group { pid, owned: true };
     let watch = spawn::watch(pid);
+    // Do not release code until its group and the owner decision are durable.
+    if let Some(file) = record.as_mut() { job::enroll(file, pid)?; }
     let mut disconnected = !notify(&mut channel, pid);
+    if let Some(mut stream) = gate.take() {
+        let mut answer = [0];
+        if disconnected || channel.read_exact(&mut answer).is_err() || answer[0] != job::RELEASE {
+            return Ok(());
+        }
+        job::release(&mut stream, &cmd, shell == Some(true))?;
+    }
+    let grace = if shell.is_some() { Duration::from_secs(5) } else { GRACE };
     let mut stopping: Option<Instant> = None;
     let mut force = false;
     loop {
@@ -189,6 +207,9 @@ pub(super) fn run(with_channel: bool) -> io::Result<()> {
             let (status, killed) = group.finish(force)?;
             if stopping.is_some() && !force && killed { notify(&mut channel, KILL_SENT); }
             let collecting = spawn::collect_detached(false)?;
+            if let Some(file) = record.as_mut() {
+                job::complete(file, status, collecting)?;
+            }
             if collecting { notify(&mut channel, COLLECTING); }
             notify(&mut channel, status);
             if collecting {
@@ -202,7 +223,7 @@ pub(super) fn run(with_channel: bool) -> io::Result<()> {
         let now = Instant::now();
         if stopping.is_none() && (disconnected || now >= deadline) {
             spawn::signal_group(pid, 15)?;
-            stopping = Some(now + GRACE);
+            stopping = Some(now + grace);
             notify(&mut channel, if disconnected { STOP_REQUEST } else { TIME_LIMIT });
         }
         if !force && stopping.is_some_and(|due| now >= due) {

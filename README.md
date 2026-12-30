@@ -88,7 +88,7 @@ codedive --offline --provider local --thinking high \
 
 ## Tool permissions
 
-Print mode and live chats run the same tool loop. The model can call `echo`, `list_files` and `read_file`. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. These tools cannot launch a shell.
+Print mode and live chats run the same tool loop. The model can call `echo`, `list_files` and `read_file`. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. Shell commands are off by default. See [running shell commands](docs/shell.md) for the private setting, job handles, output limits and crash behavior.
 
 To prevent file access and disable cell execution, add the following object to your private Codedive `settings.json`.
 
@@ -107,9 +107,13 @@ Codedive identifies itself as Codedive and does not impersonate another client. 
 
 With a [trusted cell program](docs/cells.md), the model can call `python_repl` and keep variables between calls. The program can execute provider-supplied code with your account's permissions. It controls its own network and filesystem access. Choose an isolated environment before enabling it. Codedive ships no interpreter.
 
+### Differences from Prime Agent
+
+Codedive rejects a non-null legacy `function_call` envelope, even if it contains printable text. Prime Agent 0.10.10 can print that text without running the legacy function. Use the modern `tool_calls` list. A provider that sends malformed arguments receives a tool error with the original input. The client never silently repairs the code.
+
 ## Continue a conversation
 
-Each print command starts a new conversation unless you choose another mode. To keep the exchange in memory, add `--no-session`. That option still sends tool results to the provider. It does not prevent a cell program from writing files. After configuring your provider, try two turns in the same project directory.
+Each print command starts a new conversation unless you choose another mode. To keep the exchange in memory, add `--no-session`. That option still sends tool results to the provider. A configured cell or shell can still write files. Shell launches always leave a private process receipt. After configuring your provider, try two turns in the same project directory.
 
 ```sh
 codedive --offline -p 'Summarize the build requirements.' @SPEC.md
@@ -141,7 +145,7 @@ The first output line gives the session ID, process ID and local Unix socket. In
 * `start` begins a new answer. Append the text in each `delta`. Keep `thinking` text and `tool` previews separate from the answer. A `toolResult` carries the call ID, name, text and error flag after the result is saved. A `done` event includes the save status, any error, the truncation flag and the token count if known. A failed answer remains in the local log but stays out of future requests. Its user prompt remains part of the conversation.
 * A `snapshot` replaces your view through its `seq`. It carries the current prompt and answer, queue size and the latest saved completion number (`completedSeq`). Apply subsequent events in sequence. Slow readers can receive a fresh snapshot. Disconnecting leaves the turn running. Reconnect to the same socket while the process is live.
 * Send `{"type":"cancel","turn":1}` to cancel a pending turn by number. Send `{"type":"shutdown"}` when the session is idle to close it.
-* A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. Unfinished turns and queued prompts can be lost if it is killed.
+* A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. A prompt already started can remain interrupted. Reopen the same session to process saved waiting prompts.
 
 The socket serves at most 64 clients and accepts UTF-8 JSON lines up to 128 KiB including the line feed. A partial line expires after 10 seconds from its first byte. Set `--message-timeout-ms` to 1 through 60000 to change that deadline. Keep the directory private. Other processes running as the same user can access this chat.
 
@@ -217,6 +221,8 @@ bun tests/cell/tool-policy.ts "$bin"
 bun tests/cell/replay.ts "$bin"
 bun tests/cell/live-tools.ts "$bin" --extended
 bun crates/codedive-cli/probe/waiting.ts "$bin"
+bun crates/codedive-cli/probe/shell.ts "$bin" --extended
+bun crates/codedive-cli/probe/shell-owner.ts "$bin"
 ```
 
 The cell test uses a deterministic peer under `tests/cell` and requires `/usr/bin/python3` version 3.10 or newer. It exercises protocol handling and recovery. It never installs the peer or evaluates arbitrary code.

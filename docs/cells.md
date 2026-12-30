@@ -44,11 +44,13 @@ The program inherits a full-duplex Unix stream at fd 3. Mark it close-on-exec be
 3. Send `stdout`, `stderr` and `result` events with string `text` and the request ID. A `display` event has an object `data`. An `error` has string `ename` and `evalue`. Send one terminal `done` event with the ID and status. The session ignores unattributed background output.
 4. While executing, a program can send `{"event":"host_request","id":"h1","data":{"type":"echo","text":"hello"}}`. The callback has its own ID. The response is `{"type":"host_reply","id":"h1","data":{"status":"ok","result":{"text":"hello"}}}` or an error with `data.error`. Handle interrupts while waiting for callbacks.
 
+With [shell access](shell.md) enabled, the same protocol accepts `bash`, `bash_poll` and `bash_kill`. A callback supplies `data.type` and the corresponding fields, such as `{"type":"bash","command":"pwd"}`. Wait for the correlated host reply before completing that cell or asking for another shell operation.
+
 The host provides `echo(text)`, `read_file(path)` and `list_files()`. Reading and listing cover visible regular files directly in the project root. Nested paths, links, special files and invalid UTF-8 reads are refused. Reads are capped at 512 KiB. A disabled function is omitted from the tool list and returns its rule, such as `deny:list_files`. The tool table and session controller are written in Rattle.
 
 Use `activeCell` in the session snapshot to recover a pending ID after reconnecting. It is null when no cell request is running.
 
-Requests from session clients are limited to 128 KiB. A program event has a 32 MiB limit including the newline. Pending writes to the program are bounded to 4 MiB. Each request has a five-minute execution limit after startup. Each program has a 24-hour lifetime limit.
+Requests from session clients are limited to 128 KiB. A program event has a 32 MiB limit including the newline. Pending writes to the program are bounded to 16 MiB. Each request has a five-minute execution limit after startup. Each program has a 24-hour lifetime limit.
 
 Each subscriber receives the complete program event inside the session JSON line. Allow space for up to 32 MiB plus 1 KiB of envelope. The session queues at most 4,096 live cell frames or 32 MiB plus 128 KiB per subscriber, whichever fills first. A slow subscriber that exceeds either limit disconnects. Its results are incomplete. A chat snapshot cannot replace missed cell output. Check the matching `done` before using the result.
 

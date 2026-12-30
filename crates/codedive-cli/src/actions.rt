@@ -1,6 +1,6 @@
 //! Offer the same functions that dispatch actually permits. The provider
 //! supplies data only. A configured program is selected by its owner.
-use crate::{answer::Answer, cell::Cells, config, host, transport};
+use crate::{answer::Answer, cell::Cells, config, host, jobs, transport};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_session::ToolCall;
 use std::collections::{BTreeSet, VecDeque};
@@ -17,6 +17,7 @@ pub struct Policy {
     cwd: PathBuf,
     deny: Vec<String>,
     pub cell: bool,
+    pub shell: bool,
 }
 
 fn settings_error() -> io::Error { io::Error::other("invalid private tool settings") }
@@ -48,9 +49,17 @@ impl Policy {
         };
         let mut deny = Vec::new();
         let mut requests = usize::MAX;
+        let mut shell = false;
         if let Some(tools) = config::single(file.root(), "tools")? {
             if tools.kind() != Kind::Object { return Err(settings_error()); }
             exclusions(tools, true, &mut deny)?;
+            if let Some(allow) = config::single(tools, "allowShell")? {
+                shell = allow.boolean().ok_or_else(settings_error)?;
+                if shell {
+                    let private = crate::cell::trusted(&config::session_dir()?, true)?;
+                    if file.root().raw() != private.root().raw() { return Err(settings_error()); }
+                }
+            }
             if let Some(limit) = config::single(tools, "maxRequests")? {
                 requests = limit.unsigned().filter(|n| *n > 0)
                     .and_then(|n| usize::try_from(n).ok()).ok_or_else(settings_error)?;
@@ -59,15 +68,15 @@ impl Policy {
         let configured = config::single(file.root(), "cell")?;
         if let Some(spec) = configured { exclusions(spec, false, &mut deny)?; }
         let cell = configured.is_some() && !deny.iter().any(|s| s == "python_repl");
-        if cell { cells.configure(&mut deny)?; }
-        let mut schema = host::tools(&deny);
+        if cell { cells.configure(&mut deny, shell)?; }
+        let mut schema = host::tools(&deny, shell);
         if cell {
             schema = if schema == "[]" { format!("[{}]", CELL) }
                 else { format!("[{},{}", CELL, &schema[1..]) };
         }
         let config = |name| file.root().get(name).map_or("", |v| v.raw());
         let profile = codedive_session::checksum(&format!("{:?}", (config("tools"), config("cell"))));
-        Ok(Self { schema, profile, requests, cwd: std::env::current_dir()?, deny, cell })
+        Ok(Self { schema, profile, requests, cwd: std::env::current_dir()?, deny, cell, shell })
     }
 }
 
@@ -135,6 +144,7 @@ pub struct Batch {
     pub cancelled: bool,
     fault: Option<String>,
     running: Option<String>,
+    shell: Option<jobs::Wait>,
     text: String,
     failure: Option<String>,
 }
@@ -142,10 +152,24 @@ pub struct Batch {
 impl Batch {
     pub fn new(calls: Calls) -> Self {
         Self { queue: calls.list.into(), fault: calls.fault, result: None, cancelled: false,
-               running: None, text: String::new(), failure: None }
+               running: None, shell: None, text: String::new(), failure: None }
     }
 
-    pub fn waiting(&self) -> bool { self.running.is_some() }
+    pub fn waiting(&self) -> bool { self.running.is_some() || self.shell.is_some() }
+
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.shell.as_ref().and_then(jobs::Wait::deadline)
+    }
+
+    pub fn progress(&mut self, jobs: &mut jobs::Jobs, key: &str) {
+        let Some(wait) = &self.shell else { return; };
+        match jobs.result(wait, key) {
+            Ok(None) => return,
+            Ok(Some(text)) => self.result = Some(Outcome { text, error: self.cancelled }),
+            Err(e) => self.reject(&transport::redact(&e.to_string(), key)),
+        }
+        self.shell = None;
+    }
 
     fn reject(&mut self, why: &str) {
         let Some(call) = self.queue.front() else { return; };
@@ -153,13 +177,14 @@ impl Batch {
             quote(&call.arguments)), error: true });
     }
 
-    pub fn start(&mut self, cells: &mut Cells, policy: &Policy, key: &str) {
-        if let Err(e) = self.execute(cells, policy, key) {
+    pub fn start(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs, policy: &Policy, key: &str) {
+        if let Err(e) = self.execute(cells, jobs, policy, key) {
             self.reject(&transport::redact(&e.to_string(), key));
         }
     }
 
-    fn execute(&mut self, cells: &mut Cells, policy: &Policy, key: &str) -> io::Result<()> {
+    fn execute(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs, policy: &Policy, key: &str)
+        -> io::Result<()> {
         let Some(call) = self.queue.front() else { return Ok(()); };
         if self.cancelled { return Err(io::Error::other("cancelled")); }
         if !host::known(&call.name) && call.name != "python_repl" {
@@ -184,6 +209,11 @@ impl Batch {
             self.running = Some(cells.current().ok_or_else(invalid)?.to_string());
             self.text.clear();
             self.failure = None;
+        } else if jobs::NAMES.contains(&call.name.as_str()) {
+            match jobs.request(&call.name, params, false, &policy.deny, key)? {
+                jobs::Reply::Now(text) => self.result = Some(Outcome { text, error: false }),
+                jobs::Reply::Later(wait) => self.shell = Some(wait),
+            }
         } else {
             let result = host::call(&policy.cwd, &policy.deny, &call.name, params)?;
             self.result = Some(Outcome { text: transport::redact(&result, key), error: false });
@@ -191,8 +221,9 @@ impl Batch {
         Ok(())
     }
 
-    pub fn cancel(&mut self, cells: &mut Cells) -> io::Result<()> {
+    pub fn cancel(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs) -> io::Result<()> {
         self.cancelled = true;
+        if let Some(wait) = &mut self.shell { jobs.stop(wait)?; }
         if let Some(id) = &self.running {
             let raw = format!("{{\"type\":\"cell\",\"action\":\"interrupt\",\"id\":{}}}", quote(id));
             let doc = Document::parse(&raw).map_err(|_| io::Error::other("invalid interrupt"))?;

@@ -5,6 +5,9 @@ set -euo pipefail
 "${CC:-cc}" -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -fsyntax-only -x c - <<'C'
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <features.h>
 #include <signal.h>
 #include <spawn.h>
@@ -30,6 +33,16 @@ set -euo pipefail
 #error Expected glibc 2.34 or newer
 #endif
 
+_Static_assert(SYS_socket == 41 && SYS_io_uring_setup == 425 && SIGPIPE == 13 &&
+               AF_UNIX == 1 && AF_INET == 2 && AF_INET6 == 10 &&
+               offsetof(struct seccomp_data, args) == 16, "shell ABI");
+_Static_assert(PR_SET_NO_NEW_PRIVS == 38 && PR_SET_SECCOMP == 22 && SECCOMP_MODE_FILTER == 2 &&
+               AUDIT_ARCH_X86_64 == 0xc000003e && SECCOMP_RET_KILL_PROCESS == 0x80000000U &&
+               (SECCOMP_RET_ERRNO | EPERM) == 0x50001 && SECCOMP_RET_ALLOW == 0x7fff0000,
+               "socket filter ABI");
+_Static_assert(sizeof(struct sock_filter) == 8 && sizeof(struct sock_fprog) == 16 &&
+               offsetof(struct sock_fprog, filter) == 8 && offsetof(struct seccomp_data, nr) == 0 &&
+               offsetof(struct seccomp_data, arch) == 4, "socket filter layout");
 _Static_assert(sizeof(void *) == 8 && sizeof(short) == 2 &&
                sizeof(int) == 4 && sizeof(unsigned long) == 8, "scalar ABI");
 _Static_assert(_Generic((pid_t)0, int: 1, default: 0) &&
@@ -58,7 +71,7 @@ _Static_assert(FITS(siginfo_t, 16) && offsetof(siginfo_t, si_pid) == 16 &&
                sizeof(((siginfo_t *)0)->si_pid) == 4, "waitid signal information");
 
 _Static_assert(POSIX_SPAWN_SETPGROUP == 2 && POSIX_SPAWN_SETSIGDEF == 4 &&
-               POSIX_SPAWN_SETSIGMASK == 8, "spawn flags");
+               POSIX_SPAWN_SETSIGMASK == 8 && POSIX_SPAWN_SETSID == 0x80, "spawn flags");
 _Static_assert(F_GETFD == 1 && F_GETFL == 3 && F_SETFL == 4 &&
                F_DUPFD_CLOEXEC == 1030 && O_NONBLOCK == 0x800, "descriptor flags");
 _Static_assert(SIGKILL == 9 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19 &&

@@ -14,6 +14,7 @@ use std::ptr;
 const SETPGROUP: c_short = 2;
 const SETSIGDEF: c_short = 4;
 const SETSIGMASK: c_short = 8;
+const SETSID: c_short = 0x80;
 
 const F_GETFD: c_int = 1;
 const F_GETFL: c_int = 3;
@@ -40,6 +41,7 @@ const SIGINFO_PID_WORD: usize = 2;
 
 unsafe extern "C" {
     fn __errno_location() -> *mut c_int;
+    fn execve(path: *const c_char, args: *const *const c_char, env: *const *const c_char) -> c_int;
     #[link_name = "fcntl"]
     fn fcntl_int(fd: c_int, command: c_int, value: c_int) -> c_int;
     #[link_name = "prctl"]
@@ -117,16 +119,96 @@ fn fcntl(fd: c_int, command: c_int, value: c_int) -> io::Result<c_int> {
     }
 }
 
+pub(super) fn check_fd(fd: c_int) -> io::Result<()> { fcntl(fd, F_GETFD, 0).map(|_| ()) }
+
+/// Replace only the dedicated, single-threaded gate process. The monitor
+/// already selected the cwd, new group, standard streams and a clean mask.
+pub(super) fn replace(command: crate::Program) -> io::Result<()> {
+    if !command.path.is_absolute() { return Err(invalid("expected an absolute executable")); }
+    let exe = c_string(command.path.as_os_str().as_bytes())?;
+    let mut argv = vec![c_string(command.path.as_os_str().as_bytes())?];
+    for arg in &command.args { argv.push(c_string(arg.as_bytes())?); }
+    let mut values = Vec::new();
+    for (name, value) in &command.env {
+        if name.is_empty() || name.contains('=') { return Err(invalid("invalid job environment")); }
+        values.push(c_string(format!("{}={}", name, value).as_bytes())?);
+    }
+    let args = pointer_list(&argv);
+    let env = pointer_list(&values);
+    // Some runtimes ignore SIGPIPE on entry. A pipeline must start with
+    // the normal default action, just as it does with posix_spawn.
+    let defaults = [0u64; 19];
+    syscall_zero(unsafe { sigaction(13, defaults.as_ptr().cast::<c_void>(), ptr::null_mut()) })?;
+    unsafe { execve(exe.as_c_str().as_ptr(), args.as_ptr(), env.as_ptr()) };
+    Err(last_error())
+}
+
+// A supported translated container may already have its own isolated
+// network namespace and decline additional filters. Require loopback as
+// the sole device and no permitted capabilities in that case.
+fn isolated() -> io::Result<bool> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let limited = status.lines().any(|s| s.strip_prefix("CapPrm:").is_some_and(|v| v.trim() == "0000000000000000"));
+    let net = std::fs::read_to_string("/proc/self/net/dev")?;
+    let mut devices = net.lines().skip(2);
+    Ok(limited && devices.next().is_some_and(|s| s.trim_start().starts_with("lo:"))
+        && devices.next().is_none())
+}
+
+/// Restrict new network sockets for offline commands and descendants. No
+/// preconnected network descriptor is supplied. This is a network policy
+/// for trusted programs. It does not isolate files or other local users.
+pub(super) fn offline() -> io::Result<()> {
+    syscall_zero(unsafe { prctl_ulong(38, 1, 0, 0, 0) })?;
+    // struct sock_filter on the checked little-endian Linux ABI.
+    let instruction = |op: u64, yes: u64, no: u64, k: u64| op | (yes << 16) | (no << 24) | (k << 32);
+    let refuse = instruction(6, 0, 0, 0x00050001);
+    let mut rules = vec![
+        instruction(0x20, 0, 0, 4), // seccomp_data.arch
+        instruction(0x15, 1, 0, 0xc000003e), // AUDIT_ARCH_X86_64
+        instruction(6, 0, 0, 0x80000000),
+        instruction(0x20, 0, 0, 0), // seccomp_data.nr
+        instruction(0x35, 0, 1, 0x40000000), // no alternate x32 ABI
+        refuse,
+    ];
+    let loopback = isolated().unwrap_or(false);
+    let allow = instruction(6, 0, 0, 0x7fff0000);
+    rules.push(instruction(0x15, 0, 1, 425)); // io_uring_setup
+    rules.push(refuse);
+    rules.push(instruction(0x15, 1, 0, 41)); // socket
+    rules.push(allow);
+    rules.push(instruction(0x20, 0, 0, 16)); // args[0], address family
+    rules.push(instruction(0x15, 0, 1, 1)); // AF_UNIX
+    rules.push(allow);
+    // BPF cannot inspect a sockaddr pointer. Only allow IP sockets
+    // when the network namespace already limits them to loopback.
+    if loopback {
+        for domain in [2, 10] {
+            rules.push(instruction(0x15, 0, 1, domain));
+            rules.push(allow);
+        }
+    }
+    rules.push(refuse);
+    let program = [rules.len() as u64, rules.as_ptr() as u64];
+    if unsafe { prctl_ulong(22, 2, program.as_ptr() as u64, 0, 0) } == 0 { return Ok(()); }
+    let err = last_error();
+    if matches!(err.raw_os_error(), Some(22 | 38)) && loopback { return Ok(()); }
+    Err(io::Error::other("offline shell requires socket filtering or a loopback-only isolated container"))
+}
+
 /// Map three to five borrowed descriptors starting at target fd 0.
 /// The caller keeps them open. The returned child is its own group leader.
+/// A workload gets its own session so /dev/tty does not refer to the
+/// terminal hosting the client. This does not isolate the filesystem.
 pub(crate) fn spawn(
     program: &Path,
     args: &[String],
     dir: &Path,
     env: &[(String, String)],
     fds: &[i32],
+    session: bool,
 ) -> io::Result<i32> {
-    spawn_named(program, program.as_os_str().as_bytes(), args, dir, env, fds)
+    spawn_named(program, program.as_os_str().as_bytes(), args, dir, env, fds, session)
 }
 
 pub(super) fn spawn_named(
@@ -136,6 +218,7 @@ pub(super) fn spawn_named(
     dir: &Path,
     env: &[(String, String)],
     fds: &[i32],
+    session: bool,
 ) -> io::Result<i32> {
     if !program.is_absolute() || !dir.is_absolute() {
         return Err(invalid("spawn requires absolute program and directory paths"));
@@ -176,7 +259,7 @@ pub(super) fn spawn_named(
 
     let argv = pointer_list(&arguments);
     let envp = pointer_list(&environment);
-    spawn_with_attributes(&executable, &directory, &argv, &envp, &copies)
+    spawn_with_attributes(&executable, &directory, &argv, &envp, &copies, session)
 }
 
 fn spawn_with_attributes(
@@ -185,6 +268,7 @@ fn spawn_with_attributes(
     argv: &[*const c_char],
     envp: &[*const c_char],
     copies: &[OwnedFd],
+    session: bool,
 ) -> io::Result<i32> {
     let mut storage = [0u64; 48];
     let attributes = storage.as_mut_ptr().cast::<c_void>();
@@ -202,7 +286,9 @@ fn spawn_with_attributes(
             spawn_result(posix_spawnattr_setsigdefault(attributes, defaults.as_ptr().cast::<c_void>()))?;
             spawn_result(posix_spawnattr_setsigmask(attributes, empty_mask.as_ptr().cast::<c_void>()))?;
             spawn_result(posix_spawnattr_setpgroup(attributes, 0))?;
-            spawn_result(posix_spawnattr_setflags(attributes, SETPGROUP | SETSIGDEF | SETSIGMASK))?;
+            // A session leader leads its group already, and setpgid fails for it.
+            let own = if session { SETSID } else { SETPGROUP };
+            spawn_result(posix_spawnattr_setflags(attributes, own | SETSIGDEF | SETSIGMASK))?;
         }
         spawn_with_actions(attributes, executable, directory, argv, envp, copies)
     })();

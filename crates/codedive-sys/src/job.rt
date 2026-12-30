@@ -1,0 +1,69 @@
+//! The last process before the user shell is a gate in this executable.
+//! It has an empty environment. It can obtain the command only after its
+//! monitor records the group and the owner acknowledges that same launch.
+
+use crate::{Program, monitor, spawn};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+pub(super) const GATE: &str = "--codedive-job-gate";
+pub(super) const LOCAL: &str = "--local-job";
+pub(super) const NORMAL: &str = "--shell-job";
+pub(super) const RELEASE: u8 = 2;
+
+fn invalid() -> io::Error { io::Error::other("invalid job control or private receipt") }
+
+pub(super) fn record(fd: i32) -> io::Result<File> {
+    spawn::check_fd(fd)?;
+    // Only after verifying both the control peer and fd existence.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.len() != 0 || m.mode() & 0o077 != 0 ||
+        m.uid() != fs::metadata("/proc/self")?.uid() { return Err(invalid()); }
+    Ok(file)
+}
+
+pub(super) fn enroll(file: &mut File, pid: i32) -> io::Result<()> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid))?;
+    let mut fields = stat.rsplit_once(") ").ok_or_else(invalid)?.1.split_whitespace();
+    let _ = fields.next(); // state, field 3
+    let mut number = || fields.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(invalid);
+    let parent = number()?;
+    let group = number()?;
+    if parent != std::process::id() as u64 || group != pid as u64 { return Err(invalid()); }
+    let birth = fields.nth(16).and_then(|s| s.parse::<u64>().ok()).ok_or_else(invalid)?;
+    // No command text, working directory or environment in this record.
+    writeln!(file, "group {} {} {} {}", pid, birth, boot.trim(), parent)?;
+    file.sync_all()
+}
+
+pub(super) fn complete(file: &mut File, status: i32, collecting: bool) -> io::Result<()> {
+    writeln!(file, "reaped {} {}", status, collecting)?;
+    file.sync_all()
+}
+
+pub(super) fn release(socket: &mut UnixStream, cmd: &Program, offline: bool) -> io::Result<()> {
+    socket.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let data = monitor::encode(cmd)?;
+    socket.write_all(&[u8::from(offline)])?;
+    socket.write_all(&(data.len() as u32).to_be_bytes())?;
+    socket.write_all(&data)
+}
+
+pub(super) fn enter() -> io::Result<()> {
+    let mut gate = monitor::inherited(3)?;
+    gate.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let mut mode = [0];
+    gate.read_exact(&mut mode)?;
+    if mode[0] > 1 { return Err(invalid()); }
+    let command = monitor::receive(&mut gate)?;
+    // No monitor or owner descriptor is inherited by the executable.
+    drop(gate);
+    if mode[0] == 1 { spawn::offline()?; }
+    spawn::replace(command)
+}
