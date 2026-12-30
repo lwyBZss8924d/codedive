@@ -1,0 +1,98 @@
+use super::*;
+use Kind::{Cell, Child, Job, Screen, Turn};
+use Outcome::{Evicted, Reaped, Resident};
+
+#[test]
+fn reconnect_cancels_old_timer_and_only_last_screen_arms() {
+    let (mut w, a) = Controller::attached("kept", Mode::Ephemeral, 0);
+    let b = w.acquire(Screen, 1).unwrap();
+    w.release(&a, 2).unwrap();
+    assert_eq!(w.poll(40000).unwrap(), Resident);
+    w.release(&b, 40001).unwrap();
+    let c = w.acquire(Screen, 70000).unwrap();
+    assert_eq!(w.poll(70001).unwrap(), Resident);
+    assert_eq!(w.worker(), Some(&"kept"));
+    w.release(&c, 80000).unwrap();
+    assert_eq!(w.poll(109999).unwrap(), Resident);
+    assert_eq!(w.poll(110000).unwrap(), Reaped);
+    assert!(w.worker().is_none());
+    assert!(w.acquire(Screen, 110001).is_err());
+}
+
+#[test]
+fn no_resurrection_at_deadline_even_if_timer_has_not_run() {
+    let (mut w, a) = Controller::attached(1, Mode::Ephemeral, 1);
+    w.release(&a, 1).unwrap();
+    assert!(w.acquire(Screen, 30001).is_err());
+    assert_eq!(w.poll(30001).unwrap(), Reaped);
+}
+
+#[test]
+fn work_protects_both_modes_and_only_saved_gets_a_fresh_idle_window() {
+    for kind in [Turn, Cell, Job, Child] {
+        for mode in [Mode::Ephemeral, Mode::Saved(1)] {
+            let (mut w, a) = Controller::attached(1, mode, 0);
+            let b = w.acquire(kind, 1).unwrap();
+            w.release(&a, 2).unwrap();
+            let c = w.acquire(kind, 3).unwrap();
+            assert_eq!(w.release(&b, 150000).unwrap(), Resident);
+            assert!(w.release(&b, 150001).is_err());
+            assert_eq!(w.poll(150001).unwrap(), Resident);
+            let outcome = w.release(&c, 150002).unwrap();
+            if mode == Mode::Ephemeral {
+                assert_eq!(outcome, Reaped);
+            } else {
+                assert_eq!(outcome, Resident);
+                assert_eq!(w.poll(210001).unwrap(), Resident);
+                assert_eq!(w.poll(210002).unwrap(), Evicted);
+            }
+        }
+    }
+}
+
+#[test]
+fn all_lease_combinations_block_expiry() {
+    for mask in 0u32..32 {
+        let quiet = free(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0, mask & 16 != 0);
+        assert_eq!(reap(quiet, true, true, 0, 30000), mask == 0);
+        assert_eq!(evict(quiet, false, 1, 0, 60000), mask == 0);
+    }
+}
+
+#[test]
+fn stale_handles_and_clock_rollback_cannot_change_the_live_generation() {
+    let (mut old, a) = Controller::attached(1, Mode::Saved(1), 0);
+    let (mut w, b) = Controller::attached(2, Mode::Ephemeral, 12);
+    assert!(w.release(&a, 13).is_err());
+    assert!(w.with_lease(&a).is_err());
+    assert!(w.release(&b, 11).is_err());
+    assert_eq!(w.poll(88888).unwrap(), Resident);
+    assert_eq!(old.release(&a, 0).unwrap(), Resident);
+    assert_eq!(old.poll(60000).unwrap(), Evicted);
+}
+
+#[test]
+fn settings_and_recheck_at_fire() {
+    for s in ["{}", r#"{"sessionIdleTimeoutMinutes":0}"#, r#"{"idleEvictionMinutes":-1}"#] {
+        assert_eq!(Mode::settings(s).unwrap(), Mode::Saved(90));
+    }
+    assert_eq!(Mode::settings(r#"{"idleEvictionMinutes":45}"#).unwrap(), Mode::Saved(45));
+    let (mut w, a) = Controller::attached(1, Mode::Saved(90), 0);
+    w.release(&a, 0).unwrap();
+    assert_eq!(w.poll(5399999).unwrap(), Resident);
+    assert_eq!(w.configure(r#"{"sessionIdleTimeoutMinutes":"off"}"#, 5400000).unwrap(), Resident);
+    assert!(w.configure("bad", 5400001).is_err());
+    assert_eq!(w.poll(5400002).unwrap(), Resident);
+    assert_eq!(w.configure("{}", 5400003).unwrap(), Evicted);
+    assert_eq!(w.configure(r#"{"idleEvictionMinutes":"off"}"#, 5400004).unwrap(), Evicted);
+}
+
+#[test]
+fn deadlines_do_not_wrap_or_saturate_early() {
+    let end = u64::MAX;
+    assert!(!reap(true, true, true, end - 29999, end));
+    assert!(reap(true, true, true, end - 30000, end));
+    assert!(!evict(true, false, end, 0, end));
+    assert!(!evict(true, false, 1, end - 59999, end));
+    assert!(evict(true, false, 1, end - 60000, end));
+}

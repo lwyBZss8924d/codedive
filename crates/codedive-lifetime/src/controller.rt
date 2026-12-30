@@ -1,0 +1,188 @@
+use super::{armed, evict, free, reap};
+use codedive_json::{Document, Kind as Json};
+use std::fs::{self, DirBuilder, File};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Screen, Turn, Cell, Job, Child }
+
+/// The controller retains a separate reference, so stale handles cannot
+/// accidentally release a replacement's work. Release is explicit.
+pub struct Lease(Arc<Kind>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Ephemeral, Saved(u64), Off }
+
+impl Mode {
+    /// Invalid numbers, including zero, fall back to the saved default.
+    pub fn settings(json: &str) -> io::Result<Self> {
+        let invalid = || io::Error::other("expected a settings object");
+        let doc = Document::parse(json).map_err(|_| invalid())?;
+        let obj = doc.root();
+        if obj.kind() != Json::Object { return Err(invalid()); }
+        let value = obj.get("sessionIdleTimeoutMinutes").or_else(|| obj.get("idleEvictionMinutes"));
+        if let Some(val) = value {
+            if val.text().as_deref() == Some("off") { return Ok(Self::Off); }
+            if let Some(n) = val.unsigned() {
+                if n > 0 { return Ok(Self::Saved(n)); }
+            }
+        }
+        Ok(Self::Saved(90))
+    }
+
+    fn minutes(self) -> u64 {
+        match self {
+            Self::Saved(0) => 90,
+            Self::Saved(n) => n,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome { Resident, Reaped, Evicted }
+
+/// The parent must be private to the worker owner. Only a newly allocated
+/// directory can be enrolled. Hold its inode across the worker lifetime.
+struct Scratch {
+    path: PathBuf,
+    dir: File,
+}
+
+impl Scratch {
+    fn remove(&self) -> io::Result<()> {
+        let old = self.dir.metadata()?;
+        let new = match fs::symlink_metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !new.is_dir() || new.dev() != old.dev() || new.ino() != old.ino() {
+            return Err(io::Error::other("temporary directory changed"));
+        }
+        fs::remove_dir_all(&self.path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = self.remove(); }
+}
+
+/// Serialize timer callbacks and lease changes through the same owner.
+/// All timestamps are monotonic milliseconds in one worker generation.
+pub struct Controller<T> {
+    mode: Mode,
+    worker: Option<T>,
+    scratch: Option<Scratch>,
+    leases: Vec<Arc<Kind>>,
+    clock: u64,
+    detached: Option<u64>,
+    idle_since: u64,
+}
+
+impl<T> Controller<T> {
+    /// New workers start with exactly one connected screen.
+    pub fn attached(worker: T, mode: Mode, now: u64) -> (Self, Lease) {
+        let screen = Arc::new(Kind::Screen);
+        let owner = Self {
+            mode, worker: Some(worker), scratch: None, leases: vec![screen.clone()],
+            clock: now, detached: None, idle_since: now,
+        };
+        (owner, Lease(screen))
+    }
+
+    pub fn worker(&self) -> Option<&T> { self.worker.as_ref() }
+
+    pub fn with_lease(&mut self, lease: &Lease) -> io::Result<&mut T> {
+        self.index(lease)?;
+        self.worker.as_mut().ok_or_else(|| io::Error::other("worker stopped"))
+    }
+
+    pub fn create_scratch(&mut self, path: &Path) -> io::Result<()> {
+        if self.mode != Mode::Ephemeral || self.scratch.is_some() || self.worker.is_none() {
+            return Err(io::Error::other("scratch requires a live ephemeral worker"));
+        }
+        if !path.is_absolute() { return Err(io::Error::other("need absolute scratch path")); }
+        DirBuilder::new().mode(0o700).create(path)?;
+        let dir = match File::open(path) {
+            Ok(d) => d,
+            Err(e) => { let _ = fs::remove_dir(path); return Err(e); }
+        };
+        self.scratch = Some(Scratch { path: path.to_path_buf(), dir });
+        Ok(())
+    }
+
+    fn advance(&mut self, now: u64) -> io::Result<()> {
+        if now < self.clock { return Err(io::Error::other("clock moved backwards")); }
+        self.clock = now;
+        Ok(())
+    }
+
+    fn index(&self, lease: &Lease) -> io::Result<usize> {
+        self.leases.iter().position(|l| Arc::ptr_eq(l, &lease.0))
+            .ok_or_else(|| io::Error::other("unknown or stale lease"))
+    }
+
+    pub fn active(&self, kind: Kind) -> bool {
+        self.leases.iter().any(|l| **l == kind)
+    }
+
+    fn update_timer(&mut self, released_screen: bool) {
+        let connected = self.active(Kind::Screen);
+        if armed(self.detached.is_some(), released_screen && !connected, connected) {
+            if self.detached.is_none() { self.detached = Some(self.clock); }
+        } else {
+            self.detached = None;
+        }
+    }
+
+    /// A late event cannot revive an expired worker, even if the timer
+    /// callback was delayed. A busy worker is still eligible for reattach.
+    pub fn acquire(&mut self, kind: Kind, now: u64) -> io::Result<Lease> {
+        if self.poll(now)? != Outcome::Resident {
+            return Err(io::Error::other("worker expired"));
+        }
+        let lease = Arc::new(kind);
+        self.leases.push(lease.clone());
+        self.update_timer(false);
+        Ok(Lease(lease))
+    }
+
+    pub fn release(&mut self, lease: &Lease, now: u64) -> io::Result<Outcome> {
+        let index = self.index(lease)?;
+        self.advance(now)?;
+        self.leases.swap_remove(index);
+        self.update_timer(*lease.0 == Kind::Screen);
+        if self.leases.is_empty() { self.idle_since = now; }
+        self.poll(now)
+    }
+
+    /// Refresh the saved timeout without permitting a mode transition.
+    pub fn configure(&mut self, settings: &str, now: u64) -> io::Result<Outcome> {
+        let mode = Mode::settings(settings)?;
+        self.advance(now)?;
+        if self.mode != Mode::Ephemeral { self.mode = mode; }
+        self.poll(now)
+    }
+
+    pub fn poll(&mut self, now: u64) -> io::Result<Outcome> {
+        self.advance(now)?;
+        let quiet = free(self.active(Kind::Screen), self.active(Kind::Turn), self.active(Kind::Cell),
+                         self.active(Kind::Job), self.active(Kind::Child));
+        let temporary = self.mode == Mode::Ephemeral;
+        if reap(quiet, temporary, self.detached.is_some(), self.detached.unwrap_or(0), now) {
+            self.worker = None;
+            if let Some(dir) = &self.scratch { dir.remove()?; }
+            self.scratch = None;
+            return Ok(Outcome::Reaped);
+        }
+        if evict(quiet, temporary, self.mode.minutes(), self.idle_since, now) || self.worker.is_none() {
+            self.worker = None;
+            return Ok(Outcome::Evicted);
+        }
+        Ok(Outcome::Resident)
+    }
+}
