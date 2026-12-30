@@ -24,6 +24,15 @@ struct Screen {
     closed: bool,
 }
 
+impl Screen {
+    fn contents(&self) -> String {
+        let text = self.parser.screen().contents();
+        #[cfg(feature = "codedive")]
+        let text = crate::prime::frame(text);
+        text
+    }
+}
+
 pub struct Term {
     pub child: Child,
     pub started: Instant,
@@ -91,7 +100,7 @@ impl Term {
     }
 
     pub fn text(&self) -> String {
-        self.shared.0.lock().unwrap().parser.screen().contents()
+        self.shared.0.lock().unwrap().contents()
     }
 
     /// Wait for a completed frame that `accept` accepts. The error holds the last screen.
@@ -99,7 +108,7 @@ impl Term {
         let deadline = Instant::now() + Duration::from_secs_f64(seconds);
         let mut screen = self.shared.0.lock().unwrap();
         loop {
-            let text = screen.parser.screen().contents();
+            let text = screen.contents();
             if !screen.in_frame && accept(&text) {
                 return Ok(Instant::now());
             }
