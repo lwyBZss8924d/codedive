@@ -3,11 +3,11 @@
 
 use crate::{catalog, config, door, registry, viewport::{Lane, Queue, Queued, View}};
 use codedive_json::{Document, Kind, Value, quote};
-use codedive_sys::{guard, service, terminal};
+use codedive_sys::{guard, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -34,7 +34,7 @@ impl Target {
         // The screen acknowledges the actual first frame before any startup I/O.
         remote.read_exact(&mut [0u8; 1])?;
         let op = if self.live.is_some() { "join" } else { "attach" };
-        let (record, mut manager) = match door::exchange(&self.socket, &self.root, op,
+        let (mut record, mut manager) = match door::exchange(&self.socket, &self.root, op,
                                                          self.id.as_deref(), &self.defaults) {
             Ok((text, _)) if self.live.as_ref().is_some_and(|room| !room.matches(&text)) => {
                 writeln!(remote, "{{\"error\":\"session changed while attaching\"}}")?;
@@ -47,9 +47,53 @@ impl Target {
             }
         };
         writeln!(remote, "{}", record)?;
-        manager.set_read_timeout(None)?;
-        let _ = manager.read(&mut [0u8; 1]);
-        Ok(())
+        // This control socket is separate from the live chat. A shutdown
+        // frame is deliberate. Only EOF or a reset should elect a new door.
+        let doc = Document::parse(&record).map_err(|_| bad())?;
+        let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+        let address = string(doc.root(), "socket").ok_or_else(bad)?;
+        let mut attempts = 0;
+        loop {
+            manager.get_ref().set_read_timeout(None)?;
+            let attached = Instant::now();
+            loop {
+                let event = match registry::next_record(&mut manager, 128 * 1024) {
+                    Ok(event) => event,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => break,
+                    Err(e) => return Err(e),
+                };
+                let notice = Document::parse(&event).map_err(|_| bad())?;
+                let fields = notice.root();
+                if fields.get("shutdown").and_then(Value::boolean) == Some(true) { return Ok(()); }
+                if string(fields, "recovering").is_none() {
+                    if string(fields, "activeSessionId").as_deref() != Some(&id) ||
+                        string(fields, "socket").is_none_or(|next|
+                            Path::new(&next).file_name() != Path::new(&address).file_name()) { return Err(bad()); }
+                    record = event.clone();
+                }
+                writeln!(remote, "{}", event)?;
+            }
+            if attached.elapsed() >= Duration::from_secs(30) { attempts = 0; }
+            loop {
+                if attempts == 5 { return Err(io::Error::other("manager restart limit reached")); }
+                std::thread::sleep(Duration::from_millis(75u64 << attempts));
+                attempts += 1;
+                // Never use open/attach as a retry. Rejoin the exact live
+                // worker or leave a lost session for explicit recovery.
+                let room = registry::live(&self.root, &id)?;
+                if !room.matches(&record) { return Err(bad()); }
+                match door::exchange(&self.socket, &self.root, "join", Some(&id), &self.defaults) {
+                    Ok((text, next)) if room.matches(&text) => {
+                        manager = next;
+                        break;
+                    }
+                    Ok(_) => return Err(bad()),
+                    Err(e) if attempts == 5 => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
     }
 }
 
@@ -148,15 +192,12 @@ struct Link {
 }
 
 impl Link {
-    fn from_guard(remote: &UnixStream) -> io::Result<Self> {
-        let line = registry::read_record(remote, 128 * 1024)?;
-        let doc = Document::parse(&line).map_err(|_| bad())?;
+    fn from_record(root: &Path, doc: &Document) -> io::Result<Self> {
         if let Some(reason) = string(doc.root(), "error") { return Err(io::Error::other(reason)); }
         let path = string(doc.root(), "socket").ok_or_else(bad)?;
-        let socket = registry::address(Path::new(&path))?;
-        if doc.root().get("pid").and_then(Value::unsigned) != Some(service::peer_pid(&socket)? as u64) {
-            return Err(io::Error::other("session process changed"));
-        }
+        let pid = doc.root().get("pid").and_then(Value::unsigned)
+            .and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0).ok_or_else(bad)?;
+        let socket = registry::live_address(root, Path::new(&path), pid)?;
         socket.set_nonblocking(true)?;
         Ok(Self { socket, incoming: Vec::new(), outgoing: Vec::new(), written: 0 })
     }
@@ -244,7 +285,7 @@ impl QueueEdit {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reply { Prompt, Mutation, Abort(u64) }
+enum Reply { Prompt, Retry, Mutation, Abort(u64) }
 
 struct Pending { reply: Reply, body: String }
 
@@ -258,6 +299,7 @@ struct Ui {
     draft: Editor,
     edit: Option<QueueEdit>,
     pending: Option<Pending>,
+    interrupted: Option<String>,
     replies: VecDeque<Reply>,
     deadline: Option<Instant>,
     keys: VecDeque<Action>,
@@ -272,7 +314,7 @@ struct Ui {
 impl Ui {
     fn new(root: PathBuf, report: bool) -> Self {
         Self {
-            root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None,
+            root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
             replies: VecDeque::new(), deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
@@ -289,17 +331,36 @@ impl Ui {
         self.dirty = true;
     }
 
+    fn connect(&mut self, doc: &Document, replacement: bool) -> io::Result<Link> {
+        let link = Link::from_record(&self.root, doc)?;
+        if replacement {
+            let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+            let socket = string(doc.root(), "socket").ok_or_else(bad)?;
+            let channel = Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+            // Drop all old acknowledgements and cursors. A fresh snapshot
+            // reconstructs the saved prefix and starts a new event sequence.
+            self.lost(String::from("session restarted"));
+            self.saved = Some(codedive_session::Saved::attached(&self.root, &id, channel)?);
+            self.through = None;
+            self.sequence = None;
+            self.view.ready = false;
+            self.view.detached = false;
+        }
+        Ok(link)
+    }
+
     fn lost(&mut self, reason: String) {
         self.view.notice = reason;
         self.view.running = false;
         self.view.detached = true;
+        self.interrupted = None;
         self.clear_pending();
         self.replies.clear();
         self.stop = None;
         self.abort_requested = None;
         // Keep typeahead editable. Never run a buffered submission after
         // losing the connection and its outstanding receipts.
-        self.keys.retain(|key| !matches!(key, Action::Enter | Action::FollowUp |
+        self.keys.retain(|key| !matches!(key, Action::Enter | Action::FollowUp | Action::Retry |
             Action::QueuePrev | Action::QueueNext | Action::QueueMove(_) |
             Action::Stop | Action::Interrupt | Action::Quit));
         self.dirty = true;
@@ -372,6 +433,10 @@ impl Ui {
                     }
                     self.view.model = model;
                 }
+                self.interrupted = string(event, "interrupted");
+                if self.interrupted.is_some() {
+                    self.view.notice = String::from("interrupted prompt available · Ctrl+R to send it again");
+                }
                 self.view.ready = true;
                 self.view.running = string(event, "state").as_deref() != Some("idle");
                 self.turn = turn;
@@ -399,6 +464,15 @@ impl Ui {
                     self.view.scroll.append("notice", "[incomplete]\n");
                 }
             }
+            Some("retried") => {
+                self.interrupted = None;
+                if self.view.notice.starts_with("interrupted prompt") { self.view.notice.clear(); }
+            }
+            Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Retry) => {
+                self.clear_pending();
+                self.interrupted = None;
+                self.view.notice.clear();
+            }
             Some("queue_update") => self.set_queue(event)?,
             Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Prompt) => {
                 self.clear_pending();
@@ -424,7 +498,9 @@ impl Ui {
                 self.turn = turn;
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
                 self.view.scroll.begin(&self.view.prompt, false);
-                if self.edit.is_none() && self.pending.is_none() { self.view.notice.clear(); }
+                if self.edit.is_none() && self.pending.is_none() && self.interrupted.is_none() {
+                    self.view.notice.clear();
+                }
                 self.view.running = true;
                 self.abort_requested = None;
             }
@@ -476,7 +552,7 @@ impl Ui {
             Some("error") => {
                 let reason = string(event, "message").unwrap_or_else(|| String::from("session error"));
                 match if sequence.is_none() { self.replies.pop_front() } else { None } {
-                    Some(Reply::Prompt | Reply::Mutation) => self.refused(reason),
+                    Some(Reply::Prompt | Reply::Retry | Reply::Mutation) => self.refused(reason),
                     Some(Reply::Abort(turn)) => {
                         if self.abort_requested == Some(turn) { self.abort_requested = None; }
                         self.view.notice = format!("refused: {}", reason);
@@ -596,6 +672,11 @@ impl Ui {
                 Action::QueueMove(direction) => self.move_queue(direction),
                 Action::PageUp => self.view.scroll.page(true),
                 Action::PageDown => self.view.scroll.page(false),
+                Action::Retry => {
+                    if let Some(id) = &self.interrupted {
+                        self.prepare(Reply::Retry, format!("{{\"type\":\"retry\",\"id\":{}}}", quote(id)));
+                    } else { self.view.notice = String::from("no interrupted prompt to retry"); }
+                }
                 Action::Enter => self.submit(Lane::Steering),
                 Action::FollowUp => self.submit(Lane::FollowUp),
                 _ => if let Some(edit) = self.edit.as_mut() { edit.draft.apply(key); }
@@ -724,7 +805,7 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         ui.history(None)?;
     }
     let mut tty = Tty::new(args.iter().any(|s| s == "--sync"))?;
-    let mut parent = guard::channel()?;
+    let mut parent = BufReader::new(guard::channel()?);
     let mut notified = false;
     let mut connected = false;
     let mut watching = true;
@@ -737,7 +818,7 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         }
         tty.draw(&mut ui)?;
         if !notified && tty.bytes.is_empty() {
-            parent.write_all(b"1")?;
+            parent.get_mut().write_all(b"1")?;
             notified = true;
         }
         let now = Instant::now();
@@ -745,34 +826,50 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         if ui.dirty && tty.bytes.is_empty() { delay = delay.min(tty.next.saturating_duration_since(now)); }
         if let Some(until) = tty.escape { delay = delay.min(until.saturating_duration_since(now)); }
         if let Some(until) = ui.deadline { delay = delay.min(until.saturating_duration_since(now)); }
+        let buffered = watching && !parent.buffer().is_empty();
+        if buffered { delay = Duration::ZERO; }
         let fds = [
             (0, true, false),
             (tty.output.as_raw_fd(), false, !tty.bytes.is_empty()),
-            (if watching { parent.as_raw_fd() } else { -1 }, true, false),
+            (if watching { parent.get_ref().as_raw_fd() } else { -1 }, true, false),
             link.as_ref().map_or((-1, false, false), |l| (l.socket.as_raw_fd(), true, !l.outgoing.is_empty())),
         ];
         let ready = terminal::multiplex(&fds, delay)?;
         if ready[1].1 { tty.flush()?; }
-        if ready[2].0 {
-            if !connected {
-                match Link::from_guard(&parent) {
-                    Ok(session) => { connected = true; link = Some(session); }
-                    Err(error) => {
-                        watching = false;
-                        ui.lost(format!("cannot open session: {}", error));
-                    }
-                }
-            } else {
-                watching = false;
-                if !ui.view.detached { ui.view.notice = String::from("manager disconnected"); }
-                ui.dirty = true;
-            }
-        }
         if let Some(room) = &mut link {
             let result = if ready[3].0 { room.receive(&mut ui) } else { Ok(()) };
             if let Err(e) = result.and_then(|_| if ready[3].1 { room.flush() } else { Ok(()) }) {
                 ui.lost(if ui.view.running { format!("interrupted: {}", e) } else { e.to_string() });
                 link = None;
+            }
+        }
+        if buffered || ready[2].0 {
+            match registry::next_record(&mut parent, 128 * 1024) {
+                Ok(record) => {
+                    let doc = Document::parse(&record).map_err(|_| bad())?;
+                    if let Some(why) = string(doc.root(), "recovering") {
+                        ui.lost(format!("interrupted: {}", why));
+                        link = None;
+                    } else {
+                        match ui.connect(&doc, connected) {
+                            Ok(session) => { connected = true; link = Some(session); }
+                            Err(error) => {
+                                if !connected { watching = false; }
+                                ui.lost(format!("cannot open session: {}", error));
+                                link = None;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    watching = false;
+                    if connected {
+                        if !ui.view.detached { ui.view.notice = String::from("manager disconnected"); }
+                        ui.dirty = true;
+                    } else {
+                        ui.lost(String::from("cannot open session: manager disconnected"));
+                    }
+                }
             }
         }
         if ui.deadline.is_some_and(|end| Instant::now() >= end) {
@@ -813,6 +910,25 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn retry_keeps_the_draft_and_discards_typeahead_on_disconnect() {
+        let mut ui = running();
+        ui.interrupted = Some("receipt".into());
+        ui.actions(vec![Paste("not for submission".into())]);
+        ui.actions(Decoder::default().feed(b"\x12"));
+        assert_eq!(sent(&mut ui).root().raw(), r#"{"type":"retry","id":"receipt"}"#);
+        event(&mut ui, r#"{"type":"accepted","turn":22}"#);
+        assert_eq!(ui.draft.text(), "not for submission");
+        ui.actions(vec![Retry]);
+        assert!(ui.pending.is_none());
+        ui.interrupted = Some("next".into());
+        ui.actions(vec![Retry, Retry, Enter]);
+        ui.lost("interrupted".into());
+        ui.apply();
+        assert!(ui.interrupted.is_none() && ui.pending.is_none() && ui.keys.is_empty());
+        assert_eq!(ui.draft.text(), "not for submission");
     }
 
     #[test]
