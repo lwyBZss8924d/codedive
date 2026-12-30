@@ -80,6 +80,10 @@ for this form. Import validates the same bytes it installs and can replace
 a personal Markdown entry. Export creates a new file. A machine directory
 takes precedence over Markdown in the same folder.
 
+Both formats require a path from an entry to every state. Agent names must
+be distinct after trimming and must leave generated names available. For
+example, `worker` reserves `worker-i1` and `worker-a2`.
+
 Conversion expands DAG edges, writes prompts and validates a staged directory
 before publishing it to a new path. Guards, named harness agents, Python
 imports and bound parameters require manual translation. Keep the library
