@@ -1,0 +1,388 @@
+#![dialect(Rust)]
+
+//! Keep a live directory handle through staging, revalidation and publication.
+use super::{digest, invalid};
+use std::fs::{self, File, Metadata, OpenOptions, Permissions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    identity: (u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+    size: u64,
+    pub mode: u32,
+    pub digest: [u32; 8],
+    pub group: u32,
+}
+
+fn identity(meta: &Metadata) -> (u64, u64) { (meta.dev(), meta.ino()) }
+
+fn stamp(meta: &Metadata, digest: [u32; 8]) -> Stamp {
+    Stamp {
+        identity: identity(meta),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+        size: meta.size(),
+        mode: meta.mode() & 0o7777,
+        digest,
+        group: meta.gid(),
+    }
+}
+
+pub(crate) struct Snapshot {
+    pub stamp: Stamp,
+    pub bytes: Vec<u8>,
+}
+
+fn flags(dir: bool) -> i32 {
+    match std::env::consts::OS {
+        // O_NOFOLLOW | O_NONBLOCK, and O_DIRECTORY on intermediate opens.
+        "linux" => 0o400000 | 0o4000 | if dir { 0o200000 } else { 0 },
+        // Darwin also rejects symlinks anywhere in the path with O_NOFOLLOW_ANY.
+        "macos" => 0x20000000 | 4 | if dir { 0x100000 } else { 0 },
+        _ => -1,
+    }
+}
+
+pub(crate) fn nonce() -> io::Result<String> {
+    let mut salt = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(salt)))
+}
+
+fn directory_op(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(err) if matches!(err.raw_os_error(), Some(9 | 22 | 30)) ||
+            err.kind() == ErrorKind::Unsupported ||
+            (std::env::consts::OS == "macos" && err.raw_os_error() == Some(45)) => Ok(()),
+        other => other,
+    }
+}
+
+struct Dir {
+    file: File,
+    path: PathBuf,
+}
+
+impl Dir {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).custom_flags(flags(true)).open(path)?;
+        let path = if std::env::consts::OS == "linux" {
+            PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        } else {
+            path.to_path_buf()
+        };
+        Ok(Self { file, path })
+    }
+
+    fn writable(&self) -> io::Result<()> {
+        if self.file.metadata()?.mode() & 0o222 == 0 {
+            return Err(invalid("parent directory is not writable"));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Workspace {
+    root: PathBuf,
+    id: (u64, u64),
+}
+
+impl Workspace {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        let root = fs::canonicalize(root)?;
+        let id = identity(&Dir::open(&root)?.file.metadata()?);
+        Ok(Self { root, id })
+    }
+
+    fn directory(&self) -> io::Result<Dir> {
+        let dir = Dir::open(&self.root)?;
+        if identity(&dir.file.metadata()?) != self.id {
+            return Err(invalid("workspace was replaced"));
+        }
+        Ok(dir)
+    }
+
+    // Serializes cooperating writers without creating a lock file.
+    pub fn lock(&self) -> io::Result<File> {
+        let file = self.directory()?.file;
+        directory_op(file.lock())?;
+        Ok(file)
+    }
+
+    fn expand(&self, path: &str) -> io::Result<PathBuf> {
+        if path.is_empty() || path.ends_with('/') || path.ends_with("/.") ||
+            path.contains(['\0', '\r', '\n']) {
+            return Err(invalid("invalid file path"));
+        }
+        if let Some(tail) = path.strip_prefix("~/") {
+            let home = std::env::home_dir().ok_or_else(|| invalid("home directory unavailable"))?;
+            return Ok(home.join(tail.trim_start_matches('/')));
+        }
+        Ok(self.root.join(path))
+    }
+
+    fn relative(&self, path: &Path) -> io::Result<String> {
+        let value = path.strip_prefix(&self.root).unwrap_or(path);
+        if value.file_name().is_none() { return Err(invalid("missing filename")); }
+        value.to_str().map(str::to_string).ok_or_else(|| invalid("invalid filename"))
+    }
+
+    pub fn key(&self, path: &str) -> io::Result<String> {
+        self.relative(&fs::canonicalize(self.expand(path)?)?)
+    }
+
+    pub fn patch_key(&self, path: &str) -> io::Result<String> {
+        if path.split('/').any(|p| p == "..") {
+            return Err(invalid("path may not contain '..' components"));
+        }
+        let absolute = self.expand(path)?;
+        let mut dir = PathBuf::new();
+        let mut parts = absolute.iter();
+        let leaf = parts.next_back().ok_or_else(|| invalid("missing filename"))?;
+        for part in parts {
+            let inside = dir.starts_with(&self.root);
+            dir.push(part);
+            if dir.is_symlink() {
+                let real = fs::canonicalize(&dir)?;
+                if inside || (real.starts_with(&self.root) && real != self.root) {
+                    return Err(invalid("parent is a symlink"));
+                }
+                dir = real;
+            }
+        }
+        self.relative(&dir.join(leaf))
+    }
+
+    // Only reap a recorded inode with the same random basename. The record
+    // stays locked until publication or process death.
+    pub fn sweep(&self) {
+        let Ok(entries) = fs::read_dir(&self.root) else { return; };
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_prefix(".codedive-"))
+                .and_then(|s| s.strip_suffix(".journal")) else { continue; };
+            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+            if !ent.file_type().is_ok_and(|t| t.is_file()) { continue; }
+            let Ok(mut log) = OpenOptions::new().read(true).write(true)
+                .custom_flags(flags(false)).open(ent.path()) else { continue; };
+            let Ok(info) = log.metadata() else { continue; };
+            if info.mode() & 0o7777 != 0o600 || !info.is_file() || info.nlink() != 1 || info.len() > 8192 || log.try_lock().is_err() { continue; }
+            let mut record = String::new();
+            if log.read_to_string(&mut record).is_err() { continue; }
+            let Some((mark, parent)) = record.split_once('\n') else { continue; };
+            if !Path::new(parent).is_absolute() { continue; }
+            let Ok(dir) = Dir::open(Path::new(parent)) else { continue; };
+            let path = dir.path.join(format!(".codedive-{id}.tmp"));
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.nlink() == 1 && info.uid() == m.uid()
+                    && mark == format!("v1 {} {}", m.dev(), m.ino()) => {
+                    if fs::remove_file(path).is_err() { continue; }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound && mark.starts_with("v1 ") => {}
+                _ => continue,
+            }
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+
+    // Only the staging pass may create directories. Missing prefixes during
+    // preflight still require a writable existing ancestor.
+    fn parent(&self, key: &str, create: bool) -> io::Result<Option<Target>> {
+        let mut dir = if key.starts_with('/') { Dir::open(Path::new("/"))? } else { self.directory()? };
+        let mut names = key.trim_start_matches('/').split('/');
+        let leaf = names.next_back().ok_or_else(|| invalid("missing filename"))?;
+        for part in names {
+            let next = dir.path.join(part);
+            dir = match Dir::open(&next) {
+                Ok(child) => child,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    dir.writable()?;
+                    if !create { return Ok(None); }
+                    fs::create_dir(&next)?;
+                    Dir::open(&next)?
+                }
+                Err(e) => {
+                    if fs::symlink_metadata(&next).is_ok_and(|m| m.is_symlink()) {
+                        return Err(invalid("parent is a symlink"));
+                    }
+                    return Err(e);
+                }
+            };
+        }
+        Ok(Some(Target { path: dir.path.join(leaf), dir }))
+    }
+
+    pub fn existing(&self, key: &str, writing: bool) -> io::Result<Target> {
+        let target = self.parent(key, false)?.ok_or_else(|| invalid("missing parent"))?;
+        if writing { target.dir.writable()?; }
+        Ok(target)
+    }
+
+    pub fn absent(&self, key: &str) -> io::Result<()> {
+        if let Some(target) = self.parent(key, false)? {
+            target.dir.writable()?;
+            target.absent()?;
+        }
+        Ok(())
+    }
+
+    pub fn stage(&self, key: &str, bytes: &[u8], mode: Option<(u32, u32)>) -> io::Result<Staged> {
+        let target = self.parent(key, true)?.ok_or_else(|| invalid("missing parent"))?;
+        let id = nonce()?;
+        let path = target.dir.path.join(format!(".codedive-{id}.tmp"));
+        let file = OpenOptions::new().write(true).create_new(true).custom_flags(flags(false))
+            .mode(if mode.is_some() { 0o600 } else { 0o666 }).open(&path)?;
+        let mut tmp = Staged { target, path, file, ready: None, pending: true, journal: None };
+        let record = self.root.join(format!(".codedive-{id}.journal"));
+        let log = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&record)?;
+        tmp.journal = Some((record, log));
+        let (_, log) = tmp.journal.as_mut().unwrap();
+        log.lock()?;
+        let info = tmp.file.metadata()?;
+        let parent = fs::canonicalize(&tmp.target.dir.path)?;
+        write!(log, "v1 {} {}\n{}", info.dev(), info.ino(), parent.display())?;
+        log.sync_all()?;
+        tmp.file.write_all(bytes)?;
+        if let Some((bits, group)) = mode {
+            if info.gid() != group {
+                std::os::unix::fs::fchown(&tmp.file, None, Some(group))?;
+            }
+            tmp.file.set_permissions(Permissions::from_mode(bits))?;
+            if tmp.file.metadata()?.mode() & 0o7777 != bits {
+                return Err(invalid("could not preserve permissions"));
+            }
+        }
+        tmp.file.sync_all()?;
+        tmp.ready = Some(stamp(&tmp.file.metadata()?, digest::checksum(bytes)));
+        Ok(tmp)
+    }
+}
+
+pub(crate) struct Target {
+    dir: Dir,
+    path: PathBuf,
+}
+
+impl Target {
+    fn absent(&self) -> io::Result<()> {
+        match fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(invalid("destination already exists")),
+        }
+    }
+
+    pub fn load(&self, writing: bool) -> io::Result<Snapshot> {
+        let before = fs::symlink_metadata(&self.path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound { invalid("file does not exist") } else { e }
+        })?;
+        if before.is_symlink() { return Err(invalid("target is a symlink")); }
+        if !before.is_file() { return Err(invalid("not a regular file")); }
+        if writing && before.nlink() != 1 { return Err(invalid("hard link: a file may not be named twice")); }
+        if writing && before.mode() & 0o222 == 0 {
+            return Err(invalid("file is not writable"));
+        }
+        let mut f = OpenOptions::new().read(true).write(writing).custom_flags(flags(false)).open(&self.path)?;
+        let opened = f.metadata()?;
+        if !opened.is_file() || (writing && opened.nlink() != 1) {
+            return Err(invalid("file was replaced"));
+        }
+        let mut mark = stamp(&opened, [0; 8]);
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        if stamp(&f.metadata()?, [0; 8]) != mark || mark.size != bytes.len() as u64 {
+            return Err(invalid("file changed during read"));
+        }
+        mark.digest = digest::checksum(&bytes);
+        Ok(Snapshot { stamp: mark, bytes })
+    }
+
+    pub fn verify(&self, expected: &Stamp) -> io::Result<()> {
+        if self.load(true)?.stamp.digest != expected.digest {
+            return Err(invalid("file changed during preflight"));
+        }
+        Ok(())
+    }
+
+    pub fn check_sticky(&self, file: &File) -> io::Result<()> {
+        let parent = self.dir.file.metadata()?;
+        if parent.mode() & 0o1000 != 0 {
+            let uid = file.metadata()?.uid();
+            if uid != parent.uid() && uid != fs::symlink_metadata(&self.path)?.uid() {
+                return Err(invalid("cannot remove another owner's file in a sticky directory"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, expected: &Stamp) -> io::Result<()> {
+        self.verify(expected)?;
+        fs::remove_file(&self.path)?;
+        directory_op(self.dir.file.sync_all())
+    }
+}
+
+pub(crate) struct Staged {
+    target: Target,
+    path: PathBuf,
+    pub file: File,
+    ready: Option<Stamp>,
+    pending: bool,
+    journal: Option<(PathBuf, File)>,
+}
+
+impl Staged {
+    pub fn verify_parent(&self, current: &Target) -> io::Result<()> {
+        if identity(&self.target.dir.file.metadata()?) != identity(&current.dir.file.metadata()?) {
+            return Err(invalid("destination directory was replaced"));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, old: Option<&Stamp>) -> io::Result<()> {
+        if let Some(stamp) = old {
+            self.target.verify(stamp)?;
+            self.target.check_sticky(&self.file)?;
+        } else {
+            self.target.absent()?;
+        }
+        let ready = self.ready.as_ref().ok_or_else(|| invalid("incomplete staging"))?;
+        let meta = fs::symlink_metadata(&self.path)?;
+        if stamp(&meta, ready.digest) != *ready || meta.nlink() != 1 {
+            return Err(invalid("staged file was replaced"));
+        }
+        Ok(())
+    }
+
+    pub fn publish(&mut self, old: Option<&Stamp>) -> io::Result<Stamp> {
+        self.validate(old)?;
+        fs::rename(&self.path, &self.target.path)?;
+        self.pending = false;
+        directory_op(self.target.dir.file.sync_all())?;
+        Ok(stamp(&self.file.metadata()?, self.ready.as_ref().unwrap().digest))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.pending {
+            if let (Ok(path), Ok(file)) = (fs::symlink_metadata(&self.path), self.file.metadata()) {
+                if identity(&path) == identity(&file) { let _ = fs::remove_file(&self.path); }
+            }
+        }
+        if let Some((record, _)) = &self.journal { let _ = fs::remove_file(record); }
+    }
+}
+
+#[cfg(test)]
+impl Staged {
+    pub fn abandon(&mut self) {
+        self.pending = false;
+        self.journal = None;
+    }
+}

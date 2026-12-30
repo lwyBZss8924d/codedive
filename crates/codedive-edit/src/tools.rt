@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+use super::{Output, READ_BUDGET, ReadLedger, invalid};
+use codedive_json::{Document, Kind, Value, quote};
+use std::collections::BTreeSet;
+use std::io;
+
+/// Common, provider-independent tool definitions.
+pub fn tool_definitions() -> Document {
+    Document::parse(r#"[
+        {"name":"read","description":"Read numbered UTF-8 lines from a file. Offset starts at 1.",
+         "parameters":{"type":"object","properties":{"path":{"type":"string"},
+           "offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1},
+           "max_bytes":{"type":"integer","minimum":1,"maximum":65536}},
+           "required":["path"],"additionalProperties":false}},
+        {"name":"edit","description":"Replace one unique snippet in a previously read, unchanged file.",
+         "parameters":{"type":"object","properties":{"path":{"type":"string"},
+           "old_str":{"type":"string","minLength":1},"new_str":{"type":"string"}},
+           "required":["path","old_str","new_str"],"additionalProperties":false}},
+        {"name":"apply_patch","description":"Apply a complete V4A patch with whole-patch preflight.",
+         "parameters":{"type":"object","properties":{"patch":{"type":"string"}},
+           "required":["patch"],"additionalProperties":false}}
+    ]"#).unwrap()
+}
+
+fn validate(args: Value<'_>, allowed: &[&str]) -> io::Result<()> {
+    if args.kind() != Kind::Object { return Err(invalid("expected a tool argument object")); }
+    let mut names = BTreeSet::new();
+    for (key, _) in args.members() {
+        if !allowed.contains(&key.as_str()) || !names.insert(key) {
+            return Err(invalid("unexpected or duplicate tool argument"));
+        }
+    }
+    Ok(())
+}
+
+fn string(args: Value<'_>, keys: &[&str]) -> io::Result<String> {
+    let mut found = None;
+    for key in keys {
+        if let Some(v) = args.get(key) {
+            if found.is_some() { return Err(invalid("conflicting argument aliases")); }
+            found = Some(v.text().ok_or_else(|| invalid("expected a string"))?);
+        }
+    }
+    found.ok_or_else(|| invalid(format!("missing {}", keys[0])))
+}
+
+fn number(args: Value<'_>, key: &str, default: usize) -> io::Result<usize> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v.unsigned().and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| invalid(format!("expected unsigned integer for {key}"))),
+    }
+}
+
+impl Output {
+    pub fn json(&self) -> Document {
+        let diffs = self.diffs.iter().map(|d| {
+            format!(r#"{{"path":{},"diff":{}}}"#, quote(&d.path), quote(&d.diff))
+        }).collect::<Vec<_>>().join(",");
+        Document::parse(&format!(
+            r#"{{"content":[{{"type":"text","text":{}}}],"details":{{"diffs":[{}]}}}}"#,
+            quote(&self.text), diffs
+        )).unwrap()
+    }
+}
+
+impl ReadLedger {
+    /// Errors stay errors so the Python bridge can raise them to the cell.
+    pub fn dispatch_tool(&mut self, name: &str, args_json: &str) -> io::Result<Document> {
+        let doc = Document::parse(args_json).map_err(|_| invalid("invalid JSON arguments"))?;
+        let args = doc.root();
+        let result = match name {
+            "read" => {
+                validate(args, &["path", "offset", "limit", "max_bytes"])?;
+                let text = self.read_slice(&string(args, &["path"])?, number(args, "offset", 1)?,
+                    number(args, "limit", usize::MAX)?, number(args, "max_bytes", READ_BUDGET)?)?;
+                Output { text, diffs: Vec::new() }
+            }
+            "edit" => {
+                validate(args, &["path", "old_str", "new_str", "old_string", "new_string",
+                                 "oldText", "newText"])?;
+                self.edit(&string(args, &["path"])?, &string(args, &["old_str", "old_string", "oldText"])?,
+                          &string(args, &["new_str", "new_string", "newText"])?)?
+            }
+            "apply_patch" => {
+                validate(args, &["patch"])?;
+                self.apply_patch(&string(args, &["patch"])?)?
+            }
+            _ => return Err(invalid("unknown edit tool")),
+        };
+        Ok(result.json())
+    }
+}
