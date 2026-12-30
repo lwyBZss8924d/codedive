@@ -50,10 +50,10 @@ const completed = { type: "response.completed", response: { status: "completed",
 const capRates = { ...tariff, maxInputTokens: 1_050_000, maxOutputTokens: 8_000,
     inputMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 10_000_000 };
 
-function fullReservation(bytes = 168_000, chat = true) {
+function fullReservation(bytes = 168_000, chat = true, stream = true) {
     const body = chat
-        ? { model: "fixture", stream: true, max_completion_tokens: 8_000, stream_options: { include_usage: true }, input: "" }
-        : { model: "fixture", stream: true, max_output_tokens: 8_000, input: "" };
+        ? { model: "fixture", stream, max_completion_tokens: 8_000, stream_options: stream ? { include_usage: true } : undefined, input: "" }
+        : { model: "fixture", stream, max_output_tokens: 8_000, input: "" };
     body.input = "x".repeat(bytes - JSON.stringify(body).length);
     return body;
 }
@@ -73,7 +73,8 @@ function responseEvent(status: string, id: string, input_tokens: number, output_
 const interim = responseEvent("in_progress", "first", 68_000, 7_999);
 const smaller = responseEvent("completed", "first", 1, 1);
 const wrongRoute = responseEvent("completed", "first", 68_000, 8_001);
-const streamFaults = [
+type StreamProbe = "responses" | "chat" | "chat-retry" | "responses-json" | "chat-json";
+const streamFaults: [StreamProbe, string, string, number?][] = [
     ["responses", frame(interim) + frame(smaller), "contradictory usage counters"],
     ["responses", frame(interim) + frame(responseEvent("in_progress", "first", 1, 1)), "contradictory usage counters"],
     ["responses", frame(interim) + frame(responseEvent("completed", "second", 68_000, 8_000)), "contradictory response identity"],
@@ -84,7 +85,38 @@ const streamFaults = [
     ["responses", frame(generation) + frame(completed), "incompatible stream envelope"],
     ["responses", "event: response.in_progress\n" + frame(completed), "incompatible stream envelope"],
     ["responses", frame({ ...completed, usage: responseUsage }), "incompatible stream envelope"],
-] as const;
+];
+
+const foreignItem = { type: "response.output_item.added", item: { object: "chat.completion.chunk",
+    choices: [], usage: { prompt_tokens: 68_000, completion_tokens: 8_001 } } };
+const progress = { type: "response.in_progress", response: { status: "in_progress" } };
+const queued = { type: "response.queued", response: { status: "queued" } };
+const statusFault = "contradictory response status";
+const envelopeFault = "incompatible stream envelope";
+const duplicateFault = "duplicate JSON member";
+for (const key of ["usage", "\\u0075sage"]) {
+    const chat = '{"choices":[],"usage":{"prompt_tokens":68000,"completion_tokens":8001},"' +
+        key + '":{"prompt_tokens":1,"completion_tokens":1}}';
+    const response = '{"status":"completed","usage":{"input_tokens":68000,"output_tokens":8001},"' +
+        key + '":{"input_tokens":1,"output_tokens":1}}';
+    streamFaults.push(
+        ["chat-json", chat, duplicateFault, 250_010],
+        ["chat", "data: " + chat + "\n\ndata: [DONE]\n\n", duplicateFault, 250_010],
+        ["responses-json", response, duplicateFault, 250_010],
+        ["responses", 'data: {"type":"response.completed","response":' + response + "}\n\n", duplicateFault, 250_010],
+    );
+}
+streamFaults.push(
+    ["responses", frame(foreignItem) + frame(smaller), envelopeFault, 250_010],
+    ["responses", "event: response.in_progress\n" + frame(wrongRoute), envelopeFault, 250_010],
+    ["responses", "event: response.in_progress\nevent: response.completed\n" + frame(wrongRoute), envelopeFault, 250_010],
+);
+for (const suffix of ["", frame(smaller)]) {
+    for (const status of ["queued", {}]) {
+        streamFaults.push(["responses", frame({ ...progress, response: { status } }) + suffix, statusFault, 250_000]);
+    }
+    streamFaults.push(["responses", frame(progress) + frame(queued) + suffix, statusFault, 250_000]);
+}
 
 test("decreasing counters cannot release a 250000 microdollar reservation to a 330000 microdollar retry", async () => {
     let hits = 0;
@@ -146,8 +178,8 @@ test("each cumulative counter must be monotonic, including price and reasoning s
         [base, { ...base, input_tokens_details: { cached_tokens: 6 } }], // Only cost decreases.
     ]) {
         const mock = upstreamMock(() => sse(
-            { type: "response.in_progress", response: { id: "one", usage: first } },
-            { type: "response.in_progress", response: { id: "one", usage: first } },
+            { type: "response.in_progress", response: { status: "in_progress", id: "one", usage: first } },
+            { type: "response.in_progress", response: { status: "in_progress", id: "one", usage: first } },
             { type: "response.completed", response: { id: "one", status: "completed", usage: second } }));
         const relay = startRelay({ upstream: mock.url.origin, tariff });
         try {
@@ -270,6 +302,125 @@ async function expectRejectedEnvelope(route: string, upstream: Response, reason 
         await mock.stop(true);
     }
 }
+
+test("duplicate members anywhere in provider JSON cannot erase a bill or release capacity", async () => {
+    const usage = '"usage":{"input_tokens":68000,"output_tokens":8001}';
+    const small = '"usage":{"input_tokens":1,"output_tokens":1}';
+    for (const [body, status] of [
+        ['{"status":"completed",' + usage + ',"\\u0075sage":{"input_tokens":1,"output_tokens":1}}', 200],
+        ['{"status":"completed","usage":{"input_tokens":68000,"output_tokens":8001,"output_tokens":1}}', 200],
+        ['{"error":{' + usage + ',"usage":{"output_tokens":0}}}', 503],
+        ['data: {"error":{' + usage + ',"usage":{"output_tokens":0}}}\n\n', 429],
+        ['data: {"error":{\ndata: ' + usage + ',\ndata: "usage":{"output_tokens":0}}}\n\n', 500],
+        ['data: {"type":"response.completed","response":{' + usage + '},"response":{"status":"completed",' + small + '}}\n\n', 200],
+        [frame(responseEvent("in_progress", "first", 68_000, 8_001)) +
+            'data: {"type":"response.completed","response":{"status":"completed",' + small + ',' + small + '}}\n\n', 200],
+    ] as const) {
+        let hits = 0;
+        const mock = upstreamMock(async req => {
+            hits++;
+            await req.bytes();
+            return new Response(body, { status, headers: { "content-type": body.startsWith("data:") ? "text/event-stream" : "application/json" } });
+        });
+        const relay = startRelay({ upstream: mock.url.origin, tariff: capRates });
+        try {
+            const a = relay.openAttempt();
+            expect(await (await post(a.rootUrl + "/responses", fullReservation(68_000, false))).text()).toBe("");
+            expect((await post(a.childUrl + "/responses", fullReservation(100_000, false))).status).toBe(429);
+            expect(hits).toBe(1);
+            const result = await a.finish();
+            expect(result.violations).toContain(duplicateFault);
+            expect(result.violations).toContain("reservation exceeded");
+            expect(result.relay.calls).toMatchObject([{ estimated: true, outputTokens: 8_001, costMicros: 250_010 }]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+    for (const pair of ['"id":"a","\\u0069d":"a"', '"type":1,"type":1', '"status":0,"status":1',
+        '"choices":[],"choices":[]', '"\\ud83d\\ude03":1,"😃":2', '"__proto__":null,"__proto__":null']) {
+        const json = '{"choices":[{"delta":{"nested":[{' + pair + '}]}}],"usage":null}';
+        await expectRejectedEnvelope("/chat/completions", eventStream("data: " + json + "\r\r"), duplicateFault);
+        await expectRejectedEnvelope("/chat/completions", new Response(json), duplicateFault);
+    }
+});
+
+test("ambiguous usage keeps the worst input rate and a price overflow cannot mask the duplicate", async () => {
+    for (const input of [68_000, Number.MAX_SAFE_INTEGER]) {
+        const mock = upstreamMock(() => new Response('{"status":"completed","usage":{"input_tokens":' + input +
+            ',"output_tokens":8001},"usage":{"input_tokens":1,"output_tokens":1}}'));
+        const relay = startRelay({ upstream: mock.url.origin, tariff: { ...capRates, cacheWriteMicrosPerMillion: 3_000_000 } });
+        try {
+            const a = relay.openAttempt();
+            expect((await post(a.rootUrl + "/responses")).status).toBe(502);
+            const result = await a.finish();
+            expect(result.violations).toContain(duplicateFault);
+            expect(result.relay.calls).toMatchObject([{ estimated: true, inputTokens: input, outputTokens: 8_001,
+                costMicros: input === 68_000 ? 284_010 : Number.MAX_SAFE_INTEGER }]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test("structured output rejects nested foreign objects and misplaced usage on both routes", async () => {
+    for (const fields of [{ choices: [] }, { object: "chat.completion" }, { object: "chat.completion.chunk" },
+        { usage: null }, { usage: responseUsage }, foreignItem.item]) {
+        const output = [{ content: [{ payload: [fields] }] }];
+        await expectRejectedEnvelope("/responses", Response.json({ ...completed.response, output }));
+        await expectRejectedEnvelope("/responses", sse({ type: foreignItem.type, item: output }, completed));
+    }
+    for (const fields of [{ response: null }, { output_index: 1 }, { object: "response" },
+        { type: "response.created" }, { usage: null }, { usage: responseUsage }]) {
+        const value = { choices: [{ message: { parts: [[fields]] } }] };
+        await expectRejectedEnvelope("/chat/completions", Response.json({ ...value, usage: chatUsage }));
+        await expectRejectedEnvelope("/chat/completions", sse(value, chatBill));
+    }
+    await expectRejectedEnvelope("/responses", sse({ ...completed, usage: null }));
+});
+
+test("Responses lifecycle events require exact status and never regress from in_progress to queued", async () => {
+    for (const name of ["created", "queued", "in_progress", "completed", "failed", "incomplete", "cancelled", "output_text.delta"]) {
+        const type = "response." + name;
+        const allowed = name === "created" ? ["queued", "in_progress"] : [name === "output_text.delta" ? "in_progress" : name];
+        if (name !== "output_text.delta") await expectRejectedEnvelope("/responses", sse({ type }), statusFault);
+        for (const status of [undefined, null, "", 3, {}, ["in_progress"], "queued", "in_progress", "completed", "failed", "incomplete", "cancelled"]) {
+            if (typeof status === "string" && allowed.includes(status)) continue;
+            if (name === "output_text.delta" && status === undefined) continue;
+            await expectRejectedEnvelope("/responses", sse({ type, response: { status } }), statusFault);
+        }
+    }
+    for (const status of [null, {}, [], "", "queued", "in_progress", "cancelled"]) {
+        await expectRejectedEnvelope("/responses", Response.json({ status, usage: responseUsage }), statusFault);
+    }
+    for (const response of [null, 0, "queued", [], {}]) {
+        await expectRejectedEnvelope("/responses", sse({ type: "response.queued", response }), statusFault);
+    }
+});
+
+test("valid lifecycle transitions and literal model text keep their exact settled usage", async () => {
+    const text = '{"usage":1,"\\u0075sage":2,"response":{},"choices":[]}';
+    for (const status of ["queued", "in_progress"]) {
+        const mock = upstreamMock(req => req.url.endsWith("completions")
+            ? sse({ choices: [{ delta: { content: text } }] }, chatBill)
+            : sse({ type: "response.created", response: { status } }, ...(status === "queued" ? [queued] : []),
+                progress, { type: "response.output_text.delta", delta: text, response: { status: "in_progress" } }, completed));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            for (const route of ["/responses", "/chat/completions"]) {
+                expect(await (await post(a.rootUrl + route, { stream: true })).text()).toContain(JSON.stringify(text));
+            }
+            const result = await a.finish();
+            expect(result.violations).toEqual([]);
+            expect(result.relay.calls.map(call => call.costMicros)).toEqual([30, 18]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
 
 test("identifiers must be nonempty strings on both endpoints", async () => {
     for (const id of ["", " ", 3, null, {}, []]) {
@@ -424,7 +575,7 @@ test("provisional Chat overruns violate the reservation before DONE or timeout",
     for (const ending of ["\n\n", "\r\n\r\n", "\r\r"]) {
         for (const [input, output, done] of [
             [168_000, 8_000, false], [168_001, 8_000, false], [168_000, 8_001, false],
-            [168_001, 1, false], [1, 8_001, false], [168_000, 8_001, true],
+            [168_001, 1, false], [1, 8_001, false], [168_000, 8_001, true], [1, 8_001, true], [168_001, 1, true],
         ] as const) {
             let size = 0;
             const mock = upstreamMock(async req => {
@@ -799,7 +950,7 @@ test("held-open malformed terminal events cannot turn into clean timeout estimat
 
 test("only consistent terminal Responses evidence releases a full reservation", async () => {
     for (const stream of [false, true]) {
-        for (const status of ["completed", "in_progress", "queued", "unknown", undefined, "failed"]) {
+        for (const status of ["completed", "in_progress", "queued", "unknown", undefined, "failed", "incomplete"]) {
             const response = { status, usage: responseUsage };
             const mock = upstreamMock(async req => {
                 // Consume the large upload before the next request reuses the connection.
@@ -814,7 +965,7 @@ test("only consistent terminal Responses evidence releases a full reservation", 
                 await (await post(a.rootUrl + "/responses", { stream, input })).text();
                 const child = await post(a.childUrl + "/responses", { stream, input, max_output_tokens: 20 });
                 await child.text();
-                const valid = status === "completed" || (!stream && status === "failed");
+                const valid = status === "completed" || (!stream && (status === "failed" || status === "incomplete"));
                 expect(child.status).toBe(valid ? 200 : 429);
                 const settled = await a.finish();
                 expect(settled.violations.length === 0).toBe(valid);
@@ -829,7 +980,7 @@ test("only consistent terminal Responses evidence releases a full reservation", 
 
 test("a stream cannot restart after terminal settlement", async () => {
     const mock = upstreamMock(() => sse({ type: "response.completed",
-        response: { status: "completed", usage: responseUsage } }, { type: "response.in_progress" }));
+        response: { status: "completed", usage: responseUsage } }, progress));
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     try {
         const a = relay.openAttempt();
@@ -894,8 +1045,6 @@ afterAll(async () => {
     if (buildDir) await rm(buildDir, { recursive: true, force: true });
 });
 
-type StreamProbe = typeof streamFaults[number][0];
-
 // Faults require control over the exact export or an intentionally unfinished request.
 function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "metadata" | "overrun" | "retry" | StreamProbe) {
     return [process.execPath, "-e", `
@@ -904,7 +1053,9 @@ function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "me
         let fault;
         if (mode !== "unmetered") {
             const chat = mode === "overrun" || mode.startsWith("chat");
-            const body = chat || mode === "responses" ? (${fullReservation.toString()})(mode === "overrun" ? 168_000 : 68_000, chat)
+            const reserve = ${fullReservation.toString()};
+            const probe = mode.startsWith("chat") || mode.startsWith("responses");
+            const body = probe || mode === "overrun" ? reserve(mode === "overrun" ? 168_000 : 68_000, chat, !mode.endsWith("-json"))
                 : { model: "fixture", stream: mode === "pending" || mode === "retry" };
             const send = () => fetch(env.OPENAI_BASE_URL + (chat ? "/chat/completions" : "/responses"),
                 { method: "POST", body: JSON.stringify(body) });
@@ -916,6 +1067,9 @@ function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "me
                 if (mode === "retry" && !text.includes("response.completed") &&
                     !(await (await send()).text()).includes("response.completed")) process.exit(1);
                 if (mode === "chat-retry" && !text.includes("[DONE]") && (await send()).status !== 429) process.exit(1);
+                if (probe && (await fetch(env.CODEDIVE_CHILD_BASE_URL + "/responses", {
+                    method: "POST", body: JSON.stringify(reserve(100_000, false))
+                })).status !== 429) process.exit(1);
             }
         }
         const timestamp = new Date(Date.now() + (mode === "late" ? 700000 : 0)).toISOString();
@@ -1138,7 +1292,7 @@ test("SSE reaches the client before completion and canceled child usage still se
         async start(controller) {
             const encode = (s: string) => new TextEncoder().encode(s);
             controller.enqueue(encode('data: {"type":"response.in_progress","delta":"first","response":' +
-                '{"usage":{"input_tokens":1,"output_tokens":0}}}\n\nevent: response.completed\r'));
+                '{"status":"in_progress","usage":{"input_tokens":1,"output_tokens":0}}}\n\nevent: response.completed\r'));
             await release.promise;
             const bytes = encode('\ndata: {"type":"response.completed","response":\r\ndata: ' +
                 JSON.stringify({ status: "completed", usage: responseUsage }) + '}\r\n\r\n');
@@ -1219,7 +1373,7 @@ test("an open provider stream at adapter exit cannot earn cleanup-only proof", a
     const canceled = Promise.withResolvers<void>();
     const mock = upstreamMock(() => new Response(new ReadableStream({
         start(controller) {
-            controller.enqueue(new TextEncoder().encode('data: {"type":"response.in_progress","created_at":1}\n\n'));
+            controller.enqueue(new TextEncoder().encode(frame({ ...progress, created_at: 1 })));
         },
         cancel() { canceled.resolve(); },
     }), { headers: { "content-type": "text/event-stream" } }));
@@ -1261,12 +1415,13 @@ async function pilotCLI(plan: RunConfig, shortDeadline = false) {
     return { exit, out, err, last: rows[47] };
 }
 
-test("slot 48 rejects counter, identity and endpoint contradictions before scoring or retry", async () => {
-    for (const [probe, payload, reason] of streamFaults) {
+test("slot 48 rejects ambiguous billing, envelope and lifecycle evidence before scoring or retry", async () => {
+    for (const [probe, payload, reason, cost] of streamFaults) {
         let hits = 0, bytes = 0;
         const mock = upstreamMock(async req => {
             bytes = (await req.bytes()).length;
-            if (++hits === 48) return eventStream(payload);
+            if (++hits === 48) return probe.endsWith("-json")
+                ? new Response(payload, { headers: { "content-type": "application/json" } }) : eventStream(payload);
             return req.url.endsWith("completions") ? sse(chatBill) : sse(completed);
         });
         try {
@@ -1283,11 +1438,15 @@ test("slot 48 rejects counter, identity and endpoint contradictions before scori
             expect(last.audit.violations).toContain(reason);
             expect(last.observation.outcome).toBe("error");
             expect(last.observation.costMicros).toBeGreaterThanOrEqual(250_000);
+            if (cost) {
+                expect(last.observation.relay.calls).toMatchObject([{ estimated: true, inputTokens: 68_000,
+                    outputTokens: cost === 250_010 ? 8_001 : 8_000, costMicros: cost }]);
+            }
         } finally {
             await mock.stop(true);
         }
     }
-}, 30_000);
+}, 60_000);
 
 test("slot 48 cannot hide provisional Chat overruns in a timeout estimate", async () => {
     for (const ending of ["\n\n", "\r\n\r\n", "\r\r"]) for (const [input, output] of [
@@ -2413,11 +2572,12 @@ test("a timeout drain estimates a transport reset but rejects malformed complete
 }, 10_000);
 
 test("generated output in an HTTP error cannot become a free failed receipt", async () => {
-    for (const body of [
-        JSON.stringify({ usage: { output_tokens: 0 }, response: { usage: { output_tokens: 1 } } }),
-        'data: {"type":"response.output_text.delta","delta":"generated"}\n\n',
-        ': heartbeat\r\rdata: {"type":"response.output_text.delta","delta":"generated"}\r\r',
-    ]) {
+    for (const [body, misplaced] of [
+        [JSON.stringify({ usage: { output_tokens: 0 }, response: { usage: { output_tokens: 1 } } }), true],
+        [JSON.stringify({ usage: { output_tokens: 1 } }), false],
+        ['data: {"type":"response.output_text.delta","delta":"generated"}\n\n', false],
+        [': heartbeat\r\rdata: {"type":"response.output_text.delta","delta":"generated"}\r\r', false],
+    ] as const) {
         const mock = upstreamMock(() => new Response(body, { status: 500 }));
         const relay = startRelay({ upstream: mock.url.origin, tariff });
         try {
@@ -2425,7 +2585,10 @@ test("generated output in an HTTP error cannot become a free failed receipt", as
             await post(a.rootUrl + "/responses");
             const result = await a.finish();
             expect(result.violations.length).toBeGreaterThan(0);
-            expect(result.relay.calls).toEqual([]);
+            if (misplaced) {
+                expect(result.violations).toContain(envelopeFault);
+                expect(result.relay.calls).toMatchObject([{ estimated: true, outputTokens: 20, costMicros: 144 }]);
+            } else expect(result.relay.calls).toEqual([]);
         } finally {
             await relay.stop();
             await mock.stop(true);

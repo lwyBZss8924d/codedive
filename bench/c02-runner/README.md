@@ -213,21 +213,30 @@ event name or `message`. The empty-choices usage chunk is provisional
 until `[DONE]`. Responses SSE requires a `response.*` payload type,
 matching any non-default event name, and usage belongs in `response.usage`.
 Responses JSON carries its terminal status and usage at the top level.
+The relay rejects repeated JSON keys after decoding escapes, including in
+nested objects. Structured items cannot contain another endpoint's envelope
+or a misplaced `usage` field. Text and stringified tool arguments stay opaque.
 
 Within a stream, every supplied Responses `response.id` or Chat `id` must
 be a nonempty string and agree with the first ID. Input, cached input,
 cache writes, output, reasoning tokens and rounded cost must each stay
 constant or increase from one usage record to the next. A contradiction
 blocks further dispatch and score output. The audit retains at least the
-reservation and any higher observed input, output or charge. These estimates
-on invalid attempts cannot qualify as clean Rule G interruptions.
+reservation and any higher observed input, output or charge. For ambiguous
+payloads it uses the highest input rate on readable counters, even when
+event headers disagree. These estimates on invalid attempts cannot qualify
+as clean Rule G interruptions.
 
 The relay processes CR immediately and consumes a following LF as part
 of the same line break, even across chunks. It forwards only complete,
 validated events with LF line endings. Duplicate billing, output after
 usage and provisional overruns invalidate the run.
-Successful Responses JSON must report `completed`, `incomplete`, `failed` or
-`cancelled`. A terminal Responses SSE event must match the embedded status.
+Synchronous Responses JSON requires settled usage and a status of
+`completed`, `incomplete` or `failed`. Each Responses SSE lifecycle event
+requires a response object with a matching status. Creation may report
+`queued` or `in_progress`. Once in progress, the stream cannot return to
+queued. Item and delta events may only report `in_progress` when they
+include a response status. Terminal events end generation.
 Interim counters cannot release reservations. Any reported reasoning count
 must be a nonnegative integer no larger than total output.
 
