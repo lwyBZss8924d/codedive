@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+//! An append-only v3 transcript. Only the current window and one input block persist.
+use std::io;
+use std::path::Path;
+mod reader;
+use reader::Reader;
+
+pub const MAX_HEIGHT: usize = 256;
+pub const PREVIEW_BYTES: usize = 8192;
+
+#[total]
+fn admit(count: usize, height: usize) -> bool
+    ensures bounded { (result ≡ true) ↔ specs.Fits count height }
+{
+    count < height
+}
+
+/// The next page begins or ends at the exact byte boundary of the current page.
+#[total]
+fn bounds(backwards: bool, boundary: u64, found: u64) -> (u64, u64)
+    ensures up { backwards ≡ true → (result.0 ≡ found) × (result.1 ≡ boundary) }
+    ensures down { backwards ≡ false → (result.0 ≡ boundary) × (result.1 ≡ found) }
+    ensures adjacent { (end : ℕ) → backwards ≡ true → found ≤ boundary → boundary ≤ end → specs.Adjacent result.0 result.1 boundary end }
+{
+    if backwards { (found, boundary) } else { (boundary, found) }
+}
+
+#[total]
+fn origin(home: bool, header_end: u64, first: u64) -> u64
+    ensures jump { home ≡ true → result ≡ header_end }
+    ensures previous { home ≡ false → result ≡ first }
+{
+    if home { header_end } else { first }
+}
+
+/// Select the complete visible picture, including the optional live line.
+#[total]
+fn anchor<T: Copy>(away: bool, saved: T, latest: T) -> T
+    ensures held { specs.Pinned away saved result }
+    ensures following { away ≡ false → result ≡ latest }
+{
+    if away { saved } else { latest }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Message {
+    pub offset: u64,
+    pub role: String,
+    pub text: String,
+    pub clipped: bool,
+}
+
+impl Message {
+    fn new(offset: u64, role: String, mut text: String) -> Self {
+        let clipped = text.len() > PREVIEW_BYTES;
+        if clipped {
+            let mut n = PREVIEW_BYTES;
+            while !text.is_char_boundary(n) { n -= 1; }
+            text = text[..n].to_string();
+        }
+        Self { offset, role, text, clipped }
+    }
+}
+
+struct Window {
+    begin: u64,
+    end: u64,
+    rows: Vec<Message>,
+}
+
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub rows: &'a [Message],
+    pub live: Option<&'a str>,
+}
+
+impl View<'_> {
+    pub fn text(&self) -> String {
+        self.rows.iter().map(|m| m.text.as_str()).chain(self.live).collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Key { PageUp, PageDown, Home, End }
+
+pub struct Pager {
+    reader: Reader,
+    height: usize,
+    page: Window,
+    pinned: bool,
+    delta: String,
+}
+
+impl Pager {
+    pub fn open(path: &Path, height: usize) -> io::Result<Self> {
+        if height == 0 || height > MAX_HEIGHT {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid page height"));
+        }
+        let mut reader = Reader::open(path)?;
+        let tail = reader.tail()?;
+        let page = reader.page(tail, true, height)?;
+        Ok(Self { reader, height, page, pinned: false, delta: String::new() })
+    }
+
+    pub fn pinned(&self) -> bool { self.pinned }
+
+    pub fn view(&self) -> View<'_> {
+        let rows = self.page.rows.as_slice();
+        let live = if self.delta.is_empty() { None } else { Some(self.delta.as_str()) };
+        let skip = usize::from(live.is_some() && rows.len() == self.height);
+        anchor(self.pinned, View { rows, live: None }, View { rows: &rows[skip..], live })
+    }
+
+    /// True means a new picture is available. An error leaves the old page intact.
+    pub fn key(&mut self, key: Key) -> io::Result<bool> {
+        let (next, pinned) = match key {
+            Key::PageUp | Key::Home => {
+                let home = key == Key::Home;
+                let visible = self.view().rows;
+                let first = if visible.len() < self.page.rows.len() {
+                    visible.first().map_or(self.page.end, |row| row.offset)
+                } else { self.page.begin };
+                let start = origin(home, self.reader.data, first);
+                let next = self.reader.page(start, !home, self.height)?;
+                if next.rows.is_empty() { return Ok(false); }
+                (next, true)
+            }
+            Key::PageDown => {
+                if !self.pinned { return Ok(false); }
+                let tail = self.reader.tail()?;
+                let next = self.reader.page(self.page.end, false, self.height)?;
+                if next.rows.is_empty() && self.delta.is_empty() {
+                    self.pinned = false;
+                    return Ok(false);
+                }
+                let pinned = next.end < tail || (next.rows.len() == self.height && !self.delta.is_empty());
+                (next, pinned)
+            }
+            Key::End => {
+                let tail = self.reader.tail()?;
+                (self.reader.page(tail, true, self.height)?, false)
+            }
+        };
+        self.page = next;
+        self.pinned = pinned;
+        Ok(true)
+    }
+
+    /// Keep a bounded UTF-8 suffix even when the user is reading history.
+    pub fn stream(&mut self, chunk: &str) -> bool {
+        if chunk.is_empty() { return false; }
+        if chunk.len() >= PREVIEW_BYTES {
+            self.delta.clear();
+            let mut start = chunk.len() - PREVIEW_BYTES;
+            while !chunk.is_char_boundary(start) { start += 1; }
+            self.delta.push_str(&chunk[start..]);
+        } else {
+            let mut trim = (self.delta.len() + chunk.len()).saturating_sub(PREVIEW_BYTES);
+            while !self.delta.is_char_boundary(trim) { trim += 1; }
+            self.delta.drain(..trim);
+            self.delta.push_str(chunk);
+        }
+        !self.pinned
+    }
+
+    /// Notify only after the writer has committed the answer. History stays frozen.
+    pub fn committed(&mut self) -> io::Result<bool> {
+        let repaint = if self.pinned { false } else { self.key(Key::End)? };
+        self.delta.clear();
+        Ok(repaint)
+    }
+}
+
+#[cfg(test)]
+mod tests;

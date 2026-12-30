@@ -1,0 +1,224 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const HEADER: &str = "{\"type\":\"session\",\"version\":3,\"id\":\"test\"}\n";
+const INFO: &str = "{\"type\":\"session_info\",\"name\":\"title\"}\n";
+static SERIAL: AtomicUsize = AtomicUsize::new(0);
+
+struct Log(PathBuf);
+
+impl Log {
+    fn new(body: &str) -> Self {
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("scroll-{}-{id}.jsonl", std::process::id()));
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
+        let log = Self(path);
+        file.write_all(body.as_bytes()).unwrap();
+        log
+    }
+
+    fn append(&self, bytes: &str) {
+        let mut file = OpenOptions::new().append(true).open(&self.0).unwrap();
+        file.write_all(bytes.as_bytes()).unwrap();
+    }
+
+    fn open(&self, height: usize) -> Pager { Pager::open(&self.0, height).unwrap() }
+}
+
+impl Drop for Log {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
+fn message(value: &str) -> String {
+    format!("{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"{value}\"}}}}\n")
+}
+
+fn numbered(count: usize) -> Log {
+    let mut data = format!("{HEADER}{INFO}");
+    for i in 0..count {
+        if i % 3 == 0 { data.push_str(INFO); }
+        data.push_str(&message(&i.to_string()));
+    }
+    Log::new(&data)
+}
+
+#[test]
+fn no_repeats_in_short_and_exact_pages_in_both_directions() {
+    let file = numbered(17);
+    for height in [1, 2, 4, 16, 17, 18, 256] {
+        let mut pager = file.open(height);
+        let mut next = 17;
+        loop {
+            let rows = pager.view().rows;
+            assert!(rows.len() <= height);
+            for row in rows.iter().rev() {
+                next -= 1;
+                assert_eq!(row.text, next.to_string());
+            }
+            if !pager.key(Key::PageUp).unwrap() { break; }
+        }
+        assert_eq!(next, 0);
+        assert!(pager.key(Key::Home).unwrap());
+        loop {
+            for row in pager.view().rows {
+                assert_eq!(row.text, next.to_string());
+                next += 1;
+            }
+            if !pager.key(Key::PageDown).unwrap() { break; }
+        }
+        assert_eq!(next, 17);
+    }
+}
+
+#[test]
+fn shell_and_summary_rows_in_the_tail_and_across_page_boundaries() {
+    let tail = r#"{"type":"message","message":{"role":"bashExecution","command":"echo tail","output":"tail"}}
+{"type":"message","message":{"role":"branchSummary","summary":"tail branch"}}
+{"type":"message","message":{"role":"compactionSummary","summary":"tail compact"}}
+"#;
+    let first = tail.replace("tail", "first");
+    let log = Log::new(&format!("{HEADER}{first}{INFO}{tail}"));
+    let mut pager = log.open(3);
+    let older = "first\nfirst branch\nfirst compact";
+    let newer = "tail\ntail branch\ntail compact";
+    assert_eq!(pager.view().text(), newer);
+    let start = HEADER.len() as u64;
+    let end = pager.view().rows[0].offset;
+    for (key, expected, offset) in [
+        (Key::PageUp, older, start), (Key::PageDown, newer, end),
+        (Key::Home, older, start), (Key::End, newer, end),
+    ] {
+        assert!(pager.key(key).unwrap());
+        assert_eq!(pager.view().text(), expected);
+        assert_eq!(pager.view().rows[0].offset, offset);
+    }
+}
+
+#[test]
+fn mixed_roles_skip_opaque_extensions_without_consuming_rows() {
+    let body = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]}}
+{"type":"message","message":{"role":"future_role","unexpected":{"shape":true}}}
+{"type":"message","message":{"role":"toolResult","content":[{"type":"text","text":"result"}]}}
+{"type":"custom_message","content":"metadata"}
+{"type":"message","message":{"role":"custom","content":"note"}}
+{"type":"message","message":{"role":"bashExecution","command":"true","output":""}}
+"#;
+    let log = Log::new(&format!("{HEADER}{body}"));
+    let mut pager = log.open(2);
+    assert_eq!(pager.view().text(), "note\ntrue");
+    assert!(pager.key(Key::PageUp).unwrap());
+    assert_eq!(pager.view().text(), "reply\nresult");
+    assert!(pager.key(Key::PageDown).unwrap());
+    assert_eq!(pager.view().text(), "note\ntrue");
+}
+
+#[test]
+fn home_skips_metadata_and_end_follows_new_commits() {
+    let log = numbered(23);
+    let mut pager = log.open(3);
+    assert_eq!(pager.view().text(), "20\n21\n22");
+    pager.key(Key::Home).unwrap();
+    assert_eq!(pager.view().text(), "0\n1\n2");
+    assert!(pager.pinned());
+    assert!(!pager.stream("chunk"));
+    log.append(&message("23"));
+    assert!(!pager.committed().unwrap());
+    assert_eq!(pager.view().text(), "0\n1\n2");
+    pager.key(Key::End).unwrap();
+    assert!(!pager.pinned());
+    assert_eq!(pager.view().text(), "21\n22\n23");
+}
+
+#[test]
+fn delta_displaces_one_row_without_skipping_it_on_page_up() {
+    let log = numbered(6);
+    for height in [1, 3] {
+        let mut pager = log.open(height);
+        assert!(pager.stream("a"));
+        assert!(pager.stream("b"));
+        assert_eq!(pager.view().live, Some("ab"));
+        assert_eq!(pager.view().rows.len(), height - 1);
+        pager.key(Key::PageUp).unwrap();
+        assert_eq!(pager.view().rows.last().unwrap().text, (6 - height).to_string());
+        let saved = pager.view().text();
+        assert!(!pager.stream(&"🙂".repeat(3000)));
+        assert!(!pager.stream("end"));
+        assert_eq!(pager.view().text(), saved);
+        pager.key(Key::End).unwrap();
+        let text = pager.view().live.unwrap();
+        assert!(text.len() <= PREVIEW_BYTES && text.ends_with("end"));
+    }
+}
+
+#[test]
+fn split_utf8_crlf_and_long_records_in_both_directions() {
+    let long = "好".repeat(16_385);
+    let body = format!("{HEADER}{}{}{}", message("first"), message(&long), message("last"));
+    let log = Log::new(&body.replace('\n', "\r\n"));
+    let mut pager = log.open(1);
+    assert_eq!(pager.view().text(), "last");
+    pager.key(Key::PageUp).unwrap();
+    let row = &pager.view().rows[0];
+    assert!(row.clipped && row.text.len() <= PREVIEW_BYTES && long.starts_with(&row.text));
+    let offset = row.offset;
+    pager.key(Key::Home).unwrap();
+    assert_eq!(pager.view().text(), "first");
+    pager.key(Key::PageDown).unwrap();
+    assert_eq!(pager.view().rows[0].offset, offset);
+    assert!(pager.view().rows[0].clipped);
+    pager.key(Key::PageDown).unwrap();
+    assert_eq!(pager.view().text(), "last");
+}
+
+#[test]
+fn unterminated_rows_are_invisible_until_lf() {
+    let log = Log::new(HEADER);
+    let mut pager = log.open(2);
+    assert!(pager.view().rows.is_empty());
+    assert!(!pager.key(Key::PageUp).unwrap());
+    let row = message("valid");
+    log.append(row.trim_end());
+    pager.committed().unwrap();
+    assert!(pager.view().rows.is_empty());
+    log.append("\n");
+    pager.committed().unwrap();
+    assert_eq!(pager.view().text(), "valid");
+    log.append(&"x".repeat(33_000));
+    pager.committed().unwrap();
+    assert_eq!(pager.view().text(), "valid");
+}
+
+#[test]
+fn invalid_committed_rows_fail_without_losing_the_current_picture() {
+    for bad in [
+        "{".to_string(),
+        r#"{"type":"message","message":{"role":"branchSummary","summary":17}}"#.to_string(),
+        r#"{"type":"message","message":{"role":"assistant","content":"wrong kind"}}"#.to_string(),
+        message(&"b".repeat(1024 * 1024)),
+    ] {
+        let log = Log::new(&format!("{HEADER}{}\n{}", bad.trim_end(), message("ok")));
+        assert_eq!(Pager::open(&log.0, 2).err().unwrap().kind(), io::ErrorKind::InvalidData);
+        let mut pager = log.open(1);
+        assert_eq!(pager.key(Key::PageUp).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(pager.view().text(), "ok");
+        assert!(!pager.pinned());
+    }
+}
+
+#[test]
+fn header_height_and_truncation_checks() {
+    for data in ["", "{}\n", "{\"type\":\"session\",\"version\":2}\n"] {
+        assert!(Pager::open(&Log::new(data).0, 1).is_err());
+    }
+    let log = numbered(5);
+    for height in [0, MAX_HEIGHT + 1] { assert!(Pager::open(&log.0, height).is_err()); }
+    let mut pager = log.open(2);
+    fs::write(&log.0, HEADER).unwrap();
+    assert!(pager.key(Key::PageUp).is_err());
+    assert_eq!(pager.view().text(), "3\n4");
+}
