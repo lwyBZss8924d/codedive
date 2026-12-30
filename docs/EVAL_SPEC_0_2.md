@@ -49,7 +49,9 @@ Revision 3 fixed the timing unit and the inclusive threshold comparison.
 Revision 4 binds the primary artifact to replay, separates cleanup from
 continued work and pairs the two runs for the quality margins. Revision 5
 defines the common relay ceiling, request-sized reservations, cache writes,
-timeouts, phase boundaries and resumption. Regenerate the relay digest and
+timeouts, phase boundaries and resumption. Revision 6 fixes admission at
+one token per byte, excludes hidden context and adds Rule G for interrupted
+provider streams. Regenerate the relay digest and
 freeze fresh manifests and approvals before using the new policy. Earlier
 revisions required a nonnegative observed difference for all three pairs
 and a separate lower bound strictly above minus five points in each run.
@@ -84,8 +86,7 @@ other failures. An HTTP 4xx or 5xx reply without generated output is a failed
 call with zero usage, zero cost and the actual HTTP status. Forward the
 status and body and release its reservation. A malformed 2xx receipt,
 invalid reasoning subset or contradictory terminal lifecycle still blocks
-scoring. The only estimated charges permitted are the timeout reservations
-described below. Under the proposed limits, the
+scoring. Estimates are limited to Rule G and controller timeouts. Under the proposed limits, the
 model-only worst case is USD 24 for the pilot, USD 1,340 for one held-out run
 and USD 2,680 for its primary and independent replay together. Compute,
 storage and network require separate accounting. None of these ceilings
@@ -93,23 +94,38 @@ allocates a budget.
 
 **Common admission policy.** Apply the same output ceiling to every arm,
 defaulting to 8,000 tokens. Clamp larger positive requests, preserve smaller
-ones and fill missing limits. Reject invalid limits. Reserve the larger
-of original and forwarded UTF-8 byte counts divided by the frozen
-`inputBytesPerToken`, rounded up to at least one and bounded by the
-provider-enforced input limit. Default to one token per byte. Reserve input
+ones and fill missing limits. Reject invalid limits. Reserve one input token
+per byte using the larger original or forwarded UTF-8 size, capped at the
+provider-enforced input limit. Only `inputBytesPerToken: 1` is valid. Reserve input
 at the highest of the three input rates and output at its clamped limit.
 When another call holds capacity, wait within the same attempt and recheck
 both caps on settlement. If no sibling remains and the call cannot fit,
 refuse it with 429. The queue grants no extra time or retries.
 
 The custodian must establish an upper bound for the actual model and
-allowed request shapes before admission. Include tokenization overhead and
-exclude unbounded implicit context or tool expansion. A measured average
-compression ratio cannot justify a divisor above one. For example, at
+allowed request shapes before admission. Include tokenization overhead.
+Reject server-side conversations, prior response IDs, Responses prompt
+templates, external references, media, paid provider tools and priority
+service with HTTP 400 before reservation or provider dispatch. For example, at
 2.50 USD per million worst-case input tokens and 10 USD per million output
 tokens, four calls reserving 8,000 outputs each have room for at most
-18,000 inputs apiece. The offline 48 KB fixture uses a known bound of
-three bytes per token. A live workload needs its own verified bound.
+18,000 input bytes apiece. Larger requests may have to wait for siblings.
+
+**Rule G.** When an HTTP 200 event stream ends or loses transport before
+settled usage, charge the entire reserved input, output and cost once.
+This includes provisional Chat usage without `[DONE]` and matching
+`response.failed` or `response.incomplete` events with absent or null usage.
+Discard incomplete frames and withhold the completion marker on a broken
+call. A client may issue a new call within the same attempt only if it
+fits the remaining budgets. Give it a new call ID. No extra time or attempt
+retry is granted. A pass still requires a separate settled, billed root call.
+An interrupted call cannot prove timely provider shutdown for a late failure.
+
+Process CR immediately, coalescing a following LF even across chunks.
+Check provisional usage against every reservation before admitting more
+work. Malformed usage, a completed response missing its bill, duplicate
+billing, generation after usage, inconsistent status or a reported overrun
+invalidates the run. No estimate can clear a violation.
 
 Every assigned task, seed and arm stays in the denominator. Only a verified
 pass within all limits counts as success. Timeouts, bad answers, crashes,
@@ -243,7 +259,14 @@ bun bench/c02-scorer/check.ts replay.json pilot.json approved-budget.json truste
   `enforcedCostCapMicros` and `calls`. Each call supplies a relay-qualified
   `callId`, `scope` (`root` or `child`), `inputTokens`, `cachedInputTokens`,
   `outputTokens` and `costMicros`. Revision 5 adds optional `cacheWriteTokens`,
-  `failed` with `httpStatus`, and `estimated` for timeout ceilings. The
+  `failed` with `httpStatus`, and `estimated`. Under revision 6 every
+  `estimated: true` call includes a `reservation` object with
+  `requestBytes` (larger original or forwarded byte count), `outputLimit`
+  (clamped per-call limit) and `tariff` (normalized frozen rates and bounds).
+  Verify the tariff against the manifest policy digest, recompute both token
+  ceilings and the rounded worst-case charge, and require exact positive
+  integer totals with zero cache reads and writes. The custodian verifies
+  request sizes and limits against private provider traffic. The
   relay records `refusedCallsAfterCutoff` outside the billed calls array.
   Arm reports include the three event counts in `relaySummary`. Input and output totals already include
   their reported cached and reasoning subsets, respectively. The scorer

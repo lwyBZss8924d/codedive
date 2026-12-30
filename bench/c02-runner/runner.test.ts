@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmod, copyFile, mkdtemp, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env } from "node:process";
+import protocol from "../c02-scorer/protocol.json";
 import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, type RunManifest, type RunRole, type ScoreInput } from "../c02-scorer/score";
 import { cohortSha256, manifestSha256, measureThresholds, type HeldOutEvidence } from "../c02-scorer/check";
 import { policySha256, sha256, startRelay, type Tariff } from "./relay";
@@ -48,15 +50,93 @@ const completed = { type: "response.completed", response: { status: "completed",
 const capRates = { ...tariff, maxInputTokens: 1_050_000, maxOutputTokens: 8_000,
     inputMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 10_000_000 };
 
-function fullReservation() {
+function fullReservation(bytes = 168_000) {
     const body = { model: "fixture", stream: true, max_completion_tokens: 8_000, stream_options: { include_usage: true }, input: "" };
-    body.input = "x".repeat(168_000 - JSON.stringify(body).length);
+    body.input = "x".repeat(bytes - JSON.stringify(body).length);
     return body;
 }
 
 function chatFrame(prompt_tokens: number, completion_tokens: number, ending: string) {
     return "data: " + JSON.stringify({ choices: [], usage: { prompt_tokens, completion_tokens } }) + ending;
 }
+
+test("a final CR dispatches Chat usage before a sibling can spend the remaining 250000 micros", async () => {
+    for (const [input, output, cost] of [[68_000, 8_000, 500_000], [68_001, 8_000, 250_003], [68_000, 8_001, 250_010]] as const) {
+        let hits = 0;
+        const release = Promise.withResolvers<void>();
+        const mock = upstreamMock(async req => {
+            await req.bytes();
+            if (++hits > 1) return sse({ choices: [], usage: { prompt_tokens: 68_000, completion_tokens: 8_000 } });
+            return eventStream(new ReadableStream({
+                async start(controller) {
+                    controller.enqueue(new TextEncoder().encode(chatFrame(input, output, "\r\r")));
+                    await release.promise;
+                    controller.enqueue(new TextEncoder().encode("data: [DONE]\r\r"));
+                    controller.close();
+                },
+            }));
+        });
+        const relay = startRelay({ upstream: mock.url.origin, tariff: capRates });
+        const watchdog = setTimeout(() => release.resolve(), 2_000);
+        try {
+            const a = relay.openAttempt();
+            const body = fullReservation(68_000);
+            const reader = (await post(a.rootUrl + "/chat/completions", body)).body!.getReader();
+            expect(new TextDecoder().decode((await reader.read()).value)).toContain("usage");
+            clearTimeout(watchdog);
+            const sibling = await post(a.childUrl + "/chat/completions", body);
+            await sibling.text();
+            const valid = cost === 500_000;
+            expect(sibling.status).toBe(valid ? 200 : 429);
+            expect(hits).toBe(valid ? 2 : 1);
+            release.resolve();
+            expect((await reader.read()).done).toBe(false);
+            const result = await a.finish();
+            expect(result.violations).toEqual(valid ? [] : ["reservation exceeded"]);
+            expect(result.relay.calls.reduce((n, c) => n + c.costMicros, 0)).toBe(cost);
+        } finally {
+            clearTimeout(watchdog);
+            release.resolve();
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+}, 10_000);
+
+test("split CRLF dispatches once at the second CR without waiting for its LF", async () => {
+    const next = Promise.withResolvers<void>();
+    const end = Promise.withResolvers<void>();
+    const mock = upstreamMock(() => eventStream(new ReadableStream({
+        async start(controller) {
+            const encode = (s: string) => new TextEncoder().encode(s);
+            controller.enqueue(encode(": ready\n\n" + chatFrame(9, 0, "\r")));
+            await next.promise;
+            controller.enqueue(encode("\n\r"));
+            await end.promise;
+            controller.enqueue(encode("\ndata: [DONE]\r\n\r\n"));
+            controller.close();
+        },
+    })));
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        const reader = (await post(a.rootUrl + "/chat/completions", { stream: true })).body!.getReader();
+        const read = async () => new TextDecoder().decode((await reader.read()).value);
+        expect(await read()).toBe(": ready\n\n");
+        next.resolve();
+        expect(await read()).toBe(chatFrame(9, 0, "\n\n"));
+        end.resolve();
+        expect(await read()).toBe("data: [DONE]\n\n");
+        const result = await a.finish();
+        expect(result.violations).toEqual([]);
+        expect(result.relay.calls).toHaveLength(1);
+    } finally {
+        next.resolve();
+        end.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
 
 test("provisional Chat overruns violate the reservation before DONE or timeout", async () => {
     for (const ending of ["\n\n", "\r\n\r\n", "\r\r"]) {
@@ -125,18 +205,20 @@ test("Chat SSE requires a final empty-choices usage chunk before DONE", async ()
     }
 });
 
-test("EOF discards unterminated Chat and Responses SSE data", async () => {
+test("EOF discards unframed Chat and Responses data and charges the full reservation", async () => {
     for (const chat of [false, true]) for (const suffix of ["", "\n", "\r\n", "\r"]) {
         const mock = upstreamMock(() => eventStream(": heartbeat\r\n\r\ndata: " +
             JSON.stringify(chat ? chatBill : completed) + suffix));
         const relay = startRelay({ upstream: mock.url.origin, tariff });
         try {
             const a = relay.openAttempt();
-            await (await post(a.rootUrl + (chat ? "/chat/completions" : "/responses"), { stream: true })).text();
+            const body = await (await post(a.rootUrl + (chat ? "/chat/completions" : "/responses"), { stream: true })).text();
+            expect(body).not.toContain("usage");
             const result = await a.finish();
-            expect(result.violations).toContain("incomplete provider stream");
-            expect(result.providerStoppedByCutoff).toBe(false);
-            expect(result.relay.calls).toEqual([]);
+            expect(result.violations).toEqual([]);
+            expect(result.providerStoppedByCutoff).toBe(true);
+            expect(result.relay.calls).toHaveLength(1);
+            expect(result.relay.calls[0]).toMatchObject({ estimated: true, outputTokens: 20 });
         } finally {
             await relay.stop();
             await mock.stop(true);
@@ -218,13 +300,14 @@ test("a CR heartbeat cannot hide post-usage text or leak an unverified frame", a
 });
 
 test("Chat usage stays provisional until DONE on timeout drain and clean EOF", async () => {
-    for (const mode of ["silent", "usage", "done", "eof", "malformed"]) {
+    for (const mode of ["silent", "usage", "done", "eof", "partial-done", "malformed"]) {
         const mock = upstreamMock(() => eventStream(new ReadableStream({
             start(controller) {
                 const usage = mode === "malformed" ? { choices: [], usage: {} } : chatBill;
                 const frame = mode === "silent" ? ": active" : "data: " + JSON.stringify(usage);
                 controller.enqueue(new TextEncoder().encode(frame + "\n\n" + (mode === "done" ? "data: [DONE]\r\r" : "")));
-                if (mode === "eof") controller.close();
+                if (mode === "partial-done") controller.enqueue(new TextEncoder().encode("data: [DO"));
+                if (mode === "eof" || mode === "partial-done") controller.close();
             },
         })));
         const relay = startRelay({ upstream: mock.url.origin, tariff, drainMs: 80 });
@@ -232,9 +315,9 @@ test("Chat usage stays provisional until DONE on timeout drain and clean EOF", a
             const a = relay.openAttempt();
             const reader = (await post(a.rootUrl + "/chat/completions", { stream: true, input: "x".repeat(100) })).body!.getReader();
             await reader.read();
-            if (mode !== "eof") a.cutoff(true);
+            if (mode !== "eof" && mode !== "partial-done") a.cutoff(true);
             const result = await a.finish();
-            if (mode === "eof" || mode === "malformed") {
+            if (mode === "malformed") {
                 expect(result.violations).toContain("incomplete provider stream");
                 expect(result.relay.calls).toEqual([]);
             } else {
@@ -252,6 +335,116 @@ test("Chat usage stays provisional until DONE on timeout drain and clean EOF", a
             await relay.stop();
             await mock.stop(true);
         }
+    }
+});
+
+test("Rule G charges failed and incomplete Responses without usage once and withholds DONE", async () => {
+    for (const status of ["failed", "incomplete"]) for (const usage of [undefined, null]) {
+        let hits = 0;
+        const mock = upstreamMock(async req => {
+            await req.bytes();
+            return ++hits === 1 ? sse({ type: "response." + status, response: { status, usage } }) : sse(completed);
+        });
+        const relay = startRelay({ upstream: mock.url.origin, tariff: capRates });
+        try {
+            const a = relay.openAttempt();
+            const request = { model: "fixture", stream: true, max_output_tokens: 8_000, input: "" };
+            request.input = "x".repeat(168_000 - JSON.stringify(request).length);
+            const response = await post(a.rootUrl + "/responses", request);
+            expect(await response.text()).not.toContain("[DONE]");
+            expect((await post(a.childUrl + "/responses")).status).toBe(429);
+            expect(hits).toBe(1);
+            const result = await a.finish();
+            expect(result.violations).toEqual([]);
+            expect(result.relay.calls).toHaveLength(1);
+            expect(result.relay.calls[0]).toMatchObject({
+                estimated: true, inputTokens: 168_000, outputTokens: 8_000, costMicros: 500_000,
+            });
+            const b = relay.openAttempt();
+            expect(await (await post(b.rootUrl + "/responses", { stream: true })).text()).toContain("response.completed");
+            expect((await b.finish()).violations).toEqual([]);
+            expect(hits).toBe(2);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test("Rule G cannot hide malformed, mismatched or repeated Responses terminal evidence", async () => {
+    const failed = { type: "response.failed", response: { status: "failed", usage: null } };
+    for (const events of [
+        [failed, completed], [failed, failed], [failed, { type: "response.output_text.delta", delta: "late" }],
+        [{ ...failed, response: { status: "incomplete" } }],
+        [{ ...failed, response: { status: ["failed"] } }],
+        [{ ...failed, usage: { input_tokens: -1 } }],
+        [{ ...failed, response: { status: "failed", usage: { input_tokens: -1, output_tokens: 0 } } }],
+        [{ ...failed, response: { status: "failed", usage: false } }],
+        [{ type: "response.completed", response: { status: "completed", usage: null } }],
+    ]) {
+        const mock = upstreamMock(() => sse(...events));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            await (await post(a.rootUrl + "/responses", { stream: true })).text();
+            const result = await a.finish();
+            expect(result.violations).toContain("incomplete provider stream");
+            expect(result.relay.calls).toEqual([]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test("an interrupted stream cannot conceal invalid or excessive interim usage", async () => {
+    for (const usage of [
+        { input_tokens: -1, output_tokens: 0 },
+        { input_tokens: 1, output_tokens: 1, output_tokens_details: { reasoning_tokens: 2 } },
+        { input_tokens: 101, output_tokens: 0 },
+    ]) {
+        const interim = { type: "response.in_progress", response: { status: "in_progress", usage } };
+        const mock = upstreamMock(() => eventStream("data: " + JSON.stringify(interim) + "\r\r"));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            await (await post(a.rootUrl + "/responses", { stream: true })).text();
+            const result = await a.finish();
+            expect(result.violations).toContain(usage.input_tokens > 100 ? "reservation exceeded" : "incomplete provider stream");
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test("Rule G meters a TCP break during HTTP 200 SSE without a terminal event", async () => {
+    const release = Promise.withResolvers<void>();
+    const upstream = Bun.listen({
+        hostname: "127.0.0.1", port: 0,
+        socket: {
+            data(socket) {
+                socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1000\r\n\r\n" +
+                    'data: {"type":"response.output_text.delta","delta":"partial"}\n\n');
+                release.promise.then(() => socket.end());
+            },
+        },
+    });
+    const relay = startRelay({ upstream: "http://127.0.0.1:" + upstream.port, tariff });
+    try {
+        const a = relay.openAttempt();
+        const reader = (await post(a.rootUrl + "/responses", { stream: true, input: "x".repeat(100) })).body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain("partial");
+        release.resolve();
+        expect((await reader.read()).done).toBe(true);
+        const result = await a.finish();
+        expect(result.violations).toEqual([]);
+        expect(result.relay.calls).toHaveLength(1);
+        expect(result.relay.calls[0]).toMatchObject({ estimated: true, inputTokens: 100, outputTokens: 20, costMicros: 260 });
+    } finally {
+        release.resolve();
+        await relay.stop();
+        upstream.stop(true);
     }
 });
 
@@ -284,7 +477,7 @@ test("a Chat bill stays provisional across network reads and a split CRLF delimi
 
 test("held-open malformed terminal events cannot turn into timeout estimates", async () => {
     for (const frame of [
-        ...["completed", "incomplete", "failed", "cancelled"].map(status =>
+        ...["completed", "cancelled"].map(status =>
             "data: " + JSON.stringify({ type: "response." + status, response: { status } })),
         'event: response.completed\ndata: {"response":{"status":"completed","usage":null}}',
         'event: response.in_progress\nevent: response.completed\ndata: {"response":{"status":"completed"}}',
@@ -418,18 +611,24 @@ afterAll(async () => {
 });
 
 // Faults require control over the exact export or an intentionally unfinished request.
-function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "metadata" | "overrun") {
+function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "metadata" | "overrun" | "retry") {
     return [process.execPath, "-e", `
         import { env } from "node:process";
         const mode = process.argv[1];
         let fault;
         if (mode !== "unmetered") {
             const chat = mode === "overrun";
-            const body = chat ? (${fullReservation.toString()})() : { model: "fixture", stream: mode === "pending" };
+            const body = chat ? (${fullReservation.toString()})() : { model: "fixture", stream: mode === "pending" || mode === "retry" };
             const response = await fetch(env.OPENAI_BASE_URL + (chat ? "/chat/completions" : "/responses"), {
                 method: "POST", body: JSON.stringify(body) });
             if (mode === "pending") await response.body.getReader().read();
             else if (mode === "metadata") fault = (await response.json()).id;
+            else if (mode === "retry") {
+                if (!(await response.text()).includes("response.completed")) {
+                    const retry = await fetch(env.OPENAI_BASE_URL + "/responses", { method: "POST", body: JSON.stringify(body) });
+                    if (!(await retry.text()).includes("response.completed")) process.exit(1);
+                }
+            }
             else await response.text();
         }
         const timestamp = new Date(Date.now() + (mode === "late" ? 700000 : 0)).toISOString();
@@ -456,7 +655,7 @@ function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "me
 }
 
 // Use the native adapter until the last task needs byte-level control over the export or request.
-function lastTaskCommand(mode: "metadata" | "overrun") {
+function lastTaskCommand(mode: "metadata" | "overrun" | "retry") {
     return ["sh", "-c", 'if [ "$1" = pilot-11 ]; then shift 3; exec "$@"; fi; exec "$3" responses 1 "$2" "$1"',
         "probe", "{taskId}", "{stratum}", join(buildDir, "adapter"), ...faultCommand(mode)];
 }
@@ -836,6 +1035,14 @@ test("CLI verifies all 48 pilot slots and withholds scores for invalid ATIF or S
                 expect(exit).toBe(0);
                 expect(last.observation.outcome).toBe("pass");
                 expect(measureThresholds(JSON.parse(out)).pilotComplete).toBe(true);
+                continue;
+            }
+            if (fault === "truncated" || fault === "truncated-cr" || fault === "missing-done") {
+                expect(exit).toBe(0);
+                expect(measureThresholds(JSON.parse(out)).pilotComplete).toBe(true);
+                expect(last.audit.violations).toEqual([]);
+                expect(last.observation.relay.calls).toMatchObject([{ estimated: true }]);
+                expect(last.observation.outcome).toBe("error"); // An estimate alone cannot earn a pass.
                 continue;
             }
             expect(out).toBe("");
@@ -1260,6 +1467,76 @@ test("provider HTTP errors are forwarded byte-for-byte and do not poison the nex
     }
 });
 
+test("default drain meters late provider data but delivers zero bytes after cutoff", async () => {
+    const release = Promise.withResolvers<void>();
+    let hits = 0;
+    const mock = upstreamMock(() => {
+        if (++hits > 1) return Response.json(completed.response);
+        return eventStream(new ReadableStream({
+            async start(controller) {
+                controller.enqueue(new TextEncoder().encode(": admitted\n\n"));
+                await release.promise;
+                controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"late"}\r\r' +
+                    "data: " + JSON.stringify(completed) + "\n\ndata: [DONE]\n\n"));
+                controller.close();
+            },
+        }));
+    });
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+        const a = relay.openAttempt();
+        const reader = (await post(a.rootUrl + "/responses", { stream: true })).body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toBe(": admitted\n\n");
+        a.cutoff(true);
+        expect(protocol.controller.drainMs).toBe(120_000);
+        expect(timers.mock.calls.at(-1)?.[1]).toBe(120_000);
+        expect((await post(a.childUrl + "/responses")).status).toBe(410);
+        expect(hits).toBe(1);
+        release.resolve();
+        expect((await reader.read()).done).toBe(true);
+        const result = await a.finish();
+        expect(result.relay.refusedCallsAfterCutoff).toBe(1);
+        expect(result.relay.calls).toMatchObject([{ inputTokens: 12, outputTokens: 5, costMicros: 30 }]);
+        const b = relay.openAttempt();
+        expect((await post(b.rootUrl + "/responses")).status).toBe(200);
+        expect((await b.finish()).violations).toEqual([]);
+        expect(hits).toBe(2);
+        expect(relay.violations.size).toBe(0);
+    } finally {
+        timers.mockRestore();
+        release.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
+test("default shutdown waits exactly ten seconds for a surviving group before KILL", async () => {
+    const mock = upstreamMock();
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    // The real leader exits immediately. Simulate a surviving group on a monotonic test clock.
+    let elapsed = 0, killed = false;
+    const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+    const sleep = spyOn(Bun, "sleep").mockImplementation(async ms => { elapsed += Number(ms); });
+    const signals = spyOn(process, "kill").mockImplementation((_pid, signal) => {
+        if (killed) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        if (signal === "SIGKILL") killed = true;
+        return true;
+    });
+    try {
+        const { audit } = await runAttempt(relay, slot, ["true"]);
+        expect(protocol.controller.graceMs).toBe(10_000);
+        expect(audit.signals).toEqual(["SIGTERM", "SIGKILL"]);
+        expect(elapsed).toBe(10_000);
+    } finally {
+        signals.mockRestore();
+        sleep.mockRestore();
+        clock.mockRestore();
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
 test("a pre-admitted timeout call drains to its actual terminal bill", async () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -1347,6 +1624,46 @@ test.each(["LF", "CR"])("a malformed %s terminal during controller drain makes t
     }
 }, 10_000);
 
+test("hidden context, media, priority and paid tools get 400 before reservation or dispatch", async () => {
+    let hits = 0;
+    const mock = upstreamMock(() => { hits++; return Response.json(completed.response); });
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        for (const route of ["/responses", "/chat/completions"]) {
+            const url = a.rootUrl + route;
+            for (const body of [
+                { previous_response_id: "prior" }, { conversation: { id: "context" } }, { conversation: null },
+                { background: true }, { service_tier: "priority" }, { web_search_options: {} },
+                { tools: [{ type: "web_search" }] }, { tools: [{ type: "file_search" }] },
+                { tools: [{ type: "function" }, { type: "code_interpreter" }] },
+            ]) expect((await post(url, body)).status).toBe(400);
+            for (const type of ["input_image", "image_url", "input_file", "file", "input_audio", "item_reference"]) {
+                const content = [{ type: "text", text: "hello" }, { type, id: "attachment" }];
+                const message = { role: "user", content };
+                const body = route === "/responses" ? { input: [message] } : { messages: [message] };
+                expect((await post(url, body)).status).toBe(400);
+            }
+        }
+        for (const body of [
+            { prompt: { id: "template" } }, { prompt: null }, { input: [{ type: "input_image" }] }, { input: [{ id: "prior" }] },
+            { input: [{ type: "function_call_output", output: [{ type: "input_file", file_id: "file" }] }] },
+        ]) expect((await post(a.rootUrl + "/responses", body)).status).toBe(400);
+        expect(hits).toBe(0);
+        const text = { input: [{ role: "user", content: [{ type: "input_text", text: "file" }] }],
+            tools: [{ type: "function", name: "read", parameters: { properties: { file: { type: "string" } } } }] };
+        expect((await post(a.rootUrl + "/responses", text)).status).toBe(200);
+        expect(hits).toBe(1);
+        const result = await a.finish();
+        expect(result.violations).toEqual([]);
+        expect(result.refused).toBe(false);
+        expect(result.relay.calls).toHaveLength(1);
+    } finally {
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
 test("all output fields clamp to the common ceiling and malformed ceilings never dispatch", async () => {
     const bodies: any[] = [];
     const mock = upstreamMock(async req => {
@@ -1378,7 +1695,7 @@ test("all output fields clamp to the common ceiling and malformed ceilings never
 const primeRates = { model: tariff.model, maxInputTokens: 1_050_000, inputMicrosPerMillion: 2_000_000,
     cachedMicrosPerMillion: 100_000, cacheWriteMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 10_000_000 };
 
-test("four 48 KB Prime calls overlap with a pinned synthetic input bound and 8000 output clamp", async () => {
+test("four 48 KB calls overlap at one token per byte under an affordable synthetic tariff", async () => {
     const release = Promise.withResolvers<void>();
     const four = Promise.withResolvers<void>();
     const seen: number[] = [];
@@ -1389,7 +1706,7 @@ test("four 48 KB Prime calls overlap with a pinned synthetic input bound and 800
         await release.promise;
         return Response.json({ status: "completed", usage: { input_tokens: 11_000, output_tokens: 8_000 } });
     });
-    const rates = { ...primeRates, inputBytesPerToken: 3 };
+    const rates = { ...primeRates, inputMicrosPerMillion: 900_000, cacheWriteMicrosPerMillion: 900_000 };
     const relay = startRelay({ upstream: mock.url.origin, tariff: rates });
     try {
         expect(policySha256(rates)).not.toBe(policySha256(primeRates));
@@ -1402,7 +1719,7 @@ test("four 48 KB Prime calls overlap with a pinned synthetic input bound and 800
         expect((await Promise.all(calls)).map(r => r.status)).toEqual([200, 200, 200, 200]);
         const result = await a.finish();
         expect(result.violations).toEqual([]);
-        expect(result.relay.calls.reduce((sum, c) => sum + c.costMicros, 0)).toBe(408_000);
+        expect(result.relay.calls.reduce((sum, c) => sum + c.costMicros, 0)).toBe(359_600);
     } finally {
         release.resolve();
         await relay.stop();
@@ -1511,6 +1828,56 @@ test("prepare and verify share the workspace but cannot consume run time or over
         await mock.stop(true);
     }
 }, 15_000);
+
+test("Rule G retry passes a pilot and each journal entry is synced before the next slot", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "c02-retry-"));
+    const journal = join(dir, "slots.jsonl");
+    const flush = fs.fsyncSync;
+    let durable = 0;
+    const sync = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+        const text = fs.readFileSync(journal, "utf8");
+        expect(text.endsWith("\n")).toBe(true);
+        expect(JSON.parse(text.trimEnd().split("\n").at(-1)!).index).toBe(durable);
+        flush(fd);
+        durable++;
+    });
+    const synced: number[] = [];
+    let bytes = 0;
+    const mock = upstreamMock(async req => {
+        synced.push(durable);
+        if (synced.length !== 45) return sse(completed);
+        bytes = (await req.bytes()).length;
+        return eventStream('data: {"type":"response.output_text.delta","delta":"partial"}\n\n');
+    });
+    try {
+        const plan = config("diagnostic", mock.url.origin);
+        plan.resumeJournal = journal;
+        for (const arm of ARMS) plan.commands[arm] = lastTaskCommand("retry");
+        let completedSlots = 0;
+        await expect(runMatrix(plan, undefined, () => {
+            completedSlots++;
+            expect(durable).toBe(completedSlots);
+            if (completedSlots === 45) throw new Error("interrupt after retry");
+        })).rejects.toThrow("interrupt after retry");
+        const { input, gate } = await runMatrix(plan);
+        expect(synced).toEqual([...Array.from({ length: 45 }, (_, i) => i), 44, 45, 46, 47]);
+        expect(sync).toHaveBeenCalledTimes(48);
+        expect(gate.pilotComplete).toBe(true);
+        expect(gate.report.guards.budgetCompliant).toBe(true);
+        const row = input.observations[44]!;
+        expect(row.outcome).toBe("pass");
+        expect(row.relay.calls).toMatchObject([
+            { estimated: true, inputTokens: bytes, outputTokens: 20, costMicros: 2 * bytes + 60 },
+            { inputTokens: 12, outputTokens: 5, costMicros: 30 },
+        ]);
+        expect(row.tokens).toBe(bytes + 37);
+        expect(row.costMicros).toBe(2 * bytes + 90);
+    } finally {
+        sync.mockRestore();
+        await mock.stop(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 20_000);
 
 test("resume skips durable slots including provider failures and rejects mismatches before dispatch", async () => {
     let calls = 0;

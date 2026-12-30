@@ -42,7 +42,8 @@ A run config has three required fields.
   resolves tasks in the appropriate Prime Envs or Harbor installation, invokes
   the pinned client and runs the external verifier. Use the same Codedive build
   with the swarm switch off or on, and the same Prime release with default
-  settings or high subagent effort. Disable client retries.
+  settings or high subagent effort. Never retry a matrix slot. Each client
+  call, including a retry, competes for the same remaining attempt budget.
 
 The optional `mockConcurrency` defaults to 1. Values from 2 through 32 are
 limited to keyless HTTP fixtures on IPv4 loopback. The test suite uses this
@@ -64,7 +65,7 @@ Example synthetic tariff in integer microdollars per million tokens
 }
 ```
 
-Revision 5 changes the policy digest. Set `manifest.relayPolicySha256` to
+Revision 6 changes the policy digest. Set `manifest.relayPolicySha256` to
 the output of the first command before
 freezing manifests. Run each authorized stage separately. Preserve the exact
 pilot and primary stdout bytes, including the trailing newline. Obtain both
@@ -207,11 +208,10 @@ The relay binds `127.0.0.1:0`. Clients POST JSON to
 `x-codedive-attempt-id` and `x-codedive-call-scope` (`root` or `child`).
 Only the relay supplies upstream authorization. It requests final chat SSE
 usage. The empty-choices Chat usage chunk is provisional until `[DONE]`.
-Clean EOF without that marker, duplicate usage or generation after usage
-invalidates the stream. The relay recognizes LF, CRLF and standalone CR,
-including split CRLF pairs. It forwards only complete, validated events
-with LF line endings. Every event, including a comment, needs a terminating
-blank line. Any unfinished line or event at EOF invalidates the stream.
+The relay processes CR immediately and consumes a following LF as part
+of the same line break, even across chunks. It forwards only complete,
+validated events with LF line endings. Duplicate billing, output after
+usage and provisional overruns invalidate the run.
 Successful Responses JSON must report `completed`, `incomplete`, `failed` or
 `cancelled`. A terminal Responses SSE event must match the embedded status.
 Interim counters cannot release reservations. Any reported reasoning count
@@ -221,10 +221,11 @@ All calls share 524,288 billed tokens and 500,000 microdollars. Clamp
 `max_output_tokens`, `max_completion_tokens` or `max_tokens` to the common
 `maxOutputTokens` ceiling (default 8,000). Omission uses the ceiling.
 The input reservation uses the larger original or forwarded UTF-8 size
-divided by `inputBytesPerToken` (default 1), rounded up and capped at the
-provider's hard input limit. Require an independently established bound
-before changing the divisor. The relay cannot tokenize hidden context or
-undo overcharges. A bill above the reservation invalidates the run.
+at one token per byte, capped at the provider's hard input limit. The
+only allowed `inputBytesPerToken` value is 1. The relay returns 400 before
+dispatch for `previous_response_id`, `conversation`, Responses `prompt`
+templates, file and media parts, paid provider tools and priority service.
+A bill above the reservation invalidates the run.
 
 Reserve input at the highest input rate. Wait for same-attempt siblings
 when their reservations hold capacity. Refuse with 429 when the budget
@@ -233,8 +234,18 @@ as disjoint input subsets. `cacheWriteMicrosPerMillion` defaults to the
 ordinary input rate. Round the sum up once per call using integer arithmetic.
 HTTP 4xx and 5xx replies without generated output release capacity and reach
 the client with their original status and body. The receipt records
-`failed: true`, `httpStatus` and zero usage. Missing or contradictory
-evidence on a completed successful HTTP response blocks scoring.
+`failed: true`, `httpStatus` and zero usage.
+
+Rule G charges the full reservation once if an HTTP 200 event stream
+breaks off before settlement or a matching failed or incomplete Responses
+event has no usage. This includes Chat EOF without `[DONE]`. Incomplete
+frames are discarded. The relay sends no synthetic completion or final
+marker on a broken call. The client may retry within the remaining budget.
+A pass needs an actual billed root call. A completed response without
+usage, malformed usage or conflicting stream evidence still blocks scoring.
+For every estimate the scorer verifies `reservation.tariff` against the
+manifest digest and recomputes charges from `reservation.requestBytes` and
+`reservation.outputLimit`. Keep the original traffic for independent checks.
 
 At 600,000 ms the controller closes admission and sends SIGTERM to the group,
 then SIGKILL to survivors after `graceMs` (default 10,000). Admission after
@@ -244,8 +255,7 @@ On a controller timeout, already admitted calls can drain for `relay.drainMs`
 (default 120,000) from cutoff, with no more output sent to the agent.
 If transport is lost or the window expires without a terminal bill, the
 relay charges the entire reservation once with `estimated: true`. This
-includes a Chat stream held open after usage without `[DONE]`. The relay
-checks any final CR for a complete event before estimating.
+includes a Chat stream held open after usage without `[DONE]`.
 A malformed terminal event immediately disqualifies the run even if the
 provider keeps the connection open through the drain window.
 An open provider call at any non-timeout cutoff is aborted and disqualifies
@@ -254,7 +264,7 @@ The audit records elapsed milliseconds through confirmed
 group shutdown (`workStoppedMs`) and settlement (`finalReceiptMs`). A late
 `fail` or `error` retains its outcome and full penalty with `postCutoffWork: false`
 only when shutdown was timely, the ATIF export verified and the relay confirmed
-every dispatched call had a terminal bill and ended before cutoff
+every dispatched call had a terminal bill without estimates and ended before cutoff
 (`providerStoppedByCutoff`). Only receipt processing may lag. Missing proof
 invalidates a late failure. Controller timeouts
 keep their full penalty. The audit reports eligible `cleanupLagMs`, count and

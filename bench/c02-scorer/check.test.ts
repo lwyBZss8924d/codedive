@@ -1,8 +1,11 @@
 import { expect, test } from "bun:test";
 import { cohortSha256, manifestSha256, measureThresholds, preflightHeldOut, type HeldOutEvidence } from "./check";
 import { ARMS, LIMITS, PROTOCOL, type ManifestTask, type RunRole, type ScoreInput, type Stage } from "./score";
+import { policySha256 } from "./tariff";
 
-const relayPolicySha256 = "a".repeat(64);
+const tariff = { model: "fixture", maxInputTokens: 30, inputMicrosPerMillion: 2_500_000,
+    cachedMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 2_500_000 };
+const relayPolicySha256 = policySha256(tariff);
 const capForPrimaryAndReplay = 2_680_000_000;
 
 function run(stage: Stage, runRole: RunRole, tasksOverride?: ManifestTask[]): ScoreInput {
@@ -146,6 +149,38 @@ test("equal pass rates at 338/200 and 1352/800 meet both inclusive 1.30 gates", 
         expect(result.independentAcceptance).toBe("UNVERIFIED");
     }
 }, 20_000);
+
+test("the 500th draw must meet the target even when the point passes", () => {
+    for (const [base, below] of [[13_125, 499], [13_124, 500]] as const) {
+        const primary = timedPrimary(base, 20_000);
+        for (const row of primary.observations) {
+            if (row.arm === "prime") row.timeMs += 4 * Number(row.taskId.split("-").at(-1)) ** 2;
+        }
+        const result = measureThresholds(primary, approved(primary));
+        expect(result.report.point.primaryMeetsTarget).toBe(true);
+        expect(result.report.bootstrap.primaryBelowTargetDraws).toBe(below);
+        expect(result.report.bootstrap.primaryLowerMeetsTarget).toBe(below < 500);
+        expect(result.numericConditionsMet).toBe(below < 500);
+        expect(result.failures).toEqual(below < 500 ? [] : ["primary confidence bound absent or below target"]);
+    }
+}, 20_000);
+
+test("Rule G allows an in-budget retry and rejects a re-pinned undercharged pilot", () => {
+    const pilot = run("pilot", "diagnostic");
+    const primary = run("held_out", "primary");
+    const row = pilot.observations[0]!;
+    const settled = row.relay.calls[0]!;
+    const estimate = { ...settled, callId: "broken", cachedInputTokens: 0, estimated: true,
+        reservation: { tariff, requestBytes: 150, outputLimit: 10 } };
+    row.relay.calls = [estimate, settled];
+    row.tokens *= 2;
+    row.costMicros *= 2;
+    expect(measureThresholds(pilot).pilotComplete).toBe(true);
+    expect(preflightHeldOut(primary.manifest, approved(primary, pilot)).evidenceBindingsValid).toBe(true);
+    estimate.costMicros--;
+    row.costMicros--;
+    expect(() => preflightHeldOut(primary.manifest, approved(primary, pilot))).toThrow(/full reservation/);
+});
 
 test("a one-unit shortfall in the paired totals fails both 1.30 gates", () => {
     const primary = timedPrimary(304_200, 180_000);
@@ -338,6 +373,26 @@ test("a role change or even one reused relay ID cannot qualify as an independent
     }
     expect(measureThresholds(replay, evidence).failures).toEqual(collision.failures);
 }, 20_000);
+
+test("disjoint replay checks the pinned primary budget and pilot call IDs independently", () => {
+    const replay = run("held_out", "replay");
+    for (const fault of ["budget", "reuse"]) {
+        const primary = run("held_out", "primary");
+        const row = primary.observations.at(-1)!;
+        if (fault === "budget") {
+            row.costMicros = LIMITS.costMicros + 1;
+            row.relay.calls[0]!.costMicros = row.costMicros;
+        } else {
+            row.relay.calls[0]!.callId = run("pilot", "diagnostic").observations[0]!.relay.calls[0]!.callId;
+        }
+        const evidence = pinned(primary, replay);
+        const reason = fault === "budget" ? "pinned primary exceeded its budget" : "pilot and primary cannot reuse relay call IDs";
+        expect(() => preflightHeldOut(replay.manifest, evidence)).toThrow(reason);
+        const result = measureThresholds(replay, evidence);
+        expect(result.numericConditionsMet).toBe(false);
+        expect(result.failures).toEqual([reason]);
+    }
+}, 30_000);
 
 test("each held-out run must meet the speed and observed ON quality gates independently", () => {
     const replay = run("held_out", "replay");

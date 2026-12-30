@@ -1,58 +1,15 @@
 import { env } from "node:process";
 import { LIMITS, type RelayCall } from "../c02-scorer/score";
+import { integer, normalized, policySha256, price, reservation, type Tariff } from "../c02-scorer/tariff";
 import protocol from "../c02-scorer/protocol.json";
 
-export interface Tariff {
-    model: string;
-    maxInputTokens: number;
-    maxOutputTokens?: number;
-    inputBytesPerToken?: number;
-    inputMicrosPerMillion: number;
-    cachedMicrosPerMillion: number;
-    cacheWriteMicrosPerMillion?: number;
-    outputMicrosPerMillion: number;
-}
+export { policySha256, sha256, type Tariff } from "../c02-scorer/tariff";
 
 export interface RelayConfig {
     upstream: string;
     keyVariable?: string;
     drainMs?: number;
     tariff: Tariff;
-}
-
-export function sha256(bytes: string | Uint8Array): string {
-    return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-}
-
-function integer(value: unknown): number {
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-        throw new Error("invalid meter integer");
-    }
-    return value;
-}
-
-function normalized(tariff: Tariff) {
-    const { model, maxInputTokens, maxOutputTokens = protocol.controller.maxOutputTokens,
-        inputBytesPerToken = protocol.controller.inputBytesPerToken, inputMicrosPerMillion,
-        cachedMicrosPerMillion, cacheWriteMicrosPerMillion = inputMicrosPerMillion, outputMicrosPerMillion } = tariff;
-    if (typeof model !== "string" || !model.trim() || !integer(maxInputTokens) || !integer(maxOutputTokens) ||
-        !integer(inputBytesPerToken)) {
-        throw new Error("invalid model bounds");
-    }
-    return Object.freeze({ model, maxInputTokens, maxOutputTokens, inputBytesPerToken,
-        inputMicrosPerMillion: integer(inputMicrosPerMillion), cachedMicrosPerMillion: integer(cachedMicrosPerMillion),
-        cacheWriteMicrosPerMillion: integer(cacheWriteMicrosPerMillion), outputMicrosPerMillion: integer(outputMicrosPerMillion) });
-}
-
-export function policySha256(tariff: Tariff): string {
-    return sha256(JSON.stringify(["codedive.relay.v2", protocol.revision, LIMITS, "ceil-per-call", normalized(tariff)]));
-}
-
-function price(t: Required<Tariff>, input: number, cached: number, written: number, output: number): number {
-    const charge = BigInt(input - cached - written) * BigInt(t.inputMicrosPerMillion) +
-        BigInt(cached) * BigInt(t.cachedMicrosPerMillion) + BigInt(written) * BigInt(t.cacheWriteMicrosPerMillion) +
-        BigInt(output) * BigInt(t.outputMicrosPerMillion);
-    return integer(Number((charge + 999_999n) / 1_000_000n));
 }
 
 function receipt(usage: any, chat: boolean, tariff: Required<Tariff>) {
@@ -104,15 +61,36 @@ function validateErrorBody(bytes: Uint8Array) {
 
 const terminal = ["completed", "incomplete", "failed", "cancelled"];
 
-function eventReader(chat: boolean, parseBill: (value: any, eventType?: string) => RelayCall,
+const externalParts = new Set(["input_image", "image", "image_url", "image_file", "input_file", "file", "file_id",
+    "file_url", "file_data", "input_audio", "audio", "audio_url", "item_reference", "input_video", "video",
+    "video_url", "computer_screenshot"]);
+
+function hiddenContext(body: any, chat: boolean) {
+    if (Object.hasOwn(body, "previous_response_id") || Object.hasOwn(body, "conversation") ||
+        (!chat && Object.hasOwn(body, "prompt")) || Object.keys(body).some(key => externalParts.has(key))) return true;
+    // Inspect supplied content, without treating property names in tool schemas as media.
+    const pending = [body.input, body.messages, body.instructions, body.content];
+    while (pending.length) {
+        const item = pending.pop();
+        if (!item || typeof item !== "object") continue;
+        if (externalParts.has(item.type) || (Object.hasOwn(item, "id") && Object.keys(item).length === 1)) return true;
+        for (const [key, value] of Object.entries(item)) {
+            if (externalParts.has(key)) return true;
+            if (value && typeof value === "object") pending.push(value);
+        }
+    }
+    return false;
+}
+
+function eventReader(chat: boolean, parseBill: (usage: any) => RelayCall,
     accept: (charge: RelayCall) => void) {
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const encoder = new TextEncoder();
     let currentLine = "";
     let eventLines: string[] = [];
-    let pendingCr = false;
+    let skipLeadingLf = false;
     let provisional: RelayCall | undefined;
-    let state: "open" | "billed" | "done" = "open";
+    let state: "open" | "billed" | "unbilled" | "done" = "open";
 
     function dispatch(lines: string[]) {
         const names = lines.filter(line => line.startsWith("event:")).map(line => line.slice(6).trim());
@@ -125,6 +103,10 @@ function eventReader(chat: boolean, parseBill: (value: any, eventType?: string) 
         }
         if (!fields.length) return state === "open";
         if (data === "[DONE]") {
+            if (state === "unbilled") {
+                state = "done";
+                return false;
+            }
             if (state !== "billed") throw new Error("unexpected stream end");
             if (provisional) accept(provisional);
             state = "done";
@@ -132,25 +114,47 @@ function eventReader(chat: boolean, parseBill: (value: any, eventType?: string) 
         }
         if (state !== "open") throw new Error("data after terminal event");
         const value = JSON.parse(data);
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid stream event");
         if (chat) {
             if (value.usage == null) return true;
             if (!Array.isArray(value.choices) || value.choices.length) throw new Error("invalid Chat usage chunk");
-            provisional = parseBill(value);
+            provisional = parseBill(value.usage);
         } else {
             if (name && value.type !== undefined && name !== value.type) throw new Error("conflicting SSE event");
             const type = value.type ?? name;
-            if (!terminal.some(status => type === "response." + status)) return true;
-            accept(parseBill(value.response, type));
+            const response = value.response;
+            if (value.usage != null) throw new Error("misplaced Responses usage");
+            if (!terminal.some(status => type === "response." + status)) {
+                if (terminal.includes(response?.status)) throw new Error("unexpected terminal status");
+                // Interim counters can prove an overrun, but cannot release a reservation.
+                if (response?.usage != null) parseBill(response.usage);
+                return true;
+            }
+            if (response?.status !== type.slice("response.".length)) throw new Error("conflicting response status");
+            if ((type === "response.failed" || type === "response.incomplete") && response.usage == null) {
+                state = "unbilled";
+                return false;
+            }
+            accept(parseBill(response.usage));
         }
         state = "billed";
         return true;
     }
 
-    function read(chunk?: Uint8Array, interrupted = false) {
-        // Hold a trailing CR until it can be distinguished from a split CRLF.
-        let text = (pendingCr ? "\r" : "") + (interrupted ? "" : decoder.decode(chunk, { stream: chunk !== undefined }));
-        pendingCr = chunk !== undefined && text.endsWith("\r");
-        if (pendingCr) text = text.slice(0, -1);
+    function read(chunk?: Uint8Array) {
+        if (chunk === undefined) {
+            // An interrupted event (including a split UTF-8 character) never supplies a bill.
+            if (state === "open" || state === "unbilled" || (chat && state === "billed")) return;
+            decoder.decode();
+            if (currentLine || eventLines.length) throw new Error("incomplete provider stream");
+            return;
+        }
+        let text = decoder.decode(chunk, { stream: true });
+        // CR ends the line now. Only its optional LF can belong to the next chunk.
+        if (text.length) {
+            if (skipLeadingLf && text.startsWith("\n")) text = text.slice(1);
+            skipLeadingLf = text.endsWith("\r");
+        }
         const lines = text.split(lineBreak);
         lines[0] = currentLine + lines[0];
         currentLine = lines.pop()!;
@@ -164,9 +168,6 @@ function eventReader(chat: boolean, parseBill: (value: any, eventType?: string) 
             if (dispatch(eventLines)) output += eventLines.join("\n") + "\n\n";
             eventLines = [];
         }
-        if (chunk === undefined && !interrupted && (currentLine || eventLines.length || (chat && state !== "done"))) {
-            throw new Error("incomplete provider stream");
-        }
         return output ? encoder.encode(output) : undefined;
     }
     return read;
@@ -175,8 +176,6 @@ function eventReader(chat: boolean, parseBill: (value: any, eventType?: string) 
 export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = protocol.controller.drainMs }: RelayConfig) {
     if (integer(drainMs) > 2_147_483_647) throw new Error("invalid drain window");
     const tariff = normalized(supplied);
-    const worst = { ...tariff, inputMicrosPerMillion: Math.max(tariff.inputMicrosPerMillion,
-        tariff.cachedMicrosPerMillion, tariff.cacheWriteMicrosPerMillion) };
     const policy = policySha256(tariff);
     const base = new URL(upstream);
     const local = base.hostname === "127.0.0.1" && base.protocol === "http:";
@@ -237,7 +236,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             const outputField = chat ? (body?.max_tokens !== undefined ? "max_tokens" : "max_completion_tokens")
                 : "max_output_tokens";
             if (body?.model !== tariff.model || (body.n !== undefined && body.n !== 1) || body.background ||
-                (body.service_tier != null && body.service_tier !== "default") || body.audio || body.web_search_options ||
+                (body.service_tier != null && body.service_tier !== "default") || hiddenContext(body, chat) || body.web_search_options ||
                 (body.tools != null && (!Array.isArray(body.tools) ||
                     body.tools.some((tool: any) => tool?.type !== "function"))) ||
                 (chat && body.max_tokens !== undefined && body.max_completion_tokens !== undefined) ||
@@ -252,9 +251,8 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
 
             const payload = JSON.stringify(body);
             const bytes = Math.max(raw.byteLength, Buffer.byteLength(payload));
-            const input = Math.min(tariff.maxInputTokens, Math.max(1, Math.ceil(bytes / tariff.inputBytesPerToken)));
+            const { input, cost } = reservation(tariff, bytes, output);
             const tokens = input + output;
-            const cost = price(worst, input, 0, 0, output);
             // Recheck both caps after each wake, without yielding before the reservation.
             for (;;) {
                 if (cutoff()) return deny(true);
@@ -272,13 +270,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             entry.dispatched++;
             let bill: RelayCall | undefined;
             let overrun: ReturnType<typeof receipt> | undefined;
-            let readStream: ReturnType<typeof eventReader> | undefined;
-            const parseBill = (event: any, eventType?: string): RelayCall => {
-                if (!chat && (!terminal.includes(event.status) ||
-                    (eventType && eventType !== "response." + event.status))) {
-                    throw new Error("unsettled provider response");
-                }
-                const usage = event.usage;
+            const parseBill = (usage: any): RelayCall => {
                 if (usage == null) throw new Error("missing terminal usage");
                 if (bill) throw new Error("ambiguous usage");
                 const reported = receipt(usage, chat, tariff);
@@ -286,24 +278,18 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 if (reported.inputTokens > input || reported.outputTokens > output || reported.costMicros > cost) {
                     overrun = reported;
                     entry.violate("reservation exceeded");
+                    entry.wake();
                 }
                 return { scope, callId, ...reported };
             };
-            const finish = (complete = false, expired = false) => {
+            const finish = (complete = false, estimate = false) => {
                 if (!entry.pending.delete(done.promise)) return;
                 const late = performance.now() > entry.deadline;
                 if (late && !entry.timedOut) entry.violate("provider active at cutoff");
-                if (expired && entry.timedOut && readStream) {
-                    // A pending CR can complete a terminal event even when the socket never closes.
-                    try { readStream(undefined, true); }
-                    catch {
-                        entry.violate("incomplete provider stream");
-                        if (chat) bill = undefined;
-                        expired = false;
-                    }
-                }
-                if (!bill && expired && entry.timedOut) {
+                if (!bill && estimate) {
+                    if (!cost) entry.violate("invalid zero-cost reservation");
                     bill = { scope, callId, cachedInputTokens: 0, estimated: true,
+                        reservation: { requestBytes: bytes, outputLimit: output, tariff },
                         inputTokens: Math.max(input, overrun?.inputTokens ?? 0),
                         outputTokens: Math.max(output, overrun?.outputTokens ?? 0),
                         costMicros: Math.max(cost, overrun?.costMicros ?? 0) };
@@ -323,10 +309,10 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 entry.wake();
             };
             entry.pending.set(done.promise, () => {
-                finish(false, true);
+                finish(false, entry.timedOut);
                 abort.abort();
             });
-            // Only a transport loss during timeout drain can substitute for a missing bill.
+            // Only transport loss can substitute for missing usage. Parser faults always invalidate the run.
             let receiving = true;
             const failed = (reason: string) => {
                 if (abort.signal.aborted) return;
@@ -348,6 +334,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     bill = { callId, scope, failed: true, httpStatus: response.status,
                         inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costMicros: 0 };
                     finish(true);
+                    if (cutoff()) return new Response(null, { status: response.status });
                     return new Response(bytes, { status: response.status,
                         headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" } });
                 }
@@ -355,13 +342,15 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 if (mediaType !== "text/event-stream") {
                     const bytes = await response.bytes();
                     receiving = false;
-                    bill = parseBill(JSON.parse(new TextDecoder().decode(bytes)));
+                    const event = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+                    if (!chat && !terminal.includes(event.status)) throw new Error("unsettled provider response");
+                    bill = parseBill(event.usage);
                     finish(true);
-                    if (!bill || cutoff()) return new Response(null, { status: 502 });
+                    if (cutoff()) return new Response(null, { status: 502 });
                     return new Response(bytes, { headers: { "content-type": "application/json" } });
                 }
                 const read = eventReader(chat, parseBill, charge => { bill = charge; });
-                readStream = read;
+                const breakoffEligible = response.status === 200;
                 const reader = response.body!.getReader();
                 let canceled = false;
                 const stream = new ReadableStream<Uint8Array>({
@@ -378,11 +367,11 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                                 if (verified && !canceled && !cutoff()) controller.enqueue(verified);
                                 if (done) break;
                             }
-                            finish(true);
+                            finish(true, breakoffEligible);
                         } catch {
-                            // Chat usage is provisional until the stream ends without further generation.
                             if (chat && !receiving) bill = undefined;
-                            failed("incomplete provider stream");
+                            if (receiving && breakoffEligible) finish(true, true);
+                            else failed("incomplete provider stream");
                             abort.abort();
                         } finally {
                             // Stream errors escape Bun.serve's handler. Fail the run via the ledger.
