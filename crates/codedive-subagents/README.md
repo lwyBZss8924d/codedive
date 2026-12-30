@@ -7,7 +7,7 @@ runs local shell fixtures and terminates its own disposable launcher.
 
 ```sh
 bazel build //crates/codedive-subagents:all
-bazel test //crates/codedive-subagents:subagents_test
+bazel test //crates/codedive-subagents:all
 bazel-bin/crates/codedive-subagents/subagents_probe
 ```
 
@@ -15,7 +15,9 @@ The probe admits ten children, keeps one busy while nine answer, and prints
 admission time and the held worker's resident memory. It also exercises a
 failed launch, a child killed by SIGKILL, repeated collection, depth changes,
 recursive spend, deletion during a command and shutdown without a live door.
-The last check explicitly releases the surviving shell and waits for its exit.
+It explicitly releases the surviving shell and waits for its exit. It then
+polls procfs through 160 child exits and collects six batches of eight short
+workers using only snapshots, checking every answer and the combined usage.
 The timings describe this fixture only.
 
 ## Calling the pool
