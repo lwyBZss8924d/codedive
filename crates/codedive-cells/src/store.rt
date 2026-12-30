@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+use super::{Namespace, Notice, bad};
+use cells_policy::{fits, TOTAL, VARIABLE};
+use codedive_json::{Document, Kind, Value, quote};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8] = b"PRIME-AGENT-KERNEL-SNAPSHOT-V2\n";
+const LEDGER: &str = "cells.json";
+const LIMIT: u64 = 16 * 1024 * 1024;
+
+pub(super) struct Store {
+    path: PathBuf,
+    directory: File,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Err(e) if e.kind()!=ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 { return Err(bad("expected a private directory")); }
+        let directory = File::open(path)?;
+        match directory.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(io::Error::other("session in use")),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        let store = Self { path:fs::canonicalize(path)?, directory };
+        store.verify()?;
+        match fs::remove_file(store.path.join(".writing")) {
+            Err(e) if e.kind()!=ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        Ok(store)
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        let m = fs::symlink_metadata(&self.path)?;
+        let d = self.directory.metadata()?;
+        if !m.is_dir() || m.mode() & 0o7777 != 0o700 || (m.dev(),m.ino()) != (d.dev(),d.ino()) {
+            return Err(bad("session directory changed"));
+        }
+        Ok(())
+    }
+
+    fn read(&self, name: &str, max: u64) -> io::Result<Vec<u8>> {
+        self.verify()?;
+        let path = self.path.join(name);
+        let m = fs::symlink_metadata(&path)?;
+        if !m.is_file() || m.nlink()!=1 || m.uid()!=self.directory.metadata()?.uid() || m.mode() & 0o7777 != 0o600 {
+            return Err(io::Error::other("expected a private file"));
+        }
+        if m.len()>max { return Err(bad("oversized state")); }
+        let mut bytes = Vec::new();
+        File::open(path)?.take(max+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != m.len() { return Err(bad("state changed")); }
+        Ok(bytes)
+    }
+
+    fn publish(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.verify()?;
+        let tmp = self.path.join(".writing");
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let result = f.write_all(bytes).and_then(|_| f.sync_all())
+            .and_then(|_| fs::rename(&tmp,self.path.join(name)));
+        if let Err(e) = result {
+            let _ = fs::remove_file(tmp);
+            return Err(e);
+        }
+        self.directory.sync_all()
+    }
+
+    pub fn load(&self) -> io::Result<Ledger> {
+        match self.read(LEDGER,LIMIT) {
+            Err(e) if e.kind()==ErrorKind::NotFound => Ok(Ledger::default()),
+            Err(e) => Err(e),
+            Ok(bytes) => Ledger::decode(&bytes),
+        }
+    }
+
+    pub fn commit(&self, state: &Ledger) -> io::Result<()> {
+        let bytes = state.encode();
+        if bytes.len() as u64 > LIMIT { return Err(bad("acknowledge pending notices")); }
+        self.publish(LEDGER,bytes.as_bytes())
+    }
+
+    pub fn snapshot(&self, state: &mut Ledger, vars: &Namespace) -> io::Result<Vec<String>> {
+        let mut bytes = MAGIC.to_vec();
+        let mut skipped = Vec::new();
+        for (name,value) in vars {
+            let Some(data) = value else {
+                skipped.push(format!("{} (cannot serialize)",name));
+                continue;
+            };
+            if !fits(bytes.len() as u64,name.len() as u64,data.len() as u64) {
+                let reason = if data.len() as u64 > VARIABLE { "over 16 MiB" } else { "over 256 MiB total" };
+                skipped.push(format!("{} ({})",name,reason));
+                continue;
+            }
+            bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(data);
+        }
+        // Only the synced ledger selects a snapshot. A crash before that keeps the previous slot live.
+        let slot = if state.slot==1 { 2 } else { 1 };
+        self.publish(&format!("kernel-{}.dill",slot),&bytes)?;
+        state.slot = slot;
+        state.checksum = checksum(&bytes);
+        Ok(skipped)
+    }
+
+    pub fn restore(&self, state: &Ledger) -> io::Result<Namespace> {
+        if state.slot==0 { return Ok(Namespace::new()); }
+        let bytes = self.read(&format!("kernel-{}.dill",state.slot),TOTAL)?;
+        if checksum(&bytes)!=state.checksum { return Err(bad("snapshot checksum")); }
+        decode_snapshot(&bytes)
+    }
+}
+
+// Accidental corruption check for locally staged data. The private directory is the trust boundary.
+fn checksum(data: &[u8]) -> u64 {
+    let mut h = 14695981039346656037u64;
+    for &b in data { h = (h ^ u64::from(b)).wrapping_mul(1099511628211); }
+    h
+}
+
+pub fn decode_snapshot(bytes: &[u8]) -> io::Result<Namespace> {
+    if bytes.len() as u64 > TOTAL { return Err(bad("snapshot too large")); }
+    let mut data = bytes.strip_prefix(MAGIC).ok_or_else(|| bad("bad snapshot header"))?;
+    let mut vars = Namespace::new();
+    while !data.is_empty() {
+        let mut n = [0u8;4];
+        data.read_exact(&mut n)?;
+        let len = u32::from_le_bytes(n) as usize;
+        let raw = data.get(..len).ok_or_else(|| bad("truncated name"))?;
+        let name = std::str::from_utf8(raw).map_err(|_| bad("invalid name"))?;
+        if name.is_empty() || vars.contains_key(name) { return Err(bad("ambiguous name")); }
+        data = &data[len..];
+        let mut n = [0u8;8];
+        data.read_exact(&mut n)?;
+        let size = u64::from_le_bytes(n);
+        if size>VARIABLE || size>data.len() as u64 { return Err(bad("invalid blob length")); }
+        vars.insert(name.to_string(),Some(data[..size as usize].to_vec()));
+        data = &data[size as usize..];
+    }
+    Ok(vars)
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Ledger {
+    pub last: u64,
+    pub background: Vec<u64>,
+    pub pending: Vec<Notice>,
+    pub slot: u64,
+    pub checksum: u64,
+}
+
+fn number(v: Value<'_>, key: &str) -> io::Result<u64> {
+    v.get(key).and_then(|n| n.unsigned()).ok_or_else(|| bad("invalid ledger number"))
+}
+
+fn array<'a>(v: Value<'a>, key: &str) -> io::Result<Value<'a>> {
+    v.get(key).filter(|s| s.kind()==Kind::Array).ok_or_else(|| bad("invalid ledger array"))
+}
+
+impl Ledger {
+    pub fn allocate(&mut self) -> io::Result<u64> {
+        self.last = self.last.checked_add(1).ok_or_else(|| bad("id exhausted"))?;
+        Ok(self.last)
+    }
+
+    pub fn notice(&mut self, cell: u64, content: String) -> io::Result<()> {
+        let id = self.allocate()?;
+        self.pending.push(Notice { id,cell,content });
+        Ok(())
+    }
+
+    fn encode(&self) -> String {
+        let rows: Vec<_> = self.pending.iter().map(|n| format!(r#"{{"id":{},"cell":{},"content":{}}}"#,
+            n.id,n.cell,quote(&n.content))).collect();
+        let active: Vec<_> = self.background.iter().map(|id| id.to_string()).collect();
+        format!(r#"{{"version":1,"last":{},"slot":{},"checksum":{},"background":[{}],"pending":[{}]}}"#,
+            self.last,self.slot,self.checksum,active.join(","),rows.join(","))
+    }
+
+    fn decode(raw: &[u8]) -> io::Result<Self> {
+        let d = Document::parse_bytes(raw).map_err(|_| bad("damaged ledger"))?;
+        let v = d.root();
+        let mut s = Self {last:number(v,"last")?,slot:number(v,"slot")?,checksum:number(v,"checksum")?,..Self::default()};
+        if number(v,"version")?!=1 || s.slot>2 { return Err(bad("unknown ledger format")); }
+        let mut ids = std::collections::BTreeSet::new();
+        for item in array(v,"background")?.items() {
+            let id = item.unsigned().ok_or_else(|| bad("background cell"))?;
+            if id==0 || id>s.last || !ids.insert(id) { return Err(bad("invalid cell id")); }
+            s.background.push(id);
+        }
+        for item in array(v,"pending")?.items() {
+            let id = number(item,"id")?;
+            let cell = number(item,"cell")?;
+            let content = item.get("content").and_then(|s| s.text()).ok_or_else(|| bad("notice content"))?;
+            if id==0 || id>s.last || cell>=id || !ids.insert(id) { return Err(bad("invalid notice id")); }
+            s.pending.push(Notice {id,cell,content});
+        }
+        Ok(s)
+    }
+}

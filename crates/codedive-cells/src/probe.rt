@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+use codedive_cells::{Change, Control, Supervisor, TOTAL, VARIABLE, decode_snapshot, fits};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::Path;
+
+const KEPT: &[u8] = b"\x80\x04\x95\x04\x00\x00\x00\x00\x00\x00\x00M\x04\x10.";
+fn unexpected(_: Control) -> io::Result<()> { Err(io::Error::other("unexpected control")) }
+
+fn exercise(dir: &Path) -> io::Result<()> {
+    let mut s = Supervisor::open(dir)?;
+    let first = s.start(0,0)?;
+    assert_eq!(s.promote_due(59_999)?,None);
+    assert_eq!(s.promote_due(60_000)?,Some(first));
+    let other = s.start(60_001,1)?;
+    assert_eq!(s.foreground(),Some(other));
+    assert_eq!(s.background(),&[first]);
+    assert!(!s.finish(other,60_002,true,"",vec![Change::Set("kept18".to_string(),KEPT.to_vec())])?);
+    s.stop_cell(first,60_003,|cmd| { assert_eq!(cmd,Control::Interrupt(first)); Ok(()) })?;
+    assert!(s.finish(first,60_004,false,"interrupted",vec![])?);
+    s.tick(61_004,unexpected)?;
+    assert!(s.variables().contains_key("kept18"));
+    let notice = s.pending()[0].id;
+    drop(s);
+    let mut s = Supervisor::open(dir)?;
+    assert_eq!(s.pending().len(),1);
+    assert_eq!(s.pending()[0].id,notice);
+    assert!(s.pending()[0].message().contains("stopped"));
+    assert!(s.ack(notice)?);
+    drop(s);
+    let mut s = Supervisor::open(dir)?;
+    assert!(s.pending().is_empty());
+    println!("17 parallel foreground and detached completion, durable acknowledgment");
+    let id = s.start(0,500)?;
+    assert_eq!(s.promote_due(179_999)?,None);
+    s.stop_cell(id,180_000,|cmd| { assert_eq!(cmd,Control::Interrupt(id)); Ok(()) })?;
+    let other = s.start(180_001,0)?;
+    s.finish(other,180_002,true,"",vec![Change::Set("kept18".to_string(),KEPT.to_vec())])?;
+    s.tick(180_999,unexpected)?;
+    assert!(s.variables().contains_key("kept18"));
+    s.tick(181_000,|cmd| { assert_eq!(cmd,Control::Restart); Ok(()) })?;
+    assert!(!s.variables().contains_key("kept18"));
+    assert!(s.pending()[0].message().contains("lost"));
+    assert!(s.finish(id,181_001,true,"late",vec![]).is_err());
+    println!("18 soft interrupt preserved kept18, hard restart reported lost and cleared it");
+
+    let id = s.start(182_000,0)?;
+    s.finish(id,182_001,true,"",vec![
+        Change::Set("kept25".to_string(),KEPT.to_vec()),
+        Change::Unserializable("sock25".to_string()),
+        Change::Set("large25".to_string(),vec![0;20*1024*1024]),
+    ])?;
+    s.tick(183_500,unexpected)?;
+    assert!(!dir.join("kernel-1.dill").exists());
+    s.tick(183_501,unexpected)?;
+    let msg = s.pending().last().unwrap().message();
+    assert!(msg.contains("sock25") && msg.contains("large25") && msg.contains(r#""role":"user""#));
+    assert!(fits(TOTAL-12-1-VARIABLE,1,VARIABLE));
+    assert!(!fits(TOTAL-12-1-VARIABLE+1,1,VARIABLE));
+    drop(s);
+    let mut s = Supervisor::open(dir)?;
+    assert_eq!(s.variables().len(),1);
+    assert_eq!(s.variables()["kept25"].as_deref(),Some(KEPT));
+    let id = s.start(1,0)?;
+    s.finish(id,2,true,"",vec![Change::Set("last".to_string(),KEPT.to_vec())])?;
+    s.session_ended()?;
+    let s = Supervisor::open(dir)?;
+    assert!(s.variables().contains_key("last"));
+    drop(s);
+    fs::write(dir.join("kernel-2.dill"),b"damaged")?;
+    let mut s = Supervisor::open(dir)?;
+    assert!(s.variables().is_empty() && s.pending().last().unwrap().content.contains("Damaged"));
+    let id = s.start(0,0)?;
+    s.finish(id,1,true,"alive",vec![])?;
+    println!("25 KEPT 4100, named sock25 and large25, 1500 ms debounce, quota, EOF flush, damaged save recovered");
+    Ok(())
+}
+
+fn ready() -> io::Result<()> {
+    let mut out = io::stdout();
+    writeln!(out,"ready")?;
+    out.flush()
+}
+
+fn wait_eof() -> io::Result<()> {
+    if io::stdin().read(&mut [0u8;1])? != 0 { return Err(io::Error::other("expected owner EOF")); }
+    Ok(())
+}
+
+fn full_quota(dir: &Path) -> io::Result<()> {
+    let mut s = Supervisor::open(dir)?;
+    let id = s.start(0,0)?;
+    let mut changes = Vec::new();
+    for i in 0..16 {
+        changes.push(Change::Set(format!("blob{:02}",i),vec![0;VARIABLE as usize]));
+    }
+    changes.push(Change::Set("tail".to_string(),KEPT.to_vec()));
+    s.finish(id,1,true,"",changes)?;
+    s.session_ended()?;
+    let size = fs::metadata(dir.join("kernel-1.dill"))?.len();
+    assert!(size<=TOTAL && size>15*VARIABLE);
+    let s = Supervisor::open(dir)?;
+    assert!(s.variables().contains_key("tail") && !s.variables().contains_key("blob15"));
+    assert_eq!(s.variables().len(),16);
+    assert!(s.pending()[0].content.contains("blob15 (over 256 MiB total)"));
+    println!("25 saved 15 full variables and tail, skipped blob15, {} bytes",size);
+    Ok(())
+}
+
+fn run() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || (args.len()==1 && args[0]=="quota") {
+        let dir = std::env::temp_dir().join(format!("cells-probe-{}",std::process::id()));
+        fs::create_dir(&dir)?;
+        let state = dir.join("state");
+        let result = if args.is_empty() { exercise(&state) } else { full_quota(&state) };
+        fs::remove_dir_all(dir)?;
+        return result;
+    }
+    if args.len()!=2 { return Err(io::Error::other("expected operation and directory")); }
+    let mut s = Supervisor::open(Path::new(&args[1]))?;
+    match args[0].as_str() {
+        "owner" => {
+            let mut size = [0u8;8];
+            io::stdin().read_exact(&mut size)?;
+            let len = u64::from_le_bytes(size);
+            if len>TOTAL { return Err(io::Error::other("oversized frame")); }
+            let mut bytes = vec![0u8;len as usize];
+            io::stdin().read_exact(&mut bytes)?;
+            let mut changes = Vec::new();
+            for (k,v) in decode_snapshot(&bytes)? {
+                changes.push(Change::Set(k,v.ok_or_else(|| io::Error::other("missing blob"))?));
+            }
+            let id = s.start(0,0)?;
+            s.finish(id,1,true,"",changes)?;
+            let owner = ready().and_then(|_| wait_eof());
+            s.session_ended()?;
+            owner
+        }
+        "hold" => {
+            let id = s.start(0,1)?;
+            s.promote_due(1000)?;
+            s.finish(id,1001,true,"durable17",vec![])?;
+            ready()?;
+            wait_eof()
+        }
+        "drain" => {
+            while let Some(n) = s.pending().first() {
+                let mut out = io::stdout();
+                writeln!(out,"{}",n.message())?;
+                out.flush()?;
+                s.ack(n.id)?;
+            }
+            Ok(())
+        }
+        _ => Err(io::Error::other("expected owner, hold or drain")),
+    }
+}
+
+fn main() {
+    if let Err(e) = run() { eprintln!("{}",e); std::process::exit(1); }
+}
