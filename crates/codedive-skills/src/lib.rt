@@ -1,0 +1,1165 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod markdown {
+    use codedive_json::Document;
+    use std::collections::BTreeMap;
+
+    pub struct Markdown {
+        pub name: String,
+        pub description: String,
+        pub hidden: bool,
+        pub body: String,
+    }
+
+    const YAML: &str = "invalid YAML frontmatter";
+
+    fn scalar(value: &str) -> Result<String, &'static str> {
+        if value.starts_with('"') {
+            return Document::parse(value).ok().and_then(|doc| doc.root().text()).ok_or(YAML);
+        }
+        if let Some(rest) = value.strip_prefix('\'') {
+            let inner = rest.strip_suffix('\'').ok_or(YAML)?;
+            if inner.replace("''", "").contains('\'') { return Err(YAML); }
+            return Ok(inner.replace("''", "'"));
+        }
+        if value.starts_with(['[', '{', ']', '}', '!', '&', '*', '%', '@', '`', '>', '|']) ||
+            value.starts_with("- ") || value.contains(": ") || value.contains(":\t") || value.ends_with(':') {
+            return Err(YAML);
+        }
+        Ok(value.to_string())
+    }
+
+    fn field_value(line: &str) -> &str {
+        let mut quote = None;
+        let mut escaped = false;
+        let mut space = true;
+        for (i, ch) in line.char_indices() {
+            if escaped { escaped = false; }
+            else if quote == Some('"') && ch == '\\' { escaped = true; }
+            else if quote == Some(ch) { quote = None; }
+            else if quote.is_none() && i == 0 && (ch == '"' || ch == '\'') { quote = Some(ch); }
+            else if quote.is_none() && space && ch == '#' { return line[..i].trim_end(); }
+            space = ch.is_whitespace();
+        }
+        line
+    }
+
+    // Deliberately accept a bounded subset of YAML. Unsupported syntax fails per file.
+    fn fields(header: &str) -> Result<BTreeMap<String, String>, &'static str> {
+        let mut map = BTreeMap::new();
+        let mut lines = header.lines().peekable();
+        let mut metadata = false;
+        let mut indent = 0;
+        while let Some(line) = lines.next() {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') { continue; }
+            let nested = line.starts_with(' ');
+            let field = line.trim_start_matches(' ');
+            if nested {
+                let width = line.len() - field.len();
+                if !metadata || (indent != 0 && width != indent) { return Err(YAML); }
+                indent = width;
+            }
+            let (key, raw) = field.split_once(':').ok_or(YAML)?;
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') ||
+                (!raw.is_empty() && !raw.starts_with(char::is_whitespace)) {
+                return Err(YAML);
+            }
+            let raw = field_value(raw.trim());
+            if nested {
+                let key = format!("metadata.{}", key);
+                if map.insert(key, scalar(raw)?).is_some() { return Err("duplicate metadata field"); }
+                continue;
+            }
+            metadata = key == "metadata" && raw.is_empty();
+            if key == "disable-model-invocation" && !matches!(raw, "true" | "false") {
+                return Err("disable-model-invocation must be true or false");
+            }
+            let value = if matches!(raw, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                let mut parts = Vec::new();
+                while let Some(next) = lines.peek() {
+                    if !next.is_empty() && !next.starts_with(' ') { break; }
+                    parts.push(next.trim());
+                    lines.next();
+                }
+                parts.join(if raw.starts_with('>') { " " } else { "\n" })
+            } else {
+                if matches!(key, "description" | "name") {
+                    let token = raw.to_ascii_lowercase();
+                    if matches!(token.as_str(), "true" | "false" | "null" | "~" | ".nan" | ".inf" | "-.inf" | "+.inf") ||
+                        raw.parse::<f64>().is_ok() {
+                        return Err("name and description must be strings");
+                    }
+                }
+                scalar(raw)?
+            };
+            if map.insert(key.to_string(), value).is_some() { return Err("duplicate frontmatter field"); }
+        }
+        Ok(map)
+    }
+
+    pub fn parse(text: &str, fallback: &str, template: bool) -> Result<Markdown, &'static str> {
+        let normalized = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+        let mut body = normalized.as_str();
+        let mut map = BTreeMap::new();
+        if let Some(rest) = body.strip_prefix("---\n") {
+            let mut end = 0;
+            for line in rest.split_inclusive('\n') {
+                if line.trim_end() == "---" { break; }
+                end += line.len();
+            }
+            if end == rest.len() { return Err("unterminated YAML frontmatter"); }
+            map = fields(&rest[..end])?;
+            body = rest[end + 3..].trim();
+        }
+        if body.trim().is_empty() { return Err("empty Markdown body"); }
+        if body.contains('\0') { return Err("NUL in Markdown"); }
+        let mut name = map.remove("name").unwrap_or_default();
+        if template || name.is_empty() { name = fallback.to_string(); }
+        if name.is_empty() || name.starts_with("skill:") || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("invalid command name");
+        }
+        let mut description = map.remove("description").unwrap_or_default();
+        if template {
+            if description.is_empty() {
+                description = body.trim().lines().next().unwrap_or("").chars().take(60).collect();
+            }
+        } else {
+            if name.len() > 64 || name.starts_with('-') || name.ends_with('-') || name.contains("--") ||
+                !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return Err("invalid skill name (expected 1-64 lowercase letters, digits or single internal hyphens)");
+            }
+            if description.trim().is_empty() { return Err("description is required"); }
+            if description.len() > 1024 { return Err("description exceeds 1024 bytes"); }
+        }
+        if description.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+            return Err("control character in description");
+        }
+        let hidden = !template && map.get("disable-model-invocation").is_some_and(|v| v == "true");
+        Ok(Markdown { name, description, hidden, body: body.to_string() })
+    }
+
+    fn arguments(input: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut word = String::new();
+        let mut quote = None;
+        let mut started = false;
+        for c in input.chars() {
+            if quote == Some(c) { quote = None; }
+            else if quote.is_none() && (c == '\'' || c == '"') { quote = Some(c); started = true; }
+            else if quote.is_none() && c.is_whitespace() {
+                if started { args.push(std::mem::take(&mut word)); }
+                started = false;
+            } else { word.push(c); started = true; }
+        }
+        if started { args.push(word); }
+        args
+    }
+
+    pub fn substitute(mut text: &str, input: &str) -> Result<String, &'static str> {
+        let args = arguments(input);
+        let all = args.join(" ");
+        let mut out = String::new();
+        while let Some((prefix, rest)) = text.split_once('$') {
+            out.push_str(prefix);
+            text = rest;
+            if let Some(tail) = rest.strip_prefix("ARGUMENTS").or_else(|| rest.strip_prefix('@')) {
+                out.push_str(&all);
+                text = tail;
+            } else if let Some((slice, tail)) = rest.strip_prefix("{@:").and_then(|s| s.split_once('}')) {
+                let (start, len) = slice.split_once(':').unwrap_or((slice, ""));
+                let offset = start.parse::<usize>().unwrap_or(1).saturating_sub(1).min(args.len());
+                let count = len.parse::<usize>().unwrap_or(args.len()).min(args.len() - offset);
+                out.push_str(&args[offset..offset + count].join(" "));
+                text = tail;
+            } else {
+                let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits == 0 { out.push('$'); }
+                else {
+                    let index = rest[..digits].parse::<usize>().unwrap_or(0).saturating_sub(1);
+                    if let Some(arg) = args.get(index) { out.push_str(arg); }
+                    text = &rest[digits..];
+                }
+            }
+            if out.len() > super::MAX_TURN { return Err("expanded prompt exceeds 8 MiB"); }
+        }
+        out.push_str(text);
+        if out.len() > super::MAX_TURN { return Err("expanded prompt exceeds 8 MiB"); }
+        Ok(out)
+    }
+}
+
+pub mod search {
+    use codedive_http::response;
+    use codedive_json::{Document, Kind, Value, quote};
+    use std::io::{self, Read, Write};
+    use std::time::Duration;
+
+    /// Connect to host:443 with certificate and DNS identity verification before returning.
+    pub trait Https {
+        type Stream: Read + Write;
+        fn connect(&self, host: &str, limit: Duration) -> io::Result<Self::Stream>;
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Provider { Serper, You }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Hit {
+        pub title: String,
+        pub url: String,
+        pub snippet: String,
+    }
+
+    fn encode(query: &str) -> String {
+        let mut out = String::new();
+        for b in query.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { out.push(b as char); }
+            else { out.push_str(&format!("%{:02X}", b)); }
+        }
+        out
+    }
+
+    fn field(item: Value<'_>, name: &str) -> Option<String> {
+        match item.get(name) {
+            None => Some(String::new()),
+            Some(v) if v.kind() == Kind::Null => Some(String::new()),
+            Some(v) => Some(v.text()?.trim().to_string()),
+        }
+    }
+
+    fn results(provider: Provider, body: &[u8], key: &str) -> Option<Vec<Hit>> {
+        let doc = Document::parse_bytes(body).ok()?;
+        let root = doc.root();
+        let (rows, link, text) = match provider {
+            Provider::Serper => (root.get("organic")?, "link", "snippet"),
+            Provider::You => (root.get("results")?.get("web")?, "url", "description"),
+        };
+        if rows.kind() != Kind::Array { return None; }
+        let mut hits = Vec::new();
+        for item in rows.items().take(5) {
+            if item.kind() != Kind::Object { return None; }
+            let mut title = field(item, "title")?;
+            let url = field(item, link)?;
+            let snippet = field(item, text)?;
+            if title.is_empty() && url.is_empty() && snippet.is_empty() { return None; }
+            if title.is_empty() { title = "Untitled".to_string(); }
+            if title.contains(key) || url.contains(key) || snippet.contains(key) { return None; }
+            hits.push(Hit { title, url, snippet });
+        }
+        Some(hits)
+    }
+
+    /// The host supplies the selected user's key per call. No redirects, retries or echoed errors.
+    pub fn websearch(https: &impl Https, provider: Provider, key: &str, query: &str) -> Result<Vec<Hit>, String> {
+        let (service, host, header) = match provider {
+            Provider::Serper => ("Serper", "google.serper.dev", "X-API-KEY"),
+            Provider::You => ("You.com", "ydc-index.io", "X-API-Key"),
+        };
+        if key.trim().is_empty() { return Err(format!("Web search: no {} API key configured", service)); }
+        if !key.bytes().all(|b| b.is_ascii_graphic()) { return Err(format!("Invalid {} API key", service)); }
+        if query.trim().is_empty() || query.len() > 8192 { return Err("Search query must be 1–8192 bytes".to_string()); }
+        let (method, path, body) = match provider {
+            Provider::Serper => ("POST", "/search".to_string(), format!("{{\"q\":{}}}", quote(query))),
+            Provider::You => ("GET", format!("/v1/eco_search?query={}", encode(query)), String::new()),
+        };
+        if query.contains(key) || path.contains(key) || body.contains(key) {
+            return Err("Refusing a search containing the configured credential".to_string());
+        }
+        let mut stream = https.connect(host, Duration::from_secs(45))
+            .map_err(|_| format!("{} search: HTTPS connection failed", service))?;
+        let mut request = format!("{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
+            method, path, host);
+        if !body.is_empty() {
+            request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+        }
+        request.push_str(&format!("{}: {}\r\n\r\n{}", header, key, body));
+        stream.write_all(request.as_bytes()).and_then(|_| stream.flush())
+            .map_err(|_| format!("{} search: request failed", service))?;
+        let reply = response::read(stream).map_err(|_| format!("{} search: invalid HTTP response", service))?;
+        if !(200..300).contains(&reply.status) {
+            return Err(format!("{} search failed (HTTP {})", service, reply.status));
+        }
+        let mut bytes = Vec::new();
+        reply.body(|part| {
+            if bytes.len() + part.len() > 4 * 1024 * 1024 { return Err(io::Error::other("response too large")); }
+            bytes.extend_from_slice(part);
+            Ok(())
+        }).map_err(|_| format!("{} search: incomplete or oversized response", service))?;
+        results(provider, &bytes, key).ok_or_else(|| format!("{} search: invalid result data", service))
+    }
+}
+
+use codedive_json::{Document, Kind, quote};
+use markdown::Markdown;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+const MAX_FILE: usize = 1024 * 1024;
+const MAX_TURN: usize = 8 * MAX_FILE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin { Project, User }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum State {
+    Active,
+    Hidden,
+    ProjectCodeNotLoaded,
+    Disabled,
+    Shadowed(PathBuf),
+    Invalid(String),
+}
+
+pub struct Skill {
+    pub name: String,
+    pub path: PathBuf,
+    pub origin: Origin,
+    pub state: State,
+    description: String,
+    python: bool,
+}
+
+impl Skill {
+    pub fn loaded(&self) -> bool {
+        matches!(self.state, State::Active | State::Hidden | State::ProjectCodeNotLoaded)
+    }
+
+    pub fn can_run_python(&self, cpython: bool) -> bool {
+        skill_policy::can_run_python(self.origin == Origin::Project, self.loaded(), self.python, cpython)
+    }
+
+    fn block(&self) -> Option<String> {
+        let dir = self.path.parent()?;
+        let doc = markdown::parse(&read(&self.path).ok()?, fallback(&self.path, false), false).ok()?;
+        if doc.name != self.name { return None; }
+        Some(format!("<skill name=\"{}\" location=\"{}\">\nReferences are relative to {}.\n\n{}\n</skill>",
+            self.name, xml(&self.path.to_string_lossy()), dir.display(), doc.body.trim()))
+    }
+
+    pub fn reason(&self) -> String {
+        match &self.state {
+            State::Active => "active".to_string(),
+            State::Hidden => format!("hidden from the model (use /skill:{})", self.name),
+            State::ProjectCodeNotLoaded => "active as markdown (project Python code is not loaded)".to_string(),
+            State::Disabled => "disabled in settings".to_string(),
+            State::Shadowed(winner) => format!("not loaded: {} has the same name and loads first", winner.display()),
+            State::Invalid(message) => format!("invalid: {}", message),
+        }
+    }
+
+    fn json(&self) -> String {
+        let state = match &self.state {
+            State::Active => quote("active"),
+            State::Hidden => quote("hidden"),
+            State::ProjectCodeNotLoaded => quote("projectCodeNotLoaded"),
+            State::Disabled => "\"disabled\",\"by\":\"settings\"".to_string(),
+            State::Shadowed(winner) => format!("\"shadowed\",\"winnerPath\":{}", quote(&winner.to_string_lossy())),
+            State::Invalid(message) => format!("\"invalid\",\"message\":{}", quote(message)),
+        };
+        format!("{{\"name\":{},\"path\":{},\"state\":{}}}", quote(&self.name),
+            quote(&self.path.to_string_lossy()), state)
+    }
+}
+
+fn regular(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn fallback(path: &Path, template: bool) -> &str {
+    let stem = if !template && path.ends_with("SKILL.md") {
+        path.parent().and_then(|p| p.file_name())
+    } else { path.file_stem() };
+    stem.and_then(|s| s.to_str()).unwrap_or("")
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    if !regular(path) { return Err("expected a regular file".to_string()); }
+    let mut text = String::new();
+    fs::File::open(path).and_then(|f| f.take(MAX_FILE as u64 + 1).read_to_string(&mut text))
+        .map_err(|e| e.to_string())?;
+    if text.len() > MAX_FILE { return Err("file exceeds 1 MiB".to_string()); }
+    Ok(text)
+}
+
+#[derive(Default)]
+struct Rules {
+    skills: Vec<String>,
+    prompts: Vec<String>,
+}
+
+fn settings(path: &Path) -> Result<Rules, String> {
+    if !path.exists() { return Ok(Rules::default()); }
+    let doc = Document::parse(&read(path)?).map_err(|e| e.to_string())?;
+    let mut rules = Rules::default();
+    for (name, entries) in [("skills", &mut rules.skills), ("prompts", &mut rules.prompts)] {
+        if let Some(values) = doc.root().get(name) {
+            if values.kind() != Kind::Array { return Err(format!("expected a {} array", name)); }
+            entries.extend(values.items().filter_map(|v| v.text()));
+        }
+    }
+    Ok(rules)
+}
+
+fn disabled(rules: &[String], name: &str, path: &Path, base: &Path) -> bool {
+    let rel = path.strip_prefix(base).unwrap_or(path).to_string_lossy();
+    let package = rel.strip_suffix("/SKILL.md").unwrap_or(&rel);
+    let mut excluded = false;
+    let mut included = false;
+    for rule in rules {
+        let Some(pattern) = rule.strip_prefix(['-', '+', '!']) else { continue; };
+        if pattern == name || pattern == package || pattern == rel || pattern == "*" {
+            if rule.starts_with('-') { return true; }
+            if rule.starts_with('+') { included = true; }
+            if rule.starts_with('!') { excluded = true; }
+        }
+    }
+    excluded && !included
+}
+
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+// Match a literal or a single '*' inside one path component.
+fn component(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((left, right)) => name.strip_prefix(left).is_some_and(|s| s.ends_with(right)),
+        None => pattern == name,
+    }
+}
+
+#[derive(Default)]
+struct Ignores(Vec<(PathBuf, Vec<String>)>);
+
+impl Ignores {
+    fn enter(&mut self, dir: &Path) {
+        let mut rules = Vec::new();
+        for file in [".gitignore", ".ignore", ".fdignore"] {
+            if let Ok(text) = read(&dir.join(file)) {
+                for line in text.lines().map(str::trim) {
+                    if !line.is_empty() && !line.starts_with('#') { rules.push(line.to_string()); }
+                }
+            }
+        }
+        self.0.push((dir.to_path_buf(), rules));
+    }
+
+    fn matches(&self, path: &Path, directory: bool) -> bool {
+        for (root, rules) in self.0.iter().rev() {
+            if rules.is_empty() { continue; }
+            let relative = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+            for rule in rules.iter().rev() {
+                if rule.ends_with('/') && !directory { continue; }
+                let pattern = rule.trim_start_matches('!').trim_end_matches('/');
+                let matched = if pattern.contains('/') {
+                    let mut names = relative.split('/');
+                    pattern.trim_start_matches('/').split('/').all(|p|
+                        names.next().is_some_and(|name| component(p, name))) && names.next().is_none()
+                } else {
+                    component(pattern, relative.rsplit('/').next().unwrap_or(""))
+                };
+                if matched { return !rule.starts_with('!'); }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    skills: Vec<Skill>,
+    templates: BTreeMap<String, Markdown>,
+    pub diagnostics: Vec<String>,
+}
+
+struct Scope {
+    origin: Origin,
+    base: PathBuf,
+    rules: Rules,
+}
+
+impl Catalog {
+    /// User agent directory, project working directory and user home, respectively.
+    pub fn discover(agent: &Path, cwd: &Path, home: &Path) -> Self {
+        let mut out = Catalog::default();
+        let project = cwd.join(".codedive");
+        let prime = cwd.join(".prime/agent");
+        let local = out.scope(Origin::Project, &project);
+        let other = out.scope(Origin::Project, &prime);
+        if cwd != home {
+            out.agent_dir(&local);
+            out.agent_dir(&other);
+        }
+        let overrides = if project.join("settings.json").exists() { &local } else { &other };
+        let mut parent = Some(cwd);
+        while let Some(dir) = parent {
+            if dir != home { out.scan(overrides, &dir.join(".agents/skills"), false, false, &mut Ignores::default()); }
+            if dir.join(".git").exists() { break; }
+            parent = dir.parent();
+        }
+        let user = out.scope(Origin::User, agent);
+        if cwd == home || (agent != project && agent != prime) { out.agent_dir(&user); }
+        out.scan(&user, &home.join(".agents/skills"), false, false, &mut Ignores::default());
+        out.skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        out
+    }
+
+    fn scope(&mut self, origin: Origin, base: &Path) -> Scope {
+        let path = base.join("settings.json");
+        let rules = settings(&path).unwrap_or_else(|e| {
+            self.warn(&path, &e);
+            Rules::default()
+        });
+        Scope { origin, rules, base: base.to_path_buf() }
+    }
+
+    fn warn(&mut self, path: &Path, error: &str) {
+        self.diagnostics.push(printable(&format!("{}: {}", path.display(), error)));
+    }
+
+    fn agent_dir(&mut self, scope: &Scope) {
+        self.scan(scope, &scope.base.join("skills"), true, false, &mut Ignores::default());
+        self.scan(scope, &scope.base.join("prompts"), true, true, &mut Ignores::default());
+    }
+
+    fn scan(&mut self, scope: &Scope, dir: &Path, loose: bool, template: bool, ignores: &mut Ignores) {
+        if ignores.0.len() > 64 { self.warn(dir, "skill nesting exceeds 64 levels"); return; }
+        match fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Ok(m) if m.is_dir() => (),
+            _ => { self.warn(dir, "expected a directory"); return; }
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => { self.warn(dir, &e.to_string()); return; }
+        };
+        if !template {
+            ignores.enter(dir);
+            let package = dir.join("SKILL.md");
+            if fs::symlink_metadata(&package).is_ok() && !ignores.matches(&package, false) &&
+                self.load(scope, package, false) {
+                ignores.0.pop();
+                return;
+            }
+        }
+        let mut paths = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(e) => paths.push(e.path()),
+                Err(e) => self.warn(dir, &e.to_string()),
+            }
+        }
+        paths.sort();
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|v| v.to_str()) else { continue; };
+            if name.starts_with('.') || name == "node_modules" { continue; }
+            if !template && name == "SKILL.md" { continue; }
+            let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            if ignores.matches(&path, is_dir) { continue; }
+            if is_dir {
+                if !template { self.scan(scope, &path, false, false, ignores); }
+            } else if loose && name.ends_with(".md") {
+                self.load(scope, path, template);
+            }
+        }
+        if !template { ignores.0.pop(); }
+    }
+
+    fn load(&mut self, scope: &Scope, path: PathBuf, template: bool) -> bool {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let package = !template && path.ends_with("SKILL.md");
+        let fallback = fallback(&path, template);
+        let parsed = read(&path).and_then(|s| markdown::parse(&s, fallback, template).map_err(String::from));
+        if template {
+            match parsed {
+                Ok(doc) => {
+                    if !disabled(&scope.rules.prompts, &doc.name, &path, &scope.base) {
+                        self.templates.entry(doc.name.clone()).or_insert(doc);
+                    }
+                }
+                Err(e) => self.warn(&path, &e),
+            }
+            return true;
+        }
+        let name = parsed.as_ref().map(|m| m.name.as_str()).unwrap_or(fallback);
+        let off = disabled(&scope.rules.skills, name, &path, &scope.base);
+        let winner = self.skills.iter().find(|s| s.name == name && s.loaded());
+        let same = winner.is_some_and(|s| s.origin == scope.origin);
+        let (load, claimed, invalid, disabled, shadowed) = skill_policy::admit(parsed.is_ok(), off, same);
+        let project = scope.origin == Origin::Project;
+        let project_claim = if project { claimed } else { winner.is_some_and(|s| s.origin == Origin::Project) };
+        let (take_project, take_user) = skill_policy::prefer(project_claim, !project && claimed);
+        let selected = load && if project { take_project } else { take_user };
+        let import = name.replace('-', "_");
+        let python = package && parsed.is_ok() && regular(&dir.join("pyproject.toml")) &&
+            !import.starts_with(|c: char| c.is_ascii_digit()) &&
+            regular(&dir.join("src").join(import).join("__init__.py"));
+        let state = if invalid {
+            State::Invalid(parsed.as_ref().err().unwrap().clone())
+        } else if disabled {
+            State::Disabled
+        } else if shadowed || !selected {
+            State::Shadowed(winner.unwrap().path.clone())
+        } else if parsed.as_ref().is_ok_and(|doc| doc.hidden) {
+            State::Hidden
+        } else if project && python {
+            State::ProjectCodeNotLoaded
+        } else { State::Active };
+        let mut skill = Skill {
+            name: name.to_string(), path, origin: scope.origin, state, python,
+            description: String::new(),
+        };
+        if matches!(skill.state, State::Invalid(_) | State::Shadowed(_)) {
+            self.warn(&skill.path, &format!("{}: {}", skill.name, skill.reason()));
+        }
+        if let Ok(doc) = parsed {
+            if skill.loaded() { skill.description = doc.description; }
+        }
+        self.skills.push(skill);
+        !invalid
+    }
+
+    pub fn skills(&self) -> &[Skill] { &self.skills }
+
+    pub fn listing(&self, json: bool) -> String {
+        if json {
+            let rows: Vec<String> = self.skills.iter().map(Skill::json).collect();
+            return format!("{{\"skills\":[{}]}}\n", rows.join(","));
+        }
+        let mut out = String::new();
+        for s in &self.skills {
+            out.push_str(&format!("{}  {}\n    {}\n", printable(&s.name), printable(&s.reason()),
+                printable(&s.path.to_string_lossy())));
+        }
+        out
+    }
+
+    pub fn system_prompt(&self) -> String {
+        let mut out = String::new();
+        for s in &self.skills {
+            if !s.loaded() || s.state == State::Hidden { continue; }
+            if out.is_empty() { out.push_str("\n\n<available_skills>\n"); }
+            out.push_str(&format!("  <skill>\n    <name>{}</name>\n", xml(&s.name)));
+            out.push_str("    <type>markdown</type>\n");
+            out.push_str(&format!("    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
+                xml(&s.description), xml(&s.path.to_string_lossy())));
+        }
+        if !out.is_empty() { out.push_str("</available_skills>"); }
+        if !self.templates.is_empty() {
+            out.push_str("\n\n<available_prompts>\n");
+            for t in self.templates.values() {
+                out.push_str(&format!("  <prompt name=\"/{}\">{}</prompt>\n", xml(&t.name), xml(&t.description)));
+            }
+            out.push_str("</available_prompts>");
+        }
+        out
+    }
+
+    pub fn expand(&self, text: &str) -> Result<String, &'static str> {
+        if text.len() > MAX_TURN { return Err("prompt exceeds 8 MiB"); }
+        if text.starts_with("<skill name=\"") && text.contains("\n</skill>") { return Ok(text.to_string()); }
+        let (first, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let mut message = text;
+        let mut blocks = Vec::new();
+        let mut seen = Vec::new();
+        let mut bytes = 0;
+        // Index possible closers once so unmatched runs need no rescans.
+        let mut last = BTreeMap::new();
+        let mut run = 0;
+        for (i, byte) in text.bytes().enumerate() {
+            if byte == b'`' {
+                run += 1;
+                if text.as_bytes().get(i + 1) != Some(&b'`') {
+                    last.insert(run, i + 1 - run);
+                    run = 0;
+                }
+            }
+        }
+        let mut delimiter = 0;
+        let mut escaped = false;
+        let mut start = true;
+        let mut chars = text.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            let rest = &text[i..];
+            if ch == '`' && !escaped {
+                let mut width = 1;
+                while matches!(chars.peek(), Some((_, '`'))) {
+                    chars.next();
+                    width += 1;
+                }
+                if delimiter == 0 && last.get(&width).is_some_and(|end| *end > i) { delimiter = width; }
+                else if delimiter == width { delimiter = 0; }
+            } else if start && delimiter == 0 && rest.starts_with("/skill:") {
+                let name = rest[7..].split(char::is_whitespace).next().unwrap_or("");
+                if !name.is_empty() && !seen.contains(&name) {
+                    if let Some(block) = self.skills.iter().find(|s| s.name == name && s.loaded()).and_then(Skill::block) {
+                        if i == 0 { message = args.trim(); }
+                        bytes += block.len() + 2;
+                        if bytes > MAX_TURN { return Err("expanded prompt exceeds 8 MiB"); }
+                        blocks.push(block);
+                        seen.push(name);
+                    }
+                }
+            }
+            escaped = delimiter == 0 && ch == '\\' && !escaped;
+            start = ch.is_whitespace();
+        }
+        // Only references in the submitted text can load a skill.
+        let message = match first.strip_prefix('/').and_then(|name| self.templates.get(name)) {
+            Some(template) => markdown::substitute(&template.body, args.trim())?,
+            None => message.to_string(),
+        };
+        if blocks.is_empty() { return Ok(message); }
+        if bytes + message.len() > MAX_TURN { return Err("expanded prompt exceeds 8 MiB"); }
+        if !message.is_empty() { blocks.push(message); }
+        Ok(blocks.join("\n\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_inventory() {
+        let catalog = Catalog::default();
+        assert_eq!(catalog.system_prompt(), "");
+        assert_eq!(catalog.expand("/skill:unknown").unwrap(), "/skill:unknown");
+    }
+
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(label: &str) -> Tree {
+            let root = std::env::temp_dir().join(format!("skills-{}-{}", label, std::process::id()));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir_all(root.join("repo/.git")).unwrap();
+            Tree(root)
+        }
+
+        fn put(&self, name: &str, data: &str) {
+            let path = self.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+
+        fn discover(&self) -> Catalog {
+            Catalog::discover(&self.0.join("user"), &self.0.join("repo"), &self.0.join("home"))
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+    }
+
+    const GOOD: &str = "---\nname: good\ndescription: 'Use <x> & y'\n---\nONLY ON INVOCATION\n";
+    const BAD: &str = "---\nname: broken\ndescription: Runs: things\n---\nnever sent";
+    const PACKAGE: &str = "---\ndescription: Simple\n---\nUser instructions";
+
+    #[test]
+    fn broken_skill_is_a_diagnostic_outside_the_request() {
+        let t = Tree::new("siblings");
+        t.put("repo/.prime/agent/skills/broken/SKILL.md", BAD);
+        t.put("repo/.prime/agent/skills/good/SKILL.md", GOOD);
+        let c = t.discover();
+        assert_eq!(c.diagnostics.len(), 1);
+        assert!(c.diagnostics[0].contains("broken: invalid: invalid YAML frontmatter"));
+        let system = c.system_prompt();
+        assert!(system.contains("<name>good</name>"));
+        assert!(system.contains("Use &lt;x&gt; &amp; y"));
+        assert!(!system.contains("broken"));
+        assert!(!system.contains("ONLY ON INVOCATION"));
+        assert_eq!(c.expand("hello").unwrap(), "hello");
+        let expanded = c.expand("/skill:good  explain\nthis  ").unwrap();
+        assert!(expanded.starts_with("<skill name=\"good\" location=\""));
+        assert!(expanded.ends_with("\n\nONLY ON INVOCATION\n</skill>\n\nexplain\nthis"));
+        assert!(!expanded.contains("description:"));
+        assert_eq!(c.expand("/skill:broken").unwrap(), "/skill:broken");
+    }
+
+    #[test]
+    fn every_activation_input_has_one_status_and_preserves_other_claims() {
+        for valid in [false, true] {
+            for off in [false, true] {
+                for taken in [false, true] {
+                    let (load, after, bad, disabled, shadow) = skill_policy::admit(valid, off, taken);
+                    assert_eq!(load, valid && !off && !taken);
+                    assert_eq!(after, taken || load);
+                    assert_eq!(bad, !valid);
+                    assert_eq!(disabled, valid && off);
+                    assert_eq!(shadow, valid && !off && taken);
+                    assert_eq!(skill_policy::prefer(valid, off), (valid, off && !valid));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broken_package_never_reserves_a_name_or_hides_a_sibling() {
+        let t = Tree::new("fallback");
+        t.put("repo/.codedive/skills/SKILL.md", BAD);
+        t.put("repo/.codedive/skills/first/good/SKILL.md", BAD);
+        t.put("repo/.codedive/skills/next/good/SKILL.md", GOOD);
+        t.put("repo/.codedive/skills/next/good/sub/extra/SKILL.md", PACKAGE);
+        t.put("repo/.codedive/skills/broken/SKILL.md", BAD);
+        t.put("user/skills/broken/SKILL.md", PACKAGE);
+        let c = t.discover();
+        assert_eq!(c.skills().iter().filter(|s| s.loaded()).count(), 2);
+        assert!(c.expand("/skill:broken").unwrap().contains("User instructions"));
+        assert!(c.expand("/skill:good").unwrap().contains("ONLY ON INVOCATION"));
+        assert!(!c.system_prompt().contains("extra"));
+    }
+
+    #[test]
+    fn states_are_identical_in_listing_and_session() {
+        let t = Tree::new("states");
+        t.put("user/skills/good/SKILL.md", PACKAGE);
+        t.put("repo/.codedive/skills/good/SKILL.md", GOOD);
+        t.put("user/skills/hidden/SKILL.md", "---\ndescription: secret\ndisable-model-invocation: true\n---\nmanual");
+        t.put("user/skills/off/SKILL.md", PACKAGE);
+        t.put("user/settings.json", r#"{"skills":["-skills/off","+skills/off"]}"#);
+        t.put("user/skills/broken/SKILL.md", BAD);
+        let c = t.discover();
+        let listing = c.listing(false);
+        assert!(listing.contains("off  disabled in settings"));
+        assert!(listing.contains("/repo/.codedive/skills/good/SKILL.md has the same name"));
+        assert!(listing.contains("hidden from the model (use /skill:hidden)"));
+        let json = Document::parse(&c.listing(true)).unwrap();
+        let rows = json.root().get("skills").unwrap();
+        let states: Vec<String> = rows.items().map(|v| v.get("state").unwrap().text().unwrap()).collect();
+        assert_eq!(states, vec!["invalid", "active", "shadowed", "hidden", "disabled"]);
+        let system = c.system_prompt();
+        assert!(!system.contains("secret") && !system.contains("off"));
+        assert_eq!(system.matches("<name>good</name>").count(), 1);
+        assert_eq!(c.expand("/skill:off").unwrap(), "/skill:off");
+        assert!(c.expand("/skill:hidden").unwrap().contains("manual"));
+        assert!(c.expand("/skill:good").unwrap().contains("ONLY ON INVOCATION"));
+        assert_eq!(t.discover().listing(true), c.listing(true));
+    }
+
+    #[test]
+    fn project_code_is_never_authorized_even_when_python_is_available() {
+        let t = Tree::new("trust");
+        for base in ["repo/.agents/skills/example-code", "user/skills/user-code"] {
+            t.put(&format!("{}/SKILL.md", base), PACKAGE);
+            t.put(&format!("{}/pyproject.toml", base), "");
+        }
+        t.put("repo/.agents/skills/example-code/src/example_code/__init__.py", "");
+        t.put("user/skills/user-code/src/user_code/__init__.py", "");
+        let c = t.discover();
+        let project = &c.skills()[0];
+        assert_eq!(project.origin, Origin::Project);
+        assert_eq!(project.state, State::ProjectCodeNotLoaded);
+        assert!(project.reason().contains("project Python code is not loaded"));
+        assert!(!project.can_run_python(true));
+        assert!(!project.can_run_python(false));
+        assert!(c.expand("/skill:example-code").unwrap().contains("User instructions"));
+        assert!(!c.skills()[1].can_run_python(false));
+        assert!(c.skills()[1].can_run_python(true));
+        for loaded in [true, false] {
+            for package in [true, false] {
+                for available in [true, false] {
+                    assert!(!skill_policy::can_run_python(true, loaded, package, available));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scope_settings_and_ancestor_discovery_respect_repository_boundary() {
+        let t = Tree::new("roots");
+        t.put(".agents/skills/outside/SKILL.md", PACKAGE);
+        t.put("repo/.agents/skills/parent/SKILL.md", PACKAGE);
+        t.put("repo/sub/.codedive/skills/good/SKILL.md", GOOD);
+        t.put("repo/sub/.codedive/settings.json", r#"{"skills":["-good"]}"#);
+        t.put("home/.agents/skills/good/SKILL.md", PACKAGE);
+        t.put("repo/sub/.codedive/skills/.hidden/SKILL.md", PACKAGE);
+        t.put("repo/sub/.codedive/skills/node_modules/module/SKILL.md", PACKAGE);
+        t.put("repo/sub/.codedive/skills/root.md", PACKAGE);
+        let c = Catalog::discover(&t.0.join("user"), &t.0.join("repo/sub"), &t.0.join("home"));
+        assert_eq!(c.skills().len(), 4);
+        assert!(c.expand("/skill:good").unwrap().contains("User instructions"));
+        assert!(c.system_prompt().contains("<name>parent</name>"));
+        assert!(c.system_prompt().contains("<name>root</name>"));
+    }
+
+    #[test]
+    fn references_respect_code_spans_and_first_use() {
+        let t = Tree::new("refs");
+        t.put("user/skills/good/SKILL.md", GOOD);
+        let c = t.discover();
+        for text in ["`/skill:good`", "```\n/skill:good\n```", "/skill:good,", "/skill:good/foo",
+                     "/skill: good", "path/skill:good", "/skill:unknown"] {
+            assert_eq!(c.expand(text).unwrap(), text);
+        }
+        let text = "use /skill:good and /skill:good";
+        let msg = c.expand(text).unwrap();
+        assert_eq!(msg.matches("ONLY ON INVOCATION").count(), 1);
+        assert!(msg.ends_with(text));
+        assert_eq!(c.expand(&msg).unwrap(), msg);
+    }
+
+    #[test]
+    fn template_arguments_can_invoke_a_skill_once() {
+        let t = Tree::new("compose");
+        t.put("user/skills/good/SKILL.md", GOOD);
+        t.put("user/prompts/summary.md", "Summarize $@ for $1");
+        let c = t.discover();
+        let message = c.expand("/summary use /skill:good").unwrap();
+        assert_eq!(message.matches("ONLY ON INVOCATION").count(), 1);
+        assert!(message.ends_with("</skill>\n\nSummarize use /skill:good for use"));
+        assert!(!message.contains("/summary"));
+        assert_eq!(c.expand(&message).unwrap(), message);
+    }
+
+    #[test]
+    fn only_equal_backtick_runs_end_code_spans() {
+        let t = Tree::new("runs");
+        t.put("user/skills/good/SKILL.md", GOOD);
+        let c = t.discover();
+        for text in ["`` example /skill:good ``", "a `` x ` /skill:good ``` /skill:good `` b",
+                     "``` example `` /skill:good ```", "````\n``` /skill:good\n````"] {
+            assert_eq!(c.expand(text).unwrap(), text);
+            let outside = format!("{} /skill:good", text);
+            let expanded = c.expand(&outside).unwrap();
+            assert_eq!(expanded.matches("ONLY ON INVOCATION").count(), 1);
+            assert!(expanded.ends_with(&outside));
+        }
+    }
+
+    #[test]
+    fn escaped_and_unpaired_ticks_do_not_hide_or_expose_references() {
+        let t = Tree::new("tick-escapes");
+        t.put("user/skills/good/SKILL.md", GOOD);
+        let c = t.discover();
+        for text in [r"literal \` then `` a ` /skill:good `` end", r"\` then ` /skill:good `",
+                     r"\\` /skill:good `", r"\`` /skill:good `", "``` before ` /skill:good `"] {
+            assert_eq!(c.expand(text).unwrap(), text);
+        }
+        for text in [r"` close \` /skill:good", r"`` close \`` /skill:good", "` unmatched /skill:good",
+                     "``` unmatched `` inner `` /skill:good", r"\` literal /skill:good `"] {
+            let msg = c.expand(text).unwrap();
+            assert_eq!(msg.matches("ONLY ON INVOCATION").count(), 1);
+            assert!(msg.ends_with(text));
+        }
+    }
+
+    #[test]
+    fn project_templates_win_and_interpolate_once() {
+        let t = Tree::new("templates");
+        t.put("repo/.prime/agent/prompts/do.md", "---\ndescription: 'Check: work'\nargument-hint: file\n---\n雪 $1|$2|$3|$@|$ARGUMENTS|${@:2:2}|${@:3}|$10|$$");
+        t.put("user/prompts/do.md", "wrong");
+        t.put("user/prompts/sub/no.md", "nested");
+        t.put("user/prompts/ok.md", "plain $1");
+        let c = t.discover();
+        assert_eq!(c.expand("/do 'a b' \"\" '$1'").unwrap(), "雪 a b||$1|a b  $1|a b  $1| $1|$1||$$");
+        assert_eq!(c.expand("/ok yes").unwrap(), "plain yes");
+        assert_eq!(c.expand("/no").unwrap(), "/no");
+        assert_eq!(c.expand(" /do").unwrap(), " /do");
+        assert!(c.system_prompt().contains("<prompt name=\"/do\">Check: work</prompt>"));
+    }
+
+    #[test]
+    fn disabled_templates_and_reserved_commands_do_not_override_the_user() {
+        let t = Tree::new("disabled");
+        t.put("repo/.prime/agent/prompts/do.md", "project");
+        t.put("repo/.prime/agent/prompts/skill:off.md", "not a skill");
+        t.put("repo/.prime/agent/skills/off/SKILL.md", PACKAGE);
+        t.put("repo/.prime/agent/settings.json", r#"{"prompts":["-prompts/do.md"],"skills":["-skills/off"]}"#);
+        t.put("user/prompts/do.md", "user");
+        let c = t.discover();
+        assert_eq!(c.expand("/do").unwrap(), "user");
+        assert_eq!(c.expand("/skill:off").unwrap(), "/skill:off");
+        assert!(!c.system_prompt().contains("not a skill"));
+    }
+
+    #[test]
+    fn ignores_follow_the_directory_stack() {
+        let t = Tree::new("ignored");
+        t.put("user/skills/.gitignore", "skip*/\n!skip-this\n*.md\n!SKILL.md");
+        t.put("user/skills/skip-that/SKILL.md", PACKAGE);
+        t.put("user/skills/skip-this/SKILL.md", PACKAGE);
+        t.put("user/skills/root.md", PACKAGE);
+        t.put("user/skills/a/.ignore", "nested/");
+        t.put("user/skills/a/nested/SKILL.md", PACKAGE);
+        t.put("user/skills/b/nested/SKILL.md", PACKAGE);
+        t.put("user/skills/.fdignore", "/c/ignored");
+        t.put("user/skills/c/ignored/SKILL.md", PACKAGE);
+        let c = t.discover();
+        assert_eq!(c.skills().len(), 2);
+        assert!(c.skills()[0].path.ends_with("b/nested/SKILL.md"));
+        assert_eq!(c.skills()[1].name, "skip-this");
+    }
+
+    #[test]
+    fn invocation_reads_the_current_valid_body_once() {
+        let t = Tree::new("reload");
+        let file = "user/skills/good/SKILL.md";
+        t.put(file, GOOD);
+        let c = t.discover();
+        t.put(file, PACKAGE);
+        assert!(c.expand("/skill:good").unwrap().contains("User instructions"));
+        t.put(file, BAD);
+        assert_eq!(c.expand("/skill:good").unwrap(), "/skill:good");
+        fs::remove_file(t.0.join(file)).unwrap();
+        assert_eq!(c.expand("/skill:good").unwrap(), "/skill:good");
+    }
+
+    #[test]
+    fn non_string_descriptions_cannot_claim_a_name() {
+        for token in ["42", "Null", "FALSE", "~", ".nan"] {
+            let doc = format!("---\ndescription: {}\n---\nText", token);
+            assert!(markdown::parse(&doc, "test", false).is_err());
+            let doc = format!("---\ndescription: '{}'\n---\nText", token);
+            assert!(markdown::parse(&doc, "test", false).is_ok());
+        }
+    }
+
+    #[test]
+    fn frontmatter_handles_unicode_quotes_blocks_and_line_endings() {
+        let meta = "---\nname: public\ndescription: Summary\nmetadata:\n  name: private\n  disable-model-invocation: true\n---\nbody";
+        let doc = markdown::parse(meta, "fallback", false).unwrap();
+        assert_eq!(doc.name, "public");
+        assert!(!doc.hidden);
+        let doc = markdown::parse("\u{feff}---\r\ndescription: >-\r\n  first\r\n  second\r\n---\r\n雪", "test", false).unwrap();
+        assert_eq!(doc.description, "first second");
+        assert_eq!(doc.body, "雪");
+        let doc = markdown::parse("---\ndescription: \"A # \\u2603\" # comment\n---\nx", "test", false).unwrap();
+        assert_eq!(doc.description, "A # ☃");
+        let doc = markdown::parse("---\ndescription: 'It''s: valid'\n---\nx", "test", false).unwrap();
+        assert_eq!(doc.description, "It's: valid");
+    }
+
+    #[test]
+    fn malformed_documents_fail_individually() {
+        for text in ["none", "---\nname: bad\n---\nx", "---\ndescription: missing end", BAD,
+            "---\ndescription: 'oops\n---\ny", "---\ndescription: [bad\n---\ny",
+            "---\nname: no--way\ndescription: x\n---\ny", "---\ndescription: x\n---\n ",
+            "---\ndescription: x\ndescription: y\n---\nz", "---\ndescription: x\ndisable-model-invocation: 0\n---\ny"] {
+            assert!(markdown::parse(text, "fallback", false).is_err());
+        }
+    }
+
+    #[test]
+    fn bad_bytes_and_file_limits_leave_healthy_siblings() {
+        let t = Tree::new("bytes");
+        t.put("user/skills/large/SKILL.md", &"z".repeat(MAX_FILE + 1));
+        t.put("user/skills/bad.md", "");
+        fs::write(t.0.join("user/skills/bad.md"), [255]).unwrap();
+        t.put("user/skills/good/SKILL.md", GOOD);
+        let c = t.discover();
+        assert_eq!(c.diagnostics.len(), 2);
+        assert!(c.system_prompt().contains("<name>good</name>"));
+    }
+
+    use search::{Hit, Https, Provider, websearch};
+    use std::io::{Cursor, Write};
+    use std::time::Duration;
+
+    const MARKER: &str = "test-header-only";
+
+    struct Peer {
+        host: &'static str,
+        reply: String,
+    }
+
+    struct Wire {
+        response: Cursor<Vec<u8>>,
+        request: Vec<u8>,
+        host: &'static str,
+    }
+
+    impl Https for Peer {
+        type Stream = Wire;
+        fn connect(&self, host: &str, limit: Duration) -> io::Result<Wire> {
+            assert_eq!(host, self.host);
+            assert_eq!(limit, Duration::from_secs(45));
+            if self.reply.is_empty() { return Err(io::Error::other(MARKER)); }
+            Ok(Wire { response: Cursor::new(self.reply.as_bytes().to_vec()), request: Vec::new(), host: self.host })
+        }
+    }
+
+    impl Read for Wire {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.response.read(buf) }
+    }
+
+    impl Write for Wire {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.request.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let request = std::str::from_utf8(&self.request).unwrap();
+            assert_eq!(request.matches(MARKER).count(), 1);
+            if self.host == "google.serper.dev" {
+                assert!(request.starts_with("POST /search HTTP/1.1\r\nHost: google.serper.dev\r\n"));
+                assert!(request.contains("\r\nX-API-KEY: test-header-only\r\n"));
+                let body = request.split_once("\r\n\r\n").unwrap().1;
+                assert!(request.contains(&format!("Content-Length: {}\r\n", body.len())));
+                assert_eq!(body, "{\"q\":\"q\\\"62\\n\"}");
+            } else {
+                assert!(request.starts_with("GET /v1/eco_search?query=a%20%26%20%E9%9B%AA HTTP/1.1\r\nHost: ydc-index.io\r\n"));
+                assert!(request.ends_with("\r\nX-API-Key: test-header-only\r\n\r\n"));
+            }
+            Ok(())
+        }
+    }
+
+    fn serper(reply: &str) -> Result<Vec<Hit>, String> {
+        let peer = Peer { host: "google.serper.dev", reply: reply.to_string() };
+        websearch(&peer, Provider::Serper, MARKER, "q\"62\n")
+    }
+
+    #[test]
+    fn serper_header_and_structured_results() {
+        let hits = serper("HTTP/1.1 200 OK\r\n\r\n{\"organic\":[{\"title\":\"hi\",\"link\":\"https://example.test\",\"snippet\":\"\\u2603\"}]}").unwrap();
+        assert_eq!(hits, vec![Hit { title: "hi".to_string(), url: "https://example.test".to_string(), snippet: "☃".to_string() }]);
+        assert!(serper("HTTP/1.1 200 OK\r\n\r\n{\"organic\":[]}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn eco_query_and_results() {
+        let peer = Peer { host: "ydc-index.io", reply: "HTTP/1.1 200 OK\r\n\r\n{\"results\":{\"web\":[{\"title\":\"Y\",\"url\":\"page\",\"description\":\"text\"}]}}".to_string() };
+        let hits = websearch(&peer, Provider::You, MARKER, "a & 雪").unwrap();
+        assert_eq!(hits, vec![Hit { title: "Y".to_string(), url: "page".to_string(), snippet: "text".to_string() }]);
+    }
+
+    #[test]
+    fn no_connection_for_missing_injected_or_reflected_key() {
+        let peer = Peer { host: "must not connect", reply: String::new() };
+        for provider in [Provider::Serper, Provider::You] {
+            for key in ["", "  ", "\t"] {
+                assert!(websearch(&peer, provider, key, "query").unwrap_err().contains("API key configured"));
+            }
+            assert!(websearch(&peer, provider, "abc\r\nInjected: 1", "q").is_err());
+            assert!(websearch(&peer, provider, MARKER, MARKER).is_err());
+            assert!(websearch(&peer, provider, MARKER, " ").is_err());
+        }
+    }
+
+    #[test]
+    fn status_errors_discard_body_and_location_without_redirecting() {
+        for status in [302, 400, 401, 429, 500, 503] {
+            let reply = format!("HTTP/1.1 {} {}\r\nLocation: https://example.test/{}\r\n\r\n{}", status, MARKER, MARKER, MARKER);
+            assert_eq!(serper(&reply).unwrap_err(), format!("Serper search failed (HTTP {})", status));
+        }
+    }
+
+    #[test]
+    fn untrusted_diagnostics_and_result_echoes_are_suppressed() {
+        for reply in ["", MARKER, "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\ntest-header-only",
+            "HTTP/1.1 200 OK\r\n\r\n{\"organic\":{}}",
+            "HTTP/1.1 200 OK\r\n\r\n{\"organic\":[{\"title\":\"test-header-\\u006fnly\"}]}",
+            "HTTP/1.1 200 OK\r\n\r\n{\"organic\":[null]}", "HTTP/1.1 200 OK\r\n\r\nnot json"] {
+            assert!(!serper(reply).unwrap_err().contains(MARKER));
+        }
+    }
+}
