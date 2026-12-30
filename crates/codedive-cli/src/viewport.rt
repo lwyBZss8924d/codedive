@@ -9,10 +9,11 @@ pub struct View {
     pub detached: bool,
     pub running: bool,
     pub prompt: String,
-    pub answer: String,
+    pub scroll: crate::scroll::Scroll,
     pub model: String,
     pub notice: String,
     pub window: Option<u64>,
+    pub tokens: Option<u64>,
 }
 
 fn draft_rows(prefix: &str, draft: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
@@ -48,8 +49,35 @@ fn draft_rows(prefix: &str, draft: &str, cursor: usize, width: usize) -> (Vec<St
     (lines, point)
 }
 
+// Retain the cause of an error even when the provider appends a long
+// diagnostic. Never split a cluster to fit the truncation mark.
+fn notice_rows(mut input: &str, width: usize, limit: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    while !input.is_empty() && rows.len() < limit {
+        let mut used = 0;
+        let mut at = 0;
+        let mut next = 0;
+        while at < input.len() {
+            let end = at + text::first_len(&input[at..]);
+            let glyph = &input[at..end];
+            if matches!(glyph, "\n" | "\r\n") { next = end; break; }
+            let cells = text::width(glyph);
+            if used + cells > width || (rows.len() + 1 == limit &&
+                used + cells == width && end < input.len()) { break; }
+            at = end;
+            next = at;
+            used += cells;
+        }
+        let mut line = input[..at].to_string();
+        if next < input.len() && rows.len() + 1 == limit { line.push('…'); }
+        rows.push(line);
+        input = &input[next..];
+    }
+    rows
+}
+
 impl View {
-    pub fn draw(&self, render: &mut Renderer, out: &mut Vec<u8>, size: (u16, u16),
+    pub fn draw(&mut self, render: &mut Renderer, out: &mut Vec<u8>, size: (u16, u16),
                 draft: &str, cursor: usize) -> io::Result<()> {
         let (rows, columns) = size;
         let (height, width) = (rows as usize, columns as usize);
@@ -62,23 +90,30 @@ impl View {
         let mut lines = Vec::new();
         let mut status = String::from("Codedive");
         if !self.model.is_empty() { status.push_str(&format!("  {}", self.model)); }
-        if let Some(window) = self.window { status.push_str(&format!("  context {}", window)); }
-        lines.push(status);
+        if let Some(count) = self.tokens {
+            status = match self.window {
+                Some(window) => format!("{} / {} tokens  {}", count, window, self.model),
+                None => format!("{} tokens  {}", count, self.model),
+            };
+        } else if let Some(window) = self.window { status.push_str(&format!("  context {}", window)); }
+        lines.extend(notice_rows(&status, width, 1));
         let end = if row < height - 4 { 0 } else { row + 1 - (height - 4) };
         let shown = inputs.len().saturating_sub(end).min(height - 4);
-        let mut messages = Vec::new();
-        text::append_tail(&mut messages, &self.notice, width, (height - shown - 2).min(4));
+        let messages = notice_rows(&self.notice, width, (height - shown - 2).min(4));
         let room = height - shown - messages.len() - 2;
-        let mut visible = Vec::new();
-        text::append_tail(&mut visible, &self.prompt, width, room);
-        text::append_tail(&mut visible, &self.answer, width, room);
-        let skip = visible.len().saturating_sub(room);
-        lines.extend(visible.into_iter().skip(skip));
+        let (visible, above, below) = self.scroll.visible(width, room);
+        lines.extend_from_slice(visible);
         lines.resize(height - shown - messages.len() - 1, String::new());
         lines.extend(messages);
         let label = if self.detached { "disconnected" } else if !self.ready { "opening session" }
             else if self.running { "running" } else if self.prompt.is_empty() { "0 (0%)" } else { "idle" };
-        lines.push(label.to_string());
+        let mut bar = label.to_string();
+        if above > 0 || below > 0 {
+            let detail = format!("  {} above  {} below", above, below);
+            if bar.len() + detail.len() <= width { bar.push_str(&detail); }
+            else { bar.push_str(&format!("  ↑{} ↓{}", above, below)); }
+        }
+        lines.extend(notice_rows(&bar, width, 1));
         let cursor = ((lines.len() + row - end) as u16, col as u16);
         lines.extend(inputs.into_iter().skip(end).take(shown));
         let borrowed: Vec<_> = lines.iter().map(|s| s.as_str()).collect();
@@ -90,6 +125,17 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn provider_details_cannot_displace_the_notice() {
+        let label = "incomplete: HTTP 400 context window full.";
+        let value = format!("{} {}", label, "界❤️".repeat(500));
+        let rows = notice_rows(&value, 24, 4);
+        assert!(rows.concat().starts_with(label));
+        assert!(rows.concat().ends_with('…'));
+        assert!(rows.iter().all(|line| text::width(line) <= 24));
+        assert_eq!(notice_rows("cut at token limit", 18, 1), ["cut at token limit"]);
+        assert_eq!(notice_rows("first\nsecond\nthird", 20, 2), ["first", "second…"]);
+    }
     #[test]
     fn cursor_wraps_before_wide_glyphs_and_after_full_rows() {
         for newline in ["\n", "\r\n"] {

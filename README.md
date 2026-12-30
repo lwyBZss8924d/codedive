@@ -25,7 +25,11 @@ With a local model listening on port 8080, open a terminal and run
 codedive ui --local 8080 --model example-model
 ```
 
-With the provider files below, run `codedive` on its own. Start typing as soon as `opening>` appears. The prompt changes to `ready>` once the session is attached. The first Enter waits for that connection. The screen shows the latest turn. Use the saved transcript to inspect older turns.
+With the provider files below, run `codedive` on its own. Start typing as soon as `opening>` appears. The prompt changes to `ready>` once the session is attached. The first Enter waits for that connection.
+
+While an answer streams, you can type the next draft or scroll through the loaded conversation. Headings, list items and fenced code have a simple text layout. The screen labels provider reasoning and shows proposed tool arguments as text. Tool execution is unavailable in this build. A failed or interrupted turn shows an incomplete notice. A token limit has a separate warning.
+
+After a response with usage data, the top line shows the latest token count and, when available, the model's context window. A new connection starts with the current turn. Use the saved transcript for earlier turns.
 
 | Key | Effect |
 | --- | --- |
@@ -35,6 +39,7 @@ With the provider files below, run `codedive` on its own. Start typing as soon a
 | Ctrl+C | Cancel an active answer, keep unsent text or exit an idle chat with an empty draft. |
 | Ctrl+Z and then `fg` | Suspend the foreground job and restore its screen. Use Ctrl+_ for undo. |
 | Ctrl+D on an empty draft | Leave the chat running in the background. |
+| Page Up or Page Down | Move through loaded rows. Return to the bottom to follow new output. |
 
 When a manager already exists, its launch settings stay in effect. The terminal checks explicit provider, model, base URL, thinking, system prompt and offline constraints before sending any input. If the manager or worker conflicts with your selection, the draft stays offline. Use a separate private state directory and socket for a different configuration. You can also stop the old manager after checking its active sessions.
 
@@ -112,7 +117,7 @@ The first output line gives the session ID, process ID and local Unix socket. In
 ```
 
 * `accepted` identifies a turn whose prompt was saved. `queued` gives a position in the in-memory queue by turn number. Each submission gets a distinct number, even when two clients send the same text. At most 32 turns wait behind the current turn. Check for `error` or a later `refused` event.
-* `start` begins a new answer. Append the text in each `delta`. A `done` event includes the save status, any error and the truncation flag. A failed answer remains in the local log but stays out of future requests. Its user prompt remains part of the conversation.
+* `start` begins a new answer. Append the text in each `delta`. Keep `thinking` text and `tool` previews separate from the answer. A `done` event includes the save status, any error, the truncation flag and the token count if known. A failed answer remains in the local log but stays out of future requests. Its user prompt remains part of the conversation.
 * A `snapshot` replaces your view through its `seq`. It carries the current prompt and answer, queue size and the latest saved completion number (`completedSeq`). Apply subsequent events in sequence. Slow readers can receive a fresh snapshot. Disconnecting leaves the turn running. Reconnect to the same socket while the process is live.
 * Send `{"type":"cancel","turn":1}` to cancel a pending turn by number. Send `{"type":"shutdown"}` when the session is idle to close it.
 * A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. Unfinished turns and queued prompts can be lost if it is killed.
@@ -179,6 +184,8 @@ bun crates/codedive-cli/probe/early.ts "$bin"
 bun crates/codedive-cli/probe/terminal-options.ts "$bin"
 bun crates/codedive-cli/probe/typing.ts "$bin" --extended
 bun crates/codedive-cli/probe/guard.ts "$bin" --extended
+bun crates/codedive-cli/probe/scroll.ts "$bin" --extended
+bun crates/codedive-cli/probe/slow.ts "$bin"
 ```
 
 Run the manager crash probes inside a disposable Linux container with an init process, a private PID namespace and read-only `/sys`. Run `bun crates/codedive-cli/probe/door-race.ts "$bin" --early-bind` directly under that init to check delayed socket readiness and response loss. A read-only list retries once if the connection closes without any reply bytes. A partial response or a failed mutation requires explicit reconciliation. Use `bun crates/codedive-cli/probe/door.ts "$bin" --extended` and `bun crates/codedive-cli/probe/restart.ts "$bin"`. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).

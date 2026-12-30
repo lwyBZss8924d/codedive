@@ -27,6 +27,12 @@ pub fn failure(message: &str) -> Line {
     line(format!("{{\"type\":\"error\",\"message\":{}}}", quote(message)))
 }
 
+fn tokens(raw: Option<&str>) -> Option<u64> {
+    let doc = Document::parse(raw?).ok()?;
+    let count = |name| doc.root().get(name).and_then(|n| n.unsigned());
+    count("total_tokens").or_else(|| count("prompt_tokens")?.checked_add(count("completion_tokens")?))
+}
+
 struct Prompt { id: u64, text: String }
 
 pub struct Chat {
@@ -38,6 +44,10 @@ pub struct Chat {
     current: u64,
     prompt: String,
     text: String,
+    thinking: String,
+    tools: String,
+    tokens: Option<u64>,
+    truncated: bool,
     sequence: u64,
     completed: u64,
     last_error: Option<String>,
@@ -56,6 +66,7 @@ impl Chat {
         Ok(Self {
             id, settings: Arc::new(settings), log, queue: VecDeque::new(), next: 1,
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
+            thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
             completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None,
             warning: None, closing: false,
         })
@@ -81,10 +92,17 @@ impl Chat {
         line(format!(concat!("{{\"type\":\"snapshot\",\"seq\":{},\"id\":{},\"pid\":{},",
             "\"completedSeq\":{},\"lastError\":{},\"route\":{},",
             "\"state\":\"{}\",\"turn\":{},\"queued\":{},\"model\":{},\"provider\":{},",
+            "\"thinking\":{},\"tools\":{},\"tokens\":{},\"truncated\":{},",
             "\"prompt\":{},\"text\":{},\"warning\":{}}}"),
             self.sequence, quote(&self.id), std::process::id(), self.completed, error, self.settings.worker_route(), state,
             self.current, self.queue.len(),
-            quote(&self.settings.model), quote(&self.settings.provider), quote(&self.prompt), quote(&self.text), warning))
+            quote(&self.settings.model), quote(&self.settings.provider),
+            quote(&self.thinking), quote(&self.tools), self.token_count(), self.truncated,
+            quote(&self.prompt), quote(&self.text), warning))
+    }
+
+    fn token_count(&self) -> String {
+        self.tokens.map_or_else(|| "null".to_string(), |n| n.to_string())
     }
 
     fn emit(&mut self, kind: &str, turn: u64, fields: &str) {
@@ -181,6 +199,10 @@ impl Chat {
         self.current = prompt.id;
         self.prompt = prompt.text.clone();
         self.text.clear();
+        self.thinking.clear();
+        self.tools.clear();
+        self.truncated = false;
+        self.last_error = None;
         self.emit("start", prompt.id, &format!(",\"prompt\":{}", content));
         match Feed::start(self.settings.clone(), body) {
             Ok(feed) => self.feed = Some(feed),
@@ -212,6 +234,10 @@ impl Chat {
         let Some(feed) = &mut self.feed else { return Ok(()); };
         match feed.read()? {
             Update::Wait => {}
+            Update::Thinking(piece) => {
+                self.thinking.push_str(&piece);
+                self.emit("thinking", self.current, &format!(",\"text\":{}", quote(&piece)));
+            }
             Update::Text(text) => {
                 if !text.is_empty() {
                     self.text.push_str(&text);
@@ -223,6 +249,10 @@ impl Chat {
             }
             Update::End(reply) => {
                 self.feed = None;
+                if !reply.tools.is_empty() {
+                    self.tools = reply.tools.clone();
+                    self.emit("tool", self.current, &format!(",\"text\":{}", quote(&self.tools)));
+                }
                 self.saving = Some(if reply.error.is_none() && reply.text != self.text {
                     Reply::failed("incomplete provider worker stream")
                 } else { reply });
@@ -249,8 +279,10 @@ impl Chat {
             self.retry = None;
             let reply = self.saving.take().ok_or_else(|| io::Error::other("missing completed answer"))?;
             let error = reply.error.as_ref().map_or_else(|| String::from("null"), |s| quote(s));
-            self.emit("done", self.current, &format!(",\"saved\":true,\"error\":{},\"truncated\":{}",
-                                                    error, reply.truncated));
+            self.tokens = tokens(reply.usage.as_deref());
+            self.truncated = reply.truncated;
+            self.emit("done", self.current, &format!(",\"saved\":true,\"error\":{},\"truncated\":{},\"tokens\":{}",
+                                                    error, reply.truncated, self.token_count()));
             self.completed = self.sequence;
             self.last_error = reply.error;
             self.advance();
