@@ -2,7 +2,9 @@
 
 Run the [frozen protocol](../c01-scorer/protocol.json) with Bun 1.3.14 and native PTYs. The harness uses only Bun and operating system facilities. Use Linux x86-64 for matched measurements. macOS is useful for development and replay.
 
-The tests compile a small mock client once in a temporary directory with `cc`. They use CommonCrypto on macOS and OpenSSL development headers and `libcrypto` on Linux. The two independent synthetic runs can execute concurrently. Each still measures all 33 blocks with real PTYs and fresh processes.
+The tests compile a small mock client once in a temporary directory with `cc`. They use CommonCrypto on macOS and OpenSSL development headers and `libcrypto` on Linux. Tests run sequentially, including two full 33-block comparisons with real PTYs and fresh processes. Only these comparisons inject latency. The slower mock Prime waits 65 ms for cold start and 16 ms for warm actions. The slower mock Codedive waits 4 ms. Throughput divides that delay across 25 selections per client.
+
+Each score-withholding test runs one faulty trial and substitutes it into a copy of a complete control run. Running just these tests builds one shared control with zero added latency.
 
 ```sh
 bun test bench/c01-runner/runner.test.ts bench/c01-scorer/score.test.ts
@@ -69,7 +71,9 @@ Each 120×36 PTY has its own persistent screen. The runner applies cursor moveme
 
 For a client that displays a real job PID, use `[job:<pid>:running]`. For Prime, supply both `jobCommand` and `jobProcess` as above. The runner types the command and Enter before detach, finds a single new daemon descendant with that executable name and checks its PID and process start time. This works when the fresh client omits job status. A saved job label alone is insufficient. Process checks run outside the measured attach interval.
 
-During reconnect and throughput, the screen can retain one session marker and one tail marker for the open session while the footer, command echo or roster changes. The runner tracks new marker writes separately from the visible grid. A repeated response, a second copy on screen or a foreign marker fails the trial. All four throughput clients must stay alive through the shared endpoint. The runner checks queued output and process status even for clients already at 25 completions.
+Cold, TUI and switch views can display one matching `[session:<key>]` and `[tail:<key>]` pair for the active session. Throughput accepts an initial pair before the start barrier, but a preloaded `c01-NNN` target fails the trial. After the barrier only the requested target can become the next active session.
+
+The runner tracks new marker writes separately from the visible grid. In reconnect and throughput, a command or roster input can scroll and redraw the already open transcript. A second attach or selection response without new input, a second copy of a marker, or a foreign key fails the trial. All four throughput clients must stay alive through the shared endpoint. The runner checks queued output and process status even for clients already at 25 completions.
 
 ## Interpretation
 
@@ -77,7 +81,7 @@ The runner keeps all 330 rows across three warmups and 30 measured pairs. Codedi
 
 Resource figures include setup. Linux uses process statistics and macOS uses libproc. The runner samples aggregate RSS and each process's own CPU time every 100 ms, retaining descendants by PID and start time across launcher exits. It reports the larger of two CPU estimates. One sums sampled self time. The other combines the roots' final resource usage, which can include reaped children, with samples from workers still alive after the roots exit. Short-lived workers and brief RSS peaks can escape sampling.
 
-Keep workers within the trial's process groups and private working directories. On success and failure the runner scans for detached workers in the trial directory, stops the process tree and rescans before starting another trial. A cleanup failure stops the series.
+Keep workers within the trial's process groups and private working directories. On success and failure the runner scans for detached workers in the trial directory, stops the process tree and rescans before starting another trial. The cleanup loop has a five-second deadline. A cleanup failure stops the series.
 
 The manifest records hashes of the command executables, harness and fixtures. With a launcher, retain the underlying product hashes separately. The pinned Prime release digest, source identities, allocation and parity are operator declarations. A score cannot establish their provenance or independent acceptance. The offline tests exercise both directions of the threshold and failure handling. Their timings describe mock clients only.
 

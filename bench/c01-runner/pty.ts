@@ -251,7 +251,7 @@ class Processes {
       live = [...this.owned.values()];
     }
     const count = live.length;
-    const end = now() + 1e9;
+    const end = now() + 5_000_000_000;
     for (const child of this.children) {
       if (child.exitCode === null && !child.signalCode) signal(child.pid);
       child.terminal?.close();
@@ -464,7 +464,6 @@ export class TerminalScreen {
   }
 
   private csi(final: string, reply?: (answer: string) => void) {
-    if (this.printed && final !== "m") this.printed += "\n";
     if (this.params === "?" && final === "u" && !this.answered) {
       this.answered = true;
       reply?.("\x1b[?7u\x1b[?62;c");
@@ -476,6 +475,7 @@ export class TerminalScreen {
           this.sync = on;
           if (!on) this.flush();
         } else if (mode === "1049" && on !== !!this.main) {
+          if (this.printed) this.printed += "\n";
           if (on) {
             this.main = this.grid;
             this.grid = new Grid();
@@ -495,6 +495,7 @@ export class TerminalScreen {
     const [a, b] = this.params.split(";").map(Number);
     const n = a || 1;
     const g = this.grid;
+    const { x, y } = g;
     switch (final) {
       case "H": case "f": g.move((b || 1) - 1, n - 1); break;
       case "G": g.move(n - 1, g.y); break;
@@ -516,6 +517,8 @@ export class TerminalScreen {
         if (a <= 2) this.dirty = true;
         break;
     }
+    // Readdressing the next cell leaves a contiguous marker write intact.
+    if (this.printed && (g.x !== x || g.y !== y || "X@PLMJK".includes(final))) this.printed += "\n";
   }
 }
 
@@ -531,7 +534,9 @@ function extraMarker(text: string, key: string) {
 }
 
 class Screen {
+  private mode: "view" | "initial" | "strict";
   private shown?: string;
+  private repaint?: string;
   private frames: Frame[] = [];
   private wake?: () => void;
   private failure?: Error;
@@ -542,7 +547,8 @@ class Screen {
   });
   readonly child: Bun.Subprocess;
 
-  constructor(command: string[], cwd: string, env: Record<string, string>, private abort: AbortSignal) {
+  constructor(command: string[], cwd: string, env: Record<string, string>, private abort: AbortSignal, scenario: Scenario) {
+    this.mode = scenario === "reconnect" ? "strict" : scenario === "throughput" ? "initial" : "view";
     // A fresh explicit PTY avoids Bun's expensive inline terminal setup under load.
     const terminal = new Bun.Terminal({
       cols, rows,
@@ -578,10 +584,27 @@ class Screen {
 
   private validate({ text, printed }: Frame, expected?: string) {
     if (!printed && !tailMarker.test(text)) return;
-    if (!printed && this.shown && !extraMarker(text, this.shown)) return;
+    if (this.mode !== "strict") {
+      const key = text.match(/\[session:([^\s[\]]+)\]/)?.[1];
+      if (!key || !hasTail(text, key) || extraMarker(text, key) || extraMarker(printed, key) ||
+          (this.mode === "initial" && /^c01-\d{3}$/.test(key))) throw new TrialError("unexpected extra tail");
+      this.shown = key;
+      return;
+    }
+    // A command or roster input can move the open transcript. A new response cannot repaint itself.
+    if (this.shown && (!printed || (!expected && this.repaint === this.shown)) &&
+        !extraMarker(text, this.shown) && !extraMarker(printed, this.shown)) return;
     if (!expected || this.shown === expected) throw new TrialError("unexpected extra tail");
     if (extraMarker(text, expected) || extraMarker(printed, expected)) throw new TrialError("wrong session or tail");
-    if (hasTail(text, expected)) this.shown = expected;
+    if (hasTail(text, expected)) {
+      this.shown = expected;
+      this.repaint = undefined;
+    }
+  }
+
+  startThroughput() {
+    this.checkPending();
+    this.mode = "strict";
   }
 
   checkPending() {
@@ -594,6 +617,7 @@ class Screen {
   send(keys: string) {
     this.abort.throwIfAborted();
     this.checkPending();
+    this.repaint = this.shown;
     this.terminal.input();
     this.child.terminal!.write(keys);
   }
@@ -657,7 +681,7 @@ export async function drive(
   const attach = (index = 0) => {
     cancel.signal.throwIfAborted();
     const command = args(client.client_args?.[scenario] ?? ["--daemon-socket", "{socket}"]);
-    const screen = new Screen(command, cwd, { ...variables, C01_CLIENT: String(index) }, cancel.signal);
+    const screen = new Screen(command, cwd, { ...variables, C01_CLIENT: String(index) }, cancel.signal, scenario);
     processes.children.push(screen.child);
     return screen;
   };
@@ -695,6 +719,7 @@ export async function drive(
       details.wrong_session_checks_passed = false;
       const clients = counts.map((_, i) => attach(i));
       await Promise.all(clients.map(screen => screen.wait(ready)));
+      for (const screen of clients) screen.startThroughput();
       started = now();
       const exits = clients.map(screen => screen.child.exited.then(() => { throw new TrialError("early PTY exit"); }));
       const work = clients.map(async (screen, i) => {
@@ -811,7 +836,7 @@ export async function drive(
       if (!usage.tree_samples) issues.push("missing process tree sample");
     } catch (error) {
       issues.push("process cleanup failed");
-      if (error instanceof TrialError && error.message !== issues[0]) issues.push(error.message);
+      if (error instanceof TrialError && !issues.includes(error.message)) issues.push(error.message);
     }
   }
   return { started_ns: started - origin, elapsed_ns: elapsed, ...details, issues };

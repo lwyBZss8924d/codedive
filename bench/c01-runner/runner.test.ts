@@ -9,7 +9,22 @@ import { TerminalScreen } from "./pty";
 import { fresh, freezeCatalog, runBenchmark, runTrial, type Config } from "./runner";
 
 const root = mkdtempSync(join(tmpdir(), "c01-test-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+const sentinels: string[] = [];
+let checkAfter = 0;
+function watchForSurvivor(path: string) {
+  sentinels.push(path);
+  checkAfter = Bun.nanoseconds() + 1_000_000_000;
+}
+afterAll(async () => {
+  try {
+    // Leave the sentinels armed during later trials, including in filtered runs.
+    const remaining = checkAfter - Bun.nanoseconds();
+    if (remaining > 0) await Bun.sleep(Math.ceil(remaining / 1e6));
+    for (const path of sentinels) expect(existsSync(path)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 const bundle = join(root, "models.bundled.json");
 const fixtures = join(root, "medium");
 const mock = join(root, "mock");
@@ -179,6 +194,8 @@ int main(int argc, char **argv) {
     delay = atoi(argv[1]);
     fault = argv[2];
     scenario = getenv("C01_SCENARIO");
+    // Cold includes process startup. A shorter delay suffices for warm actions.
+    if (!IS("cold") && delay > 16000) delay = 16000;
     assert(strlen(getenv("C01_SOCKET")) < sizeof addr.sun_path);
     strcpy(addr.sun_path, getenv("C01_SOCKET"));
     if (!getenv("C01_CLIENT")) daemon_loop(argv[3]);
@@ -220,6 +237,11 @@ int main(int argc, char **argv) {
     if (FAULT("disconnected")) close(fd);
     assert(access("src/path.txt", R_OK) == 0);
     char text[200];
+    const char *ready = "0 (0%)";
+    if (FAULT("initial") || FAULT("intruder")) ready = "[session:initial][tail:initial]0 (0%)";
+    if (FAULT("mismatch")) ready = "[session:a][tail:b]0 (0%)";
+    if (FAULT("multiple")) ready = "[session:a][tail:a][tail:a]0 (0%)";
+    if (FAULT("prefilled")) ready = "[session:c01-000][tail:c01-000]0 (0%)";
     if (IS("reconnect")) {
         if (client && delay) usleep(delay);
         snprintf(text, sizeof text, "%s[session:reconnect][event:1]%s[job:%d:running][tail:reconnect]ready>",
@@ -229,13 +251,14 @@ int main(int argc, char **argv) {
             snprintf(text, sizeof text, "[event:1][job:%d:running]ready>", job);
         }
         if (FAULT("static") || FAULT("command")) {
-            frame("[session:reconnect][event:1][job:build:running][tail:reconnect]");
+            frame("\033[30;1H[session:reconnect][event:1][job:build:running][tail:reconnect]");
             fputs(BEGIN "\033[34;1Hready>" END, stdout);
         } else frame(text);
         if (client && FAULT("repeat")) frame(text);
         if (!client && FAULT("command")) {
             expect_keys("!sleep 777\r");
-            fputs(BEGIN "\033[35;1H!sleep 777" END BEGIN "\033[36;1Hrunning" END, stdout);
+            fputs(BEGIN "\033[30;1H\033[2K\033[28;1H[session:reconnect][event:1][job:build:running][tail:reconnect]"
+                  "\033[35;1H!sleep 777" END BEGIN "\033[36;1Hrunning" END, stdout);
             assert(write(fd, "!", 1) == 1);
         }
         if (FAULT("appended")) fputs(BEGIN "\033[2;1H[tail:reconnect]" END, stdout);
@@ -243,11 +266,11 @@ int main(int argc, char **argv) {
         if (!client) { expect_keys("\004"); return 0; }
     } else if (IS("cold")) {
         if (delay) usleep(delay);
-        frame("0 (0%)");
+        frame(ready);
     } else if (IS("tui")) {
         if (FAULT("bare") || FAULT("unrelated-highlight") || FAULT("highlight"))
             frame("0 (0%)\033[2;1Hsrc/");
-        else frame(FAULT("stale") || FAULT("deselect") ? "0 (0%)\033[2;1H> src/" : "0 (0%)");
+        else frame(FAULT("stale") || FAULT("deselect") ? "0 (0%)\033[2;1H> src/" : ready);
         expect_keys("@");
         if (FAULT("orphan")) orphan(argv[3]);
         if (FAULT("reaped") || FAULT("detached")) cpu_worker(FAULT("detached"));
@@ -264,11 +287,24 @@ int main(int argc, char **argv) {
         if (FAULT("timeout")) pause();
         if (delay) usleep(delay);
         if (!FAULT("plain")) fputs(END, stdout);
+        if (FAULT("stale") || FAULT("erased") || FAULT("bare") || FAULT("unrelated-highlight") || FAULT("deselect")) {
+            // Wait for the terminal to consume the invalid frame before closing the PTY.
+            fputs("\033[?u", stdout);
+            expect_keys("\033[?7u\033[?62;c");
+            return 0;
+        }
     } else {
-        frame(IS("switch") ? "corpus switch marker a 2a" : "0 (0%)");
+        if (IS("switch")) frame(FAULT("initial") ? "[session:switch-a][tail:switch-a]corpus switch marker a 2a" :
+                                                    "corpus switch marker a 2a");
+        else frame(ready);
         for (int i = 0; i < 25; i++) {
             expect_keys("\033[D");
-            if (FAULT("sticky") && i) fputs(BEGIN "\033[36;1Hnavigate" END, stdout);
+            if (FAULT("overprint") && i) printf(BEGIN "%s" CLEAR "%sInactive (102)" END, text, text);
+            else if (FAULT("intruder")) frame("[session:other][tail:other]Inactive (102)");
+            else if (FAULT("initial") && IS("throughput")) {
+                if (i) printf(BEGIN CLEAR "\033[5;1H%s\033[36;1HInactive (102)" END, text);
+                else frame("[session:initial][tail:initial]Inactive (102)");
+            } else if (FAULT("sticky") && i) fputs(BEGIN "\033[36;1Hnavigate" END, stdout);
             else frame(FAULT("sticky") ? "navigate" : "Inactive (102)");
             if (FAULT("sticky")) expect_keys("\025");
             if (IS("switch")) {
@@ -276,7 +312,8 @@ int main(int argc, char **argv) {
                 frame("switch target zqmark");
                 expect_keys("\r");
                 if (delay) usleep(delay);
-                frame(FAULT("switch") ? "corpus switch marker b 2aa" : "\033[10;1Hcorpus switch marker b 2a\033[36;1HLeft");
+                if (FAULT("initial")) frame("[session:switch-b][tail:switch-b]corpus switch marker b 2a");
+                else frame(FAULT("switch") ? "corpus switch marker b 2aa" : "\033[10;1Hcorpus switch marker b 2a\033[36;1HLeft");
                 break;
             }
             int id = 25 * client + i;
@@ -301,6 +338,7 @@ int main(int argc, char **argv) {
                 if (FAULT("unfinished")) fputs(BEGIN "\033[2;1H[tail:other]", stdout);
                 if (FAULT("late") || exiting) usleep(20000);
                 if (FAULT("double")) frame(text);
+                if (FAULT("split")) frame("[session:\033[1;10Hc01-024][tail:\033[1;24Hc01-024]");
                 if (FAULT("late") || FAULT("final")) frame("[session:wrong][tail:wrong]");
                 if (FAULT("late") || exiting) {
                     FILE *release = fopen("released", "w");
@@ -323,12 +361,12 @@ function client(delayUs: number, fault = "none") {
   return { command: [mock, String(delayUs), fault] };
 }
 
-function config(fastCandidate: boolean): Config {
+function config(prime = client(0), codedive = client(0)): Config {
   return {
     environment_id: "mock-pty", seed: 42, fixtures, bundle,
     codedive_source_sha: "2".repeat(40), prime_release_sha256: primeReference.releaseSha256,
     functional_parity_passed: true,
-    prime: client(fastCandidate ? 65_000 : 0), codedive: client(fastCandidate ? 0 : 4000),
+    prime, codedive,
   };
 }
 
@@ -437,7 +475,7 @@ test("screen waits for plain output to settle and never publishes an unfinished 
 for (const scenario of ["tui", "switch"] as const) {
   test("cursor-addressed " + scenario + " rows on a real PTY", async () => {
     for (const mode of ["synchronized", "plain"]) {
-      const row = await runTrial(config(true), "codedive", client(0, mode), scenario, Bun.nanoseconds(), 3000);
+      const row = await runTrial(config(), "codedive", client(0, mode), scenario, Bun.nanoseconds(), 3000);
       expect(row).toMatchObject({ status: "pass", issues: [] });
     }
   }, 10_000);
@@ -459,72 +497,81 @@ test("wall-clock checks reject future, expired and reversed ages even with a fre
     for (const [start, end] of [[-1, 0], [3600000, 3600001], [0, -1], [1, 3600000], [5, 4]]) {
       let reads = 0;
       Date.now = () => snapshot.fetchedAt + (reads++ === 0 ? start : end);
-      const row = await runTrial(config(true), "prime", client(0), "tui", Bun.nanoseconds(), 3000, snapshot);
+      const row = await runTrial(config(), "prime", client(0), "tui", Bun.nanoseconds(), 3000, snapshot);
       expect(row).toMatchObject({ status: "fail", catalog_age_ms_at_start: start, catalog_age_ms_at_end: end });
     }
   } finally { Date.now = clock; }
 }, 10_000);
 
 for (const [scenario, fault, reason] of [
-  ["tui", "stale", "timeout"], ["tui", "erased", "timeout"],
-  ["tui", "bare", "timeout"], ["tui", "unrelated-highlight", "timeout"], ["tui", "deselect", "timeout"],
+  ["tui", "stale", "early PTY exit"], ["tui", "erased", "early PTY exit"],
+  ["tui", "bare", "early PTY exit"], ["tui", "unrelated-highlight", "early PTY exit"], ["tui", "deselect", "early PTY exit"],
   ["throughput", "exit24", "early PTY exit"], ["throughput", "exit25", "early PTY exit"],
   ["throughput", "exit0", "early PTY exit"],
   ["throughput", "appended", "unexpected extra tail"], ["throughput", "unfinished", "unexpected extra tail"],
   ["throughput", "final", "unexpected extra tail"], ["throughput", "double", "unexpected extra tail"],
+  ["throughput", "split", "unexpected extra tail"], ["throughput", "overprint", "unexpected extra tail"],
   ["throughput", "late", "unexpected extra tail"],
+  ["throughput", "prefilled", "unexpected extra tail"], ["throughput", "intruder", "unexpected extra tail"],
+  ["cold", "mismatch", "unexpected extra tail"], ["tui", "multiple", "unexpected extra tail"],
   ["cold", "dead", "missing live daemon attachment"], ["cold", "disconnected", "missing live daemon attachment"],
   ["cold", "unrelated", "missing live daemon attachment"],
   ["reconnect", "appended", "unexpected extra tail"], ["reconnect", "foreign", "unexpected extra tail"],
   ["reconnect", "repeat", "unexpected extra tail"], ["reconnect", "vanished", "wrong session or tail"],
   ["reconnect", "static", "no live job under daemon"], ["reconnect", "replace", "reconnect discontinuity"],
 ] as const) {
-  test.concurrent("rejects " + scenario + " / " + fault, async () => {
-    const row = await runTrial(config(true), "prime", client(0, fault), scenario, Bun.nanoseconds(),
-      scenario === "tui" ? 500 : 5000);
-    expect(row).toMatchObject({ status: reason === "timeout" ? "timeout" : "fail", issues: [reason], surviving_processes: 0 });
+  test("rejects " + scenario + " / " + fault, async () => {
+    const row = await runTrial(config(), "prime", client(0, fault), scenario, Bun.nanoseconds(), 5000);
+    expect(row).toMatchObject({ status: "fail", issues: [reason], surviving_processes: 0 });
     if (scenario === "throughput") expect(row).toHaveProperty("wrong_session_checks_passed", false);
   }, 10_000);
 }
 
-test.concurrent("a new menu or highlighting the existing bare candidate makes it actionable", async () => {
+test("a new menu or highlighting the existing bare candidate makes it actionable", async () => {
   for (const mode of ["menu", "highlight"]) {
-    const row = await runTrial(config(true), "prime", client(0, mode), "tui", Bun.nanoseconds(), 3000);
+    const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 3000);
     expect(row).toMatchObject({ status: "pass", issues: [] });
   }
 });
 
-test.concurrent("Prime-style sticky search and footer redraws preserve just the current tail", async () => {
+test("Prime-style sticky search and footer redraws preserve just the current tail", async () => {
   const adapter = { ...client(0, "sticky"), clear: "\x15", roster: "navigate" };
   for (const scenario of ["throughput", "switch"] as const) {
-    const row = await runTrial(config(true), "prime", adapter, scenario, Bun.nanoseconds(), 5000);
+    const row = await runTrial(config(), "prime", adapter, scenario, Bun.nanoseconds(), 5000);
     expect(row).toMatchObject({ status: "pass", issues: [] });
   }
 }, 12_000);
 
-test.concurrent("a new job survives command echo, footer redraws and both reconnect boundaries", async () => {
+test("Codedive initial views, roster repaints and selected session pairs", async () => {
+  for (const scenario of ["cold", "tui", "switch", "throughput"] as const) {
+    const row = await runTrial(config(), "codedive", client(0, "initial"), scenario, Bun.nanoseconds(), 5000);
+    expect(row).toMatchObject({ scenario, status: "pass", issues: [] });
+    if (scenario === "throughput") expect(row).toHaveProperty("verified_completions_per_client", [25, 25, 25, 25]);
+  }
+}, 25_000);
+
+test("a new job survives transcript scroll, footer redraws and both reconnect boundaries", async () => {
   const adapter = { ...client(0, "command"), path: host.PATH, jobCommand: "!sleep 777", jobProcess: "sleep" };
-  const row = await runTrial(config(true), "prime", adapter, "reconnect", Bun.nanoseconds(), 3000);
+  const row = await runTrial(config(), "prime", adapter, "reconnect", Bun.nanoseconds(), 3000);
   expect(row).toMatchObject({ status: "pass", session_integrity_passed: true, surviving_processes: 0 });
   expect(row).toHaveProperty("job_pid");
   expect(row).toHaveProperty("job_start");
 });
 
-test.concurrent("successful teardown discovers an unsampled detached worker before the next trial", async () => {
+test("successful teardown discovers an unsampled detached worker before the next trial", async () => {
   const sentinel = join(root, "orphan-survivor");
   const adapter = client(0, "orphan");
   adapter.command.push(sentinel);
-  const row = await runTrial(config(true), "prime", adapter, "tui", Bun.nanoseconds(), 5000);
-  expect((await runTrial(config(true), "prime", client(0), "tui", Bun.nanoseconds(), 3000)).status).toBe("pass");
-  await Bun.sleep(900);
-  expect(existsSync(sentinel)).toBe(false);
+  const row = await runTrial(config(), "prime", adapter, "tui", Bun.nanoseconds(), 5000);
+  expect((await runTrial(config(), "prime", client(0), "tui", Bun.nanoseconds(), 3000)).status).toBe("pass");
+  watchForSurvivor(sentinel);
   expect(row).toMatchObject({ status: "pass", surviving_processes: 0 });
   expect(Number(Reflect.get(row, "tracked_descendants"))).toBeGreaterThanOrEqual(1);
 }, 12_000);
 
 for (const mode of ["reaped", "detached"]) {
-  test.concurrent("counts a 500 ms CPU worker once when " + mode, async () => {
-    const row = await runTrial(config(true), "prime", client(0, mode), "tui", Bun.nanoseconds(), 20_000);
+  test("counts a 500 ms CPU worker once when " + mode, async () => {
+    const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 20_000);
     expect(row).toMatchObject({ status: "pass", tracked_descendants: 1, surviving_processes: 0 });
     const cpu = Number(Reflect.get(row, "cpu_ns"));
     expect(cpu).toBeGreaterThan(400_000_000);
@@ -532,23 +579,22 @@ for (const mode of ["reaped", "detached"]) {
   }, 25_000);
 }
 
-test.concurrent("cleanup retains a detached daemon after an immediate or delayed cold launcher crash", async () => {
+test("cleanup retains a detached daemon after an immediate or delayed cold launcher crash", async () => {
   const sentinel = join(root, "survivor");
   for (const fault of ["instant", "crash"]) {
     const adapter = client(0, fault);
     adapter.command.push(sentinel);
-    const row = await runTrial(config(true), "prime", adapter, "cold", Bun.nanoseconds(), 3000);
+    const row = await runTrial(config(), "prime", adapter, "cold", Bun.nanoseconds(), 3000);
     expect(row).toMatchObject({ status: "fail", issues: ["early PTY exit"], tracked_descendants: 1, surviving_processes: 0 });
   }
-  expect((await runTrial(config(true), "prime", client(0), "tui", Bun.nanoseconds(), 3000)).status).toBe("pass");
-  await Bun.sleep(900);
-  expect(existsSync(sentinel)).toBe(false);
+  expect((await runTrial(config(), "prime", client(0), "tui", Bun.nanoseconds(), 3000)).status).toBe("pass");
+  watchForSurvivor(sentinel);
 }, 10_000);
 
-test.concurrent("CLI retains the successful prefix and a failed allocation when the temporary parent vanishes", async () => {
+test("CLI retains the successful prefix and a failed allocation when the temporary parent vanishes", async () => {
   const parent = join(root, "temporary");
   mkdirSync(parent);
-  const candidate = config(true);
+  const candidate = config();
   candidate.codedive = client(0, "allocation");
   candidate.codedive.command.push(parent, parent + "-moved");
   const file = join(root, "allocation.json");
@@ -578,22 +624,20 @@ const failures = [
   ["throughput", "wrong", { wrong_session_checks_passed: false, issues: ["wrong session or tail"] }],
 ] as const;
 
-// Keep a complete passing control for the negative cases, including when tests run in isolation.
-let control: Promise<Awaited<ReturnType<typeof runBenchmark>>> | undefined;
-function fastRun() {
-  return control ??= (async () => {
-    writeFileSync(configPath, JSON.stringify(config(true)));
-    const child = Bun.spawn([process.execPath, runner, "--config", configPath, "--out", output, "--score", report],
-      { stderr: "inherit" });
-    expect(await child.exited).toBe(0);
-    return Bun.file(output).json();
-  })();
-}
-
-// Only independent synthetic series overlap. Each runner still executes every arm serially.
+// Reuse a complete series for the single-trial fault checks below.
+let control: Awaited<ReturnType<typeof runBenchmark>> | undefined;
 for (const fast of [true, false]) {
-  test.concurrent("33 paired blocks, " + (fast ? "faster" : "slower") + " mock Codedive", async () => {
-    const observations = fast ? await fastRun() : await runBenchmark(config(false));
+  test("33 paired blocks, " + (fast ? "faster" : "slower") + " mock Codedive", async () => {
+    let observations;
+    if (fast) {
+      writeFileSync(configPath, JSON.stringify(config(client(65_000))));
+      const child = Bun.spawn([process.execPath, runner, "--config", configPath, "--out", output, "--score", report],
+        { stderr: "inherit" });
+      expect(await child.exited).toBe(0);
+      observations = await Bun.file(output).json();
+    } else {
+      observations = await runBenchmark(config(client(0), client(4000)));
+    }
     const result = scoreObservations(observations);
     if (result.status !== "scored") throw new Error(result.reason);
     console.log("Mock paired ratio", result.point_estimate.toFixed(2), result.scenarios.map(s => s.paired_ratio_p50.toFixed(2)));
@@ -601,7 +645,10 @@ for (const fast of [true, false]) {
     expect(result.measured_blocks).toBe(30);
     expect(result.warmup_blocks).toBe(3);
     expect(observations.manifest.deadline_ns).toBe(120_000_000_000);
-    if (fast) expect(await Bun.file(report).json()).toEqual(result);
+    if (fast) {
+      expect(await Bun.file(report).json()).toEqual(result);
+      control = observations;
+    }
     const raw = fast ? output : output + ".slow";
     if (!fast) writeFileSync(raw, JSON.stringify(observations));
     const cli = Bun.spawnSync([process.execPath, scorer, raw]);
@@ -642,9 +689,14 @@ for (const fast of [true, false]) {
 }
 
 for (const [scenario, fault, expected] of failures) {
-  test.concurrent("withholds score for " + scenario + " / " + fault, async () => {
-    const bad = structuredClone(await fastRun());
-    const row = await runTrial(config(true), "prime", client(0, fault), scenario,
+  test("withholds score for " + scenario + " / " + fault, async () => {
+    // Filtered runs need one control of their own, with no artificial delay.
+    if (!control) {
+      control = await runBenchmark(config());
+      expect(scoreObservations(control).status).toBe("scored");
+    }
+    const bad = structuredClone(control);
+    const row = await runTrial(config(), "prime", client(0, fault), scenario,
       Bun.nanoseconds(), fault === "timeout" ? 500 : 10_000);
     expect(row).toMatchObject({ status: "fail", ...expected });
     if (fault === "wrong") expect(row).toHaveProperty("verified_completions_per_client.1", 2);
@@ -658,7 +710,7 @@ for (const [scenario, fault, expected] of failures) {
 
 test("missing bundle preserves every unattempted row and an invalid CLI report", async () => {
   const missing = join(root, "missing.json");
-  writeFileSync(missing, JSON.stringify({ ...config(true), bundle: join(root, "absent") }));
+  writeFileSync(missing, JSON.stringify({ ...config(), bundle: join(root, "absent") }));
   const child = Bun.spawn([process.execPath, runner, "--config", missing, "--out", output + ".bad",
     "--score", report + ".bad"], { stderr: "pipe" });
   expect(await child.exited).toBe(1);
