@@ -17,6 +17,12 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   submitted = body.messages.slice(1).map((m: { role: string; content: string }) => m.role + ":" + m.content);
   const prompt = body.messages.at(-1).content;
   if (prompt === "provider error") return new Response("unavailable", { status: 500 });
+  if (prompt === "filter" || prompt === "named error") {
+    const last = prompt === "filter" ? 'data: {"choices":[{"finish_reason":"content_filter"}]}'
+      : 'event: error\ndata: {"message":"declined"}';
+    return new Response('data: {"choices":[{"delta":{"content":"discard this"}}]}\n\n' + last + '\n\ndata: [DONE]\n\n',
+      { headers: { "content-type": "text/event-stream" } });
+  }
   if (prompt === "stream cut") {
     return new Response('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
       { headers: { "content-type": "text/event-stream" } });
@@ -44,7 +50,7 @@ try {
   }
   const messages = submitted.length, first = submitted[0];
   const all = JSON.stringify(submitted) === JSON.stringify(history.slice(0, -1));
-  for (const prompt of ["provider error", "stream cut"]) {
+  for (const prompt of ["provider error", "stream cut", "filter", "named error"]) {
     const result = await run(prompt);
     assert(result.code !== 0 && !result.out);
     history.push("user:" + prompt);
@@ -58,7 +64,7 @@ try {
   assert(invalid.code !== 0 && !invalid.out);
   const named = invalid.err.includes(agent);
   console.log(JSON.stringify({ turns, messages, first, all, restored, named, requests }));
-  assert.equal(requests, turns + 3);
+  assert.equal(requests, turns + 5);
   assert(all && restored && named, "lost context or directory diagnostic");
 } finally {
   server.stop(true);

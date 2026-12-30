@@ -58,9 +58,16 @@ impl Answer {
         for (pos, choice) in choices.items().enumerate() {
             if choice.kind() != Kind::Object { return Err(invalid()); }
             if index(choice, pos)? != 0 { continue; }
-            if let Some(reason) = choice.get("finish_reason").and_then(|v| v.text()) {
-                if !reason.is_empty() { self.stop = reason; }
+            let reason = choice.get("finish_reason").and_then(|v| v.text()).unwrap_or_default();
+            if reason == "content_filter" {
+                self.error = Some(String::from("completion blocked by the provider content filter"));
+                return Ok(());
             }
+            if reason == "error" || choice.get("error").is_some_and(|v| v.kind() != Kind::Null) {
+                self.error = Some(error_message(choice).unwrap_or_else(|| String::from("completion failed")));
+                return Ok(());
+            }
+            if !reason.is_empty() { self.stop = reason; }
             let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else { continue; };
             if delta.kind() == Kind::Null { continue; }
             if delta.kind() != Kind::Object { return Err(invalid()); }
@@ -100,6 +107,7 @@ pub struct Events {
     cr: bool,
     first: bool,
     ping: bool,
+    failed: bool,
     done: bool,
     answer: Answer,
 }
@@ -108,12 +116,19 @@ impl Events {
     pub fn visible(&self) -> &str { &self.answer.text }
 
     fn deliver(&mut self) -> io::Result<()> {
-        if !self.data.is_empty() && !self.ping {
+        if self.failed {
+            let detail = Document::parse_bytes(&self.data).ok().and_then(|d| {
+                error_message(d.root()).or_else(|| d.root().get("message").and_then(|v| v.text()))
+            });
+            self.answer.error = Some(detail.unwrap_or_else(|| String::from("error event from provider")));
+            self.done = true;
+        } else if !self.data.is_empty() && !self.ping {
             self.answer.accept(&self.data)?;
             if self.answer.error.is_some() { self.done = true; }
         }
         self.data.clear();
         self.ping = false;
+        self.failed = false;
         Ok(())
     }
 
@@ -135,6 +150,7 @@ impl Events {
             self.data.extend_from_slice(value);
         } else if let Some(event) = line.strip_prefix(b"event:") {
             self.ping = matches!(event.trim_ascii(), b"ping" | b"keepalive");
+            self.failed = event.trim_ascii() == b"error";
         }
         Ok(())
     }
@@ -209,6 +225,27 @@ mod tests {
         assert_eq!(reply.tools[0].name, "lookup-x");
         assert_eq!(reply.tools[0].arguments, "{}");
         assert_eq!(reply.usage.as_deref(), Some(r#"{"total_tokens":12}"#));
+    }
+
+    #[test]
+    fn failed_completions_cannot_be_reclassified_by_trailing_events() {
+        for reason in ["content_filter", "error"] {
+            let choice = format!(r#"{{"choices":[{{"message":{{"content":"partial"}},"finish_reason":"{}"}}]}}"#, reason);
+            assert!(complete(choice.as_bytes()).unwrap().error.is_some());
+            let mut events = Events::default();
+            assert!(events.push(format!("data: {}\n\n", choice).as_bytes()).unwrap());
+            events.push(b"data: [DONE]\n\n").unwrap();
+            assert!(events.finish().unwrap().error.is_some());
+        }
+        let event = b"event: error\r\ndata: {\"message\":\"declined\"}\r\n\r\ndata: [DONE]\n\n";
+        for pos in 0..=event.len() {
+            let mut events = Events::default();
+            events.push(&event[..pos]).unwrap();
+            assert!(events.push(&event[pos..]).unwrap());
+            assert_eq!(events.finish().unwrap().error.as_deref(), Some("declined"));
+        }
+        let limited = complete(br#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#).unwrap();
+        assert!(limited.error.is_none() && limited.text == "partial" && limited.stop == "length");
     }
 
     #[test]

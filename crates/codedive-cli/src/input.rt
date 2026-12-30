@@ -1,17 +1,56 @@
 //! Assemble the first print-mode user message in stdin, attachment, prompt order.
 
 use codedive_json::write_string;
+use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 const LIMIT: usize = 64 * 1024 * 1024;
 const TEXT_BLOCK: &str = "[{\"type\":\"text\",\"text\":";
 const IMAGE_BLOCK: &str = ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:";
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-// Linux x86-64 open(2) flags for the Rattle target.
+// Linux x86-64 open(2) flag for the Rattle target.
 const NONBLOCK: i32 = 0o4000;
-const NOFOLLOW: i32 = 0o400000;
+
+/// Read piped stdin. As in Prime, a pipe that stays silent cannot hold the turn,
+/// because CI jobs and other agents often leave one open.
+pub fn piped() -> io::Result<String> {
+    let wait = env::var("PI_STDIN_TIMEOUT_MS").ok().and_then(|ms| ms.parse::<u64>().ok()).unwrap_or(250).min(30_000);
+    if wait == 0 || io::stdin().is_terminal() { return Ok(String::new()); }
+    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
+    std::thread::Builder::new().spawn(move || {
+        let mut input = io::stdin().lock();
+        let mut part = vec![0u8; 65536];
+        loop {
+            match input.read(&mut part) {
+                Ok(0) => break,
+                Ok(count) => if sender.send(Ok(part[..count].to_vec())).is_err() { break; },
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => { let _ = sender.send(Err(error)); break; }
+            }
+        }
+    })?;
+    let mut bytes = Vec::new();
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(wait)) {
+            Ok(part) => {
+                let part = part?;
+                if part.len() > LIMIT - bytes.len() { return Err(io::Error::other("stdin exceeds 64 MiB")); }
+                bytes.extend_from_slice(&part);
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = writeln!(io::stderr(), "stdin did not close within {}ms; continuing without waiting for more piped input (PI_STDIN_TIMEOUT_MS sets the wait)", wait);
+                break;
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
 
 /// Return a quoted text value or an OpenAI array with text followed by images.
 /// The caller supplies stdin text. Only explicit argument words can name files.
@@ -23,12 +62,14 @@ pub fn content(words: &[String], piped: &str) -> io::Result<String> {
     let mut has_file = false;
     for word in words {
         let Some(name) = attachment(word.as_str()) else { continue; };
-        let bytes = read_attachment(name, remaining)?;
+        let path = full_path(name)?;
+        let name = path.to_string_lossy();
+        let bytes = read_attachment(&path, remaining)?;
         if bytes.is_empty() { continue; }
         if !has_file && !piped.is_empty() { push_text(&mut text, "\n\n", &mut remaining)?; }
         has_file = true;
         push_text(&mut text, "<file name=\"", &mut remaining)?;
-        push_filename(&mut text, name, &mut remaining)?;
+        push_filename(&mut text, &name, &mut remaining)?;
         if let Some(mime) = image_mime(bytes.as_slice()) {
             push_text(&mut text, "\"></file>\n", &mut remaining)?;
             push_image(&mut images, mime, bytes.as_slice(), &mut remaining)?;
@@ -66,12 +107,21 @@ fn attachment(word: &str) -> Option<&str> {
     word.strip_prefix('@').filter(|name| !name.is_empty() && !name.starts_with('@'))
 }
 
-fn read_attachment(name: &str, limit: usize) -> io::Result<Vec<u8>> {
+/// The name the model sees, as in Prime: absolute, with ~, . and .. resolved.
+fn full_path(name: &str) -> io::Result<PathBuf> {
+    let home = name.strip_prefix("~/").and_then(|rest| Some(PathBuf::from(env::var_os("HOME")?).join(rest)));
+    let mut full = PathBuf::new();
+    for part in env::current_dir()?.join(home.as_deref().unwrap_or(Path::new(name))).components() {
+        if part == Component::ParentDir { full.pop(); } else { full.push(part); }
+    }
+    Ok(full)
+}
+
+fn read_attachment(name: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let unavailable = |_| io::Error::other("unable to read attachment");
     let regular = || io::Error::new(io::ErrorKind::InvalidInput, "attachment must be a regular file");
-    if !fs::symlink_metadata(name).map_err(unavailable)?.is_file() { return Err(regular()); }
-    let file = OpenOptions::new().read(true).custom_flags(NONBLOCK | NOFOLLOW)
-        .open(name).map_err(unavailable)?;
+    if !fs::metadata(name).map_err(unavailable)?.is_file() { return Err(regular()); }
+    let file = OpenOptions::new().read(true).custom_flags(NONBLOCK).open(name).map_err(unavailable)?;
     let metadata = file.metadata().map_err(unavailable)?;
     if !metadata.is_file() { return Err(regular()); }
     if metadata.len() > limit as u64 { return Err(too_large()); }
@@ -231,7 +281,10 @@ mod tests {
             let url = root.at(1).unwrap().get("image_url").unwrap().get("url").unwrap();
             assert_eq!(url.text().unwrap(), "data:image/gif;base64,R0lGODlh");
             let rejected = content(&[format!("@{}", temp.to_str().unwrap())], "").unwrap_err();
+            // Diagnostics stay free of untrusted path bytes and local directories.
             assert_eq!(rejected.to_string(), "attachment must be a regular file");
+            assert_eq!(full_path("./a/../b.txt")?, env::current_dir()?.join("b.txt"));
+            assert_eq!(full_path("/a/../../c")?, Path::new("/c"));
             Ok(())
         })();
         result.and(fs::remove_dir_all(&temp))
