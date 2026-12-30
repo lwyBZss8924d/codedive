@@ -2,6 +2,7 @@
 //! it repeats the text of an earlier turn. Only a completed file sync
 //! produces the durable completion event.
 
+use crate::cell::Cells;
 use crate::config::Settings;
 use crate::transport;
 use crate::turn::{Feed, Reply, Update};
@@ -16,6 +17,11 @@ const QUEUE: usize = 32;
 const RETRY: Duration = Duration::from_millis(250);
 
 pub type Line = Arc<Vec<u8>>;
+
+pub enum Broadcast {
+    Chat(Line),
+    Cell(Line),
+}
 
 pub fn line(body: String) -> Line {
     let mut bytes = body.into_bytes();
@@ -39,6 +45,7 @@ pub struct Chat {
     pub id: String,
     settings: Arc<Settings>,
     log: Session,
+    pub cells: Cells,
     queue: VecDeque<Prompt>,
     next: u64,
     current: u64,
@@ -51,7 +58,7 @@ pub struct Chat {
     sequence: u64,
     completed: u64,
     last_error: Option<String>,
-    pub events: Vec<Line>,
+    pub events: Vec<Broadcast>,
     feed: Option<Feed>,
     saving: Option<Reply>,
     retry: Option<Instant>,
@@ -64,7 +71,7 @@ impl Chat {
         let id = log.path().file_stem().and_then(|s| s.to_str())
                     .ok_or_else(|| io::Error::other("invalid session file name"))?.to_string();
         Ok(Self {
-            id, settings: Arc::new(settings), log, queue: VecDeque::new(), next: 1,
+            id, cells: Cells::new(log.path()), settings: Arc::new(settings), log, queue: VecDeque::new(), next: 1,
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
             completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None,
@@ -82,19 +89,20 @@ impl Chat {
         self.retry.or_else(|| self.saving.as_ref().map(|_| Instant::now()))
     }
 
-    fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() }
+    fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() && !self.cells.busy() }
 
     pub fn snapshot(&self) -> Line {
         let state = if self.saving.is_some() { "saving" }
             else if self.feed.is_some() { "running" } else { "idle" };
+        let cell = self.cells.current().map_or_else(|| String::from("null"), quote);
         let warning = self.warning.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
         let error = self.last_error.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
         line(format!(concat!("{{\"type\":\"snapshot\",\"seq\":{},\"id\":{},\"pid\":{},",
-            "\"completedSeq\":{},\"lastError\":{},\"route\":{},",
+            "\"completedSeq\":{},\"lastError\":{},\"activeCell\":{},\"route\":{},",
             "\"state\":\"{}\",\"turn\":{},\"queued\":{},\"model\":{},\"provider\":{},",
             "\"thinking\":{},\"tools\":{},\"tokens\":{},\"truncated\":{},",
             "\"prompt\":{},\"text\":{},\"warning\":{}}}"),
-            self.sequence, quote(&self.id), std::process::id(), self.completed, error, self.settings.worker_route(), state,
+            self.sequence, quote(&self.id), std::process::id(), self.completed, error, cell, self.settings.worker_route(), state,
             self.current, self.queue.len(),
             quote(&self.settings.model), quote(&self.settings.provider),
             quote(&self.thinking), quote(&self.tools), self.token_count(), self.truncated,
@@ -107,8 +115,9 @@ impl Chat {
 
     fn emit(&mut self, kind: &str, turn: u64, fields: &str) {
         self.sequence += 1;
-        self.events.push(line(format!("{{\"type\":\"{}\",\"seq\":{},\"turn\":{}{}}}",
-                                      kind, self.sequence, turn, fields)));
+        let data = line(format!("{{\"type\":\"{}\",\"seq\":{},\"turn\":{}{}}}",
+                                 kind, self.sequence, turn, fields));
+        self.events.push(if kind == "cell" { Broadcast::Cell(data) } else { Broadcast::Chat(data) });
     }
 
     fn warn(&mut self, reason: &str) {
@@ -122,6 +131,12 @@ impl Chat {
         let doc = Document::parse_bytes(raw).map_err(|_| io::Error::other("invalid JSON request"))?;
         let req = doc.root();
         if req.kind() != Kind::Object { return Err(io::Error::other("expected JSON command object")); }
+        if req.get("type").and_then(|v| v.text()).as_deref() == Some("cell") {
+            if self.closing || self.feed.is_some() || self.saving.is_some() {
+                return Err(io::Error::other("session is busy"));
+            }
+            return self.cells.request(req, self.settings.secret()).map(line);
+        }
         let mut seen = 0u8;
         for (key, _) in req.members() {
             let bit = match key.as_str() {
@@ -262,6 +277,11 @@ impl Chat {
     }
 
     pub fn tick(&mut self, readable: bool) -> io::Result<()> {
+        let active = self.cells.busy();
+        for (id, data) in self.cells.tick() {
+            self.emit("cell", 0, &format!(",\"id\":{},\"data\":{}", quote(&id), data));
+        }
+        if active && !self.cells.busy() { self.advance(); }
         if readable {
             if let Err(e) = self.consume() {
                 if let Some(feed) = self.feed.take() { feed.cancel(); }

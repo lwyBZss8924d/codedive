@@ -1,0 +1,208 @@
+//! Host functions shared by direct tools and the cell callback.
+//! Filesystem calls use the session's verified, stable project directory.
+
+use codedive_json::{Kind, Value, quote};
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+const FILE_LIMIT: u64 = 512 * 1024;
+// Linux O_NONBLOCK | O_NOFOLLOW. Check type and identity before reading.
+const READ_FLAGS: i32 = 0o404000;
+
+struct Spec {
+    name: &'static str,
+    description: &'static str,
+    parameter: Option<&'static str>,
+    run: fn(&Path, &str) -> io::Result<String>,
+}
+
+static FUNCTIONS: [Spec; 3] = [
+    Spec { name: "echo", description: "Return the supplied text verbatim.", parameter: Some("text"), run: echo },
+    Spec {
+        name: "read_file", parameter: Some("path"), run: read_file,
+        description: "Read at most 512 KiB of UTF-8 from a visible regular file. Supply a direct project-root basename with no links or directory components.",
+    },
+    Spec {
+        name: "list_files", parameter: None, run: list_files,
+        description: "List visible, unlinked regular files directly in the project root.",
+    },
+];
+
+fn denied(deny: &[String], name: &str) -> bool { deny.iter().any(|rule| rule.as_str() == name) }
+
+pub fn known(name: &str) -> bool { FUNCTIONS.iter().any(|spec| spec.name == name) }
+
+/// Serialize the enabled functions as OpenAI tool declarations.
+pub fn tools(deny: &[String]) -> String {
+    let mut out = String::from("[");
+    for spec in &FUNCTIONS {
+        if denied(deny, spec.name) { continue; }
+        if out.len() > 1 { out.push(','); }
+        let (properties, required) = match spec.parameter {
+            Some(name) => {
+                let field = quote(name);
+                (format!("{{{}:{{\"type\":\"string\"}}}}", field), format!("[{}]", field))
+            }
+            None => ("{}".to_string(), "[]".to_string()),
+        };
+        out.push_str(&format!("{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"strict\":true,\"parameters\":{{\"type\":\"object\",\"properties\":{},\"required\":{},\"additionalProperties\":false}}}}}}",
+            quote(spec.name), quote(spec.description), properties, required));
+    }
+    out.push(']');
+    out
+}
+
+fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, "invalid host function arguments") }
+
+fn argument(spec: &Spec, args: Value<'_>) -> io::Result<String> {
+    if args.kind() != Kind::Object { return Err(invalid()); }
+    let mut tagged = false;
+    let mut supplied = None;
+    for (key, value) in args.members() {
+        let text = value.text().ok_or_else(invalid)?;
+        if key == "type" && !tagged && text.as_str() == spec.name {
+            tagged = true;
+        } else if spec.parameter == Some(key.as_str()) && supplied.is_none() {
+            supplied = Some(text);
+        } else {
+            return Err(invalid());
+        }
+    }
+    if spec.parameter.is_some() && supplied.is_none() { return Err(invalid()); }
+    Ok(supplied.unwrap_or_default())
+}
+
+/// Execute one permitted call with strictly checked arguments. A cell callback
+/// may carry a redundant `type` matching the selected name.
+pub fn call(cwd: &Path, deny: &[String], name: &str, args: Value<'_>) -> io::Result<String> {
+    let spec = FUNCTIONS.iter().find(|spec| spec.name == name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unknown host function"))?;
+    if denied(deny, spec.name) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("deny:{}", spec.name)));
+    }
+    let input = argument(spec, args)?;
+    (spec.run)(cwd, input.as_str())
+}
+
+fn echo(_: &Path, text: &str) -> io::Result<String> { Ok(format!("{{\"text\":{}}}", quote(text))) }
+
+fn basename(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains('/') && !name.contains('\\')
+        && !name.chars().any(|ch| ch.is_control())
+}
+
+fn regular(meta: &Metadata) -> bool { meta.is_file() && meta.nlink() == 1 }
+
+fn file_only() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "read_file requires a visible, unlinked regular file basename in the project root")
+}
+
+fn file_data() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "read_file requires UTF-8 and at most 512 KiB") }
+
+fn read_file(cwd: &Path, name: &str) -> io::Result<String> {
+    if !basename(name) { return Err(file_only()); }
+    let path = cwd.join(name);
+    let unavailable = |_| io::Error::other("unable to read the selected project file");
+    let before = fs::symlink_metadata(&path).map_err(unavailable)?;
+    if !regular(&before) { return Err(file_only()); }
+    let file = OpenOptions::new().read(true).custom_flags(READ_FLAGS).open(&path).map_err(unavailable)?;
+    let opened = file.metadata().map_err(unavailable)?;
+    if !regular(&opened) || before.ino() != opened.ino() || before.dev() != opened.dev() { return Err(file_only()); }
+    if opened.len() > FILE_LIMIT { return Err(file_data()); }
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes).map_err(unavailable)?;
+    if bytes.len() as u64 > FILE_LIMIT { return Err(file_data()); }
+    let text = String::from_utf8(bytes).map_err(|_| file_data())?;
+    echo(cwd, text.as_str())
+}
+
+fn list_files(cwd: &Path, _: &str) -> io::Result<String> {
+    let unavailable = |_| io::Error::other("unable to list files in the project root");
+    let mut names = Vec::new();
+    for entry in fs::read_dir(cwd).map_err(unavailable)? {
+        let entry = entry.map_err(unavailable)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        if !basename(name) { continue; }
+        match entry.metadata() {
+            Ok(meta) if regular(&meta) => names.push(name.to_string()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unavailable(error)),
+        }
+    }
+    names.sort();
+    let files: Vec<String> = names.iter().map(|name| quote(name.as_str())).collect();
+    Ok(format!("{{\"files\":[{}]}}", files.join(",")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codedive_json::Document;
+
+    fn invoke(cwd: &Path, deny: &[String], name: &str, args: &str) -> io::Result<String> {
+        let document = Document::parse(args).map_err(|_| invalid())?;
+        call(cwd, deny, name, document.root())
+    }
+
+    #[test]
+    fn schema_and_validation_share_the_function_table() -> io::Result<()> {
+        let cwd = Path::new(".");
+        let schema = tools(&[]);
+        let document = Document::parse(schema.as_str()).unwrap();
+        assert_eq!(document.root().len(), 3);
+        for (entry, spec) in document.root().items().zip(FUNCTIONS.iter()) {
+            let function = entry.get("function").unwrap();
+            assert_eq!(function.get("name").unwrap().text().as_deref(), Some(spec.name));
+            let params = function.get("parameters").unwrap();
+            assert_eq!(params.get("additionalProperties").unwrap().boolean(), Some(false));
+            assert_eq!(params.get("properties").unwrap().len(), usize::from(spec.parameter.is_some()));
+        }
+        let literal = "one\ntwo\tC:\\new";
+        assert_eq!(invoke(cwd, &[], "echo", &format!("{{\"type\":\"echo\",\"text\":{}}}", quote(literal)))?,
+                   format!("{{\"text\":{}}}", quote(literal)));
+        for bad in ["{}", "[]", r#"{"text":7}"#, r#"{"text":"a","\u0074ext":"b"}"#,
+                    r#"{"type":"echo","type":"echo","text":"a"}"#, r#"{"type":"read_file","text":"a"}"#,
+                    r#"{"text":"a","extra":"b"}"#, r#"{"text":"a""#] {
+            assert!(invoke(cwd, &[], "echo", bad).is_err());
+        }
+        assert!(invoke(cwd, &[], "invalid", "{}").is_err());
+        let deny = ["list_files".to_string()];
+        assert!(!tools(&deny).contains("list_files"));
+        let error = invoke(cwd, &deny, "list_files", "[]").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "deny:list_files");
+        Ok(())
+    }
+
+    #[test]
+    fn file_calls_stay_in_the_project_root_and_apply_the_byte_limit() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("codedive-host-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            fs::write(root.join("a.txt"), "雪\n")?;
+            fs::write(root.join(".hidden"), "hidden")?;
+            fs::create_dir(root.join("folder"))?;
+            fs::write(root.join("shared"), "shared")?;
+            fs::hard_link(root.join("shared"), root.join("hard"))?;
+            std::os::unix::fs::symlink(root.join("a.txt"), root.join("sym"))?;
+            assert_eq!(invoke(&root, &[], "list_files", r#"{"type":"list_files"}"#)?, r#"{"files":["a.txt"]}"#);
+            assert_eq!(invoke(&root, &[], "read_file", r#"{"path":"a.txt"}"#)?, r#"{"text":"雪\n"}"#);
+            for name in ["", ".hidden", "../outside", "/absolute", "folder", "folder/a", "hard", "sym"] {
+                assert!(invoke(&root, &[], "read_file", &format!("{{\"path\":{}}}", quote(name))).is_err());
+            }
+            let size = FILE_LIMIT as usize;
+            fs::write(root.join("cap"), "a".repeat(size))?;
+            assert_eq!(invoke(&root, &[], "read_file", r#"{"path":"cap"}"#)?.len(), size + 11);
+            fs::write(root.join("cap"), "a".repeat(size + 1))?;
+            assert!(invoke(&root, &[], "read_file", r#"{"path":"cap"}"#).is_err());
+            fs::write(root.join("cap"), b"\xff")?;
+            assert!(invoke(&root, &[], "read_file", r#"{"path":"cap"}"#).is_err());
+            Ok(())
+        })();
+        result.and(fs::remove_dir_all(&root))
+    }
+}

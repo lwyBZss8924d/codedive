@@ -24,6 +24,8 @@ Run `sys_probe adoptees` separately as PID 1 in a disposable container. It start
 
 ## Use the interface
 
+`Child::start_channel` returns the child handle and one endpoint of a Unix stream. The target receives the other endpoint on fd 3. It should immediately set close-on-exec. The supervisor verifies that both inherited channels come from its parent, gives the target only the application channel, then closes its copy. Check child status independently of socket EOF because a descendant can retain the socket. An ordinary `Child::start` still gives the target only stdin, stdout and stderr.
+
 Call `codedive_sys::monitor_entry()` at program startup, before parsing public commands. Exit immediately on `Ok(true)`. Propagate errors. Both service and monitor starts execute `/proc/<launcher-pid>/exe` using the launching process's numeric PID. This keeps the running version even after an atomic package upgrade or deletion of its install folder. There is one short-lived supervisor process for each command. It receives a bounded request from the parent on an inherited Unix socket. It checks peer identity and keeps the control channel out of the command.
 
 Long-lived services run as direct children in their own process groups. Each reports readiness or a startup diagnostic on a private pipe. The launcher tracks exits with a pidfd or a nonblocking wait for that PID. Closing the pipe or losing the launcher does not cancel a service. Session ownership and shutdown belong to the session protocol.
