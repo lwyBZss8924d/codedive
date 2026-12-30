@@ -149,6 +149,19 @@ try {
   }
   console.log("unexpected successes or outputs", refused.length, "of 31");
   assert.deepEqual(refused, []);
+  const normalEnd = event({ content: "answer" }) + finish("end");
+  const normal = [
+    body("application/json", JSON.stringify({ choices: [{ message: { content: "answer" }, finish_reason: "end" }] })),
+    body("text/event-stream", normalEnd + "data: [DONE]\n"),
+    "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + normalEnd,
+    headers + chunk(normalEnd) + done,
+    headers + chunk(normalEnd) + chunk(finish("stop")) + done,
+    headers + ok + chunk(finish(null)) + done,
+    // An empty keepalive field is not a terminal event. DONE is.
+    headers + ok + chunk(finish("")) + done,
+  ];
+  for (const reply of normal) answer(await run(s => { s.end(reply); }));
+  console.log("end alias and harmless fields before DONE", normal.length);
   answer(await run(s => { s.end(headers + ok + chunk(finish("stop")) + done); }));
   const largeID = chunk("id: " + "x".repeat(1048000) + "\n" + "\n".repeat(400000));
   const many = chunk(event({ reasoning_text: "." })).repeat(100000);
