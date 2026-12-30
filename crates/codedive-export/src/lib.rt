@@ -1,0 +1,1134 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Saved v3 sessions. One catalog owns list mutations and publishes complete snapshots.
+
+use codedive_json::{Kind, Value, quote};
+use codedive_message::{Message, SessionRow};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn invalid() -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, "invalid v3 session or branch")
+}
+
+fn missing() -> io::Error {
+    io::Error::new(ErrorKind::NotFound, "unknown saved session")
+}
+
+fn argument() -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, "invalid session command or argument")
+}
+
+fn field(object: Value<'_>, key: &str) -> Option<String> {
+    object.get(key)?.text()
+}
+
+fn nonempty(text: Option<String>) -> io::Result<String> {
+    text.filter(|s| !s.trim().is_empty()).ok_or_else(invalid)
+}
+
+/// Deletion is a decision about the runtime, never a fact inferred from the log.
+#[total]
+pub fn can_delete(is_running: bool, has_live_lease: bool) -> bool
+    ensures { specs.permits is_running has_live_lease result }
+    ensures { is_running ≡ true → result ≡ false }
+    ensures { has_live_lease ≡ true → result ≡ false }
+{
+    !is_running && !has_live_lease
+}
+
+#[total]
+fn next_revision(old: u64) -> Option<u64>
+    ensures { (n : ℕ) → result ≡ Some n → specs.successor old n }
+    ensures { result ≡ None → old ≡ 18446744073709551615 }
+{
+    if old == u64::MAX { None } else { Some(old + 1) }
+}
+
+fn escape_byte(out: &mut Vec<u8>, b: u8)
+    ensures { out.new ≡ out.old ++ specs.encoded b }
+{
+    match b {
+        b'<' => out.extend_from_slice(b"&lt;"),
+        b'>' => out.extend_from_slice(b"&gt;"),
+        b'&' => out.extend_from_slice(b"&amp;"),
+        b'"' => out.extend_from_slice(b"&quot;"),
+        b'\'' => out.extend_from_slice(b"&#39;"),
+        b':' => out.extend_from_slice(b"&#58;"),
+        _ => out.push(b),
+    }
+}
+
+// Only these fixed fragments can introduce markup. The remaining inputs are text nodes.
+fn head(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.head }
+{
+    out.extend_from_slice(b"<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>");
+}
+
+fn title(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.title }
+{
+    out.extend_from_slice(b"</title><style>body{color-scheme:light dark;max-width:46rem;margin:auto;padding:2rem;font:1rem/1.6 system-ui}h2{border-top:1px solid #8888;padding-top:1rem;font-size:1rem}pre,h1,p{white-space:pre-wrap;overflow-wrap:anywhere}pre{font:inherit}</style></head><body><h1>");
+}
+
+fn folder(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.folder }
+{
+    out.extend_from_slice(b"</h1><p>");
+}
+
+fn intro(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.intro }
+{
+    out.extend_from_slice(b"</p>\n");
+}
+
+fn role(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.role }
+{
+    out.extend_from_slice(b"<h2>");
+}
+
+fn body(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.body }
+{
+    out.extend_from_slice(b"</h2><pre>");
+}
+
+fn end_message(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.end_message }
+{
+    out.extend_from_slice(b"</pre>\n");
+}
+
+fn end_page(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.end_page }
+{
+    out.extend_from_slice(b"</body></html>\n");
+}
+
+fn text_node(out: &mut Vec<u8>, text: &str)
+    ensures { out.new ≡ out.old ++ specs.escaped text.now }
+{
+    for &b in text.as_bytes() {
+        escape_byte(out, b);
+    }
+}
+
+// Decode the same content for search and display. Never interpret message markup,
+// execute a tool or fetch media. Structured tool calls remain readable as JSON.
+fn message_text(message: Message<'_>) -> String {
+    let value = message.value();
+    let Some(content) = value.get("content") else {
+        return field(value, "output").unwrap_or_default();
+    };
+    if let Some(text) = content.text() {
+        return text;
+    }
+    let mut text = String::new();
+    for part in content.items() {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        if let Some(s) = field(part, "text").or_else(|| part.text()) {
+            text.push_str(&s);
+        } else {
+            match field(part, "type").as_deref() {
+                Some("image") => text.push_str("[image]"),
+                Some("video") => text.push_str("[video]"),
+                Some("thinking") => text.push_str("[thinking]"),
+                _ => text.push_str(part.raw()),
+            }
+        }
+    }
+    text
+}
+
+/// Parent indices always point backwards. A fork cannot pull messages from a sibling
+/// into an export, even though the full saved file remains searchable.
+struct Journal {
+    id: String,
+    cwd: String,
+    name: Option<String>,
+    archived: bool,
+    rows: Vec<SessionRow>,
+    parents: Vec<Option<usize>>,
+}
+
+fn parse_row(line: &str) -> io::Result<SessionRow> {
+    let row = SessionRow::parse(line).map_err(|_| invalid())?;
+    // Reject ambiguous envelopes, including backslash-escaped duplicate keys.
+    let mut keys = BTreeMap::new();
+    for (key, _) in row.value().members() {
+        if keys.insert(key, ()).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(row)
+}
+
+impl Journal {
+    fn parse(data: &str) -> io::Result<Self> {
+        let mut lines = data.lines();
+        let header = parse_row(lines.next().ok_or_else(invalid)?)?;
+        let value = header.value();
+        if header.kind().as_deref() != Some("session")
+            || value.get("version").and_then(|v| v.unsigned()) != Some(3)
+        {
+            return Err(invalid());
+        }
+        let mut log = Journal {
+            id: nonempty(header.id())?,
+            cwd: field(value, "cwd").ok_or_else(invalid)?,
+            name: field(value, "name").or_else(|| field(value, "title")),
+            archived: false,
+            rows: Vec::new(),
+            parents: Vec::new(),
+        };
+        let mut seen = BTreeMap::new();
+        for line in lines {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row = parse_row(line)?;
+            let id = nonempty(row.id())?;
+            let parent = match row.value().get("parentId") {
+                None => log.rows.len().checked_sub(1),
+                Some(v) if v.kind() == Kind::Null => None,
+                Some(v) => Some(*seen.get(&nonempty(v.text())?).ok_or_else(invalid)?),
+            };
+            if seen.insert(id, log.rows.len()).is_some() {
+                return Err(invalid());
+            }
+            match nonempty(row.kind())?.as_str() {
+                "session" => return Err(invalid()),
+                "message" => {
+                    let message = row.message().ok_or_else(invalid)?;
+                    nonempty(field(message.value(), "role"))?;
+                    if let Some(content) = message.value().get("content") {
+                        if !matches!(content.kind(), Kind::String | Kind::Array) {
+                            return Err(invalid());
+                        }
+                    }
+                }
+                "session_info" => log.name = Some(nonempty(field(row.value(), "name"))?),
+                "session_state" => {
+                    let state = row.value().get("state").ok_or_else(invalid)?;
+                    let status = nonempty(field(state, "status"))?;
+                    log.archived = status == "archived" || status == "crash";
+                }
+                _ => {}
+            }
+            log.rows.push(row);
+            log.parents.push(parent);
+        }
+        Ok(log)
+    }
+
+    fn branch(&self) -> Vec<usize> {
+        let mut indices = Vec::new();
+        let mut next = self.rows.len().checked_sub(1);
+        while let Some(i) = next {
+            indices.push(i);
+            next = self.parents[i];
+        }
+        indices.reverse();
+        indices
+    }
+
+    fn header(&self, id: &str) -> io::Result<String> {
+        let mut out = format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":{},\"timestamp\":{},\"cwd\":{}",
+            quote(id), quote(&stamp()?), quote(&self.cwd),
+        );
+        if let Some(name) = &self.name {
+            out.push_str(",\"name\":");
+            out.push_str(&quote(name));
+        }
+        out.push_str("}\n");
+        Ok(out)
+    }
+
+    fn jsonl(&self) -> io::Result<String> {
+        let mut out = self.header(&self.id)?;
+        let mut parent = String::from("null");
+        for index in self.branch() {
+            let row = &self.rows[index];
+            if row.value().get("parentId").is_some() {
+                // Already linked to the previous entry on this path. Preserve all bytes.
+                row.write(&mut out);
+            } else {
+                out.push_str("{\"parentId\":");
+                out.push_str(&parent);
+                out.push(',');
+                out.push_str(&row.raw().trim_start()[1..]);
+            }
+            out.push('\n');
+            parent = quote(&row.id().ok_or_else(invalid)?);
+        }
+        Ok(out)
+    }
+
+    fn html(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let name = self.name.as_deref().unwrap_or(&self.id);
+        head(&mut out);
+        text_node(&mut out, name);
+        title(&mut out);
+        text_node(&mut out, name);
+        folder(&mut out);
+        text_node(&mut out, &self.cwd);
+        intro(&mut out);
+        for index in self.branch() {
+            if let Some(message) = self.rows[index].message() {
+                role(&mut out);
+                text_node(&mut out, &field(message.value(), "role").unwrap_or_default());
+                if let Some(tool) = field(message.value(), "toolName") {
+                    text_node(&mut out, " · ");
+                    text_node(&mut out, &tool);
+                }
+                body(&mut out);
+                text_node(&mut out, &message_text(message));
+                end_message(&mut out);
+            }
+        }
+        end_page(&mut out);
+        out
+    }
+}
+
+// A UTC timestamp for new v3 rows. Complete 400-year cycles contain 146097 days.
+fn stamp() -> io::Result<String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_err(|_| io::Error::other("clock before the Unix epoch"))?;
+    let seconds = now.as_secs();
+    let days = seconds / 86400;
+    let mut year = 1970 + days / 146097 * 400;
+    let mut day = days % 146097;
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let length = if leap { 366 } else { 365 };
+        if day < length {
+            let feb = if leap { 29 } else { 28 };
+            let mut month = 1;
+            for count in [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+                if day < count {
+                    break;
+                }
+                day -= count;
+                month += 1;
+            }
+            return Ok(format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+                year, month, day + 1, seconds / 3600 % 24, seconds / 60 % 60,
+                seconds % 60, now.subsec_millis(),
+            ));
+        }
+        year += 1;
+        day -= length;
+    }
+}
+
+fn fresh_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let mut id = String::with_capacity(36);
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push_str(&format!("{:02x}", *b));
+    }
+    Ok(id)
+}
+
+// Link a completely written file into place. Unlike rename, this never overwrites
+// an existing destination, even a dangling symlink or the source itself.
+fn create_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(argument)?;
+    let staging = parent.join(format!(".{}.part", fresh_id()?));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staging)?;
+    let result = (|| {
+        file.write_all(data)?;
+        file.sync_all()?;
+        fs::hard_link(&staging, path)
+    })();
+    let _ = fs::remove_file(&staging);
+    result
+}
+
+fn read_file(path: &Path) -> io::Result<String> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid());
+    }
+    fs::read_to_string(path)
+}
+
+fn append(path: &Path, original: &str, entry: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    let end = file.metadata()?.len();
+    if end != original.len() as u64 {
+        return Err(io::Error::other("session changed during append"));
+    }
+    if let Err(err) = file.write_all(entry.as_bytes()).and_then(|_| file.sync_all()) {
+        file.set_len(end)?;
+        file.sync_all()?;
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub is_running: bool,
+    pub has_live_lease: bool,
+}
+
+/// The session owner supplies authoritative status and an exclusive mutation guard.
+/// Serialize starts, stops, lease changes and writers for this path until guard drop.
+/// Errors (including unknown lease status) block the operation.
+pub trait Runtime {
+    type Guard;
+    fn lock(&self, path: &Path) -> io::Result<(Activity, Self::Guard)>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub id: String,
+    pub path: PathBuf,
+    pub name: Option<String>,
+    pub cwd: String,
+    pub archived: bool,
+    pub activity: Activity,
+    pub message_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub revision: u64,
+    pub sessions: Vec<Summary>,
+}
+
+impl Snapshot {
+    pub fn json(&self) -> String {
+        let mut out = format!("{{\"revision\":{},\"sessions\":[", self.revision);
+        for (i, s) in self.sessions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let lifecycle = if s.archived { "archived" }
+                else if s.activity.is_running { "live" }
+                else if s.message_count > 0 { "saved" }
+                else { "draft" };
+            let name = match &s.name {
+                Some(value) => quote(value),
+                None => String::from("null"),
+            };
+            out.push_str(&format!(
+                "{{\"id\":{},\"sessionId\":{},\"sessionName\":{},\"cwd\":{},\"sessionFile\":{},\"messageCount\":{},\"lifecycle\":{},\"isSessionActive\":{},\"hasLiveLease\":{}}}",
+                quote(&s.id), quote(&s.id), name, quote(&s.cwd), quote(&s.path.to_string_lossy()),
+                s.message_count, quote(lifecycle), s.activity.is_running, s.activity.has_live_lease,
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Indexed {
+    summary: Summary,
+    searchable: String,
+}
+
+impl Indexed {
+    fn new(log: Journal, path: PathBuf, activity: Activity) -> Self {
+        let mut text = log.cwd.to_lowercase();
+        if let Some(name) = &log.name {
+            text.push('\n');
+            text.push_str(&name.to_lowercase());
+        }
+        let mut count = 0;
+        for row in &log.rows {
+            if let Some(message) = row.message() {
+                text.push('\n');
+                text.push_str(&message_text(message).to_lowercase());
+                count += 1;
+            }
+        }
+        let summary = Summary {
+            id: log.id, path, name: log.name, cwd: log.cwd, archived: log.archived,
+            activity, message_count: count,
+        };
+        Self { summary, searchable: text }
+    }
+}
+
+struct Watch {
+    all: bool,
+    query: String,
+    updates: Sender<Snapshot>,
+}
+
+type Index = BTreeMap<String, Indexed>;
+
+fn snapshot(index: &Index, revision: u64, all: bool, query: &str) -> Snapshot
+    ensures { result.revision ≡ revision }
+{
+    let needle = query.trim().to_lowercase();
+    let mut sessions = Vec::new();
+    for item in index.values() {
+        if (all || !item.summary.archived) && item.searchable.contains(needle.as_str()) {
+            sessions.push(item.summary.clone());
+        }
+    }
+    Snapshot { revision, sessions }
+}
+
+fn scan<R: Runtime>(root: &Path, runtime: &R) -> io::Result<Index> {
+    let mut index = BTreeMap::new();
+    for item in fs::read_dir(root)? {
+        let entry = item?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let (activity, _guard) = runtime.lock(&path)?;
+        let log = Journal::parse(&read_file(&path)?)?;
+        if index.insert(log.id.clone(), Indexed::new(log, path, activity)).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(index)
+}
+
+pub enum Change<'a> {
+    Rename(&'a str),
+    Archive,
+    Restore,
+    Delete,
+}
+
+fn metadata_row(log: &Journal, change: Change<'_>) -> io::Result<String> {
+    let fields = match change {
+        Change::Rename(name) => {
+            let name = name.trim();
+            if name.is_empty() || name.chars().any(|c| c.is_control()) {
+                return Err(argument());
+            }
+            format!("\"type\":\"session_info\",\"name\":{}", quote(name))
+        }
+        Change::Archive | Change::Restore => {
+            let status = if matches!(change, Change::Archive) { "archived" } else { "idle" };
+            format!("\"type\":\"session_state\",\"state\":{{\"status\":{}}}", quote(status))
+        }
+        Change::Delete => return Err(argument()),
+    };
+    let parent = match log.rows.last().and_then(|r| r.id()) {
+        Some(id) => quote(&id),
+        None => String::from("null"),
+    };
+    Ok(format!("{{{},\"id\":{},\"parentId\":{},\"timestamp\":{}}}\n",
+        fields, quote(&fresh_id()?), parent, quote(&stamp()?)))
+}
+
+pub struct Catalog<R: Runtime> {
+    root: PathBuf,
+    runtime: R,
+    index: Index,
+    revision: u64,
+    watchers: Vec<Watch>,
+}
+
+impl<R: Runtime> Catalog<R> {
+    /// Open the owner's private sessions directory. File names need not equal header IDs.
+    pub fn open(root: &Path, runtime: R) -> io::Result<Self> {
+        let root = fs::canonicalize(root)?;
+        let index = scan(&root, &runtime)?;
+        Ok(Self { root, runtime, index, revision: 0, watchers: Vec::new() })
+    }
+
+    /// Reconcile an external append or an activity change from the session owner.
+    pub fn refresh(&mut self) -> io::Result<()> {
+        let index = scan(&self.root, &self.runtime)?;
+        if index != self.index {
+            let next = self.next()?;
+            self.index = index;
+            self.publish(next);
+        }
+        Ok(())
+    }
+
+    pub fn list(&self, all: bool, query: &str) -> Snapshot {
+        snapshot(&self.index, self.revision, all, query)
+    }
+
+    /// Queue the initial projection and each subsequent revision in commit order.
+    pub fn watch(&mut self, all: bool, query: &str) -> Receiver<Snapshot> {
+        let (updates, receiver) = mpsc::channel();
+        let _ = updates.send(self.list(all, query));
+        self.watchers.push(Watch { all, query: query.to_string(), updates });
+        receiver
+    }
+
+    fn next(&self) -> io::Result<u64>
+        ensures { (n : ℕ) → result ≡ Ok n → specs.successor self.now.revision n }
+    {
+        match next_revision(self.revision) {
+            Some(n) => Ok(n),
+            None => Err(io::Error::other("list revision exhausted")),
+        }
+    }
+
+    fn publish(&mut self, revision: u64)
+        requires { specs.successor self.old.revision revision }
+        ensures { self.old.revision < self.new.revision }
+        ensures { self.new.revision ≡ revision }
+    {
+        self.revision = revision;
+        let index = &self.index;
+        self.watchers.retain(|w| {
+            w.updates.send(snapshot(index, revision, w.all, &w.query)).is_ok()
+        });
+    }
+
+    fn path(&self, id: &str) -> io::Result<PathBuf> {
+        let saved = self.index.get(id).ok_or_else(missing)?;
+        Ok(saved.summary.path.clone())
+    }
+
+    // Never operate on a replacement file at the old path under the previous ID.
+    fn load(path: &Path, id: &str) -> io::Result<(String, Journal)> {
+        let data = read_file(path)?;
+        let journal = Journal::parse(&data)?;
+        if journal.id != id {
+            return Err(missing());
+        }
+        Ok((data, journal))
+    }
+
+    /// Shared by list actions and commands. Reserve a revision before changing disk,
+    /// then update the index and notify all open lists only on success.
+    pub fn change(&mut self, id: &str, change: Change<'_>) -> io::Result<()> {
+        let path = self.path(id)?;
+        let (activity, _guard) = self.runtime.lock(&path)?;
+        let next = self.next()?;
+        if matches!(change, Change::Delete) {
+            if !can_delete(activity.is_running, activity.has_live_lease) {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "stop the session and release its lease first"));
+            }
+            Self::load(&path, id)?;
+            fs::remove_file(&path)?;
+            self.index.remove(id);
+        } else {
+            let (original, log) = Self::load(&path, id)?;
+            let mut line = String::new();
+            if !original.ends_with('\n') {
+                line.push('\n');
+            }
+            line.push_str(&metadata_row(&log, change)?);
+            let updated = Journal::parse(&format!("{}{}", original, line))?;
+            append(&path, &original, &line)?;
+            self.index.insert(id.to_string(), Indexed::new(updated, path, activity));
+        }
+        self.publish(next);
+        Ok(())
+    }
+
+    /// Export the current branch. The source and existing destinations are read-only.
+    pub fn export(&self, id: &str, output: &Path) -> io::Result<()> {
+        let path = self.path(id)?;
+        let (_, _guard) = self.runtime.lock(&path)?;
+        let (_, log) = Self::load(&path, id)?;
+        match output.extension().and_then(|s| s.to_str()) {
+            Some("jsonl") => {
+                // Another file with the same ID would make a later scan ambiguous.
+                let folder = output.parent().ok_or_else(argument)?;
+                let folder = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                if fs::canonicalize(folder)? == self.root {
+                    return Err(argument());
+                }
+                create_file(output, log.jsonl()?.as_bytes())
+            }
+            Some("html") => create_file(output, &log.html()),
+            _ => Err(argument()),
+        }
+    }
+
+    /// Validate before publication. Neither the source file name nor its ID chooses
+    /// the destination. Importing the same file twice creates two independent chats.
+    pub fn import(&mut self, source: &Path) -> io::Result<Summary> {
+        let input = read_file(source)?;
+        let original = Journal::parse(&input)?;
+        let id = fresh_id()?;
+        if id == original.id || self.index.contains_key(&id) {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, "session ID collision"));
+        }
+        let path = self.root.join(format!("{}.jsonl", id));
+        // A user may also import a whole saved log. Preserve sibling branches here.
+        let mut data = original.header(&id)?;
+        for row in &original.rows {
+            row.write(&mut data);
+            data.push('\n');
+        }
+        if original.archived {
+            data.push_str(&metadata_row(&original, Change::Restore)?);
+        }
+        let log = Journal::parse(&data)?;
+        let next = self.next()?;
+        let (activity, _guard) = self.runtime.lock(&path)?;
+        if activity.is_running || activity.has_live_lease {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "destination in use"));
+        }
+        let indexed = Indexed::new(log, path.clone(), activity);
+        let opened = indexed.summary.clone();
+        create_file(&path, data.as_bytes())?;
+        self.index.insert(id, indexed);
+        self.publish(next);
+        Ok(opened)
+    }
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    Changed,
+    Listed(String),
+    Exported,
+    Opened(Summary),
+}
+
+fn split(argument: &str) -> (&str, &str) {
+    let trimmed = argument.trim();
+    match trimmed.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim_start()),
+        None => (trimmed, ""),
+    }
+}
+
+impl<R: Runtime> Catalog<R> {
+    /// Dispatch a command after shell quoting has been resolved. The final argument
+    /// is the entire remaining name, query or file path, including embedded spaces.
+    pub fn command(&mut self, current: &str, input: &str) -> io::Result<Reply> {
+        let (mut verb, mut args) = split(input);
+        if verb == "codedive" {
+            (verb, args) = split(args);
+        }
+        if verb == "session" {
+            (verb, args) = split(args);
+        }
+        let (key, rest) = split(args);
+        match verb {
+            "/name" => self.change(current, Change::Rename(args))?,
+            "rename" => self.change(key, Change::Rename(rest))?,
+            "archive" => self.change(args, Change::Archive)?,
+            "restore" => self.change(args, Change::Restore)?,
+            "delete" => self.change(args, Change::Delete)?,
+            "list" => {
+                let mut all = false;
+                for flag in args.split_whitespace() {
+                    match flag {
+                        "--all" | "-a" => all = true,
+                        "--json" => {}
+                        _ => return Err(argument()),
+                    }
+                }
+                return Ok(Reply::Listed(self.list(all, "").json()));
+            }
+            "search" if !args.is_empty() => return Ok(Reply::Listed(self.list(true, args).json())),
+            "export" if !rest.is_empty() => {
+                self.export(key, Path::new(rest))?;
+                return Ok(Reply::Exported);
+            }
+            "/export" if !args.is_empty() => {
+                self.export(current, Path::new(args))?;
+                return Ok(Reply::Exported);
+            }
+            "/import" if !args.is_empty() => return Ok(Reply::Opened(self.import(Path::new(args))?)),
+            _ => return Err(argument()),
+        }
+        Ok(Reply::Changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Directory {
+            let root = std::env::temp_dir().join(format!("chat-test-{}", fresh_id().unwrap()));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join("sessions")).unwrap();
+            Directory(root)
+        }
+
+        fn sessions(&self) -> PathBuf {
+            self.0.join("sessions")
+        }
+
+        fn save(&self, id: &str, text: &str) -> PathBuf {
+            let path = self.sessions().join(format!("saved-{}.jsonl", id));
+            let data = format!(
+                "{{\"type\":\"session\",\"version\":3,\"id\":{},\"cwd\":\"/work/{}\"}}\n{{\"type\":\"message\",\"id\":\"first\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":{}}}}}\n",
+                quote(id), id, quote(text),
+            );
+            fs::write(&path, data).unwrap();
+            path
+        }
+
+        fn catalog(&self) -> Catalog<Owner> {
+            Catalog::open(&self.sessions(), Owner { running: false, leased: false, fail: false }).unwrap()
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // A test owner whose state can change after the list snapshot is taken.
+    struct Owner {
+        running: bool,
+        leased: bool,
+        fail: bool,
+    }
+
+    impl Runtime for Owner {
+        type Guard = ();
+
+        fn lock(&self, _path: &Path) -> io::Result<(Activity, ())> {
+            if self.fail {
+                return Err(io::Error::other("registry unavailable"));
+            }
+            Ok((Activity { is_running: self.running, has_live_lease: self.leased }, ()))
+        }
+    }
+
+    fn agree(catalog: &mut Catalog<Owner>, first: &Receiver<Snapshot>, second: &Receiver<Snapshot>, rev: u64) {
+        let left = first.try_recv().unwrap();
+        assert_eq!(left.revision, rev);
+        assert_eq!(left, second.try_recv().unwrap());
+        assert_eq!(left, catalog.list(true, ""));
+        let Reply::Listed(json) = catalog.command("", "codedive list --all --json").unwrap() else {
+            panic!("expected a JSON listing");
+        };
+        assert_eq!(json, left.json());
+        let document = codedive_json::Document::parse(&json).unwrap();
+        assert_eq!(document.root().get("revision").unwrap().unsigned(), Some(rev));
+        assert_eq!(document.root().get("sessions").unwrap().len(), left.sessions.len());
+    }
+
+    const CHAT: &str = r#"{"type":"session","version":3,"id":"original","cwd":"/project/<link>"}
+{"type":"message","id":"u","parentId":null,"message":{"role":"user","content":"<script>bad()</script> & \"double\" 'single'\n海星"}}
+{"type":"message","id":"tool","parentId":"u","message":{"role":"toolResult","toolName":"tool</h2>","content":[{"type":"text","text":"</script><script src=\"https://example.invalid/x\"> & tool-only"}]}}
+{"type":"message","id":"a","parentId":"tool","message":{"role":"assistant","content":[{"type":"image","url":"https://example.invalid/star"},{"type":"text","text":"last answer <script> & </script> '"}],"extra":{"cost":1.2300e-5,"note":"\u2605"}}}
+"#;
+
+    fn messages(data: &str) -> Vec<String> {
+        let mut messages = Vec::new();
+        for line in data.lines() {
+            let row = SessionRow::parse(line).unwrap();
+            if let Some(message) = row.message() {
+                messages.push(message.value().raw().to_string());
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn independently_waiting_client_receives_every_revision_in_order() {
+        let dir = Directory::new();
+        dir.save("waiting", "question");
+        let mut catalog = dir.catalog();
+        let client = catalog.watch(false, "");
+        let worker = std::thread::spawn(move || {
+            let mut results = Vec::new();
+            while let Ok(view) = client.recv() {
+                results.push(view);
+            }
+            results
+        });
+        let mut expected = vec![catalog.list(false, "")];
+        for command in ["/name Renamed", "archive waiting", "restore waiting", "delete waiting"] {
+            catalog.command("waiting", command).unwrap();
+            expected.push(catalog.list(false, ""));
+        }
+        drop(catalog);
+        assert_eq!(worker.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn row42() {
+        let dir = Directory::new();
+        let path = dir.sessions().join("history.jsonl");
+        fs::write(&path, CHAT).unwrap();
+        let mut catalog = dir.catalog();
+        catalog.command("original", "/name </title><script>name</script>").unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let exported = dir.0.join("history.jsonl");
+        let html = dir.0.join("saved chat.html");
+        let watch = catalog.watch(true, "TOOL-only");
+        assert_eq!(watch.try_recv().unwrap().sessions.len(), 1);
+        catalog.command("", &format!("codedive session export original {}", exported.display())).unwrap();
+        catalog.command("original", &format!("/export {}", html.display())).unwrap();
+        assert!(watch.try_recv().is_err());
+        let jsonl = fs::read_to_string(&exported).unwrap();
+        assert_eq!(messages(&jsonl), messages(CHAT));
+        let page = fs::read_to_string(&html).unwrap();
+        assert!(page.starts_with("<!doctype html>"));
+        assert!(page.ends_with("</body></html>\n"));
+        for plain in [
+            "&lt;/title&gt;&lt;script&gt;name&lt;/script&gt;", "/project/&lt;link&gt;",
+            "&lt;script&gt;bad()&lt;/script&gt; &amp; &quot;double&quot; &#39;single&#39;\n海星",
+            "tool&lt;/h2&gt;", "&lt;/script&gt;&lt;script src=&quot;https&#58;//",
+            "last answer &lt;script&gt; &amp; &lt;/script&gt; &#39;",
+        ] {
+            assert!(page.contains(plain));
+        }
+        for forbidden in ["<script", "</script", "<link", "<img", "<a ", "http://", "https://", "url(", "@import"] {
+            assert!(!page.to_lowercase().contains(forbidden));
+        }
+
+        let command = format!("/import {}", exported.display());
+        let Reply::Opened(copy) = catalog.command("", &command).unwrap() else {
+            panic!("import did not open the new chat");
+        };
+        assert_ne!(copy.id, "original");
+        assert_ne!(copy.path, path);
+        assert_eq!(copy.message_count, 3);
+        assert_eq!(watch.try_recv().unwrap().sessions.len(), 2);
+        let data = fs::read_to_string(&copy.path).unwrap();
+        assert_eq!(messages(&data), messages(CHAT));
+        assert_eq!(Journal::parse(&data).unwrap().id, copy.id);
+        catalog.change(&copy.id, Change::Rename("precious")).unwrap();
+        let saved = fs::read_to_string(&copy.path).unwrap();
+        let second = catalog.import(&exported).unwrap();
+        assert_ne!(second.id, copy.id);
+        assert_ne!(second.path, copy.path);
+        assert_eq!(fs::read_to_string(&copy.path).unwrap(), saved);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(fs::read_to_string(&exported).unwrap(), jsonl);
+        assert_eq!(dir.catalog().list(true, "").sessions.len(), 3);
+
+        let elsewhere = Directory::new();
+        let imported = elsewhere.catalog().import(&exported).unwrap();
+        assert_eq!(messages(&fs::read_to_string(imported.path).unwrap()), messages(CHAT));
+        assert_eq!(elsewhere.catalog().list(true, "last answer").sessions.len(), 1);
+    }
+
+    #[test]
+    fn branches_are_searchable_but_only_the_selected_path_is_exported() {
+        let dir = Directory::new();
+        let path = dir.save("tree", "question");
+        let mut data = fs::read_to_string(&path).unwrap();
+        data.push_str(r#"{"type":"message","id":"left","parentId":"first","message":{"role":"assistant","content":"old path"}}
+    {"type":"message","id":"right","parentId":"first","message":{"role":"assistant","content":[{"type":"text","text":"\u00c9toile"},{"type":"text","text":"bleue"}]}}"#);
+        fs::write(&path, &data).unwrap();
+        let mut catalog = dir.catalog();
+        assert_eq!(catalog.list(false, "old path").sessions.len(), 1);
+        assert_eq!(catalog.list(false, "étoile bleue").sessions.len(), 1);
+        catalog.change("tree", Change::Archive).unwrap();
+        let backup = dir.0.join("branch.jsonl");
+        catalog.export("tree", &backup).unwrap();
+        let exported = fs::read_to_string(&backup).unwrap();
+        assert!(!exported.contains("old path"));
+        assert!(exported.contains(r#"\u00c9toile"#));
+        assert_eq!(messages(&exported).len(), 2);
+        let page = dir.0.join("branch.html");
+        catalog.export("tree", &page).unwrap();
+        let html = fs::read_to_string(page).unwrap();
+        assert!(!html.contains("old path"));
+        assert!(html.contains("Étoile bleue"));
+        let imported = catalog.import(&backup).unwrap();
+        assert!(!imported.archived);
+        assert_eq!(catalog.list(false, "").sessions[0].id, imported.id);
+        assert!(fs::read_to_string(&path).unwrap().starts_with(&data));
+        let copy = catalog.import(&path).unwrap();
+        assert_eq!(messages(&fs::read_to_string(copy.path).unwrap()), messages(&data));
+        assert_eq!(catalog.list(false, "old path").sessions.len(), 1);
+    }
+
+    #[test]
+    fn invalid_imports_and_output_collisions_leave_existing_files_alone() {
+        let dir = Directory::new();
+        let source = dir.save("a", "keep");
+        let original = fs::read_to_string(&source).unwrap();
+        let mut catalog = dir.catalog();
+        let updates = catalog.watch(true, "");
+        updates.try_recv().unwrap();
+        let out = dir.0.join("a.jsonl");
+        fs::write(&out, "unrelated").unwrap();
+        assert!(catalog.export("a", &out).is_err());
+        assert_eq!(fs::read_to_string(&out).unwrap(), "unrelated");
+        assert!(catalog.export("a", &source).is_err());
+        assert!(catalog.export("a", &dir.0.join("bad.txt")).is_err());
+        let alias = dir.0.join("alias.html");
+        fs::hard_link(&source, &alias).unwrap();
+        assert!(catalog.export("a", &alias).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        for bad in [
+            String::new(), String::from("[]"), String::from("<html>"),
+            CHAT.replace("\"version\":3", "\"version\":1"),
+            CHAT.replace("\"id\":\"original\"", r#""id":"one","\u0069d":"two""#),
+            CHAT.replace("\"id\":\"tool\"", "\"id\":\"u\""),
+            CHAT.replace("\"parentId\":\"u\"", "\"parentId\":\"missing\""),
+            CHAT.replace("\"role\":\"user\"", "\"role\":null"),
+            format!("{}{{", CHAT),
+        ] {
+            fs::write(&out, bad).unwrap();
+            assert!(catalog.import(&out).is_err());
+        }
+        assert_eq!(fs::read_dir(dir.sessions()).unwrap().count(), 1);
+        assert!(updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn byte_encoder_preserves_utf8_and_never_writes_a_tag_or_scheme_separator() {
+        let mut out = Vec::new();
+        for byte in 0..=255u8 {
+            let start = out.len();
+            escape_byte(&mut out, byte);
+            for &b in &out[start..] {
+                assert!(!matches!(b, b'<' | b'>' | b':' | b'"' | b'\''));
+            }
+        }
+        out.clear();
+        text_node(&mut out, "🐚 & < → >");
+        assert_eq!(String::from_utf8(out).unwrap(), "🐚 &amp; &lt; → &gt;");
+    }
+
+    #[test]
+    fn row41() {
+        let dir = Directory::new();
+        let first = dir.save("alpha", "hello");
+        let original = fs::read_to_string(&first).unwrap();
+        let removed = dir.save("beta", "gone");
+        dir.save("gamma", "I found a 海星 and a Needle.");
+        let mut catalog = dir.catalog();
+        let left = catalog.watch(true, "");
+        let right = catalog.watch(true, "");
+        let filter = catalog.watch(false, "Needle");
+        agree(&mut catalog, &left, &right, 0);
+        assert_eq!(filter.try_recv().unwrap().sessions[0].id, "gamma");
+        catalog.command("alpha", "/name  Notes \"quoted\"  ").unwrap();
+        agree(&mut catalog, &left, &right, 1);
+        assert_eq!(catalog.list(true, "notes").sessions[0].name.as_deref(), Some("Notes \"quoted\""));
+        catalog.command("", "codedive rename alpha New title").unwrap();
+        agree(&mut catalog, &left, &right, 2);
+        assert!(catalog.list(true, "notes").sessions.is_empty());
+        assert!(fs::read_to_string(&first).unwrap().starts_with(&original));
+        catalog.command("", "delete beta").unwrap();
+        agree(&mut catalog, &left, &right, 3);
+        assert!(!removed.exists());
+        assert_eq!(catalog.list(true, "").sessions.len(), 2);
+        assert!(catalog.list(true, "gone").sessions.is_empty());
+        assert_eq!(catalog.list(true, " /WORK/ALPHA ").sessions[0].id, "alpha");
+        let hits = catalog.list(true, " nEEdLe ");
+        assert_eq!(hits.sessions.len(), 1);
+        assert_eq!(hits.sessions[0].id, "gamma");
+        assert_eq!(hits, catalog.list(true, "海星"));
+        for rev in 1..=3 {
+            assert_eq!(filter.try_recv().unwrap().revision, rev);
+        }
+        catalog.change("gamma", Change::Archive).unwrap();
+        agree(&mut catalog, &left, &right, 4);
+        assert!(filter.try_recv().unwrap().sessions.is_empty());
+        assert!(catalog.list(true, "needle").sessions[0].archived);
+        let reopened = dir.catalog();
+        assert_eq!(reopened.list(true, "").sessions, catalog.list(true, "").sessions);
+        assert_eq!(reopened.list(false, "").sessions.len(), 1);
+        catalog.command("", "restore gamma").unwrap();
+        agree(&mut catalog, &left, &right, 5);
+        assert_eq!(filter.try_recv().unwrap().sessions[0].id, "gamma");
+        assert!(catalog.command("beta", "/name stale").is_err());
+        assert!(!removed.exists());
+        assert!(left.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_lists_cannot_delete_running_or_leased_chats() {
+        let dir = Directory::new();
+        let path = dir.save("held", "keep");
+        let mut catalog = dir.catalog();
+        let updates = catalog.watch(true, "");
+        assert_eq!(updates.try_recv().unwrap().revision, 0);
+        for (running, leased) in [(true, false), (true, true), (false, true)] {
+            catalog.runtime.running = running;
+            catalog.runtime.leased = leased;
+            let err = catalog.command("", "delete held").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::WouldBlock);
+            assert!(path.exists());
+            assert!(updates.try_recv().is_err());
+        }
+        catalog.runtime.leased = false;
+        catalog.runtime.fail = true;
+        assert!(catalog.change("held", Change::Delete).is_err());
+        assert!(path.exists());
+        catalog.runtime.fail = false;
+        catalog.runtime.running = true;
+        catalog.refresh().unwrap();
+        assert!(updates.try_recv().unwrap().sessions[0].activity.is_running);
+        catalog.runtime.running = false;
+        catalog.refresh().unwrap();
+        assert!(!updates.try_recv().unwrap().sessions[0].activity.is_running);
+        catalog.change("held", Change::Delete).unwrap();
+        let last = updates.try_recv().unwrap();
+        assert_eq!(last.revision, 3);
+        assert!(last.sessions.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rejected_changes_do_not_publish_or_truncate() {
+        let dir = Directory::new();
+        let path = dir.save("draft", "unchanged");
+        let original = fs::read_to_string(&path).unwrap();
+        let mut catalog = dir.catalog();
+        let observer = catalog.watch(true, "");
+        observer.try_recv().unwrap();
+        for bad in ["/name   ", "rename draft", "rename draft bad\nname", "delete ../draft", "list --bad"] {
+            assert!(catalog.command("draft", bad).is_err());
+        }
+        catalog.revision = u64::MAX;
+        assert!(catalog.change("draft", Change::Delete).is_err());
+        assert!(catalog.change("draft", Change::Archive).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        catalog.revision = 0;
+        fs::write(&path, original.replace("draft", "other")).unwrap();
+        assert!(catalog.command("", "delete draft").is_err());
+        assert!(path.exists());
+        fs::remove_file(&path).unwrap();
+        assert!(catalog.command("draft", "/name changed").is_err());
+        assert!(!path.exists());
+        assert!(observer.try_recv().is_err());
+        catalog.refresh().unwrap();
+        assert!(observer.try_recv().unwrap().sessions.is_empty());
+        catalog.refresh().unwrap();
+        assert!(observer.try_recv().is_err());
+    }
+
+    #[test]
+    fn policy() {
+        assert!(can_delete(false, false));
+        assert!(!can_delete(false, true));
+        assert!(!can_delete(true, false));
+        assert!(!can_delete(true, true));
+        assert_eq!(next_revision(0), Some(1));
+        assert_eq!(next_revision(u64::MAX), None);
+        let mut out = Vec::new();
+        escape_byte(&mut out, b'<');
+        assert_eq!(out.as_slice(), b"&lt;");
+    }
+}
