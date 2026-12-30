@@ -10,7 +10,9 @@ for the `skills` command.
   skills and prompt commands without loading skill bodies into the request.
 * Pass each user message through `expand(text)` once before sending it.
   A leading `/skill:review` becomes a skill block followed by any arguments.
-  Inline references outside code prepend one block per name. Unknown names
+  Inline references in template arguments prepend one block per name to
+  the expanded prompt. Backtick runs of matching length delimit code,
+  where skill references stay literal. Unknown names
   and unreadable or invalidated files leave the user's words in place.
 * Print `listing(false)` for human diagnostics or `listing(true)` for JSON.
   Both include inactive entries, sorted by name and path.
