@@ -66,18 +66,13 @@ impl Endpoint {
     fn connect(&self, limit: Duration) -> io::Result<Channel> {
         let start = Instant::now();
         let host = self.origin.dns_name();
-        let addr = if let Ok(ip) = host.parse::<IpAddr>() {
-            SocketAddr::new(ip, self.port)
-        } else {
-            (host, self.port).to_socket_addrs()?.next().ok_or_else(failed)?
-        };
-        let remaining = left(start, limit)?;
         if self.tls {
-            let stream = SystemConnector::new(addr).connect(&self.origin, remaining).map_err(|_| failed())?;
-            Ok(Channel::Tls(stream))
-        } else {
-            Ok(Channel::Local(TcpStream::connect_timeout(&addr, remaining)?, start, limit))
+            return try_routes((host, self.port).to_socket_addrs()?, start, limit, |addr, remaining| {
+                SystemConnector::new(addr).connect(&self.origin, remaining).ok().map(Channel::Tls)
+            });
         }
+        let addr = SocketAddr::new(host.parse().map_err(|_| failed())?, self.port);
+        Ok(Channel::Local(TcpStream::connect_timeout(&addr, left(start, limit)?)?, start, limit))
     }
 
     pub fn post(&self, form: &str, limit: Duration) -> io::Result<Reply> {
@@ -115,6 +110,28 @@ impl Endpoint {
         remaining()?;
         exchange(stream, &header, &[])
     }
+}
+
+// Retry only connection setup. All routes share the original origin and deadline.
+fn try_routes<T>(routes: impl Iterator<Item = SocketAddr>, start: Instant, limit: Duration,
+    mut connect: impl FnMut(SocketAddr, Duration) -> Option<T>) -> io::Result<T> {
+    for addr in routes {
+        if let Some(stream) = connect(addr, left(start, limit)?) { return Ok(stream); }
+    }
+    Err(failed())
+}
+
+#[test]
+fn fallback_stops_at_success_or_deadline() {
+    let routes = ["[::1]:443".parse().unwrap(), "127.0.0.1:443".parse().unwrap()];
+    let mut seen = Vec::new();
+    let result = try_routes(routes.into_iter(), Instant::now(), Duration::from_secs(5), |addr, left| {
+        seen.push((addr, left));
+        addr.is_ipv4().then_some(addr)
+    });
+    assert_eq!(result.unwrap(), routes[1]);
+    assert!(seen.len() == 2 && seen[0].0 == routes[0] && seen[1].1 <= seen[0].1);
+    assert!(try_routes(routes.into_iter(), Instant::now(), Duration::ZERO, |_, _| Some(())).is_err());
 }
 
 pub struct Reply {
