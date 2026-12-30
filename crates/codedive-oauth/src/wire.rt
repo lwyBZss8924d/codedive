@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_tls::{Origin, SystemConnector};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Trusted configuration supplies the entire endpoint. Never follow redirects.
+pub struct Endpoint {
+    authority: String,
+    target: String,
+    origin: Origin,
+    port: u16,
+    tls: bool,
+}
+
+fn valid(text: &str) -> bool {
+    text.len() <= 8192 && text.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'#' | b'\\'))
+}
+
+impl Endpoint {
+    /// Plain HTTP is restricted to explicit loopback addresses for local services.
+    pub fn parse(url: &str) -> Option<Self> {
+        if !valid(url) { return None; }
+        let (scheme, rest) = url.split_once("://")?;
+        let tls = match scheme { "https" => true, "http" => false, _ => return None };
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let authority = &rest[..split];
+        let tail = &rest[split..];
+        let target = if tail.starts_with('/') { tail.to_string() } else { format!("/{}", tail) };
+        let (host, suffix) = if let Some(v6) = authority.strip_prefix('[') {
+            let (ip, suffix) = v6.split_once(']')?;
+            if !ip.parse::<IpAddr>().ok()?.is_ipv6() { return None; }
+            (ip, suffix)
+        } else {
+            authority.split_at(authority.find(':').unwrap_or(authority.len()))
+        };
+        let port = if suffix.is_empty() {
+            if tls { 443 } else { 80 }
+        } else {
+            let digits = suffix.strip_prefix(':')?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            digits.parse::<u16>().ok()?
+        };
+        if port == 0 || (!tls && host != "127.0.0.1" && host != "::1") { return None; }
+        let origin = Origin::new(host).ok()?;
+        Some(Self { authority: authority.to_string(), target, origin, port, tls })
+    }
+
+    fn connect(&self, limit: Duration) -> io::Result<Channel> {
+        let start = Instant::now();
+        let host = self.origin.dns_name();
+        let addr = if let Ok(ip) = host.parse::<IpAddr>() {
+            SocketAddr::new(ip, self.port)
+        } else {
+            (host, self.port).to_socket_addrs()?.next().ok_or_else(failed)?
+        };
+        let remaining = left(start, limit)?;
+        if self.tls {
+            let stream = SystemConnector::new(addr).connect(&self.origin, remaining).map_err(|_| failed())?;
+            Ok(Channel::Tls(stream))
+        } else {
+            Ok(Channel::Local(TcpStream::connect_timeout(&addr, remaining)?, start, limit))
+        }
+    }
+
+    pub fn post(&self, form: &str, limit: Duration) -> io::Result<Reply> {
+        let header = format!(concat!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n",
+            "Accept: application/json\r\nContent-Type: application/x-www-form-urlencoded\r\n",
+            "Content-Length: {}\r\nConnection: close\r\n\r\n"
+        ), self.target, self.authority, form.len());
+        exchange(self.connect(limit)?, &header, form.as_bytes())
+    }
+
+    pub fn get(&self, path: &str, bearer: &str, expires: u64, limit: Duration) -> io::Result<Reply> {
+        if self.target != "/" || !valid(path) || !path.starts_with('/') || path.starts_with("//")
+            || bearer.is_empty() || !bearer.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(failed());
+        }
+        let header = format!(concat!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n",
+            "Authorization: Bearer {}\r\nConnection: close\r\n\r\n"
+        ), path, self.authority, bearer);
+        let remaining = || {
+            let at = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| failed())?;
+            Duration::from_secs(expires).checked_sub(at).filter(|d| !d.is_zero()).ok_or_else(failed)
+        };
+        let stream = self.connect(limit.min(remaining()?))?;
+        // Resolution and TLS can consume the last fraction of the token's lifetime.
+        remaining()?;
+        exchange(stream, &header, &[])
+    }
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+fn failed() -> io::Error { io::Error::other("OAuth transport failed") }
+
+fn left(start: Instant, limit: Duration) -> io::Result<Duration> {
+    let remaining = limit.saturating_sub(start.elapsed());
+    if remaining.is_zero() { Err(failed()) } else { Ok(remaining) }
+}
+
+// SystemConnector enforces an absolute deadline. Apply the same rule on loopback.
+enum Channel {
+    Local(TcpStream, Instant, Duration),
+    Tls(codedive_tls::Stream),
+}
+
+impl Read for Channel {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(s) => s.read(buf),
+            Self::Local(s, start, limit) => {
+                s.set_read_timeout(Some(left(*start, *limit)?))?;
+                s.read(buf)
+            }
+        }
+    }
+}
+
+impl Write for Channel {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(s) => s.write(buf),
+            Self::Local(s, start, limit) => {
+                s.set_write_timeout(Some(left(*start, *limit)?))?;
+                s.write(buf)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tls(s) => s.flush(),
+            Self::Local(s, ..) => s.flush(),
+        }
+    }
+}
+
+fn exchange(mut stream: Channel, headers: &str, body: &[u8]) -> io::Result<Reply> {
+    stream.write_all(headers.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    let response = codedive_http::response::read(stream)?;
+    let status = response.status;
+    // A truncated error body cannot turn an authoritative refusal into a retry.
+    if status == 401 && headers.starts_with("POST ") {
+        return Ok(Reply { status, body: Vec::new() });
+    }
+    let mut bytes = Vec::new();
+    response.body(|chunk| {
+        if bytes.len() + chunk.len() > 1024 * 1024 { return Err(failed()); }
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(Reply { status, body: bytes })
+}
