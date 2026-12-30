@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+use super::{Account, Accounts, Error, KeyStore, Provider, Transport, model_ids};
+use super::wire::{self, encode, field, form, request, seconds, valid};
+use codedive_json::{Value, quote};
+
+pub(super) struct Access {
+    pub token: String,
+    pub refresh_at: u64,
+    pub base: &'static str,
+}
+
+pub(super) struct Pending {
+    code: String,
+    status_key: Option<String>,
+    interval: u64,
+    next: u64,
+    deadline: u64,
+}
+
+/// Only for the interactive sign-in prompt. Never log a challenge or device code.
+pub struct Prompt {
+    pub url: String,
+    pub user_code: String,
+    pub next_poll: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Progress { WaitUntil(u64), Ready }
+
+fn copilot(http: &mut impl Transport, github: &str, now: u64) -> Result<Access, Error> {
+    let doc = request(http, wire::EXCHANGE, Some(github), None)?;
+    let token = field(doc.root(), "token")?;
+    let base = wire::proxy(&token)?;
+    let expiry = seconds(doc.root(), "expires_at", 0)?;
+    if expiry <= now { return Err(Error::Expired); }
+    Ok(Access { token, refresh_at: expiry.saturating_sub(300), base })
+}
+
+fn xai(v: Value<'_>, prior: Option<&str>, now: u64) -> Result<(String, Access), Error> {
+    let token = field(v, "access_token")?;
+    let refresh = if v.get("refresh_token").is_some() { field(v, "refresh_token")? }
+        else { prior.ok_or(Error::Protocol)?.to_string() };
+    let ttl = seconds(v, "expires_in", 3600)?;
+    let refresh_at = now.checked_add(ttl).ok_or(Error::Protocol)? - 300.min(ttl / 2);
+    Ok((refresh, Access { token, refresh_at, base: wire::XAI }))
+}
+
+impl<S: KeyStore, H: Transport> Accounts<S, H> {
+    fn client(&self, provider: Provider) -> Result<String, Error> {
+        let id = match provider {
+            Provider::Copilot => &self.clients.github,
+            Provider::Xai => &self.clients.xai,
+            Provider::Prime => return Err(Error::WrongMethod),
+        };
+        if !valid(id) { return Err(Error::WrongMethod); }
+        Ok(encode(id))
+    }
+
+    /// Verify the supplied credential before changing any stored grant.
+    pub fn sign_in(&mut self, slot: Account, key: &str) -> Result<(), Error> {
+        match slot.provider {
+            Provider::Xai => {
+                let reply = request(&mut self.http, "https://api.x.ai/v1/models", Some(key), None)?;
+                model_ids(reply.root())?;
+            }
+            Provider::Prime => wire::prime_access(&mut self.http, key)?,
+            Provider::Copilot => return Err(Error::WrongMethod),
+        }
+        self.save(slot, key, None)
+    }
+
+    pub fn begin_device(&mut self, slot: Account, now: u64) -> Result<Prompt, Error> {
+        let id = self.client(slot.provider)?;
+        let scope = match slot.provider {
+            Provider::Copilot => "read:user",
+            Provider::Xai => "openid profile email offline_access grok-cli:access api:access",
+            Provider::Prime => return Err(Error::WrongMethod),
+        };
+        let url = slot.provider.descriptor().device.ok_or(Error::WrongMethod)?;
+        let reply = form(&mut self.http, url, &format!("client_id={id}&scope={}", encode(scope)))?;
+        let v = reply.root();
+        let code = field(v, "device_code")?;
+        let user_code = field(v, "user_code")?;
+        if !user_code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || user_code == code {
+            return Err(Error::Protocol);
+        }
+        let url = field(v, "verification_uri")?;
+        wire::verification(slot.provider, &url)?;
+        let interval = seconds(v, "interval", 5)?;
+        let deadline = now.checked_add(seconds(v, "expires_in", 0)?).ok_or(Error::Protocol)?;
+        let next = now.saturating_add(interval).min(deadline);
+        self.pending.insert(slot, Pending { code, status_key: None, next, interval, deadline });
+        Ok(Prompt { url, user_code, next_poll: next })
+    }
+
+    /// The caller keeps the fresh RSA private key and supplies only its public PEM here.
+    pub fn begin_prime(&mut self, slot: Account, public_pem: &str, now: u64) -> Result<Prompt, Error> {
+        if slot.provider != Provider::Prime { return Err(Error::WrongMethod); }
+        if !public_pem.starts_with("-----BEGIN PUBLIC KEY-----\n") ||
+            !public_pem.trim_end().ends_with("-----END PUBLIC KEY-----") ||
+            public_pem.contains("PRIVATE KEY") || public_pem.len() > 8192 { return Err(Error::Protocol); }
+        let body = format!(r#"{{"encryptionPublicKey":{}}}"#, quote(public_pem));
+        let reply = request(&mut self.http, wire::GENERATE, None, Some(("application/json", &body)))?;
+        let code = field(reply.root(), "challenge")?;
+        let key = field(reply.root(), "status_auth_token")?;
+        if code == key { return Err(Error::Protocol); }
+        let url = format!("https://app.primeintellect.ai/dashboard/tokens/challenge?code={}", encode(&code));
+        let deadline = now.checked_add(600).ok_or(Error::Protocol)?;
+        self.pending.insert(slot, Pending { code: code.clone(), status_key: Some(key), next: now, interval: 2, deadline });
+        Ok(Prompt { url, user_code: code, next_poll: now })
+    }
+
+    /// One poll at most. A terminal outcome consumes the challenge. Prime calls open just once
+    /// on the base64 RSA-OAEP-SHA256 ciphertext. Device flows never use it.
+    pub fn poll(&mut self, slot: Account, now: u64, open: impl FnOnce(&str) -> Result<String, Error>)
+        -> Result<Progress, Error>
+    {
+        let mut pending = self.pending.remove(&slot).ok_or(Error::NeedsLogin)?;
+        if now >= pending.deadline { return Err(Error::Expired); }
+        if now < pending.next {
+            let next = pending.next;
+            self.pending.insert(slot, pending);
+            return Ok(Progress::WaitUntil(next));
+        }
+        if let Some(key) = &pending.status_key {
+            let url = format!("{}{}", wire::POLL, encode(&pending.code));
+            let reply = request(&mut self.http, &url, Some(key), None)?;
+            if let Some(result) = reply.root().get("result").and_then(Value::text).filter(|v| !v.is_empty()) {
+                let secret = open(&result)?;
+                self.sign_in(slot, &secret)?;
+                return Ok(Progress::Ready);
+            }
+        } else {
+            let client = self.client(slot.provider)?;
+            let url = slot.provider.descriptor().token.ok_or(Error::WrongMethod)?;
+            let body = format!("client_id={client}&device_code={}&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code", encode(&pending.code));
+            match form(&mut self.http, url, &body) {
+                Ok(doc) => {
+                    let (secret, access) = if slot.provider == Provider::Copilot {
+                        let github = field(doc.root(), "access_token")?;
+                        let access = copilot(&mut self.http, &github, now)?;
+                        (github, access)
+                    } else { xai(doc.root(), None, now)? };
+                    self.save(slot, &secret, Some(access))?;
+                    return Ok(Progress::Ready);
+                }
+                Err(Error::Wait(0)) => {}
+                Err(Error::Wait(seconds)) => pending.interval = pending.interval.saturating_add(5).max(seconds),
+                Err(e) => return Err(e),
+            }
+        }
+        pending.next = now.saturating_add(pending.interval).min(pending.deadline);
+        let next = pending.next;
+        self.pending.insert(slot, pending);
+        Ok(Progress::WaitUntil(next))
+    }
+
+    pub fn cancel(&mut self, slot: Account) { self.pending.remove(&slot); }
+
+    pub fn refresh(&mut self, slot: Account, now: u64) -> Result<(), Error> {
+        let grant = self.grants.get(&slot).ok_or(Error::NeedsLogin)?;
+        if grant.denied { return Err(Error::NeedsLogin); }
+        if !grant.due(now) { return Ok(()); }
+        let credential = grant.durable.request_header().ok_or(Error::NeedsLogin)?;
+        let renewed = match slot.provider {
+            Provider::Copilot => copilot(&mut self.http, credential, now).map(|a| (None, a)),
+            Provider::Xai => {
+                let client = self.client(slot.provider)?;
+                let body = format!("grant_type=refresh_token&client_id={client}&refresh_token={}", encode(credential));
+                form(&mut self.http, wire::XAI_TOKEN, &body)
+                    .and_then(|doc| xai(doc.root(), Some(credential), now))
+                    .map(|(key, a)| ((key != credential).then_some(key), a))
+            }
+            Provider::Prime => return Err(Error::WrongMethod),
+        };
+        let grant = self.grants.get_mut(&slot).ok_or(Error::NeedsLogin)?;
+        match renewed {
+            Ok((replacement, access)) => {
+                if let Some(key) = replacement {
+                    grant.denied = true;
+                    grant.access = None;
+                    grant.durable.login();
+                    grant.durable.input(&key)?;
+                    grant.durable.submit(&mut self.store)?;
+                    grant.denied = false;
+                }
+                grant.access = Some(access);
+                Ok(())
+            }
+            Err(e) => {
+                grant.access = None;
+                grant.denied = matches!(e, Error::Denied | Error::Expired | Error::Http(400 | 401 | 403));
+                Err(e)
+            }
+        }
+    }
+}

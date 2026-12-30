@@ -1,0 +1,148 @@
+#![dialect(Rust)]
+
+//! Transport receives only checked URLs and must not follow redirects.
+use super::{Error, Provider};
+use accounts_policy::{admit, trusted};
+use codedive_json::{Document, Kind, Value};
+
+pub(super) const GH_DEVICE: &str = "https://github.com/login/device/code";
+pub(super) const GH_TOKEN: &str = "https://github.com/login/oauth/access_token";
+pub(super) const EXCHANGE: &str = "https://api.github.com/copilot_internal/v2/token";
+pub(super) const XAI_DEVICE: &str = "https://auth.x.ai/oauth2/device/code";
+pub(super) const XAI_TOKEN: &str = "https://auth.x.ai/oauth2/token";
+pub(super) const WHOAMI: &str = "https://api.primeintellect.ai/api/v1/user/whoami";
+pub(super) const GENERATE: &str = "https://api.primeintellect.ai/api/v1/auth_challenge/generate";
+pub(super) const POLL: &str = "https://api.primeintellect.ai/api/v1/auth_challenge/status?challenge=";
+pub(super) const PRIME: &str = "https://api.pinference.ai/api/v1";
+pub(super) const XAI: &str = "https://api.x.ai/v1";
+pub(super) const COPILOT: &str = "https://api.individual.githubcopilot.com";
+const BUSINESS: &str = "https://api.business.githubcopilot.com";
+const ENTERPRISE: &str = "https://api.enterprise.githubcopilot.com";
+
+pub struct Request<'a> {
+    pub method: &'static str,
+    pub url: &'a str,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: &'a str,
+}
+
+/// Send one bounded request over authenticated HTTPS. Never log the request or response.
+pub trait Transport {
+    fn send(&mut self, request: Request<'_>) -> Result<(u16, Vec<u8>), Error>;
+}
+
+pub(super) fn proxy(token: &str) -> Result<&'static str, Error> {
+    let mut hosts = token.split(';').filter_map(|s| s.strip_prefix("proxy-ep="));
+    let base = match hosts.next() {
+        None | Some("proxy.individual.githubcopilot.com") => COPILOT,
+        Some("proxy.business.githubcopilot.com") => BUSINESS,
+        Some("proxy.enterprise.githubcopilot.com") => ENTERPRISE,
+        _ => return Err(Error::Untrusted),
+    };
+    if hosts.next().is_some() { return Err(Error::Untrusted); }
+    Ok(base)
+}
+
+pub(super) fn verification(provider: Provider, url: &str) -> Result<(), Error> {
+    let pinned = match provider {
+        Provider::Copilot => url == "https://github.com/login/device",
+        Provider::Xai => matches!(url, "https://auth.x.ai/activate" | "https://accounts.x.ai/activate" | "https://grok.com/activate"),
+        Provider::Prime => false,
+    };
+    if trusted(url.starts_with("https://"), pinned, false) { Ok(()) } else { Err(Error::Untrusted) }
+}
+
+pub(super) fn encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub(super) fn valid(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 8192 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub(super) fn field(v: Value<'_>, name: &str) -> Result<String, Error> {
+    v.get(name).and_then(Value::text).filter(|s| valid(s)).ok_or(Error::Protocol)
+}
+
+pub(super) fn seconds(v: Value<'_>, name: &str, default: u64) -> Result<u64, Error> {
+    match v.get(name) {
+        None if default > 0 => Ok(default),
+        Some(n) => n.unsigned().filter(|n| *n > 0).ok_or(Error::Protocol),
+        _ => Err(Error::Protocol),
+    }
+}
+
+pub(super) fn unique(v: Value<'_>) -> Result<(), Error> {
+    let mut names = std::collections::BTreeSet::new();
+    if v.kind() != Kind::Object || v.members().any(|(k, _)| !names.insert(k)) { return Err(Error::Protocol); }
+    Ok(())
+}
+
+pub(super) fn request(
+    http: &mut impl Transport, url: &str, key: Option<&str>, post: Option<(&str, &str)>,
+) -> Result<Document, Error> {
+    let api = [COPILOT, BUSINESS, ENTERPRISE, XAI, PRIME].iter().any(|base| {
+        matches!(url.strip_prefix(*base), Some("/models" | "/chat/completions"))
+    });
+    let poll = url.strip_prefix(POLL).is_some_and(|code| valid(code)
+        && code.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~%".contains(&b)));
+    let pinned = api || poll || matches!(url, GH_DEVICE | GH_TOKEN | EXCHANGE | XAI_DEVICE | XAI_TOKEN | WHOAMI | GENERATE);
+    if !trusted(url.starts_with("https://"), pinned, false) { return Err(Error::Untrusted); }
+    let mut headers = vec![("Accept", "application/json".into()), ("User-Agent", "codedive/0.1.0".into())];
+    if key.is_some() != (api || poll || url == WHOAMI || url == EXCHANGE) { return Err(Error::Untrusted); }
+    if let Some(token) = key {
+        if !valid(token) { return Err(Error::Protocol); }
+        headers.push(("Authorization", format!("Bearer {token}")));
+    }
+    let (method, body) = if let Some((mime, data)) = post {
+        headers.push(("Content-Type", mime.into()));
+        ("POST", data)
+    } else { ("GET", "") };
+    let (code, raw) = http.send(Request { method, url, headers, body })?;
+    if !trusted(true, pinned, (300..400).contains(&code)) { return Err(Error::Untrusted); }
+    if code == 404 && poll { return Err(Error::Expired); }
+    if raw.len() > 1024 * 1024 { return Err(Error::Protocol); }
+    let device = matches!(url, XAI_TOKEN | GH_TOKEN);
+    if !admit(code, true) && !(device && code == 400) { return Err(Error::Http(code)); }
+    let doc = Document::parse_bytes(&raw).map_err(|_| Error::Protocol)?;
+    let root = doc.root();
+    unique(root)?;
+    if let Some(error) = root.get("error") {
+        if device {
+            match error.text().as_deref() {
+                Some("authorization_pending") => return Err(Error::Wait(0)),
+                Some("slow_down") => return Err(Error::Wait(seconds(root, "interval", 1)?)),
+                Some("expired_token") => return Err(Error::Expired),
+                _ => {}
+            }
+        }
+        return Err(Error::Denied);
+    }
+    let mut authorized = true;
+    if url == WHOAMI {
+        let mut scope = root;
+        for name in ["data", "scope", "inference"] {
+            scope = scope.get(name).ok_or(Error::Denied)?;
+            unique(scope)?;
+        }
+        authorized = scope.get("write").and_then(Value::boolean) == Some(true);
+    }
+    if !admit(code, authorized) { return Err(Error::Denied); }
+    Ok(doc)
+}
+
+pub(super) fn form(http: &mut impl Transport, url: &str, body: &str) -> Result<Document, Error> {
+    request(http, url, None, Some(("application/x-www-form-urlencoded", body)))
+}
+
+pub(super) fn prime_access(http: &mut impl Transport, key: &str) -> Result<(), Error> {
+    request(http, WHOAMI, Some(key), None).map(|_| ())
+}

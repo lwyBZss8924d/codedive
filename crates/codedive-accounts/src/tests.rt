@@ -1,0 +1,236 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_keys::Error as KeyError;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct Memory {
+    data: Option<String>,
+    fail: bool,
+}
+
+impl KeyStore for Memory {
+    fn read(&mut self) -> Result<Option<(u32, String)>, KeyError> {
+        Ok(self.data.clone().map(|d| (0o600, d)))
+    }
+    fn stage(&mut self, mode: u32) -> Result<u32, KeyError> { Ok(mode) }
+    fn publish(&mut self, data: &str) -> Result<(), KeyError> {
+        if self.fail { return Err(KeyError::Io); }
+        self.data = Some(data.into());
+        Ok(())
+    }
+    fn discard(&mut self) {}
+}
+
+struct Script(VecDeque<(u16, &'static str)>);
+
+impl Transport for Script {
+    fn send(&mut self, request: Request<'_>) -> Result<(u16, Vec<u8>), Error> {
+        assert!(request.url.starts_with("https://"));
+        let (code, text) = self.0.pop_front().expect("unexpected request");
+        Ok((code, text.as_bytes().to_vec()))
+    }
+}
+
+const A: Account = Account { provider: Provider::Xai, number: 7 };
+const P: Account = Account { provider: Provider::Prime, number: 7 };
+const C: Account = Account { provider: Provider::Copilot, number: 7 };
+const MODELS: &str = r#"{"data":[{"id":"m"}]}"#;
+const ALLOW: &str = r#"{"data":{"scope":{"inference":{"write":true}}}}"#;
+const DEVICE: &str = r#"{"device_code":"internal","user_code":"USER-42","verification_uri":"https://auth.x.ai/activate","interval":2,"expires_in":31}"#;
+const ACCESS: &str = r#"{"access_token":"short","refresh_token":"long","expires_in":60}"#;
+
+fn clients() -> Clients {
+    Clients { xai: "mock-x".into(), github: "mock-g".into() }
+}
+
+fn accounts(script: &[(u16, &'static str)]) -> Accounts<Memory, Script> {
+    Accounts::open(Memory::default(), Script(script.iter().copied().collect()), clients()).unwrap()
+}
+
+fn no_browser(_: &str) -> Result<String, Error> { panic!("unexpected browser flow") }
+
+#[test]
+fn logout_is_scoped_and_selection_falls_back_to_lowest_id() {
+    let mut a = accounts(&[(200, MODELS), (200, MODELS), (200, MODELS), (200, ALLOW)]);
+    let low = Account { provider: Provider::Xai, number: 0 };
+    let high = Account { provider: Provider::Xai, number: 99 };
+    a.sign_in(low, "one-secret").unwrap();
+    a.sign_in(A, "two-secret").unwrap();
+    a.sign_in(high, "three-secret").unwrap();
+    a.sign_in(P, "prime-secret").unwrap();
+    a.select(A).unwrap();
+    assert_eq!(a.active(Provider::Xai), Some(A));
+    assert!(a.view("/logout", 0).unwrap().contains("* xAI #7"));
+    a.logout(A).unwrap();
+    assert_eq!(a.active(Provider::Xai), Some(low));
+    assert_eq!(a.active(Provider::Prime), Some(P));
+    assert_eq!(a.select(A), Err(Error::NeedsLogin));
+    let (file, http) = a.into_parts();
+    let data = file.data.as_ref().unwrap();
+    assert!(!data.contains("two-secret") && data.contains("one-secret") && data.contains("prime-secret"));
+    let mut reopened = Accounts::open(file, http, clients()).unwrap();
+    assert_eq!(reopened.active(Provider::Xai), Some(low));
+    reopened.logout(low).unwrap();
+    assert_eq!(reopened.active(Provider::Xai), Some(high));
+    assert!(reopened.http.0.is_empty());
+}
+
+#[test]
+fn status_has_no_credential_or_remote_text() {
+    let mut a = accounts(&[(200, MODELS), (401, "secret-token")]);
+    assert!(a.view("/logout", 0).unwrap().is_empty());
+    let before = a.view("/login", 0).unwrap();
+    assert!(before.starts_with("  Prime Inference") && before.contains("GitHub Copilot") && before.contains("API key"));
+    a.sign_in(A, "secret-token").unwrap();
+    let e = a.chat(A.provider, 0, "m", "hi").unwrap_err();
+    assert_eq!(e, Error::Http(401));
+    assert_eq!(a.chat(A.provider, 0, "m", "hi"), Err(Error::NeedsLogin));
+    for command in ["/login", "/logout"] {
+        let view = a.view(command, 0).unwrap();
+        assert!(!format!("{view}{e:?}").contains("secret-token"));
+        assert!(view.contains("SignIn"));
+    }
+    assert_eq!(a.view("/unknown", 0), Err(Error::WrongMethod));
+}
+
+#[test]
+fn refusal_and_failed_commit_do_not_replace_prior_grants() {
+    let mut a = accounts(&[(200, ALLOW), (200, r#"{"data":{"scope":{"inference":{"write":false}}}}"#), (200, ALLOW)]);
+    a.sign_in(P, "old-key").unwrap();
+    assert_eq!(a.sign_in(P, "denied-key"), Err(Error::Denied));
+    a.store.fail = true;
+    assert_eq!(a.sign_in(P, "new-key"), Err(Error::Store));
+    assert!(a.grants[&P].durable.request_header() == Some("old-key"));
+    assert_eq!(a.logout(P), Err(Error::Store));
+    assert!(a.active(P.provider).is_none());
+    a.store.fail = false;
+    a.logout(P).unwrap();
+    assert_eq!(a.store.data.as_deref(), Some("{}"));
+}
+
+#[test]
+fn invalid_scope_and_duplicate_fields_cannot_grant_access() {
+    for body in ["{}", r#"{"data":{"scope":{"inference":{"write":"true"}}}}"#,
+        r#"{"data":{"scope":{"inference":{"write":false,"write":true}}}}"#,
+        r#"{"data":{},"data":{"scope":{"inference":{"write":true}}}}"#] {
+        let mut a = accounts(&[(200, body)]);
+        assert!(a.sign_in(P, "marker").is_err());
+        assert!(a.store.data.is_none());
+    }
+}
+
+#[test]
+fn untrusted_hosts_redirects_and_header_controls_fail_before_disclosure() {
+    let mut a = accounts(&[(302, "redirect")]);
+    for url in ["http://api.x.ai/v1/models", "https://api.x.ai.other/v1/models",
+        "https://api.x.ai@other/v1/models", "https://api.x.ai/v1/../models"] {
+        assert!(matches!(wire::request(&mut a.http, url, Some("token"), None), Err(Error::Untrusted)));
+    }
+    assert_eq!(a.sign_in(A, "header\r\nbad"), Err(Error::Protocol));
+    assert_eq!(a.sign_in(A, "secret"), Err(Error::Untrusted));
+    assert!(a.store.data.is_none());
+    assert_eq!(wire::proxy("t;proxy-ep=proxy.enterprise.githubcopilot.com;"), Ok("https://api.enterprise.githubcopilot.com"));
+    assert_eq!(wire::proxy("t;proxy-ep=proxy.other.invalid;"), Err(Error::Untrusted));
+    for url in ["http://github.com/login/device", "https://github.com@other/login/device", "https://github.com/login/device?x"] {
+        assert_eq!(wire::verification(Provider::Copilot, url), Err(Error::Untrusted));
+    }
+}
+
+#[test]
+fn polling_respects_backoff_expiry_cancel_and_consumption() {
+    let mut a = accounts(&[(200, DEVICE), (400, r#"{"error":"authorization_pending"}"#),
+        (400, r#"{"error":"slow_down","interval":11}"#), (200, DEVICE)]);
+    assert_eq!(a.begin_device(A, 10).unwrap().next_poll, 12);
+    for (at, next) in [(11,12), (12,14), (14,25), (15,25)] {
+        assert_eq!(a.poll(A, at, no_browser), Ok(Progress::WaitUntil(next)));
+    }
+    assert_eq!(a.poll(A, 41, no_browser), Err(Error::Expired));
+    assert_eq!(a.poll(A, 41, no_browser), Err(Error::NeedsLogin));
+    a.begin_device(A, 42).unwrap();
+    a.cancel(A);
+    assert_eq!(a.poll(A, 45, no_browser), Err(Error::NeedsLogin));
+    assert!(a.http.0.is_empty() && a.store.data.is_none());
+}
+
+#[test]
+fn xai_refresh_rotates_durable_credential_and_denial_does_not_loop() {
+    let mut a = accounts(&[(200, DEVICE), (200, ACCESS),
+        (200, r#"{"access_token":"new","refresh_token":"rotated","expires_in":100}"#),
+        (200, r#"{"access_token":"other","expires_in":100}"#), (401, "denied")]);
+    a.begin_device(A, 0).unwrap();
+    assert_eq!(a.poll(A, 2, no_browser), Ok(Progress::Ready));
+    a.refresh(A, 31).unwrap();
+    assert_eq!(a.http.0.len(), 3);
+    assert!(a.view("/login", 32).unwrap().contains("Refresh"));
+    a.refresh(A, 32).unwrap();
+    assert!(a.store.data.as_ref().unwrap().contains("rotated"));
+    let (store, http) = a.into_parts();
+    let mut reopened = Accounts::open(store, http, clients()).unwrap();
+    reopened.refresh(A, 33).unwrap();
+    assert!(reopened.grants[&A].durable.request_header() == Some("rotated"));
+    assert_eq!(reopened.refresh(A, 83), Err(Error::Http(401)));
+    assert_eq!(reopened.refresh(A, 84), Err(Error::NeedsLogin));
+    assert!(reopened.http.0.is_empty());
+}
+
+#[test]
+fn background_renewal_preserves_the_selected_slot() {
+    let b = Account { provider: Provider::Xai, number: 8 };
+    let mut a = accounts(&[(200, DEVICE), (200, ACCESS), (200, MODELS),
+        (200, r#"{"access_token":"new","refresh_token":"new-secret"}"#)]);
+    a.begin_device(A, 0).unwrap();
+    a.poll(A, 2, no_browser).unwrap();
+    a.sign_in(b, "key").unwrap();
+    a.refresh(A, 32).unwrap();
+    assert_eq!(a.active(A.provider), Some(b));
+}
+
+#[test]
+fn invalid_device_tokens_never_become_durable() {
+    for reply in [r#"{"access_token":"only"}"#, r#"{"access_token":"a","refresh_token":"r","expires_in":0}"#,
+        r#"{"access_token":"a","refresh_token":"r","expires_in":18446744073709551615}"#] {
+        let mut a = accounts(&[(200, DEVICE), (200, reply)]);
+        a.begin_device(A, 0).unwrap();
+        assert!(a.poll(A, 2, no_browser).is_err());
+        assert!(a.store.data.is_none());
+    }
+    let mut a = accounts(&[]);
+    assert_eq!(a.sign_in(C, "key"), Err(Error::WrongMethod));
+    assert!(a.begin_device(P, 0).is_err());
+    assert!(a.begin_prime(P, "-----BEGIN PUBLIC KEY-----\ninvalid PRIVATE KEY data\n-----END PUBLIC KEY-----", 0).is_err());
+}
+
+#[test]
+fn catalog_is_pinned_and_not_derived_from_private_grants() {
+    for (provider, count) in [(Provider::Prime,111), (Provider::Copilot,3), (Provider::Xai,1)] {
+        let desc = provider.descriptor();
+        assert_eq!(desc.models.len(), count);
+        assert!(desc.api.starts_with("https://"));
+        assert!(!codedive_keys::env_names(desc.id).is_empty());
+    }
+    assert_eq!(Provider::Prime.descriptor().models[0], "PrimeIntellect/INTELLECT-4");
+}
+
+#[test]
+fn successful_responses_cannot_echo_decoded_credentials() {
+    let mut a = accounts(&[(200, MODELS), (200, r#"{"data":[{"id":"remote-secret"}]}"#),
+        (200, r#"{"choices":[{"message":{"content":"echo remote\u002dsecret"}}]}"#)]);
+    a.sign_in(A, "remote-secret").unwrap();
+    assert_eq!(a.models(A.provider, 0), Err(Error::Protocol));
+    assert_eq!(a.chat(A.provider, 0, "m", "hi"), Err(Error::Protocol));
+}
+
+#[test]
+fn challenge_expiry_or_a_bad_result_cannot_persist_a_key() {
+    let create = r#"{"challenge":"abc","status_auth_token":"private"}"#;
+    let mut a = accounts(&[(200, create), (404, ""), (200, create), (200, r#"{"result":"bad"}"#)]);
+    let pem = "-----BEGIN PUBLIC KEY-----\nfixture\n-----END PUBLIC KEY-----";
+    a.begin_prime(P, pem, 0).unwrap();
+    assert_eq!(a.poll(P, 0, no_browser), Err(Error::Expired));
+    a.begin_prime(P, pem, 5).unwrap();
+    assert_eq!(a.poll(P, 5, |_| Err(Error::Protocol)), Err(Error::Protocol));
+    assert_eq!(a.poll(P, 6, no_browser), Err(Error::NeedsLogin));
+    assert!(a.store.data.is_none());
+}
