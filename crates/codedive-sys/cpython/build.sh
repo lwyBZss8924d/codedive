@@ -33,7 +33,7 @@ _Static_assert(sizeof(PyModuleDef) == 104 && sizeof(PyModuleDef_Slot) == 16, "mo
 _Static_assert(offsetof(PyModuleDef, m_name) == 40 && offsetof(PyModuleDef, m_slots) == 72, "offsets");
 _Static_assert(sizeof(PyMethodDef) == 32 && offsetof(PyMethodDef, ml_flags) == 16, "method layout");
 _Static_assert(sizeof(long) == 8 && sizeof(void *) == 8, "LP64");
-_Static_assert(Py_mod_exec == 2 && METH_O == 8 && METH_NOARGS == 4 && METH_VARARGS == 1, "slots");
+_Static_assert(Py_mod_exec == 2 && METH_O == 8 && METH_NOARGS == 4 && METH_VARARGS == 1 && METH_KEYWORDS == 2, "slots");
 _Static_assert(PyCF_ALLOW_TOP_LEVEL_AWAIT == 0x2000 && CO_COROUTINE == 0x80, "compiler flags");
 CHECK
 
@@ -66,7 +66,10 @@ lib=plugin/sitecustomize.cpython-311-x86_64-linux-gnu.so
 source_step link codedive_python "$lib" --unproved --foreign-stack 2097152 --table-space 67108864 --image base.so "${objects[@]}"
 readelf -W -d "$lib" | grep 'FLAGS_1.*NODELETE'
 readelf -W --dyn-syms "$lib" | grep 'GLOBAL.*DEFAULT.* PyInit_sitecustomize$'
+readelf -W --dyn-syms "$lib" | grep 'GLOBAL.*DEFAULT.* PyInit_rlm$'
 chmod 0555 "$lib"
+mkdir -m 0700 plugin/child
+ln -- "$lib" plugin/child/rlm.cpython-311-x86_64-linux-gnu.so
 sha256sum "$lib"
 mv -T -n -- plugin "$target"
 [[ ! -e plugin ]] || { echo 'destination already exists' >&2; exit 1; }

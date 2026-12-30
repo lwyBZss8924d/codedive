@@ -9,7 +9,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json message session tui cli; do
+for unit in json message session edit tui cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -18,7 +18,13 @@ for unit in json message session tui cli; do
     while IFS= read -r -d '' path; do
         module=${path#"$src"/}
         mkdir -p "$scratch/$unit/$(dirname "$module")"
-        sed '1{/^#!\[dialect(Rust)\]$/d;}' "$path" > "$scratch/$unit/${module%.rt}.rs"
+        filter=('1{/^#!\[dialect(Rust)\]$/d;}')
+        if [[ $unit/$module == edit/disk.rt ]]; then
+            # The external Rust control cannot check Rattle postconditions.
+            # Bazel still verifies the original proved library.
+            filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
+        fi
+        sed -e "${filter[@]}" "$path" > "$scratch/$unit/${module%.rt}.rs"
     done < <(find "$src" -type f -name '*.rt' -print0)
     if [[ $unit == cli && $(uname -s) == Darwin ]]; then
         # Only the external macOS control needs the Darwin open(2) flag.
@@ -34,7 +40,8 @@ for unit in json message session tui cli; do
         args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
     fi
     if [[ $unit == cli ]]; then
-        args+=(--extern "codedive_tui=$scratch/libcodedive_tui.rlib"
+        args+=(--extern "codedive_edit=$scratch/libcodedive_edit.rlib"
+               --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib" -L "dependency=$scratch")
     fi

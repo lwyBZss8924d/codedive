@@ -51,26 +51,31 @@ impl Policy {
         let mut deny = Vec::new();
         let mut requests = usize::MAX;
         let mut shell = false;
+        let mut edit = false;
         if let Some(tools) = config::single(file.root(), "tools")? {
             if tools.kind() != Kind::Object { return Err(settings_error()); }
             exclusions(tools, true, &mut deny)?;
             if let Some(allow) = config::single(tools, "allowShell")? {
                 shell = allow.boolean().ok_or_else(settings_error)?;
-                if shell {
-                    let private = crate::cell::trusted(&config::session_dir()?, true)?;
-                    if file.root().raw() != private.root().raw() { return Err(settings_error()); }
-                }
+            }
+            if let Some(allow) = config::single(tools, "allowEdit")? {
+                edit = allow.boolean().ok_or_else(settings_error)?;
+            }
+            if shell || edit {
+                let private = crate::cell::trusted(&config::session_dir()?, true)?;
+                if file.root().raw() != private.root().raw() { return Err(settings_error()); }
             }
             if let Some(limit) = config::single(tools, "maxRequests")? {
                 requests = limit.unsigned().filter(|n| *n > 0)
                     .and_then(|n| usize::try_from(n).ok()).ok_or_else(settings_error)?;
             }
         }
+        if edit { cells.files.enable(&std::env::current_dir()?)?; }
         let configured = config::single(file.root(), "cell")?;
         if let Some(spec) = configured { exclusions(spec, false, &mut deny)?; }
         let mut cell = configured.is_some() && !deny.iter().any(|s| s == "python_repl");
         if cell { cell = cells.configure(&mut deny, shell)?; }
-        let mut schema = host::tools(&deny, shell);
+        let mut schema = host::tools(&deny, shell, edit);
         if cell {
             schema = if schema == "[]" { format!("[{}]", CELL) }
                 else { format!("[{},{}", CELL, &schema[1..]) };
@@ -213,6 +218,9 @@ impl Batch {
             self.native = cells.native().then(crate::cell_output::Output::default);
             self.text.clear();
             self.failure = None;
+        } else if crate::files::NAMES.contains(&call.name.as_str()) {
+            let text = cells.files.call(&call.name, params, false, &policy.deny, key)?;
+            self.result = Some(Outcome { text, error: false });
         } else if jobs::NAMES.contains(&call.name.as_str()) {
             match jobs.request(&call.name, params, false, &policy.deny, key)? {
                 jobs::Reply::Now(text) => self.result = Some(Outcome { text, error: false }),
@@ -220,6 +228,7 @@ impl Batch {
             }
         } else {
             let result = host::call(&policy.cwd, &policy.deny, &call.name, params)?;
+            cells.files.observe(&call.name, params, &result, &policy.deny, key);
             self.result = Some(Outcome { text: transport::redact(&result, key), error: false });
         }
         Ok(())
@@ -263,9 +272,15 @@ impl Batch {
             }
             "done" => {
                 self.running = None;
-                if field("status") != "ok" && self.failure.is_none() {
-                    self.failure = Some(msg.get("reason").and_then(Value::text)
-                        .unwrap_or_else(|| String::from("cell failed")));
+                if field("status") != "ok" {
+                    if let Some(reason) = msg.get("reason").and_then(Value::text) {
+                        if let Some(trace) = &mut self.failure {
+                            if self.native.is_some() && !trace.contains(&reason) {
+                                trace.push('\n');
+                                trace.push_str(&reason);
+                            }
+                        } else { self.failure = Some(reason); }
+                    } else if self.failure.is_none() { self.failure = Some("cell failed".into()); }
                 }
                 let text = if let Some(mut output) = self.native.take() {
                     if let Some(reason) = &self.failure { output.push("error", reason); }

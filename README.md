@@ -97,11 +97,15 @@ codedive --offline --provider local --thinking high \
 
 Print mode and live chats run the same tool loop. The model can call `echo`, `list_files` and `read_file`. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. Shell commands are off by default. See [running shell commands](docs/shell.md) for the private setting, job handles, output limits and crash behavior.
 
-To prevent file access and disable cell execution, add the following object to your private Codedive `settings.json`.
+To let the model edit project files, see [file tools and read tracking](docs/cells.md#enable-file-tools). This requires explicit permission. You can use the file tools without Python.
+
+To disable the built-in file tools, shell and cell execution, use this object in your private Codedive `settings.json`.
 
 ```json
 {
   "tools": {
+    "allowEdit": false,
+    "allowShell": false,
     "deny": ["list_files", "read_file", "python_repl"],
     "maxRequests": 12
   }

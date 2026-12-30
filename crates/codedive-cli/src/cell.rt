@@ -63,6 +63,7 @@ struct Options {
 }
 
 const EXTENSION: &str = "sitecustomize.cpython-311-x86_64-linux-gnu.so";
+const CHILD_MODULE: &str = "rlm.cpython-311-x86_64-linux-gnu.so";
 
 fn location(spec: Value<'_>, key: &str) -> io::Result<PathBuf> {
     let value = spec.get(key).and_then(Value::text)
@@ -72,9 +73,9 @@ fn location(spec: Value<'_>, key: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-// Use an explicit directory containing just the compiled extension. Never
-// add the workspace, an inherited module path or an empty search element.
-fn python_present(exe: &Path, directory: &Path) -> io::Result<bool> {
+// Accept the original standalone image or the same image with one hard
+// link for child imports. Never inherit the caller's module search path.
+fn python_present(exe: &Path, directory: &Path, args: &mut Vec<String>) -> io::Result<bool> {
     if !exe.try_exists()? || !directory.try_exists()? || !directory.join(EXTENSION).try_exists()? {
         return Ok(false);
     }
@@ -83,8 +84,26 @@ fn python_present(exe: &Path, directory: &Path) -> io::Result<bool> {
     let dir = fs::symlink_metadata(directory)?;
     let lib = fs::symlink_metadata(directory.join(EXTENSION))?;
     if directory.to_str().is_none_or(|s| s.contains(':')) || !dir.is_dir() ||
-        dir.mode() & 0o022 != 0 || !lib.is_file() || lib.mode() & 0o022 != 0 ||
-        fs::read_dir(directory)?.count() != 1 { return Err(settings_error()); }
+        dir.mode() & 0o022 != 0 || !lib.is_file() || lib.mode() & 0o022 != 0 {
+        return Err(settings_error());
+    }
+    match fs::read_dir(directory)?.count() {
+        1 => {}
+        2 => {
+            let child = directory.join("child");
+            let info = fs::symlink_metadata(&child)?;
+            if !info.is_dir() || info.mode() & 0o022 != 0 || fs::read_dir(&child)?.count() != 1 {
+                return Err(settings_error());
+            }
+            let link = fs::symlink_metadata(child.join(CHILD_MODULE))?;
+            if !link.is_file() || (link.dev(), link.ino()) != (lib.dev(), lib.ino()) {
+                return Err(settings_error());
+            }
+            args.push("-X".into());
+            args.push(format!("codedive-rlm={}", child.display()));
+        }
+        _ => return Err(settings_error()),
+    }
     Ok(true)
 }
 
@@ -104,11 +123,16 @@ impl Options {
             if trusted(root, true)?.root().raw() != doc.root().raw() { return Err(settings_error()); }
             let exe = location(spec, "python")?;
             let dir = location(spec, "library")?;
-            let present = python_present(&exe, &dir)?;
             env.push(("PYTHONPATH".into(), dir.to_str().ok_or_else(settings_error)?.to_string()));
             // Safe path, no user site, no bytecode cache. No Python source
             // is passed in argv. The Rattle extension owns the v3 protocol.
-            let args = ["-P", "-s", "-B", "-X", "codedive-cell=3"].iter().map(|s| s.to_string()).collect();
+            let mut args = ["-P", "-s", "-B", "-X", "codedive-cell=3"].iter().map(|s| s.to_string()).collect();
+            let present = python_present(&exe, &dir, &mut args)?;
+            if let Some(bin) = exe.parent().and_then(Path::to_str).filter(|s| !s.contains(':')) {
+                env[0].1 = format!("{}:/usr/bin:/bin", bin);
+            }
+            env.push(("PYTHONSAFEPATH".into(), "1".into()));
+            env.push(("PYTHONNOUSERSITE".into(), "1".into()));
             (exe, args, present)
         } else {
             names(spec, &["program", "args", "deny"]).map_err(|_| settings_error())?;
@@ -121,6 +145,7 @@ impl Options {
 }
 
 pub struct Cells {
+    pub files: crate::files::Files,
     base: PathBuf,
     options: Option<Options>,
     runtime: Option<Runtime>,
@@ -143,7 +168,7 @@ struct Runtime {
 
 impl Cells {
     pub fn new(journal: &Path) -> Self {
-        Self { base: journal.to_path_buf(), options: None, runtime: None, sequence: 0 }
+        Self { files: crate::files::Files::default(), base: journal.to_path_buf(), options: None, runtime: None, sequence: 0 }
     }
 
     // Pin the same program and permission set across the tool loop.
@@ -155,6 +180,13 @@ impl Cells {
         if selected.native && shell && !jobs::NAMES.iter().any(|tool| denied.iter().any(|rule| rule == tool)) {
             selected.program.args.push("-X".into());
             selected.program.args.push("codedive-bash=1".into());
+        }
+        if selected.native {
+            let mut names = vec!["echo", "read_file", "list_files"];
+            if self.files.enabled() { names.extend(crate::files::NAMES); }
+            names.retain(|name| !denied.iter().any(|d| d == name));
+            selected.program.args.push("-X".into());
+            selected.program.args.push(format!("codedive-functions={}", names.join(",")));
         }
         selected.shell = shell;
         selected.deny = denied.clone();
@@ -238,7 +270,7 @@ impl Cells {
             .ok_or_else(|| io::Error::other("cell interpreter or library is unavailable"))?;
         if action == "tools" {
             names(req, &["type", "action"])?;
-            return Ok(format!("{{\"type\":\"tools\",\"tools\":{}}}", host::tools(&options.deny, options.shell)));
+            return Ok(format!("{{\"type\":\"tools\",\"tools\":{}}}", host::tools(&options.deny, options.shell, self.files.enabled())));
         }
         let id = format!("c{}", self.sequence.checked_add(1).ok_or_else(bad)?);
         let wire = self.payload(req, action, &id)?;
@@ -261,13 +293,13 @@ impl Cells {
     pub fn tick(&mut self, jobs: &mut jobs::Jobs, key: &str) -> Vec<(String, String)> {
         let mut emitted = Vec::new();
         let (Some(options), Some(state)) = (&self.options, &mut self.runtime) else { return emitted; };
-        if let Err(e) = state.advance(options, &mut emitted, jobs, key) {
+        if let Err(e) = state.advance(options, &mut emitted, jobs, &mut self.files, key) {
             if let Some((_, mut wait)) = state.shell.take() { let _ = jobs.stop(&mut wait); }
             let uncertain = options.native && jobs.retire_cell().is_err();
             if let Some(job) = state.pending.take() {
                 let mut reason = if job.interrupted { String::from("cell interrupted") } else { e.to_string() };
                 if options.native {
-                    reason.push_str(". Python session ended. The next cell starts a new interpreter without the previous variables. Check effects before retrying.");
+                    reason.push_str(". Python session ended. The next cell will restart in a new interpreter without the previous variables. Check effects before retrying.");
                     if uncertain { reason.push_str(" Shell cleanup is unconfirmed."); }
                 }
                 emitted.push((job.id.clone(), format!(
@@ -289,13 +321,18 @@ fn string(value: Value<'_>, field: &str) -> io::Result<String> {
 }
 
 impl Runtime {
-    fn callback(&mut self, obj: Value<'_>, options: &Options, jobs: &mut jobs::Jobs, secret: &str) -> io::Result<()> {
+    fn callback(&mut self, obj: Value<'_>, options: &Options, jobs: &mut jobs::Jobs,
+                files: &mut crate::files::Files, secret: &str) -> io::Result<()> {
         let key = string(obj, "id")?;
         if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
         let data = obj.get("data").ok_or_else(invalid)?;
         let name = string(data, "type")?;
         if self.shell.is_some() { return Err(invalid()); }
-        let result = if jobs::NAMES.contains(&name.as_str()) {
+        let result = if options.native && name == "codedive.read_open" {
+            files.opened(self.wire.pid(), data, &options.deny)
+        } else if crate::files::NAMES.contains(&name.as_str()) {
+            files.call(&name, data, true, &options.deny, secret)
+        } else if jobs::NAMES.contains(&name.as_str()) {
             match jobs.request(&name, data, true, &options.deny, secret) {
                 Ok(jobs::Reply::Now(value)) => Ok(value),
                 Ok(jobs::Reply::Later(wait)) => {
@@ -304,7 +341,11 @@ impl Runtime {
                 }
                 Err(e) => Err(e),
             }
-        } else { host::call(&options.program.cwd, &options.deny, &name, data) };
+        } else {
+            let answer = host::call(&options.program.cwd, &options.deny, &name, data);
+            if let Ok(text) = &answer { files.observe(&name, data, text, &options.deny, secret); }
+            answer
+        };
         self.respond(&key, result, secret)
     }
 
@@ -329,7 +370,7 @@ impl Runtime {
     }
 
     fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>,
-               jobs: &mut jobs::Jobs, secret: &str) -> io::Result<()> {
+               jobs: &mut jobs::Jobs, files: &mut crate::files::Files, secret: &str) -> io::Result<()> {
         if let Some((id, mut wait)) = self.shell.take() {
             if self.pending.as_ref().is_none_or(|job| job.interrupted) {
                 jobs.stop(&mut wait)?;
@@ -377,7 +418,7 @@ impl Runtime {
             let job = self.pending.as_ref().ok_or_else(invalid)?;
             if kind == "host_request" {
                 if job.interrupted { return Err(io::Error::other("callback after interrupt")); }
-                self.callback(obj, options, jobs, secret)?;
+                self.callback(obj, options, jobs, files, secret)?;
                 continue;
             }
             if string(obj, "id")? != job.id { return Err(invalid()); }

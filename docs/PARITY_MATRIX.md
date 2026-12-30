@@ -9,6 +9,7 @@ Every row is open until the corresponding executable check has passed with a pin
 | TUI and input | Measure prompt readiness, repaint and session switch on a PTY | Open |
 | Processes and PTY | Verify arguments, split streams, status, deadlines, reaping and terminal control | Standard library launch gap |
 | Persistent CodeAct | Execute two cells, restore variables and enforce tool permissions | [Native cell probes](cells.md#test-the-native-runner) cover a live namespace, callbacks and interpreter death. Durable variable restore and overlapping foreground cells remain open. |
+| File tools | Read in one route and edit in the other. Reject stale edits and invalid multi-file patches. | [Function probe](../crates/codedive-sys/cpython/probe/functions.ts) covers live calls, journal agreement and policy. Independent patch comparison remains open. |
 | Recursive calls | Spawn, enforce depth and spending limits, collect once, cancel descendants | Open |
 | Daemon | Detach mid-job, reattach after supervisor restart and verify one completion | Open |
 | Multi-session concurrency | Isolate state, test fairness, measure successful throughput | Open |

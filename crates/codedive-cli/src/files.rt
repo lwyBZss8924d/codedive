@@ -1,0 +1,267 @@
+//! One read ledger for model tools and the optional interpreter. Never
+//! infer that a file was read from a later edit request.
+use codedive_edit::ReadLedger;
+use codedive_json::{Document, Kind, Value, quote};
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+pub const NAMES: [&str; 3] = ["read", "edit", "apply_patch"];
+
+fn denied(deny: &[String], name: &str) -> bool { deny.iter().any(|rule| rule == name) }
+fn invalid() -> io::Error { io::Error::other("invalid file tool request") }
+
+pub fn definitions(deny: &[String]) -> Vec<String> {
+    let doc = codedive_edit::tool_definitions();
+    let mut out = Vec::new();
+    for item in doc.root().items() {
+        let Some(name) = item.get("name").and_then(Value::text) else { continue; };
+        if NAMES.contains(&name.as_str()) && !denied(deny, &name) {
+            // The same array travels over a newline-delimited control socket.
+            out.push(format!("{{\"type\":\"function\",\"function\":{}}}", item.raw().replace(['\n', '\r'], "")));
+        }
+    }
+    out
+}
+
+// The standalone library supports broader filesystem access. Both model
+// and cell tools in the CLI are scoped to this trusted, stable checkout.
+// Check every marker before dispatch, including destinations of moves.
+fn project_path(root: &Path, raw: &str) -> io::Result<()> {
+    let refused = || io::Error::other("file tools require an ordinary project path without links");
+    if raw.is_empty() || raw.starts_with("~/") || raw.chars().any(char::is_control) { return Err(refused()); }
+    let path = Path::new(raw);
+    let local = if path.is_absolute() { path.strip_prefix(root).map_err(|_| refused())? } else { path };
+    let mut part = root.to_owned();
+    for component in local.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => part.push(name),
+            _ => return Err(refused()),
+        }
+        match fs::symlink_metadata(&part) {
+            Ok(m) if m.is_dir() || (m.is_file() && m.nlink() == 1) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(refused()),
+        }
+    }
+    if part == root { return Err(refused()); }
+    Ok(())
+}
+
+fn project_patch(root: &Path, patch: &str) -> io::Result<()> {
+    let mut seen = false;
+    for line in patch.lines() {
+        for marker in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] {
+            if let Some(path) = line.trim().strip_prefix(marker) {
+                project_path(root, path)?;
+                seen = true;
+            }
+        }
+    }
+    if !seen { return Err(invalid()); }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Files {
+    ledger: Option<ReadLedger>,
+    root: PathBuf,
+    previews: Vec<String>,
+}
+
+impl Files {
+    pub fn enable(&mut self, cwd: &Path) -> io::Result<()> {
+        let root = cwd.canonicalize()?;
+        self.ledger = Some(ReadLedger::confined(&root)?);
+        self.root = root;
+        Ok(())
+    }
+
+    pub fn enabled(&self) -> bool { self.ledger.is_some() }
+
+    // The small, read-only basename tool predates the edit module. A
+    // successful reply can prove a read only if all its bytes still match.
+    pub fn observe(&mut self, name: &str, data: Value<'_>, answer: &str, deny: &[String], secret: &str) {
+        if name != "read_file" || denied(deny, "read") || denied(deny, "edit") { return; }
+        let Some(ledger) = &mut self.ledger else { return; };
+        let Some(path) = data.get("path").and_then(Value::text) else { return; };
+        if project_path(&self.root, &path).is_err() { return; }
+        let Ok(doc) = Document::parse(answer) else { return; };
+        let Some(text) = doc.root().get("text").and_then(Value::text) else { return; };
+        if secret.is_empty() || !text.contains(secret) {
+            let _ = ledger.record_read_bytes(&path, text.as_bytes());
+        }
+    }
+
+    pub fn previews(&mut self) -> Vec<String> { std::mem::take(&mut self.previews) }
+
+    // This is a synchronous notification from a successful read-open.
+    // Derive the path from the owned child's open descriptor. A submitted
+    // pathname, write-only handle or stale descriptor cannot grant a read.
+    pub fn opened(&mut self, pid: i32, data: Value<'_>, deny: &[String]) -> io::Result<String> {
+        if data.len() != 3 || denied(deny, "read") || denied(deny, "edit") { return Err(invalid()); }
+        let ledger = self.ledger.as_mut().ok_or_else(invalid)?;
+        let fd = data.get("fd").and_then(Value::unsigned).filter(|&n| n > 3 && n <= i32::MAX as u64)
+            .ok_or_else(invalid)?;
+        let ino = data.get("ino").and_then(Value::unsigned).ok_or_else(invalid)?;
+        let info = fs::read_to_string(format!("/proc/{}/fdinfo/{}", pid, fd)).map_err(|_| invalid())?;
+        let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))
+            .and_then(|n| u32::from_str_radix(n.trim(), 8).ok()).ok_or_else(invalid)?;
+        if flags & 3 == 1 || flags & 0o10000000 != 0 { return Err(invalid()); }
+        let descriptor = format!("/proc/{}/fd/{}", pid, fd);
+        let opened = fs::metadata(&descriptor).map_err(|_| invalid())?;
+        let path = fs::read_link(&descriptor).map_err(|_| invalid())?;
+        let target = fs::symlink_metadata(&path).map_err(|_| invalid())?;
+        if !target.is_file() || target.nlink() != 1 || opened.ino() != ino ||
+            opened.ino() != target.ino() || opened.dev() != target.dev() { return Err(invalid()); }
+        let name = path.to_str().ok_or_else(invalid)?;
+        project_path(&self.root, name)?;
+        ledger.record_external_read(name)?;
+        Ok("null".into())
+    }
+
+    pub fn call(&mut self, name: &str, data: Value<'_>, cell: bool, deny: &[String],
+                secret: &str) -> io::Result<String> {
+        if denied(deny, name) { return Err(io::Error::other(format!("deny:{}", name))); }
+        let ledger = self.ledger.as_mut().ok_or_else(|| io::Error::other("file tools require tools.allowEdit"))?;
+        if data.kind() != Kind::Object { return Err(invalid()); }
+        let mut fields = Vec::new();
+        let mut tag = false;
+        for (key, value) in data.members() {
+            if key == "type" {
+                if !cell || tag || value.text().as_deref() != Some(name) { return Err(invalid()); }
+                tag = true;
+            } else {
+                match key.as_str() {
+                    "path" => project_path(&self.root, &value.text().ok_or_else(invalid)?)?,
+                    "patch" => project_patch(&self.root, &value.text().ok_or_else(invalid)?)?,
+                    _ => {}
+                }
+                fields.push(format!("{}:{}", quote(&key), value.raw()));
+            }
+        }
+        if tag != cell { return Err(invalid()); }
+        let result = ledger.dispatch_tool(name, &format!("{{{}}}", fields.join(",")))?;
+        let mut text = result.root().get("content").and_then(|a| a.at(0))
+            .and_then(|v| v.get("text")).and_then(Value::text).ok_or_else(invalid)?;
+        if !secret.is_empty() && text.contains(secret) {
+            return Err(io::Error::other(if name == "read" { "credential in host reply" }
+                else { "file change applied, result withheld because it contains a credential" }));
+        }
+        if name != "read" {
+            // The ledger keeps numbered changes out of its confirmation.
+            // A direct call has one text result. A cell also has a separate
+            // display channel and returns the confirmation to Python.
+            let mut preview = text.clone();
+            let changes = result.root().get("details").and_then(|d| d.get("diffs"))
+                .filter(|v| v.kind() == Kind::Array).ok_or_else(invalid)?;
+            for entry in changes.items() {
+                let path = entry.get("path").and_then(Value::text).ok_or_else(invalid)?;
+                let diff = entry.get("diff").and_then(Value::text).ok_or_else(invalid)?;
+                if diff.is_empty() { continue; }
+                if !secret.is_empty() && (diff.contains(secret) || path.contains(secret)) {
+                    preview.push_str("\n[change withheld]");
+                    continue;
+                }
+                preview.push('\n');
+                preview.push_str(&path);
+                preview.push('\n');
+                preview.push_str(&diff);
+                if preview.len() > 65_536 { break; }
+            }
+            if preview.len() > 65_536 {
+                let mut end = 65_536;
+                while !preview.is_char_boundary(end) { end -= 1; }
+                preview.truncate(end);
+                preview.push_str("\n[diff truncated]");
+            }
+            if cell { self.previews.push(preview); } else { text = preview; }
+        }
+        if cell { Ok(quote(&text)) } else { Ok(text) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn direct_and_cell_paths_are_project_scoped_before_any_patch_write() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("file-limits-{}", std::process::id()));
+        fs::create_dir(&base)?;
+        let run = (|| {
+            let base = base.canonicalize()?;
+            let root = base.join("work");
+            fs::create_dir(&root)?;
+            let original = root.join("a");
+            let prior = base.join("prior");
+            fs::write(&original, "ok\n")?;
+            fs::write(&prior, "outside\n")?;
+            symlink(&prior, root.join("file-link"))?;
+            symlink(&base, root.join("dir-link"))?;
+            let mut files = Files::default();
+            files.enable(&root)?;
+            assert!(files.ledger.as_ref().unwrap().is_confined());
+            for path in ["../prior", "~/sample", "file-link", "dir-link/prior", "new/../../prior",
+                         prior.to_str().unwrap()] {
+                let direct = Document::parse(&format!("{{\"path\":{}}}", quote(path))).unwrap();
+                assert!(files.call("read", direct.root(), false, &[], "").is_err());
+                let cell = Document::parse(&format!("{{\"type\":\"read\",\"path\":{}}}", quote(path))).unwrap();
+                assert!(files.call("read", cell.root(), true, &[], "").is_err());
+                for change in [format!("*** Add File: {}\n+new", path),
+                               format!("*** Update File: a\n*** Move to: {}", path)] {
+                    let patch = format!("*** Begin Patch\n*** Add File: b\n+one\n{}\n*** End Patch", change);
+                    let data = Document::parse(&format!("{{\"patch\":{}}}", quote(&patch))).unwrap();
+                    assert!(files.call("apply_patch", data.root(), false, &[], "").is_err());
+                    assert!(!root.join("b").exists());
+                }
+            }
+            assert_eq!(fs::read_to_string(&original)?, "ok\n");
+            assert_eq!(fs::read_to_string(&prior)?, "outside\n");
+            assert!(files.previews().is_empty());
+            Ok(())
+        })();
+        run.and(fs::remove_dir_all(base))
+    }
+
+    #[test]
+    fn policy_and_both_routes_share_one_read_ledger() -> io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("file-routes-{}", std::process::id()));
+        fs::create_dir(&folder)?;
+        let run = (|| {
+            let file = folder.join("a");
+            fs::write(&file, "before\n")?;
+            let mut files = Files::default();
+            let edit = Document::parse(r#"{"type":"edit","path":"a","old_str":"before","new_str":"after"}"#).unwrap();
+            let read = Document::parse(r#"{"path":"a"}"#).unwrap();
+            assert!(files.call("read", read.root(), false, &[], "").is_err());
+            files.enable(&folder)?;
+            assert!(files.call("edit", edit.root(), true, &[], "").is_err());
+            assert_eq!(files.call("read", read.root(), false, &[], "")?, "1: before\n");
+            assert!(files.call("edit", edit.root(), true, &["edit".into()], "").is_err());
+            assert!(files.call("edit", edit.root(), false, &[], "").is_err());
+            assert_eq!(fs::read_to_string(&file)?, "before\n");
+            let result = files.call("edit", edit.root(), true, &[], "")?;
+            assert_eq!(result, quote("Edited a"));
+            assert_eq!(fs::read_to_string(&file)?, "after\n");
+            assert_eq!(files.previews(), ["Edited a\na\n-1 before\n+1 after"]);
+            assert!(files.previews().is_empty());
+
+            let edit = Document::parse(r#"{"path":"a","old_str":"after","new_str":"again"}"#).unwrap();
+            assert_eq!(files.call("edit", edit.root(), false, &[], "")?, "Edited a\na\n-1 after\n+1 again");
+            assert!(files.previews().is_empty());
+            let remove = Document::parse(r#"{"path":"a","old_str":"again","new_str":"later"}"#).unwrap();
+            let withheld = files.call("edit", remove.root(), false, &[], "again")?;
+            assert!(!withheld.contains("again"));
+            assert_eq!(withheld, "Edited a\n[change withheld]");
+            assert_eq!(fs::read_to_string(&file)?, "later\n");
+            let duplicate = Document::parse(r#"{"type":"read","type":"read","path":"a"}"#).unwrap();
+            assert!(files.call("read", duplicate.root(), true, &[], "").is_err());
+            Ok(())
+        })();
+        fs::remove_dir_all(folder)?;
+        run
+    }
+}
