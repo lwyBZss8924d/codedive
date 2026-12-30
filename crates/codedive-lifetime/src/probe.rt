@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_lifetime::{Controller, Kind, Mode, Outcome};
+use codedive_session::{Assistant, Session};
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn wait(start: Instant, delay: u64) -> u64 {
+    let end = Duration::from_millis(delay);
+    while start.elapsed() < end {
+        std::thread::sleep(end.saturating_sub(start.elapsed()));
+    }
+    start.elapsed().as_millis() as u64
+}
+
+fn ephemeral(root: &Path, real: bool) -> io::Result<()> {
+    let (mut owner, screen) = Controller::attached(String::new(), Mode::Ephemeral, 0);
+    let turn = owner.acquire(Kind::Turn, 0)?;
+    owner.with_lease(&turn)?.push_str("hello");
+    owner.release(&turn, 0)?;
+    assert_eq!(fs::read_dir(root)?.count(), 0);
+    let temp = root.join("worker");
+    owner.create_scratch(&temp)?;
+    fs::write(temp.join("cell"), b"temporary")?;
+    owner.release(&screen, 0)?;
+    let start = Instant::now();
+    let end = if real {
+        wait(start, 30000)
+    } else {
+        let again = owner.acquire(Kind::Screen, 29999)?;
+        assert_eq!(owner.poll(30000)?, Outcome::Resident);
+        assert_eq!(owner.with_lease(&again)?, "hello");
+        owner.release(&again, 30000)?;
+        assert_eq!(owner.poll(59999)?, Outcome::Resident);
+        60000
+    };
+    assert_eq!(owner.poll(end)?, Outcome::Reaped);
+    assert!(owner.worker().is_none());
+    assert_eq!(fs::read_dir(root)?.count(), 0);
+    println!("48 reaped at {end} ms, no transcript or scratch left");
+    Ok(())
+}
+
+fn saved(root: &Path, real: bool) -> io::Result<()> {
+    let mode = Mode::settings(r#"{"sessionIdleTimeoutMinutes":1}"#)?;
+    let session = Session::open(root, None, false)?;
+    let (mut owner, screen) = Controller::attached(session, mode, 0);
+    let turn = owner.acquire(Kind::Turn, 0)?;
+    let chat = owner.with_lease(&turn)?;
+    chat.admit("\"resume this\"")?;
+    chat.push_answer(&Assistant { provider: "local", model: "fixture", text: "answer", thinking: "",
+        usage: None, truncated: false, error: None })?;
+    let path = chat.path().to_path_buf();
+    let before = fs::read(&path)?;
+    let context = chat.context().to_string();
+    owner.release(&turn, 0)?;
+    owner.release(&screen, 0)?;
+    let start = Instant::now();
+    let end = if real {
+        wait(start, 60000)
+    } else {
+        let job = owner.acquire(Kind::Job, 1)?;
+        assert_eq!(owner.poll(150001)?, Outcome::Resident);
+        owner.release(&job, 150001)?;
+        assert_eq!(owner.poll(210000)?, Outcome::Resident);
+        210001
+    };
+    assert_eq!(owner.poll(end)?, Outcome::Evicted);
+    assert!(owner.worker().is_none());
+    let reopened = Session::open(root, Some(path.to_str().unwrap()), false)?;
+    assert_eq!(reopened.context(), context);
+    assert!(context.contains("resume this") && context.contains("answer"));
+    assert_eq!(fs::read(&path)?, before);
+    println!("49 evicted at {end} ms, reopened identical {} bytes and context", before.len());
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut salt = [0; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    let root = std::env::temp_dir().join(format!("lifetime-{:032x}", u128::from_be_bytes(salt)));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let result = match std::env::args().nth(1).as_deref() {
+        None => ephemeral(&root, false).and_then(|_| saved(&root, false)),
+        Some("--memory") => ephemeral(&root, false),
+        Some("--no-session") => ephemeral(&root, true),
+        Some("--saved") => saved(&root, true),
+        _ => Err(io::Error::other("usage: lifetime_probe [--no-session|--saved|--memory]")),
+    };
+    fs::remove_dir_all(root)?;
+    result
+}
