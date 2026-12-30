@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+use autonomous_shell::check;
+use codedive_autonomous::{Config, Edit, Kind, Session, Setting};
+use codedive_goals::{Engine, Status, Usage};
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+fn bill() -> Usage { Usage { input: 60, output: 40, children: 10 } }
+
+fn goal_row(dir: &Path, stop: &AtomicBool) {
+    let mut engine = Engine::open(dir).unwrap();
+    engine.start("aim59", None).unwrap();
+    let status = engine.run(stop, |e, turn| {
+        if e.goal().turn_count == 2 { turn.cell(e, "goal.complete", "[]")?; }
+        Ok(bill())
+    }).unwrap();
+    assert_eq!((status, engine.goal().turn_count), (Status::Completed, 3));
+    engine.start("budget", Some(250)).unwrap();
+    assert_eq!(engine.run(stop, |_, _| Ok(bill())).unwrap(), Status::BudgetExhausted);
+    assert_eq!((engine.goal().turn_count, engine.goal().used_tokens), (3, 330));
+    engine.start("pause", None).unwrap();
+    assert_eq!(engine.run(stop, |_, _| {
+        stop.store(true, Ordering::Release);
+        Ok(bill())
+    }).unwrap(), Status::Paused);
+    stop.store(false, Ordering::Release);
+    engine.start("restart", None).unwrap();
+    let first = engine.begin_turn().unwrap().unwrap();
+    engine.end_turn(first.ticket, bill(), false).unwrap();
+    assert!(engine.begin_turn().unwrap().is_some());
+    drop(engine);
+    let mut reopened = Engine::open(dir).unwrap();
+    assert_eq!(reopened.goal().status, Status::Paused);
+    assert_eq!(reopened.goal().used_tokens, 110);
+    assert!(reopened.begin_turn().unwrap().is_none());
+    println!("goals complete=3 budget=330 paused=1 restart=paused");
+}
+
+fn note(_: &str) -> io::Result<(Option<Edit>, Usage)> {
+    Ok((Some(Edit {
+        kind: Kind::Note, name: "check".into(), content: Some("remember ok59".into()),
+        reason: "Record the requested check".into(),
+    }), bill()))
+}
+
+fn run(dir: &Path, args: &[&str]) -> io::Result<u8> {
+    let stop = AtomicBool::new(false);
+    let all = args.is_empty();
+    let config = if all {
+        Config::parse_flags(&["--autonomous", "--autonomous-gate", "test -f ok59"])?
+    } else { Config::parse_flags(args)? };
+    let mut session = Session::open(dir, config)?;
+    let shell = |cmd: &str, timeout, flag: &AtomicBool| check(dir, cmd, timeout, flag);
+    if all {
+        goal_row(dir, &stop);
+        session.autonomous("/autonomous off")?;
+        assert!(session.autonomous("/autonomous status")?.contains("off"));
+        session.autonomous("/autonomous on")?;
+        for setting in [None, Some(Setting::Project(true)), Some(Setting::User(false))] {
+            session.auto_refine(setting, "base", &stop, |_| panic!("unexpected call"))?;
+        }
+        let mut requests = 0;
+        session.refine("/refine", "base", &stop, |system| {
+            requests += 1;
+            note(system)
+        })?;
+        assert_eq!(requests, 1);
+    }
+    let outcome = session.run("prepare ok59", "base", &stop, |request| {
+        if all {
+            assert!(request.system.contains("remember ok59"));
+            if request.turn > 1 { assert!(request.continuation.unwrap().contains("exited 1")); }
+        }
+        if request.turn == 3 { fs::write(dir.join("ok59"), b"ready")?; }
+        Ok(bill())
+    }, |cmd, timeout, flag| {
+        let gate = shell(cmd, timeout, flag)?;
+        println!("gate exit={}", gate.code);
+        Ok(gate)
+    })?;
+    println!("autonomous turns={} tokens={} exit={}", outcome.turns, outcome.tokens, outcome.code);
+    if !all { return Ok(outcome.code); }
+    assert_eq!((outcome.code, outcome.turns, outcome.tokens), (0, 3, 330));
+
+    session.refine("/refine undo", "base", &stop, |_| panic!("unexpected call"))?;
+    let history = session.refine("/refine history", "base", &stop, |_| panic!("unexpected call"))?;
+    assert!(history.contains("requested check") && history.contains("Undo refinement 1"));
+    session.config = Config::parse_flags(&["--autonomous-max-turns", "3", "--autonomous-gate",
+        "echo output59; echo error59 >&2; exit 7"])?;
+    let limited = session.run("never passes", "base", &stop, |request| {
+        assert_eq!(request.system, "base");
+        if request.turn > 1 {
+            let msg = request.continuation.unwrap();
+            assert!(msg.contains("exited 7") && msg.contains("stdout: \"output59") && msg.contains("stderr: \"error59"));
+        }
+        Ok(bill())
+    }, shell)?;
+    assert_eq!((limited.code, limited.turns), (2, 3));
+    println!("never passes turns={} exit={}", limited.turns, limited.code);
+    session.auto_refine(Some(Setting::User(true)), "base", &stop, note)?;
+    assert!(session.system_message("base")?.contains("remember ok59"));
+    println!("refine requests=1 projected=1 undone=1 user-opt-in=1");
+    let timeout = shell("sleep 5", Duration::from_millis(80), &stop)?;
+    assert_eq!(timeout.code, 124);
+    let noisy = shell("yes a | head -c 50000; yes b | head -c 50000 >&2; exit 8",
+        Duration::from_secs(5), &stop)?;
+    assert_eq!(noisy.code, 8);
+    assert!(noisy.stdout.ends_with("[truncated]") && noisy.stderr.ends_with("[truncated]"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let marker = dir.join("started");
+    let interrupt = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !marker.exists() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        flag.store(true, Ordering::Release);
+    });
+    session.config.gates = vec![": > started; sleep 10".into()];
+    let paused = session.run("stop", "base", &stop, |_| Ok(bill()), shell)?;
+    interrupt.join().unwrap();
+    assert_eq!((paused.code, paused.turns), (3, 1));
+    assert!(paused.last_failure.unwrap().contains("exited 130"));
+    println!("timeout=124 streams=bounded stop=3");
+    Ok(0)
+}
+
+fn probe() -> io::Result<u8> {
+    if codedive_sys::monitor_entry()? { return Ok(0); }
+    let mut salt = [0; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut salt)?;
+    let dir = std::env::temp_dir().join(format!("autonomous-{:032x}", u128::from_be_bytes(salt)));
+    fs::create_dir(&dir)?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let result = run(&dir, &words);
+    fs::remove_dir_all(dir)?;
+    result
+}
+
+fn main() {
+    let code = probe().unwrap_or_else(|e| { eprintln!("autonomous probe: {e}"); 1 });
+    if code != 0 { std::process::exit(i32::from(code)); }
+}

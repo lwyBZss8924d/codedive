@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+// The session's refinement goal lock also serializes journal readers and writers.
+use super::{Session, Usage, goal_error, invalid, policy};
+use codedive_json::{Document, Kind as Json, quote};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_HISTORY: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind { Note, Skill, Child }
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self { Self::Note => "note", Self::Skill => "skill", Self::Child => "child" }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Edit {
+    pub kind: Kind,
+    pub name: String,
+    /// None deletes the named entry.
+    pub content: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Setting { User(bool), Project(bool) }
+
+struct Revision {
+    edit: Edit,
+    prior: Option<String>,
+    undo_of: usize,
+}
+
+fn optional(value: &Option<String>) -> String {
+    match value { Some(s) => quote(s), None => "null".to_string() }
+}
+
+impl Revision {
+    fn inverse(&self, id: usize) -> Self {
+        let e = &self.edit;
+        let (prior, content, reason) = policy::audit(self.prior.clone(), e.content.clone(),
+            format!("Undo refinement {id} at user request"), true);
+        let edit = Edit { kind: e.kind, name: e.name.clone(), content, reason };
+        Self { edit, prior, undo_of: id }
+    }
+
+    fn json(&self) -> String {
+        let e = &self.edit;
+        format!(r#"{{"kind":"{}","name":{},"prior":{},"content":{},"reason":{},"undoOf":{}}}"#,
+            e.kind.name(), quote(&e.name), optional(&self.prior), optional(&e.content),
+            quote(&e.reason), self.undo_of)
+    }
+}
+
+pub(super) struct Journal {
+    dir: PathBuf,
+    history: Vec<Revision>,
+    active: BTreeMap<(Kind, String), String>,
+    pending: Vec<usize>,
+    uncertain: bool,
+}
+
+fn corrupt() -> Error { Error::new(ErrorKind::InvalidData, "invalid refinement history") }
+
+impl Journal {
+    pub(super) fn open(dir: &Path) -> Result<Self> {
+        let mut journal = Self {
+            dir: dir.canonicalize()?, history: Vec::new(), active: BTreeMap::new(),
+            pending: Vec::new(), uncertain: false,
+        };
+        // Same nonblocking, no-follow leaf checks as the goal store.
+        let flags = if std::env::consts::OS == "macos" { 0x100 | 4 } else { 0o400000 | 0o4000 };
+        let file = match OpenOptions::new().read(true).custom_flags(flags).open(dir.join("revisions.json")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(journal),
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 { return Err(corrupt()); }
+        let mut bytes = Vec::new();
+        file.take(MAX_HISTORY as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_HISTORY { return Err(corrupt()); }
+        let doc = Document::parse_bytes(&bytes).map_err(|_| corrupt())?;
+        if doc.root().kind() != Json::Array { return Err(corrupt()); }
+        for row in doc.root().items() {
+            let text = |key| row.get(key).and_then(|v| v.text()).ok_or_else(corrupt);
+            let revision = if row.get("undoOf").and_then(|v| v.unsigned()) == Some(0) {
+                let kind = match text("kind")?.as_str() {
+                    "note" => Kind::Note, "skill" => Kind::Skill, "child" => Kind::Child,
+                    _ => return Err(corrupt()),
+                };
+                let edit = Edit {
+                    kind, name: text("name")?, content: row.get("content").and_then(|v| v.text()),
+                    reason: text("reason")?,
+                };
+                journal.change(edit).map_err(|_| corrupt())?
+            } else { journal.inverse().map_err(|_| corrupt())? };
+            // Replay computes each prior value and undo target independently.
+            if revision.json() != row.raw() { return Err(corrupt()); }
+            journal.apply(revision);
+        }
+        if bytes.len() + journal.reserved() > MAX_HISTORY { return Err(corrupt()); }
+        Ok(journal)
+    }
+
+    fn change(&self, mut edit: Edit) -> Result<Revision> {
+        if edit.name.trim().is_empty() || edit.name.len() > 128 || edit.name.chars().any(char::is_control) ||
+            edit.reason.len() > 4096 || edit.content.as_ref().is_some_and(|s| s.trim().is_empty() || s.len() > 65536) {
+            return Err(invalid());
+        }
+        let current = self.active.get(&(edit.kind, edit.name.clone())).cloned();
+        if !policy::admissible(edit.reason.trim().len(), current != edit.content) { return Err(invalid()); }
+        let (prior, content, reason) = policy::audit(current, edit.content, edit.reason, false);
+        edit.content = content;
+        edit.reason = reason;
+        Ok(Revision { edit, prior, undo_of: 0 })
+    }
+
+    fn inverse(&self) -> Result<Revision> {
+        let id = *self.pending.last().ok_or_else(|| Error::other("nothing to undo"))?;
+        Ok(self.history[id - 1].inverse(id))
+    }
+
+    fn reserved(&self) -> usize {
+        self.pending.iter().map(|&id| self.history[id - 1].inverse(id).json().len() + 1).sum()
+    }
+
+    fn apply(&mut self, revision: Revision) {
+        let e = &revision.edit;
+        let key = (e.kind, e.name.clone());
+        if let Some(value) = &e.content { self.active.insert(key, value.clone()); }
+        else { self.active.remove(&key); }
+        if revision.undo_of == 0 { self.pending.push(self.history.len() + 1); }
+        else { self.pending.pop(); }
+        self.history.push(revision);
+    }
+
+    fn json(&self, extra: Option<&Revision>) -> String {
+        let mut data = String::from("[");
+        for r in self.history.iter().chain(extra) {
+            if data.len() > 1 { data.push(','); }
+            data.push_str(&r.json());
+        }
+        data.push(']');
+        data
+    }
+
+    fn ready(&self) -> Result<()> {
+        if self.uncertain { return Err(Error::other("reopen session after refinement sync error")); }
+        Ok(())
+    }
+
+    fn commit(&mut self, revision: Revision) -> Result<String> {
+        self.ready()?;
+        let data = self.json(Some(&revision));
+        // Every accepted edit must leave space for the complete undo stack, including commas.
+        if revision.undo_of == 0 {
+            let extra = revision.inverse(self.history.len() + 1).json().len() + 1;
+            if data.len() + self.reserved() + extra > MAX_HISTORY {
+                return Err(Error::other("refinement history full"));
+            }
+        }
+        let mut salt = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut salt)?;
+        let temp = self.dir.join(format!(".refine-{:032x}", u128::from_be_bytes(salt)));
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        if let Err(e) = file.write_all(data.as_bytes()).and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&temp, self.dir.join("revisions.json"))) {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+        self.uncertain = true;
+        File::open(&self.dir)?.sync_all()?;
+        self.uncertain = false;
+        self.apply(revision);
+        Ok(format!("Recorded refinement {}", self.history.len()))
+    }
+}
+
+impl Session {
+    /// Rebuild from the original base each turn. Never append the audit log.
+    pub fn system_message(&self, base: &str) -> Result<String> {
+        self.journal.ready()?;
+        let mut system = base.to_string();
+        for ((kind, name), value) in &self.journal.active {
+            system.push_str(&format!("\n[refined {} {}] {}", kind.name(), quote(name), quote(value)));
+        }
+        Ok(system)
+    }
+
+    pub fn refine(&mut self, line: &str, base: &str, stop: &AtomicBool,
+        plan: impl FnOnce(&str) -> Result<(Option<Edit>, Usage)>) -> Result<String> {
+        self.journal.ready()?;
+        match line.trim() {
+            "/refine history" => Ok(self.journal.json(None)),
+            "/refine undo" => self.journal.commit(self.journal.inverse()?),
+            "/refine" => self.plan(true, None, base, stop, plan),
+            _ => Err(invalid()),
+        }
+    }
+
+    /// Call at a candidate automatic boundary with the setting's original source.
+    pub fn auto_refine(&mut self, setting: Option<Setting>, base: &str, stop: &AtomicBool,
+        plan: impl FnOnce(&str) -> Result<(Option<Edit>, Usage)>) -> Result<String> {
+        self.plan(false, setting, base, stop, plan)
+    }
+
+    fn plan(&mut self, manual: bool, setting: Option<Setting>, base: &str, stop: &AtomicBool,
+        plan: impl FnOnce(&str) -> Result<(Option<Edit>, Usage)>) -> Result<String> {
+        let (user, enabled) = match setting {
+            Some(Setting::User(on)) => (true, on),
+            Some(Setting::Project(on)) => (false, on),
+            None => (false, false),
+        };
+        if !policy::may_refine(manual, user, enabled) { return Ok("Auto-refine off".to_string()); }
+        if stop.load(Ordering::Acquire) { return Err(ErrorKind::Interrupted.into()); }
+        let mut prompt = self.system_message(base)?;
+        prompt.push_str("\nPropose one local note, skill or child description with a reason, or return no edit.");
+        let engine = &mut self.planner;
+        engine.start("Propose one refinement", None).map_err(goal_error)?;
+        let turn = engine.begin_turn().map_err(goal_error)?.ok_or_else(invalid)?;
+        if stop.load(Ordering::Acquire) {
+            engine.interrupt().map_err(goal_error)?;
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let result = plan(&prompt);
+        let usage = result.as_ref().map(|(_, usage)| *usage).unwrap_or_default();
+        let stopped = stop.load(Ordering::Acquire);
+        engine.end_turn(turn.ticket, usage, stopped || result.is_err()).map_err(goal_error)?;
+        let (proposal, _) = result?;
+        if stopped { return Err(ErrorKind::Interrupted.into()); }
+        engine.complete(None).map_err(goal_error)?;
+        let Some(edit) = proposal else { return Ok("No refinement".to_string()); };
+        self.journal.commit(self.journal.change(edit)?)
+    }
+}
