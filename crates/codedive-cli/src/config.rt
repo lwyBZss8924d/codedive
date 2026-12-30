@@ -179,6 +179,64 @@ fn field(object: Value<'_>, key: &str) -> io::Result<Option<String>> {
     single(object, key)?.map(|value| value.text().ok_or_else(bad)).transpose()
 }
 
+// Pass one environment-backed profile across an exec under fixed names.
+// A configuration file must never choose a variable that the loader reads.
+const PROFILE: &str = "_CODEDIVE_PROFILE_BINDING";
+const BEARER: &str = "_CODEDIVE_PROFILE_VALUE";
+
+fn binding(provider: &str, url: &str, name: &str) -> String {
+    format!("{:?}", (provider, url, name))
+}
+
+pub fn service_profile(root: &Path, args: &[String], vars: &mut Vec<(String, String)>) -> io::Result<()> {
+    let options = Options::parse(args)?;
+    // With implicit state, HOME already locates the session store. Resolve
+    // the provider once before starting a service and pin that directory
+    // across both execs. Forcing CODEDIVE_HOME here would mask a compatible
+    // profile and could select a different credential in the worker.
+    let implicit = env::var_os("CODEDIVE_HOME").is_none() && env::var_os("CODEDIVE_STATE_DIR").is_none()
+        && session_dir().is_ok_and(|path| path == root);
+    let (name, selected) = if implicit && (options.base.is_none() || options.model.is_none()) {
+        ("PRIME_AGENT_CODING_AGENT_DIR", config_dir()?)
+    } else {
+        ("CODEDIVE_HOME", root.to_path_buf())
+    };
+    let dir = selected.as_path();
+    vars.push((name.into(), dir.to_str().ok_or_else(bad)?.to_string()));
+    if options.base.is_some() { return Ok(()); }
+    // Preserve the original binding through the manager. The worker
+    // checks it against the very same parsed profile used for the request.
+    let pair = if let Ok(tag) = env::var(PROFILE) {
+        (tag, env::var(BEARER).map_err(|_| bad())?)
+    } else {
+        let provider = match options.provider {
+            Some(p) => p,
+            None => {
+                let settings = config(dir, "settings.json")?;
+                let Some(p) = field(settings.root(), "defaultProvider")? else { return Ok(()); };
+                p
+            }
+        };
+        let models = config(dir, "models.json")?;
+        let Some(list) = single(models.root(), "providers")? else { return Ok(()); };
+        let Some(profile) = single(list, &provider)? else { return Ok(()); };
+        let Some(name) = field(profile, "apiKey")? else { return Ok(()); };
+        if name.starts_with('!') || name.contains('\0') || name == PROFILE || name == BEARER {
+            return Err(bad());
+        }
+        let value = match env::var(&name) {
+            Ok(s) => s,
+            Err(env::VarError::NotPresent) => return Ok(()),
+            Err(_) => return Err(bad()),
+        };
+        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
+        (binding(&provider, &url, &name), value)
+    };
+    vars.push((PROFILE.to_string(), pair.0));
+    vars.push((BEARER.to_string(), pair.1));
+    Ok(())
+}
+
 fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::Result<Settings> {
     let provider = options.provider.or(field(settings, "defaultProvider")?);
     let model = options.model.or(field(settings, "defaultModel")?)
@@ -202,11 +260,18 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
                 return Err(io::Error::other("print mode requires an OpenAI chat completions provider"));
             }
         }
+        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
         if options.key.is_none() {
             // As in Prime, the value names an environment variable or is the key itself.
             if let Some(key) = field(profile, "apiKey")? {
-                if key.starts_with('!') || key.contains('\0') { return Err(bad()); }
-                options.key = Some(match env::var(&key) {
+                if key.starts_with('!') || key.contains('\0') || key == PROFILE || key == BEARER { return Err(bad()); }
+                let value = if let Ok(tag) = env::var(PROFILE) {
+                    if tag != binding(&selected, &url, &key) {
+                        return Err(io::Error::other("credential profile changed, restart the session manager"));
+                    }
+                    Ok(env::var(BEARER).map_err(|_| bad())?)
+                } else { env::var(&key) };
+                options.key = Some(match value {
                     Ok(value) if value.is_empty() => return Err(io::Error::other("selected credential is empty")),
                     Ok(value) => value,
                     Err(env::VarError::NotPresent) => {
@@ -217,7 +282,7 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
                 });
             }
         }
-        (field(profile, "baseUrl")?.ok_or_else(bad)?, selected)
+        (url, selected)
     };
     let key = options.key.unwrap_or_default();
     if key.starts_with('!') || !key.bytes().all(|c| c.is_ascii_graphic()) ||

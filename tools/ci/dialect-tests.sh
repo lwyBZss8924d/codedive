@@ -63,4 +63,8 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/events.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/turn.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/queue.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/coexist.ts "$scratch/print-control"
+    for source in home state local compat fallback; do
+        bun crates/codedive-cli/probe/profile.ts "$scratch/print-control" "$source"
+    done
 fi

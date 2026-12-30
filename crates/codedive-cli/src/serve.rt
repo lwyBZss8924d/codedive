@@ -2,7 +2,7 @@
 //! held when the socket is created and outlives its removal.
 
 use crate::chat::{self, Chat, Line};
-use crate::config;
+use crate::{config, registry};
 use crate::peer::Peer;
 use codedive_json::quote;
 use codedive_session::Session;
@@ -10,23 +10,23 @@ use codedive_sys::terminal;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_CLIENTS: usize = 64;
 
-struct Endpoint {
-    listener: UnixListener,
+pub struct Endpoint {
+    pub listener: UnixListener,
     _directory: File,
     path: PathBuf,
-    address: String,
+    pub address: String,
     identity: (u64, u64),
 }
 
 impl Endpoint {
-    fn bind(root: &Path, name: &str) -> io::Result<Self> {
+    pub fn bind(root: &Path, name: &str) -> io::Result<Self> {
         let directory = File::open(root)?;
         let path = root.join(name);
         // A procfs alias measures only the descriptor and short basename,
@@ -41,7 +41,21 @@ impl Endpoint {
                 if meta.mode() & 0o170000 != 0o140000 {
                     return Err(io::Error::other("session socket path contains a non-socket"));
                 }
-                match UnixStream::connect(&address) {
+                let mut outcome = UnixStream::connect(&address);
+                // A copied, dead socket may lack write permission.
+                // Check it under the exclusive owner lock and restore
+                // its mode before deciding whether it can be removed.
+                if outcome.as_ref().err().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
+                    && meta.mode() & 0o200 == 0 {
+                    fs::set_permissions(&path, fs::Permissions::from_mode((meta.mode() & 0o7777) | 0o200))?;
+                    outcome = UnixStream::connect(&address);
+                    fs::set_permissions(&path, meta.permissions())?;
+                }
+                let same = fs::symlink_metadata(&path)?;
+                if (same.dev(), same.ino()) != (meta.dev(), meta.ino()) {
+                    return Err(io::Error::other("socket changed during startup"));
+                }
+                match outcome {
                     Ok(_) => return Err(io::Error::other("session socket is already in use")),
                     Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
                     Err(e) => return Err(e),
@@ -88,13 +102,15 @@ impl Drop for Endpoint {
     }
 }
 
-fn wait_for(endpoint: &Endpoint, chat: &Chat, clients: &[Peer], deadline: Duration)
+fn wait_for(endpoint: &Endpoint, control: Option<&Endpoint>, chat: &Chat, clients: &[Peer], deadline: Duration)
     -> io::Result<Vec<(bool, bool)>>
 {
     let now = Instant::now();
     let mut delay = Duration::from_secs(24 * 60 * 60);
     if let Some(end) = chat.deadline() { delay = delay.min(end.saturating_duration_since(now)); }
-    let mut interests = vec![(endpoint.listener.as_raw_fd(), true, false), (chat.fd(), true, false)];
+    let control_fd = control.map_or(-1, |c| c.listener.as_raw_fd());
+    let mut interests = vec![(endpoint.listener.as_raw_fd(), true, false), (chat.fd(), true, false),
+                             (control_fd, true, false)];
     for client in clients {
         interests.push((client.fd(), !client.read_closed(), client.wants_write()));
         // A flush can finish the last bytes of an old snapshot and
@@ -122,12 +138,20 @@ fn requests(client: &mut Peer, chat: &mut Chat, readable: bool, limit: Duration)
     Ok(())
 }
 
-fn serve(endpoint: &Endpoint, chat: &mut Chat, deadline: Duration) -> io::Result<()> {
+fn serve(endpoint: &Endpoint, control: Option<&Endpoint>, chat: &mut Chat, deadline: Duration) -> io::Result<()> {
     let mut clients: Vec<Peer> = Vec::new();
     loop {
-        let ready = wait_for(endpoint, chat, &clients, deadline)?;
+        let ready = wait_for(endpoint, control, chat, &clients, deadline)?;
+        if ready[2].0 {
+            if let Some(address) = control {
+                if registry::management(address, &chat.id, &endpoint.address)? {
+                    chat.stop();
+                    return Ok(());
+                }
+            }
+        }
         chat.tick(ready[1].0)?;
-        let mut index = 2;
+        let mut index = 3;
         clients.retain_mut(|client| {
             let flags = ready[index];
             index += 1;
@@ -155,7 +179,10 @@ fn serve(endpoint: &Endpoint, chat: &mut Chat, deadline: Duration) -> io::Result
     }
 }
 
-pub fn run(args: &[String]) -> io::Result<()> {
+pub fn run(args: &[String]) -> io::Result<()> { start(args, false) }
+pub fn worker(args: &[String]) -> io::Result<()> { start(args, true) }
+
+fn start(args: &[String], managed: bool) -> io::Result<()> {
     let mut args = args.to_vec();
     let mut timeout = Duration::from_secs(10);
     if let Some(i) = args.iter().position(|arg| arg == "--message-timeout-ms") {
@@ -177,11 +204,17 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let name = session.socket_name()?;
     let mut chat = Chat::new(settings, session)?;
     let endpoint = Endpoint::bind(&root, &name)?;
+    let control = if managed {
+        Some(Endpoint::bind(&root, &name.replacen("chat-", "ctl-", 1))?)
+    } else { None };
     {
         let mut out = io::stdout().lock();
-        writeln!(out, "{{\"socket\":{},\"id\":{},\"pid\":{}}}",
-                 quote(&endpoint.address), quote(&chat.id), std::process::id())?;
-        out.flush()?;
+        let result = writeln!(out, "{{\"socket\":{},\"id\":{},\"activeSessionId\":{},\"pid\":{}}}",
+                 quote(&endpoint.address), quote(&chat.id), quote(&chat.id), std::process::id())
+                 .and_then(|_| out.flush());
+        // A supervisor can die after registration but before reading
+        // readiness. A later supervisor can already find this worker.
+        if !managed { result?; }
     }
-    serve(&endpoint, &mut chat, timeout)
+    serve(&endpoint, control.as_ref(), &mut chat, timeout)
 }

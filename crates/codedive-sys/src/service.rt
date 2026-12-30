@@ -1,0 +1,134 @@
+//! Same-binary services keep running independently of the process that starts them.
+
+use crate::{monitor, spawn};
+use std::fs::File;
+use std::io::{self, ErrorKind, PipeReader, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+const MAX_RECORD: usize = 16 * 1024;
+
+pub struct Starting {
+    reader: PipeReader,
+    pending: Vec<u8>,
+    received_record: bool,
+    child: Service,
+}
+
+pub struct Service {
+    pid: i32,
+    watch: Option<OwnedFd>,
+    reaped: bool,
+}
+
+/// Start the current image in its own group with an explicit environment.
+pub fn start(args: &[String], cwd: &Path, env: &[(String, String)]) -> io::Result<Starting> {
+    let name = std::env::args_os().next().ok_or_else(|| io::Error::other("missing service argv[0]"))?;
+    let input = File::open("/dev/null")?;
+    let (reader, writer) = io::pipe()?;
+    spawn::nonblocking(reader.as_raw_fd())?;
+    spawn::reset_child_signal()?;
+
+    let output = writer.as_raw_fd();
+    let image = format!("/proc/{}/exe", std::process::id());
+    let pid = spawn::spawn_named(
+        Path::new(&image), name.as_os_str().as_bytes(), args, cwd, env,
+        &[input.as_raw_fd(), output, output],
+    )?;
+    drop(writer);
+    let child = Service { pid, watch: spawn::watch(pid), reaped: false };
+    Ok(Starting { reader, pending: Vec::new(), received_record: false, child })
+}
+
+impl Starting {
+    pub fn pid(&self) -> i32 { self.child.pid() }
+
+    pub fn fd(&self) -> i32 { self.reader.as_raw_fd() }
+
+    /// Return one complete LF-delimited record without blocking. Drain all
+    /// available records before polling again. The caller recognizes success.
+    pub fn read(&mut self) -> io::Result<Option<String>> {
+        let mut bytes = [0u8; 4096];
+        loop {
+            if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+                if end > MAX_RECORD {
+                    return Err(oversize());
+                }
+                let record = std::str::from_utf8(&self.pending[..end])
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid UTF-8 service startup record"))?
+                    .to_string();
+                self.pending = self.pending.split_off(end + 1);
+                self.received_record = true;
+                return Ok(Some(record));
+            }
+            if self.pending.len() > MAX_RECORD {
+                return Err(oversize());
+            }
+            match self.reader.read(&mut bytes) {
+                Ok(0) => return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof, "service startup pipe closed before the next complete record",
+                )),
+                Ok(count) => self.pending.extend_from_slice(&bytes[..count]),
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Consume readiness after the caller has identified a success record.
+    pub fn finish(mut self) -> io::Result<Service> {
+        if !self.received_record {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "missing service startup record"));
+        }
+        if self.child.reaped()? {
+            return Err(io::Error::other("service exited during startup"));
+        }
+        Ok(self.child)
+    }
+}
+
+fn oversize() -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, "service startup record exceeds 16 KiB")
+}
+
+impl Service {
+    pub fn pid(&self) -> i32 { self.pid }
+
+    /// A pidfd when available. A negative descriptor asks the caller to poll reaped().
+    pub fn fd(&self) -> i32 {
+        self.watch.as_ref().map_or(-1, |watch| watch.as_raw_fd())
+    }
+
+    pub fn reaped(&mut self) -> io::Result<bool> {
+        if !self.reaped && spawn::reap(self.pid)?.is_some() {
+            self.reaped = true;
+            self.watch = None;
+        }
+        Ok(self.reaped)
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if matches!(self.reaped(), Ok(false)) {
+            let pid = self.pid;
+            // Reap an abandoned handle asynchronously while this parent lives.
+            let _ = std::thread::Builder::new().spawn(move || spawn::wait_until_reaped(pid));
+        }
+    }
+}
+
+/// Return the live socket's credential PID after checking its effective UID.
+pub fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
+    monitor::peer_pid(stream.as_raw_fd())
+}
+
+/// A PID namespace init must not terminate the issuing CLI while it is
+/// consuming the shutdown reply. The watch is used only for readiness.
+pub fn watch_peer(stream: &UnixStream) -> io::Result<Option<OwnedFd>> {
+    Ok(spawn::watch(peer_pid(stream)?))
+}
