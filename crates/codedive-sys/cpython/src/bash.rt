@@ -1,0 +1,99 @@
+//! The host owns execution and process groups. The interpreter receives
+//! only a scoped job handle and snapshots of the merged output.
+
+use crate::bridge::{current, dispatch, future, unwrap};
+use crate::python::{Callback, Method, Py, Raw, Result, raise};
+use std::ptr::null_mut;
+
+fn send(context: &Py, name: &str, data: &Py) -> Result<Py> {
+    data.insert(b"type\0", &Py::string(name)?)?;
+    unwrap(name, dispatch(&current(context.0)?, data)?)
+}
+
+fn start(owner: Raw, arg: Raw) -> Result<Py> {
+    let binding = Py::borrow(owner)?;
+    let command = Py::borrow(arg)?;
+    if !command.instance(&Py::builtin(b"str\0")?)? {
+        return raise(b"TypeError\0", "bash expects one command string");
+    }
+    let handle = binding.arg(1)?.call(&[])?;
+    let data = Py::builtin(b"dict\0")?.call(&[])?;
+    data.insert(b"command\0", &command)?;
+    data.insert(b"background\0", &Py::builtin(b"True\0")?)?;
+    let job = send(&binding.arg(0)?, "bash", &data)?;
+    handle.set(b"handle\0", &job.get(b"handle\0")?)?;
+    handle.set(b"pid\0", &job.get(b"pid\0")?)?;
+    Ok(handle)
+}
+
+fn action(owner: Raw, args: Raw, op: &str) -> Result<Py> {
+    let args = Py::borrow(args)?;
+    if args.argc()? != 1 { return raise(b"TypeError\0", "expected a shell handle only"); }
+    let obj = args.arg(0)?;
+    let context = Py::borrow(owner)?;
+    let data = Py::builtin(b"dict\0")?.call(&[])?;
+    data.insert(b"handle\0", &obj.attr(b"handle\0")?)?;
+    if op == "await" { data.insert(b"wait\0", &Py::builtin(b"True\0")?)?; }
+    let name = if op == "kill" { "bash_kill" } else { "bash_poll" };
+    let reply = send(&context, name, &data)?;
+    if op == "kill" { return Py::builtin(b"None\0"); }
+    if op == "running" { return reply.get(b"running\0"); }
+    let output = reply.invoke(b"get\0", &[&Py::string("output_available")?])?;
+    if output.0 == Py::builtin(b"False\0")?.0 {
+        return raise(b"RuntimeError\0", "shell output is no longer available");
+    }
+    if op == "output" { return reply.get(b"output\0"); }
+    if op == "poll" && reply.get(b"running\0")?.integer()? != 0 {
+        return Py::builtin(b"None\0");
+    }
+    // Only value fields go on a result, so it remains copyable and
+    // serializable without a session or a reference to a native method.
+    let result = Py::import(b"types\0")?.invoke(b"SimpleNamespace\0", &[])?;
+    for key in [b"output\0".as_slice(), b"exit_code\0", b"duration\0", b"running\0"] {
+        result.set(key, &reply.get(key)?)?;
+    }
+    if op == "await" { future(result)?.invoke(b"__await__\0", &[]) } else { Ok(result) }
+}
+
+extern "C" fn bash(owner: Raw, command: Raw) -> Raw {
+    start(owner, command).map_or(null_mut(), Py::give)
+}
+
+extern "C" fn wait(context: Raw, args: Raw) -> Raw {
+    action(context, args, "await").map_or(null_mut(), Py::give)
+}
+
+extern "C" fn output(context: Raw, args: Raw) -> Raw {
+    action(context, args, "output").map_or(null_mut(), Py::give)
+}
+
+extern "C" fn poll(context: Raw, args: Raw) -> Raw {
+    action(context, args, "poll").map_or(null_mut(), Py::give)
+}
+
+extern "C" fn kill(context: Raw, args: Raw) -> Raw {
+    action(context, args, "kill").map_or(null_mut(), Py::give)
+}
+
+extern "C" fn running(context: Raw, args: Raw) -> Raw {
+    action(context, args, "running").map_or(null_mut(), Py::give)
+}
+
+pub fn install(globals: &Py, rlm: &Py, context: &Py) -> Result<()> {
+    let fields = Py::builtin(b"dict\0")?.call(&[])?;
+    fields.insert(b"__module__\0", &Py::string("rlm")?)?;
+    let method = |key: &'static [u8], function: Callback| {
+        Method::permanent(key, function, 1).bind(context)
+    };
+    fields.insert(b"__await__\0", &method(b"__await__\0", wait)?.method()?)?;
+    fields.insert(b"poll\0", &method(b"poll\0", poll)?.method()?)?;
+    fields.insert(b"output\0", &method(b"output\0", output)?.method()?)?;
+    fields.insert(b"kill\0", &method(b"kill\0", kill)?.method()?)?;
+    let property = Py::builtin(b"property\0")?.call(&[&method(b"running\0", running)?])?;
+    fields.insert(b"running\0", &property)?;
+    let cls = Py::builtin(b"type\0")?.call(&[&Py::string("BashHandle")?, &Py::tuple(&[])?, &fields])?;
+    rlm.set(b"BashHandle\0", &cls)?;
+    let func = Method::permanent(b"bash\0", bash, 8).bind(&Py::tuple(&[context, &cls])?)?;
+    rlm.set(b"bash\0", &func)?;
+    globals.insert(b"bash\0", &func)
+}

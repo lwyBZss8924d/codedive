@@ -68,8 +68,8 @@ impl Policy {
         }
         let configured = config::single(file.root(), "cell")?;
         if let Some(spec) = configured { exclusions(spec, false, &mut deny)?; }
-        let cell = configured.is_some() && !deny.iter().any(|s| s == "python_repl");
-        if cell { cells.configure(&mut deny, shell)?; }
+        let mut cell = configured.is_some() && !deny.iter().any(|s| s == "python_repl");
+        if cell { cell = cells.configure(&mut deny, shell)?; }
         let mut schema = host::tools(&deny, shell);
         if cell {
             schema = if schema == "[]" { format!("[{}]", CELL) }
@@ -148,13 +148,14 @@ pub struct Batch {
     running: Option<String>,
     shell: Option<jobs::Wait>,
     text: String,
+    native: Option<crate::cell_output::Output>,
     failure: Option<String>,
 }
 
 impl Batch {
     pub fn new(calls: Calls) -> Self {
         Self { queue: calls.list.into(), fault: calls.fault, result: None, cancelled: false,
-               running: None, shell: None, text: String::new(), failure: None }
+               running: None, shell: None, text: String::new(), native: None, failure: None }
     }
 
     pub fn waiting(&self) -> bool { self.running.is_some() || self.shell.is_some() }
@@ -209,6 +210,7 @@ impl Batch {
             let req = Document::parse(&request).map_err(|_| invalid())?;
             cells.request(req.root(), key)?;
             self.running = Some(cells.current().ok_or_else(invalid)?.to_string());
+            self.native = cells.native().then(crate::cell_output::Output::default);
             self.text.clear();
             self.failure = None;
         } else if jobs::NAMES.contains(&call.name.as_str()) {
@@ -240,19 +242,36 @@ impl Batch {
         match field("event").as_str() {
             "stdout" | "stderr" | "result" => {
                 let piece = field("text");
-                if piece.len() > OUTPUT.saturating_sub(self.text.len()) {
+                if let Some(output) = &mut self.native {
+                    let kind = match field("event").as_str() {
+                        "stdout" => "stdout", "stderr" => "stderr", _ => "result",
+                    };
+                    output.push(kind, &piece);
+                } else if piece.len() > OUTPUT.saturating_sub(self.text.len()) {
                     self.failure = Some(String::from("cell output exceeds 2 MiB"));
                 } else { self.text.push_str(&piece); }
             }
-            "error" => self.failure = Some(format!("{}: {}", field("ename"), field("evalue"))),
+            "error" => {
+                let mut reason = String::new();
+                if self.native.is_some() {
+                    if let Some(trace) = msg.get("traceback") {
+                        for line in trace.items().filter_map(Value::text) { reason.push_str(&line); }
+                    }
+                }
+                if reason.is_empty() { reason = format!("{}: {}", field("ename"), field("evalue")); }
+                self.failure = Some(reason);
+            }
             "done" => {
                 self.running = None;
                 if field("status") != "ok" && self.failure.is_none() {
                     self.failure = Some(msg.get("reason").and_then(Value::text)
                         .unwrap_or_else(|| String::from("cell failed")));
                 }
-                let result = self.failure.as_ref().unwrap_or(&self.text);
-                self.result = Some(Outcome { text: transport::redact(result, key), error: self.failure.is_some() });
+                let text = if let Some(mut output) = self.native.take() {
+                    if let Some(reason) = &self.failure { output.push("error", reason); }
+                    output.text()
+                } else { self.failure.as_ref().unwrap_or(&self.text).clone() };
+                self.result = Some(Outcome { text: transport::redact(&text, key), error: self.failure.is_some() });
             }
             _ => {}
         }

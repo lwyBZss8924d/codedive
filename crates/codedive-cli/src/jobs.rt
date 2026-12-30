@@ -58,6 +58,7 @@ fn validate(name: &str, value: Value<'_>, tagged: bool) -> io::Result<()> {
             "background" if name == "bash" => item.boolean().is_some(),
             "persistent" if name == "bash" => item.boolean() == Some(false),
             "handle" if name != "bash" => item.kind() == Kind::String,
+            "wait" if tagged && name == "bash_poll" => item.boolean().is_some(),
             _ => false,
         };
         if !allowed || !keys.insert(key) { return Err(bad()); }
@@ -74,6 +75,7 @@ impl Wait {
 
 struct Job {
     index: u64,
+    from_cell: bool,
     turn: u64,
     pid: i32,
     child: Option<Child>,
@@ -234,6 +236,20 @@ impl Jobs {
         Ok(())
     }
 
+    // The interpreter owned these handles. Its successor must not
+    // silently inherit a running command. Direct shell jobs stay live.
+    pub fn retire_cell(&mut self) -> io::Result<()> {
+        let mut failure = None;
+        for job in &mut self.active {
+            if job.from_cell {
+                if let Some(child) = job.child.as_mut() {
+                    if let Err(error) = child.stop() { failure = Some(error); }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     pub fn result(&mut self, wait: &Wait, key: &str) -> io::Result<Option<String>> {
         let job = self.lookup(wait.index)?;
         if job.child.is_none() || wait.due.is_some_and(|time| time <= Instant::now()) {
@@ -271,6 +287,11 @@ impl Jobs {
                 quote(&handle), pid, code)));
         }
         let job = self.lookup(index)?;
+        if name == "bash_poll" && tagged && args.get("wait").and_then(Value::boolean) == Some(true) &&
+            job.child.is_some() {
+            // Reuse the normal foreground deadline and cancellation path.
+            return Ok(Reply::Later(Wait { index, due: Some(Instant::now() + FOREGROUND), model: false }));
+        }
         if name == "bash_kill" {
             if let Some(child) = job.child.as_mut() {
                 child.stop()?;
@@ -301,7 +322,7 @@ impl Jobs {
         let start = Instant::now();
         let child = Child::start_job(&spec, file, self.offline)?;
         let pid = child.pid();
-        self.active.push(Job { index, turn: self.turn, pid, child: Some(child), start, finished: None,
+        self.active.push(Job { index, from_cell: !model, turn: self.turn, pid, child: Some(child), start, finished: None,
             code: None, failure: None, capture: Capture::new(), preview: Vec::new() });
         if background { return Ok(Reply::Now(self.lookup(index)?.describe(key, model)?)); }
         Ok(Reply::Later(Wait { index, due: Some(start + FOREGROUND), model }))
@@ -421,6 +442,10 @@ mod tests {
             let doc = codedive_json::Document::parse(raw).unwrap();
             assert!(validate("bash", doc.root(), false).is_err());
         }
+        let wait = codedive_json::Document::parse(r#"{"handle":"job-2","wait":true}"#).unwrap();
+        assert!(validate("bash_poll", wait.root(), false).is_err());
+        assert!(validate("bash_poll", wait.root(), true).is_ok());
+        assert!(validate("bash_kill", wait.root(), true).is_err());
         for name in ["job-0", "job-01", "../job-1", "job-+3", "1", "job--1"] {
             assert!(number(name).is_err());
         }

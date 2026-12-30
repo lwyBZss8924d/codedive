@@ -1,0 +1,128 @@
+//! Native rlm module. A callback gets a fresh correlation ID, separate from
+//! its cell. The controller supplies the actual allowlist and dispatch.
+
+use crate::protocol;
+use crate::python::{self, Method, Py, Raw, Result, raise};
+use codedive_json::{Document, Kind};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_DATA: usize = 16 * 1024 * 1024;
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn encode(payload: &Py) -> Result<String> {
+    if !payload.instance(&Py::builtin(b"dict\0")?)? {
+        return raise(b"TypeError\0", "expected a dictionary");
+    }
+    let value = Py::import(b"json\0")?.invoke(b"dumps\0", &[payload])?;
+    let data = value.unicode()?;
+    if data.len() > MAX_DATA { return raise(b"ValueError\0", "cell payload too large"); }
+    // The JSON parser rejects non-finite numbers and invalid Unicode.
+    if !Document::parse(data).is_ok_and(|d| d.root().kind() == Kind::Object) {
+        return raise(b"ValueError\0", "cell payload must be a JSON object");
+    }
+    Ok(data.to_string())
+}
+
+pub fn current(owner: Raw) -> Result<String> {
+    let context = Py::borrow(owner)?;
+    let id = context.invoke(b"get\0", &[&Py::string("")?])?;
+    if id.unicode()?.is_empty() { return raise(b"RuntimeError\0", "no active cell"); }
+    Ok(id.unicode()?.to_string())
+}
+
+fn emit(owner: Raw, data: Raw) -> Result<Py> {
+    let id = current(owner)?;
+    let encoded = encode(&Py::borrow(data)?)?;
+    if protocol::display(&id, &encoded).is_err() {
+        return raise(b"RuntimeError\0", "display has no active cell");
+    }
+    Py::builtin(b"None\0")
+}
+
+pub fn dispatch(id: &str, data: &Py) -> Result<Py> {
+    let payload = encode(data)?;
+    let key = format!("h{}", SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
+    let gil = unsafe { python::PyEval_SaveThread() };
+    let reply = protocol::call(id, &key, &payload);
+    unsafe { python::PyEval_RestoreThread(gil); }
+    let Ok(text) = reply else { return raise(b"RuntimeError\0", "host request cancelled or unavailable"); };
+    Py::import(b"json\0")?.invoke(b"loads\0", &[&Py::string(&text)?])
+}
+
+pub fn unwrap(name: &str, envelope: Py) -> Result<Py> {
+    let status = envelope.invoke(b"get\0", &[&Py::string("status")?])?;
+    match status.text()?.as_str() {
+        "ok" => envelope.invoke(b"__getitem__\0", &[&Py::string("result")?]),
+        "error" => {
+            let message = envelope.invoke(b"get\0", &[&Py::string("error")?,
+                &Py::string(&format!("host request {} failed", name))?])?;
+            raise(b"RuntimeError\0", &message.text()?)
+        }
+        _ => raise(b"RuntimeError\0",
+            &format!("host request {} returned unexpected status: {}", name, status.repr()?)),
+    }
+}
+
+pub fn future(value: Py) -> Result<Py> {
+    let event_loop = Py::import(b"asyncio\0")?.invoke(b"get_running_loop\0", &[])?;
+    let response = event_loop.invoke(b"create_future\0", &[])?;
+    response.invoke(b"set_result\0", &[&value])?;
+    Ok(response)
+}
+
+fn typed(owner: Raw, arguments: Raw, wait: bool) -> Result<Py> {
+    let args = Py::borrow(arguments)?;
+    let count = args.argc()?;
+    if count != 1 && count != 2 { return raise(b"TypeError\0", "supply a type and optional payload"); }
+    let kind = args.arg(0)?;
+    if !kind.instance(&Py::builtin(b"str\0")?)? || kind.unicode()?.is_empty() {
+        return raise(b"TypeError\0", "request_type must be a non-empty str");
+    }
+    let data = Py::builtin(b"dict\0")?.call(&[])?;
+    if count == 2 {
+        let payload = args.arg(1)?;
+        if payload.0 != Py::builtin(b"None\0")?.0 {
+            if !payload.instance(&Py::builtin(b"dict\0")?)? {
+                return raise(b"TypeError\0", "payload must be a dict or None");
+            }
+            data.invoke(b"update\0", &[&payload])?;
+        }
+    }
+    data.insert(b"type\0", &kind)?;
+    let result = unwrap(kind.unicode()?, dispatch(&current(owner)?, &data)?)?;
+    if wait { future(result) } else { Ok(result) }
+}
+
+extern "C" fn host(owner: Raw, args: Raw) -> Raw {
+    typed(owner, args, true).map_or(null_mut(), Py::give)
+}
+
+extern "C" fn synchronous(owner: Raw, args: Raw) -> Raw {
+    typed(owner, args, false).map_or(null_mut(), Py::give)
+}
+
+extern "C" fn literal(owner: Raw, data: Raw) -> Raw {
+    let request = || dispatch(&current(owner)?, &Py::borrow(data)?).and_then(future);
+    request().map_or(null_mut(), Py::give)
+}
+
+extern "C" fn show(owner: Raw, data: Raw) -> Raw {
+    emit(owner, data).map_or(null_mut(), Py::give)
+}
+
+pub fn install(globals: &Py, context: &Py) -> Result<()> {
+    let rlm = Py::module(b"rlm\0")?;
+    let repl = Py::module(b"rlm.repl\0")?;
+    rlm.set(b"__path__\0", &Py::list()?)?;
+    rlm.set(b"repl\0", &repl)?;
+    rlm.set(b"host_request\0", &Method::permanent(b"host_request\0", host, 1).bind(context)?)?;
+    rlm.set(b"host_request_sync\0", &Method::permanent(b"host_request_sync\0", synchronous, 1).bind(context)?)?;
+    repl.set(b"host_request\0", &Method::permanent(b"host_request\0", literal, 8).bind(context)?)?;
+    repl.set(b"emit\0", &Method::permanent(b"emit\0", show, 8).bind(context)?)?;
+    let options = Py::borrow(unsafe { crate::PySys_GetXOptions() })?;
+    if let Ok(value) = options.get(b"codedive-bash\0") {
+        if value.unicode()? == "1" { crate::bash::install(globals, &rlm, context)?; }
+    }
+    globals.insert(b"rlm\0", &rlm)
+}

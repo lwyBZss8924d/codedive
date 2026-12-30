@@ -2,6 +2,8 @@
 
 This crate is the Linux x86-64 system boundary for the Rattle client. It targets glibc 2.34 or newer with Linux headers that include `pidfd_open`, a mounted procfs and standard descriptors 0 through 2. The glibc and kernel calls live in Rattle source. The two header checks use a C compiler in syntax-only mode. The package links against the system C library and makes no proof claim about the foreign calls or the executable that uses them.
 
+The optional [CPython 3.11 extension](../../docs/cells.md#use-stock-cpython-311) lives under `cpython/` and has a separate build. Its C API bindings stay out of the client and service binaries. The standard installation requires no Python headers.
+
 ## Run the checks
 
 Build with the compiler revision in the repository's `MODULE.bazel` on a Linux x86-64 host with AVX2. The local path override expects the Rattle checkout beside this checkout. With that compiler bootstrapped, Bazelisk, GCC, Bash, coreutils and Bun installed, run these commands at the repository root.
