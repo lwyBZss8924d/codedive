@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+
+//! One Streamable HTTP client per user-configured MCP server and chat.
+mod catalog;
+mod config;
+mod protocol;
+mod wire;
+
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_tls::Context;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use protocol::Inventory;
+use wire::Deadline;
+
+pub use catalog::{Plugin, search_plugins};
+pub use config::{CALL_MS, Config, STARTUP_MS};
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Only fixed diagnostics and numeric HTTP status codes can cross the host boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Usage, Config, Disabled, NotFound, ToolNotFound, Credential, SignIn, Http(u16),
+    Timeout, Transport, Expired, Tls, TlsRequired, Rpc, ToolFailed, Unsupported, Protocol, Limit,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::SignIn => f.write_str("MCP HTTP 401. Sign in via /mcp or set the configured bearer token environment variable."),
+            Error::Credential => f.write_str("Check the MCP bearer token environment variable and credential isolation."),
+            Error::Expired => f.write_str("MCP session expired (HTTP 404). The next call will start a new session."),
+            Error::Transport => f.write_str("MCP transport failed before a complete reply. Check the connection."),
+            Error::Tls => f.write_str("MCP TLS verification or handshake failed."),
+            Error::TlsRequired => f.write_str("Use HTTPS for bearer authentication outside loopback."),
+            Error::Protocol => f.write_str("Invalid or incomplete MCP reply."),
+            Error::Timeout => f.write_str("MCP deadline exceeded."),
+            Error::Http(code) => write!(f, "MCP HTTP {code}"),
+            _ => write!(f, "MCP {self:?}"),
+        }
+    }
+}
+
+fn object(v: Value<'_>) -> Result<()> {
+    if v.kind() != Kind::Object { return Err(Error::Protocol); }
+    let mut keys = BTreeSet::new();
+    for (key, _) in v.members() {
+        if !keys.insert(key) { return Err(Error::Protocol); }
+    }
+    Ok(())
+}
+
+pub struct Client {
+    config: Config,
+    lookup: fn(&str) -> Option<String>,
+    trust: Option<Context>,
+    counter: u64,
+    session: Option<String>,
+    version: Option<String>,
+    tools: Inventory,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub initialized: bool,
+    pub has_session: bool,
+    pub uses_bearer: bool,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.snapshot().fmt(f)
+    }
+}
+
+impl Client {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config, lookup: |name| std::env::var(name).ok(), trust: None, counter: 0,
+            session: None, version: None, tools: Inventory::default(),
+        }
+    }
+
+    pub fn with_trust(mut self, context: Context) -> Self {
+        self.trust = Some(context);
+        self
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            initialized: self.version.is_some(), has_session: self.session.is_some(),
+            uses_bearer: self.config.bearer_env.is_some(),
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.session = None;
+        self.version = None;
+        self.tools = Inventory::default();
+    }
+
+    fn rpc(&mut self, method: &str, params: &str, end: Deadline) -> Result<Document> {
+        self.counter = self.counter.checked_add(1).ok_or(Error::Limit)?;
+        let id = self.counter;
+        let raw = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":{},"params":{params}}}"#, quote(method));
+        self.post(&raw, Some(id), end)?.ok_or(Error::Protocol)
+    }
+
+    fn discover(&mut self, end: Deadline) -> Result<()> {
+        let mut next = Inventory::default();
+        let mut params = "{}".to_string();
+        loop {
+            let reply = self.rpc("tools/list", &params, end)?;
+            let value = reply.root().get("result").ok_or(Error::Protocol)?;
+            let Some(cursor) = next.page(value, &self.config)? else { break; };
+            params = format!(r#"{{"cursor":{}}}"#, quote(&cursor));
+        }
+        end.left()?;
+        self.tools = next;
+        Ok(())
+    }
+
+    fn execute(&mut self, call: Option<(&str, &str)>) -> Result<String> {
+        if self.version.is_none() {
+            let startup = Deadline::after(self.config.startup);
+            let reply = self.rpc("initialize", protocol::INIT, startup)?;
+            self.version = Some(protocol::version(reply.root().get("result").ok_or(Error::Protocol)?)?);
+            self.post(protocol::READY, None, startup)?;
+            self.discover(startup)?;
+        } else if call.is_none() {
+            self.discover(Deadline::after(self.config.call))?;
+        }
+        let Some((name, arguments)) = call else { return Ok(self.tools.json()); };
+        if !self.tools.has(name) { return Err(Error::ToolNotFound); }
+        let end = Deadline::after(self.config.call);
+        let params = format!(r#"{{"name":{},"arguments":{arguments}}}"#, quote(name));
+        let reply = self.rpc("tools/call", &params, end)?;
+        let value = protocol::output(reply.root().get("result").ok_or(Error::Protocol)?)?;
+        end.left()?;
+        Ok(value)
+    }
+
+    fn run(&mut self, call: Option<(&str, &str)>) -> Result<String> {
+        if !self.config.enabled || call.is_some_and(|(name, _)| !self.config.allows(name)) {
+            return Err(Error::Disabled);
+        }
+        let result = self.execute(call);
+        // A dropped response does not mean the tool had no effect. Never replay it.
+        if !matches!(result, Ok(_) | Err(Error::ToolNotFound | Error::ToolFailed)) {
+            self.disconnect();
+        }
+        result
+    }
+
+    pub fn list_tools(&mut self) -> Result<String> { self.run(None) }
+
+    pub fn call_tool(&mut self, name: &str, arguments: &str) -> Result<String> {
+        if arguments.len() > protocol::LIMIT { return Err(Error::Limit); }
+        let args = Document::parse(arguments).map_err(|_| Error::Usage)?;
+        self.invoke(name, Some(args.root()))
+    }
+
+    fn invoke(&mut self, tool: &str, args: Option<Value<'_>>) -> Result<String> {
+        if tool.trim().is_empty() { return Err(Error::Usage); }
+        let raw = match args {
+            Some(v) if v.kind() != Kind::Null => { object(v).map_err(|_| Error::Usage)?; v.raw() }
+            _ => "{}",
+        };
+        self.run(Some((tool, raw)))
+    }
+}
+
+#[derive(Default)]
+pub struct McpManager {
+    servers: BTreeMap<String, Client>,
+}
+
+impl McpManager {
+    pub fn register(&mut self, name: &str, client: Client) -> Result<()> {
+        if name.trim().is_empty() || self.servers.contains_key(name) { return Err(Error::Config); }
+        self.servers.insert(name.to_string(), client);
+        Ok(())
+    }
+
+    pub fn server(&mut self, name: &str) -> Result<&mut Client> {
+        self.servers.get_mut(name).ok_or(Error::NotFound)
+    }
+
+    pub fn list_tools(&mut self, server: &str) -> Result<String> { self.server(server)?.list_tools() }
+
+    pub fn call_tool(&mut self, server: &str, tool: &str, args: &str) -> Result<String> {
+        self.server(server)?.call_tool(tool, args)
+    }
+
+    pub fn direct(&mut self, function: &str, input: &str) -> Result<String> {
+        self.dispatch(function, input, false)
+    }
+
+    pub fn cell(&mut self, function: &str, input: &str) -> Result<String> {
+        self.dispatch(function, input, true)
+    }
+
+    fn dispatch(&mut self, function: &str, input: &str, positional: bool) -> Result<String> {
+        if input.len() > protocol::LIMIT { return Err(Error::Limit); }
+        let doc = Document::parse(input).map_err(|_| Error::Usage)?;
+        let value = doc.root();
+        let indexed = positional && value.kind() == Kind::Array;
+        let (min, max) = match function {
+            "mcp.search_plugins" => (1, 2),
+            "mcp.list_tools" => (1, 1),
+            "mcp.call_tool" => (2, 3),
+            _ => return Err(Error::Usage),
+        };
+        if indexed {
+            if value.len() < min || value.len() > max { return Err(Error::Usage); }
+        } else {
+            object(value).map_err(|_| Error::Usage)?;
+            for (key, _) in value.members() {
+                let valid = match function {
+                    "mcp.list_tools" => key == "server",
+                    "mcp.call_tool" => matches!(key.as_str(), "server" | "tool" | "arguments"),
+                    _ => matches!(key.as_str(), "query" | "limit"),
+                };
+                if !valid { return Err(Error::Usage); }
+            }
+        }
+        let arg = |key, n| if indexed { value.at(n) } else { value.get(key) };
+        if function == "mcp.search_plugins" {
+            let query = arg("query", 0).and_then(|v| v.text())
+                .filter(|s| !s.trim().is_empty()).ok_or(Error::Usage)?;
+            let limit = match arg("limit", 1) {
+                None => 10,
+                Some(n) => n.unsigned().filter(|n| *n > 0).ok_or(Error::Usage)?.min(50) as usize,
+            };
+            return Ok(catalog::json(&query, limit));
+        }
+        let server = arg("server", 0).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        let client = self.server(&server)?;
+        if function == "mcp.list_tools" { return client.list_tools(); }
+        let name = arg("tool", 1).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        client.invoke(&name, arg("arguments", 2))
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod peer;

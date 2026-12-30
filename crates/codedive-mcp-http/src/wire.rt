@@ -1,0 +1,194 @@
+#![dialect(Rust)]
+
+use crate::{Client, Error, Result, config::Endpoint, protocol};
+use codedive_http::response::{self, Response};
+use codedive_json::Document;
+use codedive_tls::{ConnectError, Context};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub struct Deadline(Instant);
+
+impl Deadline {
+    pub fn after(duration: Duration) -> Self { Self(Instant::now() + duration) }
+
+    pub fn left(self) -> Result<Duration> {
+        let left = self.0.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(Error::Timeout) } else { Ok(left) }
+    }
+
+    fn timeout(self) -> io::Result<Duration> {
+        self.left().map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MCP deadline"))
+    }
+
+    fn io(self, e: io::Error) -> Error {
+        if self.left().is_err() || e.kind() == io::ErrorKind::TimedOut { Error::Timeout }
+        else { Error::Transport }
+    }
+}
+
+// A socket timeout alone is per operation. Charge slow trickles to the same deadline.
+struct Plain(TcpStream, Deadline);
+
+impl Read for Plain {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.0.set_read_timeout(Some(self.1.timeout()?))?;
+        self.0.read(data)
+    }
+}
+
+impl Write for Plain {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.set_write_timeout(Some(self.1.timeout()?))?;
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
+}
+
+fn routes(url: &Endpoint, end: Deadline) -> Result<Vec<SocketAddr>> {
+    let host = url.origin.dns_name();
+    if let Ok(ip) = host.parse() { return Ok(vec![SocketAddr::new(ip, url.port)]); }
+    // Resolution owns no request or credentials and cannot dispatch after timeout.
+    let address = (host.to_string(), url.port);
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let _ = tx.send(address.to_socket_addrs().map(|it| it.collect::<Vec<_>>()));
+    }).map_err(|_| Error::Transport)?;
+    rx.recv_timeout(end.left()?).map_err(|_| Error::Timeout)?.map_err(|_| Error::Transport)
+}
+
+fn body<R: Read>(response: Response<R>, id: u64, token: Option<&str>, end: Deadline) -> Result<Document> {
+    let mime = response.header("content-type").and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| s.split(';').next()).ok_or(Error::Protocol)?.trim();
+    if response.header("content-encoding").is_some() { return Err(Error::Unsupported); }
+    if mime.eq_ignore_ascii_case("application/json") {
+        let mut bytes = Vec::new();
+        let mut oversized = false;
+        let result = response.body(|part| {
+            if bytes.len() + part.len() > protocol::LIMIT {
+                oversized = true;
+                return Err(io::Error::other("size"));
+            }
+            bytes.extend_from_slice(part);
+            Ok(())
+        });
+        if oversized { return Err(Error::Limit); }
+        result.map_err(|e| end.io(e))?;
+        if bytes.is_empty() { return Err(Error::Transport); }
+        return protocol::message(&bytes, id, token)?.ok_or(Error::Protocol);
+    }
+    if !mime.eq_ignore_ascii_case("text/event-stream") { return Err(Error::Unsupported); }
+    let mut reply = None;
+    let result = response.events(|event| {
+        if event.data.is_empty() { return Ok(()); }
+        reply = match protocol::message(event.data.as_bytes(), id, token) {
+            Ok(None) => return Ok(()),
+            Ok(Some(doc)) => Some(Ok(doc)),
+            Err(e) => Some(Err(e)),
+        };
+        // The peer may leave the event stream open after the matching response.
+        Err(io::Error::other("stop reading"))
+    });
+    if let Some(received) = reply { return received; }
+    result.map_err(|e| end.io(e))?;
+    Err(Error::Transport)
+}
+
+fn session_id(value: &[u8], token: Option<&str>) -> Result<String> {
+    if value.is_empty() || value.len() > 4096 || !value.iter().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Protocol);
+    }
+    let id = std::str::from_utf8(value).map_err(|_| Error::Protocol)?;
+    if token.is_some_and(|s| id.contains(s)) { return Err(Error::Credential); }
+    Ok(id.to_string())
+}
+
+impl Client {
+    fn send(&self, bytes: &[u8], end: Deadline, stream: &mut (impl Read + Write),
+        id: Option<u64>, token: Option<&str>) -> Result<(Option<String>, Option<Document>)> {
+        stream.write_all(bytes).and_then(|_| stream.flush()).map_err(|e| end.io(e))?;
+        let response = response::read(stream).map_err(|e| end.io(e))?;
+        match response.status {
+            401 => return Err(Error::SignIn),
+            404 if self.session.is_some() => return Err(Error::Expired),
+            200 => (),
+            202 | 204 if id.is_none() => (),
+            code => return Err(Error::Http(code)),
+        }
+        let session = response.header("mcp-session-id").map(|h| session_id(h, token)).transpose()?;
+        if self.version.is_some() && session.is_some() && session != self.session {
+            return Err(Error::Protocol);
+        }
+        let reply = match id {
+            Some(i) => Some(body(response, i, token, end)?),
+            None => None,
+        };
+        end.left()?;
+        Ok((session, reply))
+    }
+
+    pub(super) fn request_bytes(&self, raw: &str, token: Option<&str>) -> Result<Vec<u8>> {
+        let url = &self.config.endpoint;
+        let mut head = format!("POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n\
+            Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n\
+            Connection: close\r\nContent-Length: {}\r\n", url.target, url.authority, raw.len());
+        if let Some(v) = &self.version { head.push_str(&format!("MCP-Protocol-Version: {v}\r\n")); }
+        if let Some(s) = &self.session { head.push_str(&format!("Mcp-Session-Id: {s}\r\n")); }
+        if let Some(s) = token {
+            if s.is_empty() || s.len() > 8192 || !s.bytes().all(|b| b.is_ascii_graphic()) ||
+                head.contains(s) || raw.contains(s) { return Err(Error::Credential); }
+            if raw.contains('\\') {
+                protocol::protect(&Document::parse(raw).map_err(|_| Error::Usage)?, token)?;
+            }
+            head.push_str("Authorization: Bearer ");
+            head.push_str(s);
+            head.push_str("\r\n");
+        }
+        head.push_str("\r\n");
+        head.push_str(raw);
+        Ok(head.into_bytes())
+    }
+
+    pub(super) fn post(&mut self, raw: &str, id: Option<u64>, end: Deadline) -> Result<Option<Document>> {
+        if raw.len() > protocol::LIMIT { return Err(Error::Limit); }
+        let secret = match &self.config.bearer_env {
+            Some(key) => Some((self.lookup)(key).ok_or(Error::Credential)?),
+            None => None,
+        };
+        let token = secret.as_deref();
+        let buf = self.request_bytes(raw, token)?;
+        let url = &self.config.endpoint;
+        for route in routes(url, end)? {
+            // Only try another address before sending any request bytes.
+            let (session, reply) = if url.tls {
+                let context = match &self.trust {
+                    Some(ctx) => ctx,
+                    None => Context::system().map_err(|_| Error::Tls)?,
+                };
+                let mut stream = match context.connect(route, &url.origin, end.left()?) {
+                    Ok(s) => s,
+                    Err(ConnectError::Timeout) => return Err(Error::Timeout),
+                    Err(ConnectError::Transport) => continue,
+                    Err(_) => return Err(Error::Tls),
+                };
+                self.send(&buf, end, &mut stream, id, token)?
+            } else {
+                if token.is_some() && !route.ip().is_loopback() { return Err(Error::TlsRequired); }
+                let mut stream = match TcpStream::connect_timeout(&route, end.left()?) {
+                    Ok(s) => Plain(s, end),
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut || end.left().is_err() => return Err(Error::Timeout),
+                    Err(_) => continue,
+                };
+                self.send(&buf, end, &mut stream, id, token)?
+            };
+            if self.version.is_none() { self.session = session; }
+            return Ok(reply);
+        }
+        Err(Error::Transport)
+    }
+}

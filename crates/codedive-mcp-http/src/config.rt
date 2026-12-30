@@ -1,0 +1,129 @@
+#![dialect(Rust)]
+
+use crate::{Error, Result, object};
+use codedive_json::{Document, Kind, Value};
+use codedive_tls::Origin;
+use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
+use std::time::Duration;
+
+pub const STARTUP_MS: u64 = 20_000;
+pub const CALL_MS: u64 = 60_000;
+
+pub struct Endpoint {
+    pub tls: bool,
+    pub origin: Origin,
+    pub port: u16,
+    pub authority: String,
+    pub target: String,
+}
+
+impl Endpoint {
+    pub fn parse(url: &str) -> Result<Self> {
+        if url.len() > 8192 || !url.bytes().all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\') {
+            return Err(Error::Config);
+        }
+        let (scheme, rest) = url.split_once("://").ok_or(Error::Config)?;
+        let tls = match scheme { "https" => true, "http" => false, _ => return Err(Error::Config) };
+        let n = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(n);
+        let target = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+        let (host, suffix) = if let Some(v) = authority.strip_prefix('[') {
+            let (ip, tail) = v.split_once(']').ok_or(Error::Config)?;
+            ip.parse::<Ipv6Addr>().map_err(|_| Error::Config)?;
+            (ip, tail)
+        } else {
+            authority.split_at(authority.find(':').unwrap_or(authority.len()))
+        };
+        let origin = Origin::new(host).map_err(|_| Error::Config)?;
+        let port = if suffix.is_empty() {
+            if tls { 443 } else { 80 }
+        } else {
+            let digits = suffix.strip_prefix(':').ok_or(Error::Config)?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::Config); }
+            digits.parse::<u16>().ok().filter(|p| *p != 0).ok_or(Error::Config)?
+        };
+        Ok(Self { tls, origin, port, authority: authority.to_string(), target })
+    }
+}
+
+pub struct Config {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) bearer_env: Option<String>,
+    pub(crate) startup: Duration,
+    pub(crate) call: Duration,
+    pub(crate) enabled: bool,
+    allowed: Option<BTreeSet<String>>,
+    denied: BTreeSet<String>,
+}
+
+fn names(v: Value<'_>) -> Result<BTreeSet<String>> {
+    if v.kind() != Kind::Array { return Err(Error::Config); }
+    let mut set = BTreeSet::new();
+    for item in v.items() {
+        set.insert(item.text().filter(|s| !s.trim().is_empty()).ok_or(Error::Config)?);
+    }
+    Ok(set)
+}
+
+fn duration(v: Value<'_>) -> Result<Duration> {
+    let ms = v.unsigned().filter(|v| *v > 0 && *v <= 86_400_000).ok_or(Error::Config)?;
+    Ok(Duration::from_millis(ms))
+}
+
+impl Config {
+    pub fn new(url: &str) -> Result<Self> {
+        Ok(Self {
+            endpoint: Endpoint::parse(url)?, bearer_env: None, enabled: true,
+            startup: Duration::from_millis(STARTUP_MS), call: Duration::from_millis(CALL_MS),
+            allowed: None, denied: BTreeSet::new(),
+        })
+    }
+
+    pub fn bearer_env(mut self, key: &str) -> Result<Self> {
+        if self.bearer_env.is_some() || key.is_empty() || key.len() > 256 ||
+            !key.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() ||
+                (i > 0 && b.is_ascii_digit())) { return Err(Error::Config); }
+        self.bearer_env = Some(key.to_string());
+        Ok(self)
+    }
+
+    /// One trusted user entry. Never merge a project URL with a user's credentials.
+    pub fn parse(input: &str) -> Result<Self> {
+        let doc = Document::parse(input).map_err(|_| Error::Config)?;
+        let root = doc.root();
+        object(root).map_err(|_| Error::Config)?;
+        let mut config = Self::new(&root.get("url").and_then(|v| v.text()).ok_or(Error::Config)?)?;
+        for (key, v) in root.members() {
+            match key.as_str() {
+                "url" => (),
+                "type" if v.text().as_deref() == Some("http") => (),
+                "enabled" => config.enabled = v.boolean().ok_or(Error::Config)?,
+                "startupTimeoutMs" => config.startup = duration(v)?,
+                "callTimeoutMs" => config.call = duration(v)?,
+                "enabledTools" => config.allowed = Some(names(v)?),
+                "disabledTools" => config.denied = names(v)?,
+                "bearerTokenEnv" | "bearerTokenEnvVar" | "bearer_token_env_var" => {
+                    config = config.bearer_env(&v.text().ok_or(Error::Config)?)?;
+                }
+                "headers" => {
+                    object(v).map_err(|_| Error::Config)?;
+                    for (header, source) in v.members() {
+                        if !header.eq_ignore_ascii_case("authorization") || source.len() != 1 {
+                            return Err(Error::Config);
+                        }
+                        let key = source.get("env").and_then(|s| s.text()).ok_or(Error::Config)?;
+                        config = config.bearer_env(&key)?;
+                    }
+                }
+                _ => return Err(Error::Config),
+            }
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn allows(&self, name: &str) -> bool {
+        self.enabled && !self.denied.contains(name) &&
+            self.allowed.as_ref().is_none_or(|set| set.contains(name))
+    }
+}
