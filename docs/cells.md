@@ -50,6 +50,8 @@ Use `activeCell` in the session snapshot to recover a pending ID after reconnect
 
 Requests from session clients are limited to 128 KiB. A program event has a 32 MiB limit including the newline. Pending writes to the program are bounded to 4 MiB. Each request has a five-minute execution limit after startup. Each program has a 24-hour lifetime limit.
 
+Each subscriber receives the complete program event inside the session JSON line. Allow space for up to 32 MiB plus 1 KiB of envelope. The session queues at most 4,096 live cell frames or 32 MiB plus 128 KiB per subscriber, whichever fills first. A slow subscriber that exceeds either limit disconnects. Its results are incomplete. A chat snapshot cannot replace missed cell output. Check the matching `done` before using the result.
+
 ## Test the protocol
 
 Run `bun tests/cell/cell.ts "$bin"` inside a disposable Linux x86-64 environment with a reaping init process, procfs, glibc pidfd support and Python 3.10 or later at `/usr/bin/python3`. The test-only fixture recognizes fixed commands and does not evaluate arbitrary Python. The test checks the real session socket, two subscribers, callback policy, snapshot and restore, process death and recovery. The installation consists of the Codedive binary. No interpreter or test program is bundled.

@@ -90,6 +90,13 @@ class Peer:
             return
         elif code in ("print_escaped()", r'print("one\ntwo\tthree C:\\new")'):
             self.output(request_id, ESCAPED)
+        elif code == "large_output()":
+            self.output(request_id, "x" * 150000)
+            self.send("stderr", id=request_id, text="文\t\n" * 50000)
+            self.send("result", id=request_id, text="end-" * 40000)
+            self.send("display", id=request_id, data={"text/plain": "d" * 150000})
+            for i in range(8):
+                self.output(request_id, str(i) * 32768)
         elif code in HOST_CALLS:
             self.callback_count += 1
             callback = f"fixture-host-{self.callback_count}"

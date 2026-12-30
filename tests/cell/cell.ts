@@ -8,7 +8,7 @@ import { isAbsolute, join } from "node:path";
 
 const [, , supplied, ...extra] = Bun.argv;
 assert(process.platform === "linux" && process.arch === "x64" && supplied && isAbsolute(supplied) && !extra.length,
-  "usage: bun cell-r3.ts /absolute/client");
+  "usage: bun cell.ts /absolute/client");
 const binary = realpathSync(supplied), python = "/usr/bin/python3";
 const fixture = join(import.meta.dir, "fixture.py");
 assert(isAbsolute(fixture) && lstatSync(fixture).isFile() && realpathSync(fixture) === fixture, "fixture.py must be private source without aliases");
@@ -132,7 +132,7 @@ async function firstLine(stream: ReadableStream<Uint8Array>) {
   } finally { reader.releaseLock(); }
 }
 
-type Data = { event: string; pid?: number; text?: string; ename?: string; evalue?: string; reason?: string;
+type Data = { event: string; data?: Record<string, unknown>; pid?: number; text?: string; ename?: string; evalue?: string; reason?: string;
   status?: string; saved?: string[]; names?: string[]; restored?: string[]; failed?: string[] };
 type Frame = { type: string; id?: string; seq?: number; turn?: number; data?: Data;
   message?: string; activeCell?: string | null; tools?: { function: { name: string } }[] };
@@ -141,6 +141,7 @@ class Peer {
   readonly socket: ReturnType<typeof createConnection>;
   readonly inbox: Seen[] = [];
   private suffix = "";
+  private readonly maxCellBytes = 32 * 1024 * 1024 + 1024;
   private sequence = -1;
 
   constructor(path: string) {
@@ -150,10 +151,12 @@ class Peer {
       try {
         const lines = (this.suffix + chunk).split("\n");
         this.suffix = lines.pop()!;
-        assert(this.suffix.length <= 128 * 1024, "cell fixture received oversized pending frame");
+        assert(this.suffix.length <= this.maxCellBytes, "cell fixture received oversized pending frame");
         for (const line of lines) {
-          assert(line.length <= 128 * 1024 && this.inbox.length < 4096, "cell fixture frame budget exceeded");
+          assert(this.inbox.length < 4096 && line.length <= this.maxCellBytes, "cell fixture frame budget exceeded");
           const frame = JSON.parse(line) as Frame;
+          assert(Buffer.byteLength(line) + 1 <= (frame.type === "cell" ? this.maxCellBytes : 128 * 1024),
+            "cell fixture received an oversized frame");
           if (frame.type === "cell") {
             assert(typeof frame.id === "string" && frame.id.length && frame.turn === 0 &&
               Number.isSafeInteger(frame.seq) && frame.seq! > this.sequence && typeof frame.data?.event === "string");
@@ -279,6 +282,15 @@ try {
   assert.equal(output(await run("execute", "read_fixture()")), contents);
   assert.equal(output(await run("execute", String.raw`print("one\ntwo\tthree C:\\new")`)), "one\ntwo\tthree C:\\new\n");
 
+  const large = await run("execute", "large_output()");
+  const pieces = Array.from({length: 8}, (_, i) => String(i).repeat(32768)).join("");
+  assert(output(large) === "x".repeat(150000) + pieces, "large cell stdout was lost or reordered");
+  assert(output(large, "stderr") === "文\t\n".repeat(50000), "large escaped stderr differs");
+  assert(output(large, "result") === "end-".repeat(40000), "large result differs");
+  assert(large.events.find(e => e.event === "display")?.data?.["text/plain"] === "d".repeat(150000),
+    "structured cell display differs");
+  assert.equal(output(await run("execute", "x"), "result"), "41", "the original program must still be live");
+
   const waiting = await accept("execute", "wait()");
   await wait("waiting output", () => primary!.rows(waiting.from, waiting.id).find(row => row.frame.data?.text === "waiting\n"));
   await refused({action: "interrupt", id: "stale"}, /invalid cell command/);
@@ -372,4 +384,4 @@ try {
   } finally { c.close(); }
 }
 if (faults.length) throw faults[0];
-console.log("PASS cell v3 results and recovery, private replies, host policy, state, interrupt, crash and cleanup");
+console.log("PASS cell v3 large and burst output to two peers, results and recovery, private replies, host policy, state, interrupt, crash and cleanup");

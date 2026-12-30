@@ -11,12 +11,17 @@ const IO_BUDGET: usize = 32 * 1024;
 const IO_ATTEMPTS: usize = 64;
 const READ_LINES: usize = 32;
 const EVENT_FRAMES: usize = 256;
+// Enough for a maximum-size program event, its envelope and ordinary
+// control events. Cell, chat and reply queues have independent limits.
+const CELL_BYTES: usize = crate::cell_wire::LIMIT + FRAME_LIMIT;
+const CELL_FRAMES: usize = 4096;
 const REPLY_FRAMES: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Reply,
     Event,
+    Cell,
     Snapshot,
 }
 
@@ -57,6 +62,7 @@ pub struct Peer {
     offset: usize,
     replies: Backlog,
     events: Backlog,
+    cells: Backlog,
     needs_snapshot: bool,
     snapshot_pending: bool,
 }
@@ -74,6 +80,7 @@ impl Peer {
             offset: 0,
             replies: Backlog::default(),
             events: Backlog::default(),
+            cells: Backlog::default(),
             needs_snapshot: true,
             snapshot_pending: false,
         })
@@ -201,6 +208,19 @@ impl Peer {
         self.output.push_back(Frame { kind: Kind::Event, data });
     }
 
+    /// A snapshot cannot reconstruct live cell output. Keep the original
+    /// frame in sequence, sharing its bytes across subscribers. The caller
+    /// disconnects an over-budget peer before it can see a misleading done.
+    pub fn cell(&mut self, data: Arc<Vec<u8>>) -> io::Result<()> {
+        let size = data.len();
+        if self.cells.frames >= CELL_FRAMES || size > CELL_BYTES - self.cells.bytes {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "cell subscriber is too far behind"));
+        }
+        self.cells.push(size);
+        self.output.push_back(Frame { kind: Kind::Cell, data });
+        Ok(())
+    }
+
     fn discard_events(&mut self) {
         for index in 0..self.output.len() {
             let frame = self.output.pop_front().expect("queued frame");
@@ -253,6 +273,7 @@ impl Peer {
                 match frame.kind {
                     Kind::Reply => self.replies.pop(size),
                     Kind::Event => self.events.pop(size),
+                    Kind::Cell => self.cells.pop(size),
                     Kind::Snapshot => self.snapshot_pending = false,
                 }
             }
