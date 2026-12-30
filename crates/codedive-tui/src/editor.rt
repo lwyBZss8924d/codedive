@@ -8,11 +8,7 @@ use crate::text;
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Submit(String),
-    FollowUp(String),
-    Stop,
-    Suspend,
-    Quit,
+    Submit(String), FollowUp(String), Copy(String), Stop, Suspend, Quit,
 }
 
 /// Replace one byte range and restore the indicated cursor. Keeping only the
@@ -22,12 +18,14 @@ struct Change {
     end: usize,
     text: String,
     cursor: usize,
+    anchor: Option<usize>,
 }
 
 #[derive(Default)]
 struct Draft {
     text: String,
     cursor: usize,
+    anchor: Option<usize>,
     undo: Vec<Change>,
     redo: Vec<Change>,
 }
@@ -62,7 +60,7 @@ fn snap(text: &str, at: usize) -> usize {
 
 impl Draft {
     fn replace(&mut self, change: Change) -> Change {
-        let Change { start, end, text, cursor } = change;
+        let Change { start, end, text, cursor, anchor } = change;
         let next = start + text.len();
         let removed = if start == 0 && end == self.text.len() {
             std::mem::replace(&mut self.text, text)
@@ -73,13 +71,14 @@ impl Draft {
         };
         let before = self.cursor;
         self.cursor = snap(&self.text, cursor);
-        Change { start, end: next, text: removed, cursor: before }
+        let anchor = std::mem::replace(&mut self.anchor, anchor);
+        Change { start, end: next, text: removed, cursor: before, anchor }
     }
 
     fn edit(&mut self, start: usize, end: usize, text: String) {
         if start == end && text.is_empty() { return; }
         let cursor = start + text.len();
-        let undo = self.replace(Change { start, end, text, cursor });
+        let undo = self.replace(Change { start, end, text, cursor, anchor: None });
         self.undo.push(undo);
         self.redo.clear();
     }
@@ -88,18 +87,42 @@ impl Draft {
         self.cursor + text::first_len(&self.text[self.cursor..])
     }
 
-    fn previous(&self) -> usize {
-        let prefix = &self.text[..self.cursor];
+    fn previous(&self, at: usize) -> usize {
+        let prefix = &self.text[..at];
         if prefix.is_empty() { return 0; }
-        if prefix.ends_with('\n') || prefix.as_bytes()[self.cursor.saturating_sub(2)..].is_ascii() {
-            return self.cursor - 1;
+        if prefix.ends_with('\n') || prefix.as_bytes()[at.saturating_sub(2)..].is_ascii() {
+            return at - 1;
         }
-        let mut p = line_start(prefix, self.cursor);
+        let mut p = line_start(prefix, at);
         loop {
             let end = p + text::first_len(&prefix[p..]);
-            if end == self.cursor { return p; }
+            if end == at { return p; }
             p = end;
         }
+    }
+
+    fn transpose(&mut self) {
+        let at = self.cursor;
+        let mid = if at == line_end(&self.text, at) { self.previous(at) }
+            else if at == line_start(&self.text, at) { self.next() } else { at };
+        if mid <= line_start(&self.text, at) || mid >= line_end(&self.text, at) { return; }
+        let (left, right) = (self.previous(mid), mid + text::first_len(&self.text[mid..]));
+        self.edit(left, right, format!("{}{}", &self.text[mid..right], &self.text[left..mid]));
+    }
+
+    // Skip adjacent blank lines, then traverse the next run of nonblank lines.
+    fn paragraph(&self, up: bool) -> usize {
+        let s = self.text.as_str();
+        let mut edge = if up { line_start(s, self.cursor) } else { line_end(s, self.cursor) };
+        let mut in_text = false;
+        while edge != (if up { 0 } else { s.len() }) {
+            let (a, b) = if up { (line_start(s, edge - 1), edge - 1) } else { (edge + 1, line_end(s, edge + 1)) };
+            let blank = s[a..b].trim().is_empty();
+            if blank && in_text { break; }
+            in_text = !blank;
+            edge = if up { a } else { b };
+        }
+        edge
     }
 
     fn word_left(&self) -> usize {
@@ -139,13 +162,14 @@ enum Last {
     Typing,
     Kill,
     Yank(usize, usize),
+    Jump(bool),
 }
 
 #[derive(Default)]
 pub struct Editor {
     draft: Draft,
     goal: Option<usize>,
-    history: Vec<String>,
+    history: Vec<(String, Option<Draft>)>,
     index: usize,
     saved: Option<Draft>,
     kills: Vec<String>,
@@ -158,6 +182,12 @@ impl Editor {
     pub fn text(&self) -> &str { self.draft.text.as_str() }
 
     pub fn cursor_byte(&self) -> usize { self.draft.cursor }
+
+    /// Ordered byte bounds in the current draft, suitable for slicing text().
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let (a, b) = (self.draft.anchor?, self.cursor_byte());
+        (a != b).then_some((a.min(b), a.max(b)))
+    }
 
     /// Zero-based logical row and display column, before viewport wrapping.
     pub fn position(&self) -> (usize, usize) {
@@ -174,27 +204,32 @@ impl Editor {
         token.strip_prefix('@')
     }
 
-    fn recall(&mut self, older: bool) {
-        if older {
-            if self.index == 0 { return; }
-            if self.index == self.history.len() {
-                self.saved = Some(std::mem::take(&mut self.draft));
-            }
-            self.index -= 1;
-        } else {
-            if self.index == self.history.len() { return; }
-            self.index += 1;
-        }
-        if self.index == self.history.len() {
-            self.draft = self.saved.take().unwrap();
-        } else {
-            let text = self.history[self.index].clone();
-            self.draft = Draft { cursor: text.len(), text, ..Draft::default() };
-        }
+    // The slot past the last submission holds the unsent draft. Only changed
+    // recalls need a temporary draft beside the immutable history entry.
+    fn recall(&mut self, older: bool) -> bool {
+        if (older && self.index == 0) || (!older && self.index == self.history.len()) { return false; }
+        let leaving = std::mem::take(&mut self.draft);
+        if let Some((_, edit)) = self.history.get_mut(self.index) {
+            if !leaving.undo.is_empty() || !leaving.redo.is_empty() { *edit = Some(leaving); }
+        } else { self.saved = Some(leaving); }
+        self.index = if older { self.index - 1 } else { self.index + 1 };
+        self.draft = match self.history.get_mut(self.index) {
+            Some((s, edit)) => edit.take().unwrap_or_else(|| Draft {
+                cursor: s.len(), text: s.clone(), ..Draft::default()
+            }),
+            None => self.saved.take().unwrap(),
+        };
         self.goal = None;
+        true
     }
 
-    fn vertical(&mut self, up: bool) {
+    fn restore(&mut self) -> Draft {
+        for (_, edit) in &mut self.history { *edit = None; }
+        self.index = self.history.len();
+        std::mem::replace(&mut self.draft, self.saved.take().unwrap_or_default())
+    }
+
+    fn vertical(&mut self, up: bool, selecting: bool) {
         let at = self.cursor_byte();
         let line = line_start(self.text(), at);
         let end = line_end(self.text(), at);
@@ -203,7 +238,16 @@ impl Editor {
         } else if !up && end < self.text().len() {
             (end + 1, line_end(self.text(), end + 1))
         } else {
-            self.recall(up);
+            if selecting { return; }
+            // Erasing a recall starts a new empty draft if no work was parked.
+            if up && self.text().is_empty() && self.saved.as_ref().is_some_and(|d|
+                d.text.is_empty() && d.undo.is_empty() && d.redo.is_empty()) {
+                self.index = self.history.len();
+            }
+            if !self.recall(up) {
+                self.draft.cursor = if up { line } else { end };
+                self.goal = None;
+            }
             return;
         };
         let goal = self.goal.unwrap_or_else(|| text::width(&self.text()[line..at]));
@@ -243,77 +287,128 @@ impl Editor {
         self.last = Some(Last::Kill);
     }
 
-    /// Submit, follow-up and session controls are handled by the caller.
+    /// The caller handles submission, clipboard writes and session controls.
     pub fn apply(&mut self, action: Action) -> Option<Event> {
         use Action::*;
-        if !matches!(action, Up | Down | Function(_) | Stop) {
-            self.goal = None;
-        }
-        let at = self.cursor_byte();
-        let last = self.last.take();
+        let selected = self.selection();
         let d = &mut self.draft;
-        match action {
-            Function(_) => self.last = last,
+        let at = d.cursor;
+        let (start, end) = selected.unwrap_or((at, at));
+        if let Some(Last::Jump(forward)) = self.last {
+            self.last = None;
+            if let Char(c) = action {
+                let next = d.next();
+                let found = if forward { d.text[next..].find(c).map(|i| next + i) } else { d.text[..at].rfind(c) };
+                if let Some(i) = found { d.cursor = snap(&d.text, i); }
+                return None;
+            }
+            if matches!(action, Jump(_)) { return None; }
+        }
+        // Ignored keys should not split a word into separate undo operations.
+        match &action {
+            Function(_) | PageUp | PageDown | Insert => return None,
+            Stop if selected.is_some() => { d.anchor = None; return None; }
             Stop => return Some(Event::Stop),
             Suspend => return Some(Event::Suspend),
             Quit if d.text.is_empty() => return Some(Event::Quit),
-            Up | Down => self.vertical(action == Up),
+            FollowUp if d.text.trim().is_empty() => return None,
+            Cut | Copy if selected.is_none() => return None,
+            Paste(s) if s.is_empty() => return None,
+            Yank if self.kills.is_empty() => return None,
+            YankPop if self.kills.len() < 2 || !matches!(self.last, Some(Last::Yank(..))) => return None,
+            Redo if d.redo.is_empty() => return None,
+            _ => {}
+        }
+        let last = self.last.take();
+        if !matches!(action, Up | Down | SelectUp | SelectDown) { self.goal = None; }
+        match action {
+            SelectLeft | SelectRight | SelectUp | SelectDown | SelectHome | SelectEnd | SelectWordLeft
+            | SelectWordRight | SelectStart | SelectFinish | SelectParagraphUp | SelectParagraphDown => {
+                d.anchor.get_or_insert(at);
+            }
+            Left | Right | Up | Down | Home | End | WordLeft | WordRight | TextStart | TextEnd
+            | ParagraphUp | ParagraphDown | HistoryPrev | HistoryNext | Jump(_) => d.anchor = None,
+            _ => {}
+        }
+        match action {
+            Left | SelectLeft => d.cursor = d.previous(at),
+            Right | SelectRight => d.cursor = d.next(),
+            Home | SelectHome => d.cursor = line_start(&d.text, at),
+            End | SelectEnd => d.cursor = line_end(&d.text, at),
+            WordLeft | SelectWordLeft => d.cursor = d.word_left(),
+            WordRight | SelectWordRight => d.cursor = d.word_right(),
+            TextStart | SelectStart => d.cursor = 0,
+            TextEnd | SelectFinish => d.cursor = d.text.len(),
+            ParagraphUp | SelectParagraphUp => d.cursor = d.paragraph(true),
+            ParagraphDown | SelectParagraphDown => d.cursor = d.paragraph(false),
+            Up | Down => self.vertical(action == Up, false),
+            SelectUp | SelectDown => self.vertical(action == SelectUp, true),
+            Jump(forward) => self.last = Some(Last::Jump(forward)),
+            Transpose => d.transpose(),
+            SelectAll => { d.anchor = Some(0); d.cursor = d.text.len(); }
+            Copy | Cut => {
+                let text = d.text[start..end].to_string();
+                self.kills.push(text.clone());
+                if action == Cut { d.edit(start, end, String::new()); self.last = Some(Last::Kill); }
+                return Some(Event::Copy(text));
+            }
             Char(c) => {
-                d.edit(at, at, c.to_string());
-                if !space(c) && matches!(last, Some(Last::Typing)) {
-                    // A grapheme join may have snapped the cursor past existing text.
+                d.edit(start, end, c.to_string());
+                // A grapheme join may have snapped the cursor past existing text.
+                if !space(c) && selected.is_none() && matches!(last, Some(Last::Typing)) {
                     if let [.., previous, current] = d.undo.as_mut_slice() {
-                        if previous.end == at {
-                            previous.end = current.end;
-                            d.undo.pop();
-                        }
+                        if previous.end == at { previous.end = current.end; d.undo.pop(); }
                     }
                 }
                 self.last = Some(Last::Typing);
             }
-            Paste(s) => d.edit(at, at, s),
-            Newline => d.edit(at, at, "\n".to_string()),
-            Left => d.cursor = d.previous(),
-            Right => d.cursor = d.next(),
-            Home => d.cursor = line_start(&d.text, at),
-            End => d.cursor = line_end(&d.text, at),
-            WordLeft => d.cursor = d.word_left(),
-            WordRight => d.cursor = d.word_right(),
-            Backspace => d.edit(d.previous(), at, String::new()),
+            Paste(mut s) => {
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                if s.starts_with(['/', '~', '.']) && d.text[..start].ends_with(word) { s.insert(0, ' '); }
+                d.edit(start, end, s);
+            }
+            Newline => d.edit(start, end, "\n".to_string()),
+            Enter if d.text[..at].ends_with('\\') => d.edit(at - 1, at, "\n".to_string()),
+            Backspace | Delete | Quit | KillWord | KillWordForward | KillEnd | KillStart if start < end =>
+                d.edit(start, end, String::new()),
+            Backspace => d.edit(d.previous(at), at, String::new()),
             Delete | Quit => d.edit(at, d.next(), String::new()),
             KillWord | KillWordForward | KillEnd | KillStart => self.kill(action, last),
             Yank | YankPop => {
-                let (start, end) = if action == YankPop {
-                    let Some(Last::Yank(start, end)) = last else { return None; };
-                    if self.kills.len() <= 1 { return None; }
-                    self.kills.rotate_right(1);
-                    (start, end)
-                } else { (at, at) };
-                if let Some(text) = self.kills.last() {
-                    d.edit(start, end, text.clone());
-                    self.last = Some(Last::Yank(start, start + text.len()));
-                }
+                let (a, b) = match (action, last) {
+                    (YankPop, Some(Last::Yank(a, b))) => { self.kills.rotate_right(1); (a, b) }
+                    _ => (at, at),
+                };
+                let text = self.kills.last().unwrap();
+                d.edit(a, b, text.clone());
+                self.last = Some(Last::Yank(a, a + text.len()));
             }
-            Undo => {
-                if let Some(change) = d.undo.pop() {
+            Undo if d.undo.is_empty() && self.saved.is_some() => {
+                let old = self.restore();
+                self.draft.redo.clear();
+                self.draft.redo.push(Change {
+                    start: 0, end: self.text().len(), text: old.text, cursor: old.cursor, anchor: old.anchor
+                });
+            }
+            Undo | Redo => {
+                let undo = action == Undo;
+                if let Some(change) = if undo { d.undo.pop() } else { d.redo.pop() } {
                     let inverse = d.replace(change);
-                    d.redo.push(inverse);
+                    if undo { d.redo.push(inverse); } else { d.undo.push(inverse); }
                 }
             }
-            Redo => {
-                if let Some(change) = d.redo.pop() {
-                    let inverse = d.replace(change);
-                    d.undo.push(inverse);
-                }
-            }
-            HistoryPrev | HistoryNext => self.recall(action == HistoryPrev),
+            HistoryPrev | HistoryNext => { if !self.recall(action == HistoryPrev) { self.last = last; } }
             Enter | FollowUp => {
-                let text = std::mem::take(d).text;
-                if !text.is_empty() { self.history.push(text.clone()); }
-                self.index = self.history.len();
-                self.saved = None;
+                let text = self.restore().text;
+                let entry = text.trim();
+                if !entry.is_empty() && self.history.last().map(|(s, _)| s.as_str()) != Some(entry) {
+                    self.history.push((entry.to_string(), None));
+                    if self.history.len() > 100 { self.history.remove(0); }
+                    self.index = self.history.len();
+                }
                 return Some(if action == Enter { Event::Submit(text) } else { Event::FollowUp(text) });
             }
+            Function(_) | PageUp | PageDown | Insert | Stop | Suspend => {}
         }
         None
     }

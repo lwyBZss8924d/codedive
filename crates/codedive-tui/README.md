@@ -1,53 +1,52 @@
 # Terminal input and rendering
 
-This Rattle library owns the draft and screen state. Its caller owns terminal
-modes, polling, viewport layout, filesystem snapshots and submission.
-
-## Input loop
-
-Keep one `keys::Decoder` and one `editor::Editor` for the session. Pass each
-read to `Decoder::feed` and pass every resulting action to `Editor::apply`
-in order. When `awaiting_escape()` is true, arm the terminal's escape timer.
-On timeout, deliver the actions from `flush()`. A short read alone never
-ends a key. An unfinished bracketed paste stays pending across timeouts.
+The caller owns terminal modes, polling, viewport layout, filesystem snapshots
+and submission. Keep one `keys::Decoder` and one `editor::Editor` per session.
+Pass reads to `feed`, then send each action to `apply` in order. Arm the escape
+timer only when `awaiting_escape()` is true. On timeout, deliver `flush()`.
+A short read never ends a key. Set `decoder.kitty` when enhanced keys are active.
+A CSI ? flags u reply also enables Kitty LF handling.
 
 | Input | Effect |
 | --- | --- |
-| Enter, CR or LF | Submit the draft |
-| Alt+Enter | Submit a follow-up |
-| Shift+Enter or explicit Kitty Ctrl+J | Insert a newline |
-| Escape | Stop, retaining the draft |
-| Ctrl+D | Delete forward, or quit on an empty draft |
+| Enter, CR, legacy LF | Submit, or replace a preceding backslash with a newline |
+| Shift+Enter, Kitty LF or Ctrl+J | Insert a newline |
+| Alt+Enter | Queue a nonblank follow-up |
+| Escape | Clear the selection or stop with the draft intact |
+| Ctrl+D | Delete forward or quit on an empty draft |
 | Left, Right, Backspace, Delete | Move or edit by extended grapheme |
-| Home, End, Ctrl+A, Ctrl+E | Go to the current line's start or end |
-| Up, Down | Keep the target cell column, then browse history at the outer lines |
-| Ctrl+P, Ctrl+N | Browse history directly and recover the draft on return |
-| Alt+B, Alt+F | Move by words or runs of punctuation |
+| Home, End, Ctrl+A/E, Super+Left/Right | Go to a line boundary |
+| Ctrl+Home/End, Super+Up/Down | Go to a document boundary |
+| Ctrl+Up/Down | Move by paragraph |
+| Up, Down | Keep the goal column, then browse history or move to the line boundary |
+| Ctrl+P/N | Browse history directly |
+| Alt+B/F, Ctrl or Alt with Left/Right | Move by word or punctuation run |
+| Ctrl+T | Transpose two graphemes on this line |
+| Ctrl+], Ctrl+Alt+] | Jump forward or backward to the next character typed |
+| Shift+arrows, Shift+Home/End | Extend a selection |
+| Super+A, Ctrl+Shift+A | Select all |
+| Super+X or Ctrl+X, Super+C or Ctrl+Shift+C | Cut or copy to the kill ring and emit `Event::Copy` |
 | Ctrl+W, Alt+Backspace | Kill the previous word |
 | Alt+D, Alt+Delete | Kill the next word |
 | Ctrl+U, Ctrl+K | Kill to line start or end. Ctrl+U clears a nonempty @ filter first |
-| Ctrl+Y, Alt+Y | Yank the latest kill, then rotate through earlier kills |
-| Ctrl+-, Ctrl+_, Super+Z | Undo |
+| Ctrl+Y, Alt+Y | Yank, then rotate earlier kills over the last yank |
+| Ctrl+-, legacy Ctrl+_, Super+Z | Undo |
 | Ctrl+Shift+Z, Super+Shift+Z | Redo |
 | Ctrl+Z | Request application suspend |
-| F1–F12 | Leave the draft unchanged |
+| F1–F12, Page Up/Down, Insert | Leave the draft unchanged |
 
-Legacy terminals encode Ctrl+J and LF identically. Use the explicit Kitty key
-code to distinguish them. A recognized Alt chord takes precedence over an
-unexpired Escape. Invalid UTF-8 becomes the replacement character. A paste
-between CSI 200~ and CSI 201~ is one undoable edit. CRLF and CR become LF.
-Control bytes in the paste stay data and never trigger an editor event.
+Draw the byte range from `selection()` in `text()` and send `Event::Copy` to the
+clipboard. Handle submit, follow-up, stop, suspend and quit events in the caller.
+`cursor_byte()` is a UTF-8 offset. `position()` gives the zero-based logical row
+and cell column before wrapping. Pass `picker_query()` to `FilePicker::search`
+for the @ menu. Directory results retain their trailing slash.
 
-Consecutive kills accumulate in reading order, including line breaks.
-Alt+Y replaces only the previous yank and works immediately after Ctrl+Y
-or Alt+Y. Undo keeps the ring. Typing groups edits at whitespace boundaries.
-
-`apply` returns an optional `Event` for submit, follow-up, stop, suspend or quit.
-`text()` borrows the UTF-8 draft, `cursor_byte()` gives the byte offset and
-`position()` gives the zero-based logical row and display column before
-wrapping. Supply `picker_query()` to `FilePicker::search` for the @ menu.
-Directory candidates retain their trailing slash. Large snapshots use
-trigrams to reject impossible hits before verifying the actual substring.
+History keeps 100 trimmed entries, skipping blanks and adjacent duplicates.
+Browsing preserves edits until submission. Sending a recall restores the unsent
+draft. Consecutive kills accumulate in reading order. Undo preserves the ring.
+Typing groups edits at whitespace boundaries. A bracketed paste is one edit
+even across timeouts. CRLF, CR and tmux Ctrl+J become LF. Other control bytes
+stay data. Invalid UTF-8 becomes the replacement character.
 
 ## Unicode and output
 

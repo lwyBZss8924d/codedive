@@ -4,64 +4,47 @@
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
-    Char(char),
-    Paste(String),
-    Enter,
-    FollowUp,
-    Newline,
-    Stop,
-    Suspend,
-    Quit,
-    Function(u8),
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-    WordLeft,
-    WordRight,
-    Backspace,
-    Delete,
-    KillStart,
-    KillEnd,
-    KillWord,
-    KillWordForward,
-    Yank,
-    YankPop,
-    Undo,
-    Redo,
-    HistoryPrev,
-    HistoryNext,
+    Char(char), Paste(String), Enter, FollowUp, Newline, Stop, Suspend, Quit,
+    Function(u8), PageUp, PageDown, Insert,
+    Left, Right, Up, Down, Home, End, WordLeft, WordRight,
+    ParagraphUp, ParagraphDown, TextStart, TextEnd,
+    SelectLeft, SelectRight, SelectUp, SelectDown, SelectHome, SelectEnd,
+    SelectWordLeft, SelectWordRight, SelectParagraphUp, SelectParagraphDown,
+    SelectStart, SelectFinish, SelectAll, Copy, Cut, Transpose, Jump(bool),
+    Backspace, Delete, KillStart, KillEnd, KillWord, KillWordForward,
+    Yank, YankPop, Undo, Redo, HistoryPrev, HistoryNext,
 }
 
 use Action::*;
 
 const ESC: u8 = 27;
+const START_PASTE: &[u8] = b"\x1b[200~";
 const END_PASTE: &[u8] = b"\x1b[201~";
 
 #[derive(Default)]
 pub struct Decoder {
+    pub kitty: bool,
     pending: Vec<u8>,
     paste: bool,
     discard_csi: bool,
+    timed_out: bool,
 }
 
 impl Decoder {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     /// Wait for an escape timeout only when this returns true. Never flush at
     /// an ordinary read boundary: a CSI, UTF-8 scalar or paste may be split.
     pub fn awaiting_escape(&self) -> bool {
         !self.paste && self.pending.first() == Some(&ESC)
+            && (self.pending.len() == 1 || !START_PASTE.starts_with(&self.pending))
     }
 
     pub fn flush(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
-        if self.paste { return out; }
+        if self.paste || self.timed_out || (self.pending.len() >= 2 && START_PASTE.starts_with(&self.pending)) { return out; }
         if self.awaiting_escape() && self.pending.len() <= 2 {
+            self.timed_out = self.pending.len() == 1;
             out.push(Stop);
             if self.pending.len() == 2 { out.push(Char(self.pending[1] as char)); }
         } else if self.pending.first().is_some_and(|b| *b >= 128) {
@@ -89,10 +72,13 @@ impl Decoder {
                 if self.pending.ends_with(END_PASTE) {
                     self.pending.truncate(self.pending.len() - END_PASTE.len());
                     let raw = std::mem::take(&mut self.pending);
-                    let text = String::from_utf8(raw).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                    let text = if text.contains('\r') {
-                        text.replace("\r\n", "\n").replace('\r', "\n")
-                    } else { text };
+                    let mut text = String::from_utf8(raw).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                    if text.contains('\x1b') {
+                        for (key, ch) in [("106", "\n"), ("74", "\n"), ("109", "\r"), ("77", "\r")] {
+                            text = text.replace(&format!("\x1b[{};5u", key), ch);
+                        }
+                    }
+                    if text.contains('\r') { text = text.replace("\r\n", "\n").replace('\r', "\n"); }
                     out.push(Paste(text));
                     self.paste = false;
                 }
@@ -100,6 +86,19 @@ impl Decoder {
             }
             let b = bytes[0];
             bytes = &bytes[1..];
+            // A lone Escape already emitted Stop. Recognize a late paste
+            // opener across reads, replaying a false prefix as literal text.
+            if self.timed_out {
+                if START_PASTE[self.pending.len() + 1] == b {
+                    self.pending.push(b);
+                    if b != b'~' { continue; }
+                    self.paste = true;
+                    self.pending.clear();
+                }
+                self.timed_out = false;
+                if self.paste { continue; }
+                for ch in self.pending.drain(..) { out.push(Char(ch as char)); }
+            }
             if self.discard_csi {
                 // ESC aborts the old sequence. The next one may start a paste.
                 if b == ESC {
@@ -110,7 +109,7 @@ impl Decoder {
                 if (0x40..=0x7e).contains(&b) { self.discard_csi = false; }
                 continue;
             }
-            if self.awaiting_escape() {
+            if self.pending.first() == Some(&ESC) {
                 if self.pending.len() == 1 {
                     self.pending.clear();
                     match b {
@@ -121,6 +120,7 @@ impl Decoder {
                         b'd' | b'D' => out.push(KillWordForward),
                         b'y' | b'Y' => out.push(YankPop),
                         8 | 127 => out.push(KillWord),
+                        29 => out.push(Jump(false)),
                         _ => { out.push(Stop); self.plain(b, &mut out); }
                     }
                 } else if b == b'[' && self.pending.as_slice() == b"\x1b[" {
@@ -128,6 +128,8 @@ impl Decoder {
                 } else if (0x40..=0x7e).contains(&b) {
                     if self.pending.as_slice() == b"\x1b[200" && b == b'~' {
                         self.paste = true;
+                    } else if b == b'u' && self.pending.starts_with(b"\x1b[?") {
+                        self.kitty = true;
                     } else if let Some(action) = sequence(&self.pending[2..], b) {
                         out.push(action);
                     }
@@ -163,6 +165,9 @@ impl Decoder {
                 Err(_) => out.push(Char('\u{fffd}')),
             }
             self.pending.clear();
+        } else if self.kitty && matches!(b, 8 | 10 | 29 | 31) {
+            // In enhanced mode these are Ctrl+H, LF, Ctrl+5 and Ctrl+7.
+            if b == 10 { out.push(Newline); }
         } else if let Some(action) = legacy(b) {
             out.push(action);
         }
@@ -178,7 +183,7 @@ fn legacy(b: u8) -> Option<Action> {
         8 | 127 => Backspace,
         11 => KillEnd, 21 => KillStart, 23 => KillWord,
         14 => HistoryNext, 16 => HistoryPrev,
-        25 => Yank, 26 => Suspend, 31 => Undo,
+        20 => Transpose, 24 => Cut, 25 => Yank, 26 => Suspend, 29 => Jump(true), 31 => Undo,
         32..=126 => Char(b as char),
         _ => return None,
     })
@@ -195,63 +200,65 @@ fn sequence(bytes: &[u8], end: u8) -> Option<Action> {
     let mut modifiers = fields.next().unwrap_or("1").split(':');
     let flags = modifiers.next()?.parse::<u32>().ok()?.checked_sub(1)?;
     if modifiers.next() == Some("3") { return None; } // Kitty release.
-    let word = flags & 6 != 0;
-    Some(match end {
-        b'A' => Up, b'B' => Down,
-        b'C' => if word { WordRight } else { Right },
-        b'D' => if word { WordLeft } else { Left },
-        b'H' => Home, b'F' => End,
-        b'P'..=b'S' => Function(end - b'P' + 1),
+    // Give CSI, SS3 and modifyOtherKeys the same binding table as Kitty.
+    let key = match end {
+        b'A' => 57352, b'B' => 57353, b'C' => 57351, b'D' => 57350,
+        b'H' => 57356, b'F' => 57357,
+        b'P'..=b'S' => return Some(Function(end - b'P' + 1)),
         b'~' => match code {
-            1 | 7 => Home, 4 | 8 => End,
-            3 if flags & 2 != 0 => KillWordForward,
-            3 => Delete,
-            11..=15 => Function((code - 10) as u8),
-            17..=21 => Function((code - 11) as u8),
-            23..=24 => Function((code - 12) as u8),
-            27 => return kitty(fields.next()?.parse().ok()?, flags, None),
+            1 | 7 => 57356, 4 | 8 => 57357, 2 | 3 => 57346 + code, 5 | 6 => 57349 + code,
+            11..=15 => return Some(Function((code - 10) as u8)),
+            17..=21 => return Some(Function((code - 11) as u8)),
+            23..=24 => return Some(Function((code - 12) as u8)),
+            27 => fields.next()?.parse().ok()?,
             _ => return None,
         },
         b'u' if !number.is_empty() => return kitty(code, flags, key.next()),
         _ => return None,
-    })
+    };
+    kitty(key, flags, None)
 }
 
 fn kitty(code: u32, flags: u32, shifted: Option<&str>) -> Option<Action> {
-    let shift = flags & 1 != 0;
-    let alt = flags & 2 != 0;
-    let ctrl = flags & 4 != 0;
-    Some(match code {
-        13 if alt => FollowUp,
-        13 if shift => Newline,
-        10 if ctrl => Newline,
-        10 | 13 => Enter,
-        27 => Stop,
-        8 | 127 if alt => KillWord,
-        8 | 127 => Backspace,
-        57349 if alt => KillWordForward,
-        57349 => Delete,
-        57350 => if alt || ctrl { WordLeft } else { Left },
-        57351 => if alt || ctrl { WordRight } else { Right },
-        57352 => Up, 57353 => Down, 57356 => Home, 57357 => End,
-        57364..=57375 => Function((code - 57363) as u8),
-        57344..=63743 => return None,
-        66 | 98 if alt => WordLeft,
-        70 | 102 if alt => WordRight,
-        68 | 100 if alt => KillWordForward,
-        89 | 121 if alt => YankPop,
-        74 | 106 if ctrl => Newline,
-        45 | 95 if ctrl => Undo,
-        90 | 122 if (ctrl || flags & 8 != 0) && (shift || code == 90) => Redo,
-        122 if flags & 8 != 0 => Undo,
-        65..=90 | 97..=122 if ctrl => return legacy((code & 31) as u8),
-        _ if flags & 62 != 0 => return None,
-        _ => {
-            let scalar = if shift { shifted.and_then(|n| n.parse().ok()).unwrap_or(code) } else { code };
+    let mut mods = flags & !192; // Ignore Caps Lock and Num Lock only.
+    let key = match code {
+        57399..=57416 => b"0123456789./*-+\r=,"[(code - 57399) as usize] as u32,
+        57417..=57424 => 57350 + (code - 57417),
+        57425 | 57426 => 57348 + (code - 57425),
+        65..=90 if mods > 1 => { mods |= 1; code + 32 }
+        _ => code,
+    };
+    // Match the entire chord. Shift, Alt, Ctrl and Super are bits 0 through 3.
+    Some(match (key, mods) {
+        (57350, 0) => Left, (57351, 0) => Right, (57352, 0) => Up, (57353, 0) => Down,
+        (57350, 1) => SelectLeft, (57351, 1) => SelectRight, (57352, 1) => SelectUp, (57353, 1) => SelectDown,
+        (57350, 2 | 4) | (98, 2) => WordLeft, (57351, 2 | 4) | (102, 2) => WordRight,
+        (57350, 3 | 5) => SelectWordLeft, (57351, 3 | 5) => SelectWordRight,
+        (57352, 4) => ParagraphUp, (57353, 4) => ParagraphDown,
+        (57352, 5) => SelectParagraphUp, (57353, 3) => SelectParagraphDown,
+        (57356, 0) | (57350, 8) => Home, (57357, 0) | (57351, 8) => End,
+        (57356, 1) => SelectHome, (57357, 1) => SelectEnd,
+        (57356, 4 | 8) | (57352, 8) => TextStart, (57357, 4 | 8) | (57353, 8) => TextEnd,
+        (57356, 5) | (57352, 9) => SelectStart, (57357, 5) | (57353, 9) => SelectFinish,
+        (57348, 0) => Insert, (57354, 0) => PageUp, (57355, 0) => PageDown,
+        (13, 0 | 4) => Enter, (13, 2 | 3 | 6 | 7) => FollowUp,
+        (10, 0 | 1 | 4) | (13, 1 | 5) | (106, 4) => Newline,
+        (27, 0..=7) => Stop, (8 | 127, 0 | 1) => Backspace, (57349, 0 | 1) => Delete,
+        (8 | 127, 2 | 3 | 6 | 7) => KillWord, (57349 | 100, 2) => KillWordForward,
+        (121, 2) => YankPop, (93, 4 | 6) => Jump(mods == 4),
+        (45 | 95, 4) | (122, 8) => Undo, (122, 5 | 9) => Redo,
+        (97, 5 | 8) => SelectAll, (99, 5 | 8) => Copy, (120, 8) => Cut,
+        (104 | 109, 4) => return None, // Ctrl+H and Ctrl+M are distinct keys.
+        (97..=122, 4) => return legacy(key as u8 - 96),
+        (57364..=57375, _) => Function((key - 57363) as u8),
+        (57344..=63743, _) => return None,
+        (_, 0 | 1) => {
+            let scalar = if mods == 1 { shifted.and_then(|n| n.parse().ok()).unwrap_or(key) } else { key };
             let ch = char::from_u32(scalar)?;
             if ch.is_control() { return None; }
             Char(ch)
         }
+        _ => return None,
     })
 }
 
