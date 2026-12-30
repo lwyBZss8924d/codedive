@@ -22,6 +22,10 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
       { id: "1", function: { name: "example", arguments: "{}" } },
     ] }, finish_reason: "stop",
   }] });
+  if (prompt === "legacy call") return Response.json({ choices: [{
+    message: { content: "ignore legacy text", function_call: { name: "lookup", arguments: "{}" } },
+    finish_reason: "stop",
+  }] });
   if (prompt === "truncated") return Response.json({ choices: [
     { message: { content: "unfinished" }, finish_reason: "truncated" },
   ] });
@@ -63,7 +67,7 @@ try {
   }
   const messages = submitted.length, first = submitted[0];
   const all = JSON.stringify(submitted) === JSON.stringify(history.slice(0, -1));
-  const failures = ["provider error", "stream cut", "filter", "named error", "mixed tool", "truncated", "contradiction"];
+  const failures = ["provider error", "stream cut", "filter", "named error", "mixed tool", "legacy call", "truncated", "contradiction"];
   for (const prompt of failures) {
     const result = await run(prompt);
     assert(result.code !== 0 && !result.out);
