@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+
+use super::{Error, Model, quote};
+use codedive_message::{BlockKind, Content, ContentBlock, Message, Role, StopReason, ToolResult};
+use std::collections::{BTreeMap, BTreeSet};
+
+// Prime's two 32-bit accumulators use UTF-16 code units and wrapping JS Math.imul.
+fn short_id(seed: &str) -> String {
+    let (mut a, mut b) = (0xdead_beefu32, 0x41c6_ce57u32);
+    for ch in seed.encode_utf16() {
+        a = (a ^ u32::from(ch)).wrapping_mul(2654435761);
+        b = (b ^ u32::from(ch)).wrapping_mul(1597334677);
+    }
+    let mix = |x: u32, y: u32| (x ^ (x >> 16)).wrapping_mul(2246822507) ^ (y ^ (y >> 13)).wrapping_mul(3266489909);
+    a = mix(a, b);
+    b = mix(b, a);
+    let mut id = String::new();
+    for mut n in [b, a] {
+        let mut digits = vec![];
+        loop {
+            digits.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(n % 36) as usize] as char);
+            n /= 36;
+            if n == 0 {
+                break;
+            }
+        }
+        id.extend(digits.into_iter().rev());
+    }
+    id.truncate(9);
+    id
+}
+
+pub(super) fn mistral_id(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let clean: String = raw.chars().filter(char::is_ascii_alphanumeric).collect();
+    let seed = if clean.is_empty() { raw } else { &clean };
+    let mut id = if clean.len() == 9 { clean.clone() } else { short_id(seed) };
+    let mut n = 0u64;
+    while id.len() != 9 || !used.insert(id.clone()) {
+        n += 1;
+        id = short_id(&format!("{seed}:{n}"));
+    }
+    id
+}
+
+#[derive(Default)]
+struct Ids {
+    used: BTreeSet<String>,
+    original: BTreeMap<String, String>,
+}
+
+fn wire_id(model: &Model, raw: &str, ids: &mut Ids) -> String {
+    let used = &mut ids.used;
+    if model.mistral() {
+        return ids.original.entry(raw.to_string()).or_insert_with(|| mistral_id(raw, used)).clone();
+    }
+    if !model.call_ids() {
+        return String::new();
+    }
+    let stem: String = raw
+        .chars()
+        .take(64)
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+        .collect();
+    let mut id = stem.clone();
+    let mut n = 0u64;
+    while !used.insert(id.clone()) {
+        n += 1;
+        let suffix = format!("_{n}");
+        id = format!("{}{}", &stem[..stem.len().min(64 - suffix.len())], suffix);
+    }
+    format!(r#","id":{}"#, quote(&id))
+}
+
+fn signature(same: bool, value: Option<String>) -> String {
+    if let Some(sig) = value {
+        if same
+            && !sig.is_empty()
+            && sig.len() % 4 == 0
+            && sig.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        {
+            return format!(r#","thoughtSignature":{}"#, quote(&sig));
+        }
+    }
+    String::new()
+}
+
+fn text_part(model: &Model, text: &str, thought: bool, sig: &str) -> String {
+    let text = quote(text);
+    if !model.mistral() {
+        let flag = if thought { r#","thought":true"# } else { "" };
+        return format!(r#"{{"text":{text}{flag}{sig}}}"#);
+    }
+    let part = format!(r#"{{"type":"text","text":{text}}}"#);
+    if thought { format!(r#"{{"type":"thinking","thinking":[{part}]}}"#) } else { part }
+}
+
+fn image(model: &Model, b: ContentBlock<'_>) -> Result<String, Error> {
+    let image = b.image().ok_or(Error::Invalid("image"))?;
+    let mime = image.mime_type().ok_or(Error::Invalid("mimeType"))?;
+    let data = image.data().ok_or(Error::Invalid("data"))?;
+    Ok(if model.mistral() {
+        format!(r#"{{"type":"image_url","image_url":{}}}"#, quote(&format!("data:{mime};base64,{data}")))
+    } else {
+        format!(r#"{{"inlineData":{{"mimeType":{},"data":{}}}}}"#, quote(&mime), quote(&data))
+    })
+}
+
+const NO_IMAGE: &str = "(image omitted: model does not support images)";
+const NO_VIDEO: &str = "(video omitted: model does not support video)";
+
+fn user(model: &Model, msg: Message<'_>) -> Result<String, Error> {
+    let mut parts = vec![];
+    match msg.content().ok_or(Error::Invalid("user content"))? {
+        Content::Text(text) if model.mistral() => {
+            return Ok(format!(r#"{{"role":"user","content":{}}}"#, quote(&text)));
+        }
+        Content::Text(text) => parts.push(text_part(model, &text, false, "")),
+        Content::Blocks(blocks) => {
+            let mut previous = None;
+            for b in blocks.iter() {
+                let kind = b.kind();
+                if previous == Some(kind) && (kind == BlockKind::Video || kind == BlockKind::Image && !model.images) {
+                    continue;
+                }
+                previous = Some(kind);
+                let t = match kind {
+                    BlockKind::Image if model.images => {
+                        parts.push(image(model, b)?);
+                        continue;
+                    }
+                    BlockKind::Image => NO_IMAGE.to_string(),
+                    BlockKind::Video => NO_VIDEO.to_string(),
+                    BlockKind::Text => b.text().ok_or(Error::Invalid("text"))?,
+                    _ => b.value().raw().into(),
+                };
+                parts.push(text_part(model, &t, false, ""));
+            }
+        }
+    }
+    let key = if model.mistral() { "content" } else { "parts" };
+    Ok(format!(r#"{{"role":"user","{key}":[{}]}}"#, parts.join(",")))
+}
+
+struct Pending<'a> {
+    raw: String,
+    id: String,
+    name: String,
+    reply: Option<ToolResult<'a>>,
+}
+
+fn assistant<'a>(
+    model: &Model,
+    m: Message<'a>,
+    pending: &mut Vec<Pending<'a>>,
+    used: &mut Ids,
+) -> Result<Option<String>, Error> {
+    if matches!(m.stop_reason(), Some(StopReason::Aborted | StopReason::Error)) {
+        return Ok(None);
+    }
+    let same = m.provider().as_deref() == Some(&model.provider)
+        && m.api().as_deref() == Some(model.api.name())
+        && m.model().as_deref() == Some(&model.id);
+    let Some(Content::Blocks(blocks)) = m.content() else {
+        return Err(Error::Invalid("assistant content"));
+    };
+    let mut parts = vec![];
+    let mut calls = vec![];
+    for b in blocks.iter() {
+        match b.kind() {
+            BlockKind::Thinking | BlockKind::Text => {
+                if b.redacted() == Some(true) {
+                    continue;
+                }
+                let thought = b.kind() == BlockKind::Thinking;
+                let sig = signature(
+                    same && !model.mistral(),
+                    if thought { b.thinking_signature() } else { b.text_signature() },
+                );
+                let text = if thought { b.thinking() } else { b.text() }.ok_or(Error::Invalid("text"))?;
+                if !text.trim().is_empty() || !sig.is_empty() {
+                    parts.push(text_part(model, &text, same && thought, &sig));
+                }
+            }
+            BlockKind::ToolCall => {
+                let call = b.tool_call().ok_or(Error::Invalid("call"))?;
+                let name = call.name().unwrap_or_default();
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let raw = call.id().unwrap_or_default();
+                let duplicate = pending.iter().any(|p| p.raw == raw);
+                let id = if model.mistral() && (raw.is_empty() || duplicate) {
+                    mistral_id(&raw, &mut used.used)
+                } else {
+                    if raw.is_empty() || duplicate { return Err(Error::Invalid("call id")); }
+                    wire_id(model, &raw, used)
+                };
+                let args = call.arguments().ok_or(Error::Invalid("arguments"))?.raw();
+                if model.mistral() {
+                    calls.push(format!(
+                        r#"{{"id":{},"type":"function","function":{{"name":{},"arguments":{}}},"index":0}}"#,
+                        quote(&id),
+                        quote(&name),
+                        quote(args)
+                    ));
+                } else {
+                    let sig = signature(same, call.thought_signature());
+                    parts.push(format!(r#"{{"functionCall":{{"name":{},"args":{args}{id}}}{sig}}}"#, quote(&name)));
+                }
+                pending.push(Pending { raw, id, name, reply: None });
+            }
+            _ => return Err(Error::Invalid("assistant block")),
+        }
+    }
+    if calls.is_empty() && parts.is_empty() {
+        return Ok(None);
+    }
+    if !model.mistral() {
+        return Ok(Some(format!(r#"{{"role":"model","parts":[{}]}}"#, parts.join(","))));
+    }
+    let mut fields = vec![r#""role":"assistant""#.to_string()];
+    if !parts.is_empty() {
+        fields.push(format!(r#""content":[{}]"#, parts.join(",")));
+    }
+    if !calls.is_empty() {
+        fields.push(format!(r#""tool_calls":[{}]"#, calls.join(",")));
+    }
+    Ok(Some(format!("{{{}}}", fields.join(","))))
+}
+
+// Pair by original ID, then emit in declaration order, including providers without wire IDs.
+fn results(model: &Model, pending: &mut Vec<Pending<'_>>, turns: &mut Vec<String>) -> Result<(), Error> {
+    let mut responses = vec![];
+    let mut separate = vec![];
+    for call in pending.drain(..) {
+        let mut texts = vec![];
+        let mut images = vec![];
+        let mut error = true;
+        if let Some(reply) = call.reply {
+            error = reply.is_error().unwrap_or(false);
+            let mut previous = None;
+            for b in reply.content().ok_or(Error::Invalid("tool result"))?.iter() {
+                let kind = b.kind();
+                let repeated = previous == Some(kind);
+                previous = Some(kind);
+                match kind {
+                    BlockKind::Text => texts.push(b.text().ok_or(Error::Invalid("tool text"))?),
+                    BlockKind::Image if model.images => images.push(image(model, b)?),
+                    BlockKind::Image if !repeated => texts.push("(tool image omitted: model does not support images)".into()),
+                    BlockKind::Video if !repeated => texts.push("(tool video omitted: model does not support video)".into()),
+                    _ => {}
+                }
+            }
+        } else {
+            texts.push("No result provided".into());
+        }
+        let mut text = texts.join("\n");
+        if text.trim().is_empty() && !images.is_empty() {
+            text = "(see attached image)".into();
+        }
+        let label = quote(&call.name);
+        if model.mistral() {
+            let text = if text.trim().is_empty() { "(no tool output)" } else { text.trim() };
+            let prefix = if error { "[tool error] " } else { "" };
+            images.insert(0, text_part(model, &format!("{prefix}{text}"), false, ""));
+            turns.push(format!(
+                r#"{{"role":"tool","tool_call_id":{},"name":{label},"content":[{}]}}"#,
+                quote(&call.id),
+                images.join(",")
+            ));
+        } else {
+            let key = if error { "error" } else { "output" };
+            let mut extra = call.id;
+            if !images.is_empty() {
+                if model.budget_model() {
+                    separate.extend(images);
+                } else {
+                    extra.push_str(&format!(r#","parts":[{}]"#, images.join(",")));
+                }
+            }
+            responses.push(format!(
+                r#"{{"functionResponse":{{"name":{label},"response":{{"{key}":{}}}{extra}}}}}"#,
+                quote(&text)
+            ));
+        }
+    }
+    if !responses.is_empty() {
+        turns.push(format!(r#"{{"role":"user","parts":[{}]}}"#, responses.join(",")));
+    }
+    if !separate.is_empty() {
+        turns.push(format!(r#"{{"role":"user","parts":[{{"text":"Tool result image:"}},{}]}}"#, separate.join(",")));
+    }
+    Ok(())
+}
+
+pub(super) fn convert(model: &Model, history: &[Message<'_>], system: Option<&str>) -> Result<String, Error> {
+    let mut turns = vec![];
+    if model.mistral() {
+        if let Some(s) = system {
+            turns.push(format!(r#"{{"role":"system","content":{}}}"#, quote(s)));
+        }
+    }
+    let mut pending: Vec<Pending<'_>> = vec![];
+    let mut used = Ids::default();
+    for &m in history {
+        if let Some(result) = m.tool_result() {
+            if let Some(id) = result.tool_call_id() {
+                if let Some(call) = pending.iter_mut().find(|p| p.raw == id && p.reply.is_none()) {
+                    call.reply = Some(result);
+                }
+            }
+            continue;
+        }
+        results(model, &mut pending, &mut turns)?;
+        match m.role() {
+            Some(Role::User | Role::Custom) => {
+                if !matches!(m.content(),Some(Content::Blocks(b)) if b.is_empty()) {
+                    turns.push(user(model, m)?);
+                }
+            }
+            Some(Role::Assistant) => {
+                if let Some(turn) = assistant(model, m, &mut pending, &mut used)? {
+                    turns.push(turn);
+                }
+            }
+            _ => return Err(Error::Invalid("session role")),
+        }
+    }
+    results(model, &mut pending, &mut turns)?;
+    Ok(turns.join(","))
+}
