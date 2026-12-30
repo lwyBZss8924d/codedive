@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+use crate::{Error, MAX_FILE_BYTES};
+use codedive_json::{Document, Kind};
+use std::env;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The current UTC calendar date. The same date can be frozen for a whole turn.
+pub fn today() -> String {
+    let days = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400);
+    date_from_days(days)
+}
+
+// Gregorian civil date from a Unix day, using March as the first month.
+fn date_from_days(days: u64) -> String {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day = z % 146_097;
+    let y = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let ordinal = day - (365 * y + y / 4 - y / 100);
+    let march = (5 * ordinal + 2) / 153;
+    let d = ordinal + 1 - (153 * march + 2) / 5;
+    let m = if march < 10 { march + 3 } else { march - 9 };
+    let year = era * 400 + y + u64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+pub(super) fn valid_date(s: &str) -> bool {
+    if s.len() != 10 || !s.bytes().enumerate().all(|(i, b)| {
+        if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }
+    }) { return false; }
+    let year = s[..4].parse::<u32>().unwrap_or(0);
+    let day = s[8..].parse::<u32>().unwrap_or(0);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let limit = match &s[5..7] {
+        "02" => if leap { 29 } else { 28 },
+        "04" | "06" | "09" | "11" => 30,
+        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
+        _ => 0,
+    };
+    year > 0 && day > 0 && day <= limit
+}
+
+pub fn settings_dir() -> Option<PathBuf> {
+    for key in ["CODEDIVE_HOME", "CODEDIVE_STATE_DIR", "HOME"] {
+        if let Some(dir) = env::var_os(key).filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(dir);
+            return Some(if key == "HOME" { path.join(".codedive/agent") } else { path });
+        }
+    }
+    None
+}
+
+/// No environment reads in the builder. Choose the settings root and date at entry.
+pub struct Options {
+    pub cwd: PathBuf,
+    pub settings_dir: Option<PathBuf>,
+    pub date: String,
+    pub system_prompt: Option<String>,
+    pub append_system_prompt: Vec<String>,
+    pub no_context_files: bool,
+    pub json: bool,
+}
+
+impl Options {
+    pub fn new(cwd: PathBuf, settings_dir: Option<PathBuf>, date: &str) -> Self {
+        Self { cwd, settings_dir, date: date.to_string(), system_prompt: None,
+            append_system_prompt: Vec::new(), no_context_files: false, json: false }
+    }
+
+    /// Parse just the prompt flags, without the program or subcommand name.
+    pub fn flags(mut self, args: &[&str]) -> Result<Self, Error> {
+        let mut args = args.iter().copied();
+        let mut directory = None;
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().filter(|v| *v != "--").ok_or(Error::MissingArgument);
+            match arg {
+                "--system-prompt" => self.system_prompt = Some(value()?.to_string()),
+                "--append-system-prompt" => self.append_system_prompt.push(value()?.to_string()),
+                "--no-context-files" | "-nc" => self.no_context_files = true,
+                "--cwd" => directory = Some(value()?),
+                "--json" => self.json = true,
+                _ => return Err(Error::UnknownArgument),
+            }
+        }
+        if let Some(dir) = directory { self.cwd = self.cwd.join(dir); }
+        Ok(self)
+    }
+}
+
+// Only the keys used by this crate. Settings are literal text, never paths
+// to open on behalf of a project.
+#[derive(Default)]
+pub(super) struct Settings {
+    pub core: Option<String>,
+    pub append: Option<Vec<String>>,
+    pub disabled: Option<bool>,
+}
+
+impl Settings {
+    pub fn parse(source: &str) -> Option<Self> {
+        if source.len() > MAX_FILE_BYTES { return None; }
+        let doc = Document::parse(source).ok()?;
+        let obj = doc.root();
+        if obj.kind() != Kind::Object { return None; }
+        let mut out = Self::default();
+        if let Some(s) = obj.get("systemPrompt") { out.core = Some(s.text()?); }
+        if let Some(s) = obj.get("noContextFiles") { out.disabled = Some(s.boolean()?); }
+        if let Some(s) = obj.get("appendSystemPrompt") {
+            let mut entries = Vec::new();
+            if s.kind() == Kind::Array {
+                for v in s.items() { entries.push(v.text()?); }
+            } else {
+                entries.push(s.text()?);
+            }
+            out.append = Some(entries);
+        }
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unix_days_cover_epoch_leap_and_year_rollover() {
+    assert_eq!(date_from_days(0), "1970-01-01");
+    assert_eq!(date_from_days(10957), "2000-01-01");
+    assert_eq!(date_from_days(11016), "2000-02-29");
+    assert_eq!(date_from_days(11017), "2000-03-01");
+    assert_eq!(date_from_days(19782), "2024-02-29");
+}

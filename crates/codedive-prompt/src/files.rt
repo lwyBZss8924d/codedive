@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+use crate::{Error, MAX_FILE_BYTES, MAX_CONTEXT_BYTES, Options, Prompt, config::Settings};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub(super) struct Piece {
+    pub source: String,
+    pub text: String,
+}
+
+impl Piece {
+    pub fn new(source: &str, text: String) -> Self { Self { source: source.to_string(), text } }
+}
+
+pub(super) struct Sources {
+    pub core: Option<Piece>,
+    pub append: Vec<Piece>,
+    pub disabled: bool,
+}
+
+type Identity = (u64, u64);
+
+enum Loaded {
+    Missing,
+    Skipped,
+    Duplicate,
+    Text(String),
+}
+
+fn read(path: &Path, limit: usize, seen: &mut Vec<Identity>) -> Result<Loaded, &'static str> {
+    // Avoid a blocking open on a FIFO. Check the descriptor again after open.
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Loaded::Missing),
+        Err(_) => return Err("unreadable"),
+    };
+    if !meta.is_file() { return Err("not a regular file"); }
+    let file = File::open(path).map_err(|_| "unreadable")?;
+    let meta = file.metadata().map_err(|_| "unreadable")?;
+    if !meta.is_file() { return Err("not a regular file"); }
+    let key = (meta.dev(), meta.ino());
+    if seen.contains(&key) { return Ok(Loaded::Duplicate); }
+    if meta.len() > limit as u64 { return Err("size limit"); }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| "unreadable")?;
+    if bytes.len() > limit { return Err("size limit"); }
+    let text = String::from_utf8(bytes).map_err(|_| "invalid UTF-8")?;
+    seen.push(key);
+    Ok(Loaded::Text(text))
+}
+
+impl Prompt {
+    fn load(&mut self, path: &Path, limit: usize, seen: &mut Vec<Identity>) -> Loaded {
+        match read(path, limit, seen) {
+            Ok(value) => value,
+            Err(reason) => {
+                self.skip(path, reason);
+                Loaded::Skipped
+            }
+        }
+    }
+
+    fn setting_files(&mut self, dirs: &[PathBuf]) -> Sources {
+        let mut out = Sources { core: None, append: Vec::new(), disabled: false };
+        for dir in dirs {
+            let path = dir.join("settings.json");
+            let Loaded::Text(text) = self.load(&path, MAX_FILE_BYTES, &mut Vec::new()) else { continue; };
+            let Some(cfg) = Settings::parse(&text) else {
+                self.skip(&path, "invalid settings");
+                continue;
+            };
+            let source = path.display().to_string();
+            if let Some(value) = cfg.core { out.core = Some(Piece::new(&source, value)); }
+            if let Some(values) = cfg.append {
+                out.append = values.into_iter().map(|v| Piece::new(&source, v)).collect();
+            }
+            if let Some(disabled) = cfg.disabled { out.disabled = disabled; }
+        }
+        out
+    }
+
+    fn discover(&mut self, dirs: &[PathBuf], name: &str) -> Option<Piece> {
+        for dir in dirs.iter().rev() {
+            let path = dir.join(name);
+            match self.load(&path, MAX_FILE_BYTES, &mut Vec::new()) {
+                Loaded::Missing => continue,
+                Loaded::Text(text) => return Some(Piece::new(&path.display().to_string(), text)),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn explicit(&mut self, cwd: &Path, flag: &str, input: &str) -> Option<Piece> {
+        // A literal prompt can exceed a path component limit or contain many lines.
+        let path = cwd.join(input);
+        if input.is_empty() || !path.exists() {
+            return Some(Piece::new(flag, input.to_string()));
+        }
+        match self.load(&path, MAX_FILE_BYTES, &mut Vec::new()) {
+            Loaded::Text(text) => Some(Piece::new(&path.display().to_string(), text)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sources(&mut self, options: &Options, cwd: &Path) -> Result<Sources, Error> {
+        let mut dirs = Vec::new();
+        if let Some(dir) = &options.settings_dir { dirs.push(dir.clone()); }
+        dirs.push(cwd.join(".codedive/agent"));
+        let mut sources = self.setting_files(&dirs);
+        sources.disabled |= options.no_context_files;
+        if let Some(value) = &options.system_prompt {
+            sources.core = self.explicit(cwd, "--system-prompt", value);
+        } else if sources.core.is_none() {
+            sources.core = self.discover(&dirs, "SYSTEM.md");
+        }
+        if !options.append_system_prompt.is_empty() {
+            sources.append.clear();
+            let mut total = 0;
+            for value in &options.append_system_prompt {
+                if let Some(part) = self.explicit(cwd, "--append-system-prompt", value) {
+                    total += part.text.len() + 2;
+                    if total > crate::MAX_PROMPT_BYTES { return Err(Error::PromptTooLarge); }
+                    sources.append.push(part);
+                }
+            }
+        } else if sources.append.is_empty() {
+            if let Some(part) = self.discover(&dirs, "APPEND_SYSTEM.md") { sources.append.push(part); }
+        }
+        Ok(sources)
+    }
+
+    pub(super) fn context(&mut self, cwd: &Path, settings: Option<&Path>) -> Result<(), Error> {
+        let mut seen = Vec::new();
+        let mut remaining = MAX_CONTEXT_BYTES;
+        let ancestors: Vec<_> = cwd.ancestors().collect();
+        for dir in settings.into_iter().chain(ancestors.into_iter().rev()) {
+            for name in ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] {
+                let path = dir.join(name);
+                match self.load(&path, remaining.min(MAX_FILE_BYTES), &mut seen) {
+                    Loaded::Duplicate => break,
+                    Loaded::Missing | Loaded::Skipped => continue,
+                    Loaded::Text(body) => {
+                        remaining -= body.len();
+                        let source = path.display().to_string();
+                        if seen.len() == 1 {
+                            self.add("project-context", "discovery",
+                                "# Project Context\n\nProject-specific instructions and guidelines:", "\n\n")?;
+                        }
+                        let sep = if seen.len() == 1 { "\n\n" } else { "\n" };
+                        self.add("context-file", &source, &format!("## {source}\n\n{body}"), sep)?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,589 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::Document;
+use codedive_message::SessionRow;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DATE: &str = "2026-12-30";
+
+struct Tree {
+    root: PathBuf,
+    home: PathBuf,
+    parent: PathBuf,
+    cwd: PathBuf,
+}
+
+impl Tree {
+    fn new() -> Self {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("codedive-prompt-{}-{tick}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = root.join("settings");
+        let parent = root.join("parent");
+        let cwd = parent.join("project");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir_all(cwd.join(".codedive/agent")).unwrap();
+        Self { root, home, parent, cwd }
+    }
+
+    fn row64() -> Self {
+        let t = Self::new();
+        fs::write(t.home.join("AGENTS.md"), "GLOBAL64").unwrap();
+        fs::write(t.home.join("CLAUDE.md"), "MASKED64").unwrap();
+        fs::write(t.parent.join("AGENTS.md"), "MARK64b").unwrap();
+        fs::write(t.cwd.join("AGENTS.md"), "MARK64a").unwrap();
+        t
+    }
+
+    fn options(&self, args: &[&str]) -> Options {
+        Options::new(self.cwd.clone(), Some(self.home.clone()), DATE).flags(args).unwrap()
+    }
+
+    fn prompt(&self, args: &[&str]) -> Prompt {
+        build_prompt(&self.options(args), &["bash", "read"], &[]).unwrap()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) { fs::remove_dir_all(&self.root).unwrap(); }
+}
+
+fn before(text: &str, a: &str, b: &str) {
+    assert!(text.find(a).unwrap() < text.find(b).unwrap());
+}
+
+fn outbound(options: &Options) -> String {
+    let p = build_prompt(options, &["bash", "read"], &[]).unwrap();
+    let request = format!(r#"{{"messages":[{},{{"role":"user","content":"next"}}]}}"#, p.system_message_json());
+    let doc = Document::parse(&request).unwrap();
+    let first = doc.root().get("messages").unwrap().at(0).unwrap();
+    assert_eq!(first.get("role").unwrap().text().as_deref(), Some("system"));
+    let row = SessionRow::parse(&format!(r#"{{"type":"message","message":{}}}"#, first.raw())).unwrap();
+    row.message().unwrap().text().unwrap()
+}
+
+#[test]
+fn row64_inspection_and_next_request_share_one_message() {
+    let t = Tree::row64();
+    let opts = t.options(&[]);
+    let report = prompt_command(&opts, &["bash", "read"], &[]).unwrap();
+    let actual = outbound(&opts);
+    assert!(report.ends_with(&actual));
+    for s in [&report, &actual] {
+        before(s, "GLOBAL64", "MARK64b");
+        before(s, "MARK64b", "MARK64a");
+        assert!(!s.contains("MASKED64"));
+    }
+    assert!(!t.home.join("sessions").exists());
+}
+
+#[test]
+fn row64_opt_out_covers_both_paths() {
+    let t = Tree::row64();
+    for flag in ["--no-context-files", "-nc"] {
+        let opts = t.options(&[flag]);
+        let report = prompt_command(&opts, &["bash", "read"], &[]).unwrap();
+        let actual = outbound(&opts);
+        assert!(report.ends_with(&actual));
+        for term in ["MARK64a", "MARK64b", "GLOBAL64", "MASKED64", "# Project Context", "context-file"] {
+            assert!(!report.contains(term));
+        }
+    }
+}
+
+#[test]
+fn row64_json_reports_exact_wire_text() {
+    let t = Tree::row64();
+    let opts = t.options(&["--json"]);
+    let json = prompt_command(&opts, &["bash", "read"], &[]).unwrap();
+    let parsed = Document::parse(&json).unwrap();
+    assert_eq!(parsed.root().get("prompt").unwrap().text().unwrap(), outbound(&opts));
+}
+
+#[test]
+fn filesystem_ancestors_continue_above_repository() {
+    let t = Tree::row64();
+    fs::create_dir(t.parent.join(".git")).unwrap();
+    fs::write(t.root.join("CLAUDE.md"), "outer-guidance").unwrap();
+    let p = t.prompt(&[]);
+    before(p.text(), "GLOBAL64", "outer-guidance");
+    before(p.text(), "outer-guidance", "MARK64b");
+}
+
+#[test]
+fn one_winner_per_level_including_uppercase_suffix() {
+    let t = Tree::new();
+    fs::write(t.home.join("CLAUDE.MD"), "global-alternate").unwrap();
+    fs::write(t.parent.join("AGENTS.MD"), "parent-priority").unwrap();
+    fs::write(t.parent.join("CLAUDE.md"), "parent-masked").unwrap();
+    fs::write(t.cwd.join("CLAUDE.md"), "local-alternate").unwrap();
+    let p = t.prompt(&[]);
+    before(p.text(), "global-alternate", "parent-priority");
+    before(p.text(), "parent-priority", "local-alternate");
+    assert!(!p.text().contains("parent-masked"));
+}
+
+#[test]
+fn empty_readable_agents_masks_claude() {
+    let t = Tree::new();
+    fs::write(t.cwd.join("AGENTS.md"), "").unwrap();
+    fs::write(t.cwd.join("CLAUDE.md"), "must-stay-hidden").unwrap();
+    let p = t.prompt(&[]);
+    assert!(!p.text().contains("must-stay-hidden"));
+    assert!(p.parts.iter().any(|s| s.source.ends_with("project/AGENTS.md")));
+}
+
+#[test]
+fn global_directory_also_ancestor_is_seen_once() {
+    let t = Tree::row64();
+    let mut options = t.options(&[]);
+    options.settings_dir = Some(t.parent.clone());
+    let p = build_prompt(&options, &[], &[]).unwrap();
+    assert_eq!(p.text().matches("MARK64b").count(), 1);
+}
+
+#[test]
+fn symlink_alias_cannot_unmask_a_second_candidate() {
+    let t = Tree::new();
+    let global = t.home.join("CLAUDE.md");
+    fs::write(&global, "linked-guidance").unwrap();
+    symlink(&global, t.cwd.join("AGENTS.md")).unwrap();
+    fs::write(t.cwd.join("CLAUDE.md"), "shadow-guidance").unwrap();
+    let p = t.prompt(&[]);
+    assert_eq!(p.text().matches("linked-guidance").count(), 1);
+    assert!(!p.text().contains("shadow-guidance"));
+}
+
+#[test]
+fn hardlinks_are_one_file() {
+    let t = Tree::new();
+    fs::write(t.parent.join("AGENTS.md"), "shared-inode").unwrap();
+    fs::hard_link(t.parent.join("AGENTS.md"), t.cwd.join("CLAUDE.md")).unwrap();
+    assert_eq!(t.prompt(&[]).text().matches("shared-inode").count(), 1);
+}
+
+#[test]
+fn identical_contents_are_distinct_files() {
+    let t = Tree::new();
+    for dir in [&t.home, &t.parent, &t.cwd] {
+        fs::write(dir.join("AGENTS.md"), "independent-copies").unwrap();
+    }
+    assert_eq!(t.prompt(&[]).text().matches("independent-copies").count(), 3);
+}
+
+#[test]
+fn invalid_utf8_falls_through_to_claude() {
+    let t = Tree::new();
+    fs::write(t.cwd.join("AGENTS.md"), b"partial\xff").unwrap();
+    fs::write(t.cwd.join("CLAUDE.md"), "valid-replacement").unwrap();
+    let p = t.prompt(&[]);
+    assert!(!p.text().contains("partial"));
+    assert!(p.text().contains("valid-replacement"));
+    assert!(p.skipped.iter().any(|s| s.reason == "invalid UTF-8"));
+}
+
+#[test]
+fn non_regular_context_is_skipped() {
+    let t = Tree::new();
+    fs::create_dir(t.cwd.join("AGENTS.md")).unwrap();
+    fs::write(t.cwd.join("CLAUDE.md"), "file-wins").unwrap();
+    let p = t.prompt(&[]);
+    assert!(p.text().contains("file-wins"));
+    assert!(p.skipped.iter().any(|s| s.reason == "not a regular file"));
+}
+
+#[test]
+fn symlink_loop_does_not_abort_other_levels() {
+    let t = Tree::new();
+    let path = t.parent.join("AGENTS.md");
+    symlink(&path, &path).unwrap();
+    fs::write(t.cwd.join("AGENTS.md"), "still-alive").unwrap();
+    assert!(t.prompt(&[]).text().contains("still-alive"));
+}
+
+#[test]
+fn preserves_context_whitespace_and_unicode() {
+    let t = Tree::new();
+    let content = "  ä 中 🌐\r\n\nquoted \"line\"\n\n";
+    fs::write(t.cwd.join("AGENTS.md"), content).unwrap();
+    let p = t.prompt(&[]);
+    assert!(p.text().contains(content));
+    assert_eq!(outbound(&t.options(&[])), p.text());
+}
+
+#[test]
+fn context_exact_byte_limit() {
+    let t = Tree::new();
+    let text = "ž".repeat(MAX_FILE_BYTES / 2);
+    fs::write(t.home.join("AGENTS.md"), &text).unwrap();
+    assert!(t.prompt(&[]).text().contains(&text));
+}
+
+#[test]
+fn oversized_file_is_not_partially_injected() {
+    let t = Tree::new();
+    let text = "x".repeat(MAX_FILE_BYTES + 1);
+    fs::write(t.parent.join("AGENTS.md"), &text).unwrap();
+    fs::write(t.cwd.join("AGENTS.md"), "small-local").unwrap();
+    let p = t.prompt(&[]);
+    assert!(!p.text().contains("xxxx"));
+    assert!(p.text().contains("small-local"));
+    assert!(p.skipped.iter().any(|s| s.reason == "size limit"));
+}
+
+#[test]
+fn aggregate_budget_caps_retained_context() {
+    let t = Tree::new();
+    let mut dir = t.cwd.clone();
+    for i in 0..=MAX_CONTEXT_BYTES / MAX_FILE_BYTES {
+        dir = dir.join("level");
+        fs::create_dir(&dir).unwrap();
+        let body = format!("payload-{i}-").repeat(MAX_FILE_BYTES / 10);
+        fs::write(dir.join("AGENTS.md"), body).unwrap();
+    }
+    let opts = Options::new(dir, None, DATE);
+    let p = build_prompt(&opts, &[], &[]).unwrap();
+    assert!(p.text().contains("payload-0-"));
+    assert!(!p.text().contains("payload-4-"));
+    assert!(p.skipped.iter().any(|s| s.reason == "size limit"));
+}
+
+#[test]
+fn disabled_context_does_not_even_probe_candidates() {
+    let t = Tree::new();
+    fs::write(t.home.join("AGENTS.md"), b"\xff").unwrap();
+    fs::create_dir(t.cwd.join("AGENTS.md")).unwrap();
+    let p = t.prompt(&["--no-context-files"]);
+    assert!(p.skipped.is_empty());
+    assert!(!render_prompt_json(&p).contains("AGENTS.md"));
+}
+
+#[test]
+fn both_overrides_preserve_context_and_environment() {
+    let t = Tree::row64();
+    let p = t.prompt(&["--system-prompt", "replacement", "--append-system-prompt", "final"]);
+    assert!(p.text().starts_with("replacement\n\n# Project Context"));
+    assert!(!p.text().contains("You are Codedive"));
+    before(p.text(), "MARK64a", DATE);
+    before(p.text(), DATE, "Working directory");
+    assert!(p.text().ends_with("\n\nfinal"));
+}
+
+#[test]
+fn both_overrides_without_context_match_wire() {
+    let t = Tree::row64();
+    let args = ["--no-context-files", "--system-prompt", "core16", "--append-system-prompt", "tail16"];
+    let expected = format!("core16\n\nCurrent date: {DATE}\nWorking directory: {}\n\ntail16", t.cwd.display());
+    assert_eq!(t.prompt(&args).text(), expected);
+    assert_eq!(outbound(&t.options(&args)), expected);
+}
+
+#[test]
+fn explicit_sources_resolve_against_cwd() {
+    let t = Tree::new();
+    let tail = t.home.join("trailing notes");
+    fs::write(t.cwd.join("base.txt"), "first line\nsecond line").unwrap();
+    fs::write(&tail, "append from file\n").unwrap();
+    let p = t.prompt(&["--system-prompt", "base.txt", "--append-system-prompt", tail.to_str().unwrap()]);
+    assert!(p.text().starts_with("first line\nsecond line"));
+    assert!(p.text().ends_with("append from file\n"));
+    assert!(p.parts[0].source.ends_with("base.txt"));
+    assert_eq!(p.parts.last().unwrap().source, tail.display().to_string());
+}
+
+#[test]
+fn no_magic_file_prefix_or_whitespace_trimming() {
+    let t = Tree::new();
+    fs::write(t.cwd.join("demo"), "do not include").unwrap();
+    let p = t.prompt(&["--system-prompt", "@demo", "--append-system-prompt", "  literal text \n"]);
+    assert!(p.text().starts_with("@demo\n\n"));
+    assert!(p.text().ends_with("  literal text \n"));
+    assert!(!p.text().contains("do not include"));
+}
+
+#[test]
+fn long_literal_avoids_path_length_failure() {
+    let t = Tree::new();
+    let literal = "x".repeat(5000);
+    let p = t.prompt(&["--system-prompt", &literal]);
+    assert!(p.text().starts_with(&literal));
+}
+
+#[test]
+fn last_replacement_and_repeated_appends_keep_order() {
+    let t = Tree::new();
+    let p = t.prompt(&["--system-prompt", "unused", "--append-system-prompt", "first",
+        "--system-prompt", "selected", "--append-system-prompt", "second"]);
+    assert!(p.text().starts_with("selected\n\n"));
+    assert!(p.text().ends_with("\n\nfirst\n\nsecond"));
+    assert!(!p.text().contains("unused"));
+}
+
+#[test]
+fn prompt_values_can_start_with_a_dash() {
+    let t = Tree::new();
+    let p = t.prompt(&["--system-prompt", "---\ntitle", "--append-system-prompt", "-literal"]);
+    assert!(p.text().starts_with("---\ntitle"));
+    assert!(p.text().ends_with("-literal"));
+}
+
+#[test]
+fn missing_and_unknown_flags_return_typed_errors() {
+    let t = Tree::new();
+    for flag in ["--system-prompt", "--append-system-prompt", "--cwd"] {
+        assert_eq!(t.options(&[]).flags(&[flag]).err(), Some(Error::MissingArgument));
+        assert_eq!(t.options(&[]).flags(&[flag, "--"]).err(), Some(Error::MissingArgument));
+    }
+    assert_eq!(t.options(&[]).flags(&["--unknown"]).err(), Some(Error::UnknownArgument));
+}
+
+#[test]
+fn custom_empty_means_default_core() {
+    let t = Tree::new();
+    fs::write(t.home.join("SYSTEM.md"), "auto").unwrap();
+    fs::write(t.cwd.join("empty"), "").unwrap();
+    for value in ["", "empty"] {
+        let p = t.prompt(&["--system-prompt", value]);
+        assert_eq!(p.parts[0].role, "core");
+    }
+}
+
+#[test]
+fn failed_explicit_read_does_not_inject_filename() {
+    let t = Tree::new();
+    fs::write(t.cwd.join("invalid-source"), b"\xff").unwrap();
+    let p = t.prompt(&["--system-prompt", "invalid-source", "--append-system-prompt", ".codedive"]);
+    assert_eq!(p.parts[0].role, "core");
+    assert!(p.skipped.len() >= 2);
+    assert!(!p.text().contains("invalid-source"));
+}
+
+#[test]
+fn discover_both_global_prompt_files_even_when_context_is_off() {
+    let t = Tree::row64();
+    fs::write(t.home.join("SYSTEM.md"), "custom-global").unwrap();
+    fs::write(t.home.join("APPEND_SYSTEM.md"), "append-global").unwrap();
+    let p = t.prompt(&["-nc"]);
+    assert!(p.text().starts_with("custom-global"));
+    assert!(p.text().ends_with("append-global"));
+    assert!(!p.text().contains("MARK64"));
+}
+
+#[test]
+fn project_files_override_user_files_independently() {
+    let t = Tree::new();
+    fs::write(t.home.join("SYSTEM.md"), "lower").unwrap();
+    fs::write(t.home.join("APPEND_SYSTEM.md"), "global-tail").unwrap();
+    let config = t.cwd.join(".codedive/agent");
+    fs::write(config.join("SYSTEM.md"), "higher").unwrap();
+    let p = t.prompt(&[]);
+    assert!(p.text().starts_with("higher"));
+    assert!(p.text().ends_with("global-tail"));
+    fs::write(config.join("APPEND_SYSTEM.md"), "project-tail").unwrap();
+    assert!(t.prompt(&[]).text().ends_with("project-tail"));
+}
+
+#[test]
+fn explicit_append_suppresses_discovery() {
+    let t = Tree::new();
+    fs::write(t.cwd.join(".codedive/agent/APPEND_SYSTEM.md"), "hidden-tail").unwrap();
+    let p = t.prompt(&["--append-system-prompt", "cli-tail"]);
+    assert!(p.text().ends_with("cli-tail"));
+    assert!(!p.text().contains("hidden-tail"));
+}
+
+#[test]
+fn settings_keys_apply_to_inspection_and_wire() {
+    let t = Tree::row64();
+    fs::write(t.home.join("settings.json"),
+        r#"{"systemPrompt":"settings-core","appendSystemPrompt":["x","y"],"noContextFiles":true,"future":42}"#).unwrap();
+    let p = t.prompt(&[]);
+    assert!(p.text().starts_with("settings-core\n\n"));
+    assert!(p.text().ends_with("\n\nx\n\ny"));
+    assert!(!p.text().contains("MARK64"));
+    assert_eq!(outbound(&t.options(&[])), p.text());
+    assert!(p.parts[0].source.ends_with("settings.json"));
+}
+
+#[test]
+fn settings_merge_per_field_then_cli_wins() {
+    let t = Tree::row64();
+    fs::write(t.home.join("settings.json"), r#"{"systemPrompt":"base","appendSystemPrompt":"base-tail","noContextFiles":true}"#).unwrap();
+    fs::write(t.cwd.join(".codedive/agent/settings.json"), r#"{"appendSystemPrompt":"project-tail","noContextFiles":false}"#).unwrap();
+    let p = t.prompt(&[]);
+    assert!(p.text().starts_with("base\n\n"));
+    assert!(p.text().contains("MARK64a"));
+    assert!(p.text().ends_with("project-tail"));
+    let changed = t.prompt(&["--system-prompt", "custom", "-nc", "--append-system-prompt", "last"]);
+    assert!(changed.text().starts_with("custom\n\n"));
+    assert!(!changed.text().contains("MARK64"));
+    assert!(changed.text().ends_with("last"));
+    assert!(!changed.text().contains("project-tail"));
+}
+
+#[test]
+fn settings_text_does_not_open_other_files() {
+    let t = Tree::new();
+    fs::write(t.cwd.join("unexpected"), "private-fixture").unwrap();
+    fs::write(t.cwd.join(".codedive/agent/settings.json"), r#"{"systemPrompt":"unexpected"}"#).unwrap();
+    let p = t.prompt(&[]);
+    assert!(p.text().starts_with("unexpected\n\n"));
+    assert!(!p.text().contains("private-fixture"));
+}
+
+#[test]
+fn invalid_settings_are_reported_without_content() {
+    let t = Tree::new();
+    for input in ["invalid-sample", r#"{"appendSystemPrompt":["invalid-sample",1]}"#, "[]"] {
+        fs::write(t.home.join("settings.json"), input).unwrap();
+        let p = t.prompt(&[]);
+        assert_eq!(p.parts[0].role, "core");
+        assert!(p.skipped.iter().any(|s| s.reason == "invalid settings"));
+        assert!(!render_prompt_inspection(&p).contains("invalid-sample"));
+    }
+}
+
+#[test]
+fn every_subset_names_only_registered_functions() {
+    let all = ["bash", "read", "write", "edit", "python_repl", "rlm.spawn",
+        "rlm.inbox.read", "web_search", "attach_image", "apply_patch"];
+    for mask in 0..(1usize << all.len()) {
+        let mut active = Vec::new();
+        for (i, &name) in all.iter().enumerate() {
+            if mask & (1 << i) != 0 { active.push(name); }
+        }
+        let generated = core(&active).unwrap();
+        let mentioned: Vec<_> = generated.split('`').skip(1).step_by(2).collect();
+        assert_eq!(mentioned, active);
+    }
+}
+
+#[test]
+fn core_varies_with_table_and_suppresses_duplicates() {
+    let t = Tree::new();
+    let opts = t.options(&["-nc"]);
+    let empty = build_prompt(&opts, &[], &[]).unwrap();
+    assert!(!empty.text().contains('`'));
+    let minimal = build_prompt(&opts, &["bash","read","bash"], &[]).unwrap();
+    let prefix = &minimal.text()[..minimal.cached_prefix_len];
+    assert_eq!(prefix.matches("`bash`").count(), 1);
+    assert_eq!(prefix.matches("`read`").count(), 1);
+    assert!(!prefix.contains("python_repl"));
+    assert!(!prefix.contains("rlm.spawn"));
+}
+
+#[test]
+fn invalid_host_identifiers_cannot_add_instructions() {
+    for name in ["", "bad name", "quoted`", "valid\n- hidden", ".dot", "a..b"] {
+        assert_eq!(core(&[name]).err(), Some(Error::InvalidName));
+    }
+}
+
+#[test]
+fn extensions_preserve_order_after_context() {
+    let t = Tree::row64();
+    let p = build_prompt(&t.options(&["--append-system-prompt","tail"]), &[],
+        &[("skills","skills-info"), ("factory",""), ("agents","child-info")]).unwrap();
+    before(p.text(), "MARK64a", "skills-info");
+    before(p.text(), "skills-info", "child-info");
+    before(p.text(), "child-info", DATE);
+    assert!(p.text().ends_with("tail"));
+    assert_eq!(p.parts.iter().filter(|s| s.role == "extension").count(), 2);
+}
+
+#[test]
+fn parts_index_exact_utf8_bytes_and_scalar_counts() {
+    let t = Tree::row64();
+    let p = t.prompt(&["--system-prompt", "中🌐", "--append-system-prompt", "e\u{301}"]);
+    assert_eq!(p.cached_prefix_len, 7);
+    assert_eq!(p.parts[0].chars, 2);
+    assert_eq!(p.parts.last().unwrap().chars, 2);
+    let doc = Document::parse(&render_prompt_json(&p)).unwrap();
+    let parts = doc.root().get("segments").unwrap();
+    assert_eq!(parts.len(), p.parts.len());
+    let mut end = 0;
+    for (i, part) in p.parts.iter().enumerate() {
+        let slice = &p.text()[part.start..part.start + part.bytes];
+        assert_eq!(slice.chars().count(), part.chars);
+        assert!(p.text()[end..part.start].chars().all(|c| c == '\n'));
+        let obj = parts.at(i).unwrap();
+        assert_eq!(obj.get("bytes").unwrap().unsigned(), Some(part.bytes as u64));
+        assert_eq!(obj.get("chars").unwrap().unsigned(), Some(part.chars as u64));
+        assert_eq!(obj.get("source").unwrap().text().unwrap(), part.source);
+        assert_eq!(obj.get("name").unwrap().text().unwrap(), part.role);
+        end = part.start + part.bytes;
+    }
+    assert_eq!(end, p.text().len());
+}
+
+#[test]
+fn different_date_keeps_cached_core_stable() {
+    let t = Tree::new();
+    let first = t.prompt(&[]);
+    let mut opts = t.options(&[]);
+    opts.date = "2027-01-01".to_string();
+    let second = build_prompt(&opts, &["bash","read"], &[]).unwrap();
+    assert_eq!(&first.text()[..first.cached_prefix_len], &second.text()[..second.cached_prefix_len]);
+    assert!(second.text().contains("Current date: 2027-01-01"));
+    assert_ne!(first.text(), second.text());
+}
+
+#[test]
+fn validates_date_before_loading_files() {
+    let t = Tree::new();
+    for s in ["", "2000-00-11", "2100-02-29", "2026-04-31", "2026-01-2", "2026-12-31\nextra", "中文日期"] {
+        let mut opts = t.options(&[]);
+        opts.date = s.to_string();
+        assert_eq!(build_prompt(&opts, &[], &[]).err(), Some(Error::InvalidDate));
+    }
+    assert!(config::valid_date(&today()));
+    assert!(config::valid_date("2000-02-29"));
+}
+
+#[test]
+fn cwd_flag_selects_project_for_lookup_and_environment() {
+    let t = Tree::row64();
+    let p = t.prompt(&["--cwd", ".."]);
+    assert!(p.text().contains("MARK64b"));
+    assert!(!p.text().contains("MARK64a"));
+    assert!(p.text().ends_with(&t.parent.display().to_string()));
+}
+
+#[test]
+fn missing_or_non_directory_cwd_is_an_error() {
+    let t = Tree::row64();
+    for dir in ["missing-dir", "AGENTS.md"] {
+        let opts = t.options(&["--cwd", dir]);
+        assert_eq!(build_prompt(&opts, &[], &[]).err(), Some(Error::InvalidDirectory));
+    }
+}
+
+#[test]
+fn assembled_limit_is_a_hard_error() {
+    let t = Tree::new();
+    let text = "a".repeat(MAX_PROMPT_BYTES);
+    assert_eq!(build_prompt(&t.options(&[]), &[], &[("extra", &text)]).err(), Some(Error::PromptTooLarge));
+}
+
+#[test]
+fn repeated_cwd_replaces_previous_selection() {
+    let t = Tree::row64();
+    let p = t.prompt(&["--cwd", "missing", "--cwd", ".."]);
+    assert!(p.text().ends_with(&t.parent.display().to_string()));
+    assert!(!p.text().contains("MARK64a"));
+}
+
+#[test]
+fn repeated_append_keeps_blank_paragraphs() {
+    let t = Tree::new();
+    let p = t.prompt(&["--append-system-prompt", "intro", "--append-system-prompt", "",
+        "--append-system-prompt", "end", "--append-system-prompt", ""]);
+    assert!(p.text().ends_with("\n\nintro\n\n\n\nend\n\n"));
+    let single = t.prompt(&["--append-system-prompt", ""]);
+    assert_eq!(single.text(), t.prompt(&[]).text());
+}
