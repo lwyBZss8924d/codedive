@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+
+use codedive_autonomous::Gate;
+use codedive_sys::{Child, Program, Reason, State, Stream, terminal};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Run a user-supplied command with no inherited provider credentials.
+pub fn check(cwd: &Path, command: &str, timeout: Duration, stop: &AtomicBool) -> io::Result<Gate> {
+    if stop.load(Ordering::Acquire) { return Ok(Gate { code: 130, stdout: String::new(), stderr: String::new() }); }
+    let mut child = Child::start(&Program {
+        path: "/bin/sh".into(), args: vec!["-c".into(), "--".into(), command.into()],
+        cwd: cwd.to_path_buf(), timeout,
+        env: vec![("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())],
+    })?;
+    child.close_input();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let exit = loop {
+        if stop.load(Ordering::Acquire) { child.stop()?; }
+        let state = child.poll(|stream, bytes| {
+            let buf = if stream == Stream::Out { &mut out } else { &mut err };
+            let keep = bytes.len().min(4097 - buf.len());
+            buf.extend_from_slice(&bytes[..keep]);
+            Ok(())
+        })?;
+        if let State::Complete(exit) = state { break exit; }
+        terminal::wait(&child.readers(), Duration::from_millis(10))?;
+    };
+    let code = match exit.reason {
+        Reason::Deadline => 124,
+        Reason::Cancelled => 130,
+        Reason::Exited => exit.code.unwrap_or(128 + exit.signal.unwrap_or(0)),
+    };
+    Ok(Gate { code, stdout: text(&out), stderr: text(&err) })
+}
+
+fn text(bytes: &[u8]) -> String {
+    if bytes.len() <= 4096 { return String::from_utf8_lossy(bytes).into_owned(); }
+    format!("{} [truncated]", String::from_utf8_lossy(&bytes[..4096]))
+}

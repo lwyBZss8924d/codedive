@@ -1,0 +1,296 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_goals::Status;
+use codedive_json::Document;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("autonomous-{}-{name}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn session(&self) -> Session {
+        let c = Config::parse_flags(&["--autonomous-gate", "test -f ok59"]).unwrap();
+        Session::open(&self.0, c).unwrap()
+    }
+
+    fn file(&self) -> PathBuf { self.0.join("refine/revisions.json") }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn bill() -> Usage { Usage { input: 50, output: 40, children: 20 } }
+fn answer(_: &Request<'_>) -> Result<Usage> { Ok(bill()) }
+fn unexpected(_: &str, _: Duration, _: &AtomicBool) -> Result<Gate> { panic!("unexpected gate") }
+fn unused(_: &str) -> Result<(Option<Edit>, Usage)> { panic!("unexpected model call") }
+fn result(code: i32) -> Gate { Gate { code, stdout: "out\n59".into(), stderr: "err59".into() } }
+
+#[test]
+fn parse_and_control() {
+    assert!(!Config::parse_flags(&[]).unwrap().enabled);
+    for args in [
+        &["--autonomous-gate"][..], &["--autonomous-gate", " "], &["--autonomous-max-turns", "0"],
+        &["--autonomous-max-tokens", "-1"], &["--autonomous-timeout-ms", "18446744073709551616"],
+        &["--autonomous-gate-timeout-ms", "1.2"], &["--guess", "1"],
+    ] {
+        assert!(Config::parse_flags(args).is_err());
+    }
+    let dir = Folder::new("control");
+    let mut s = dir.session();
+    assert!(s.autonomous("/autonomous off").unwrap().contains("off"));
+    assert!(s.autonomous("/autonomous on now").is_err());
+    assert!(s.autonomous("/autonomous status").unwrap().contains("off"));
+    assert!(s.run("aim", "", &AtomicBool::new(false), answer, unexpected).is_err());
+    assert!(s.autonomous("/autonomous on").unwrap().contains("on"));
+    assert_eq!(s.config.gates[0], "test -f ok59");
+}
+
+#[test]
+fn every_gate_must_pass_on_the_same_turn() {
+    let dir = Folder::new("gates");
+    let mut s = dir.session();
+    s.config = Config::parse_flags(&["--autonomous", "--autonomous-gate", "first check",
+        "--autonomous-gate", "second", "--autonomous-gate-timeout-ms", "50"]).unwrap();
+    let mut calls = Vec::new();
+    let out = s.run("aim", "sys", &AtomicBool::new(false), |req| {
+        assert_eq!(req.remaining_tokens, 80_000 - 110 * (req.turn - 1));
+        if req.turn == 1 { assert!(req.continuation.is_none()); }
+        else {
+            let msg = req.continuation.unwrap();
+            assert!(msg.contains(if req.turn == 2 { "second" } else { "first check" }));
+            assert!(msg.contains("exited 8") && msg.contains("out\\n59") && msg.contains("err59"));
+        }
+        Ok(bill())
+    }, |command, time, _| {
+        assert_eq!(time, Duration::from_millis(50));
+        calls.push(command.to_string());
+        Ok(result(if matches!(calls.len(), 2 | 3) { 8 } else { 0 }))
+    }).unwrap();
+    assert_eq!(calls.join(","), "first check,second,first check,first check,second");
+    assert_eq!((out.code, out.turns, out.tokens), (0, 3, 330));
+    assert_eq!(s.engine.goal().status, Status::Completed);
+}
+
+#[test]
+fn no_gate_cannot_pass_even_with_free_turns() {
+    let dir = Folder::new("no-gate");
+    let mut s = dir.session();
+    s.config = Config::parse_flags(&["--autonomous", "--autonomous-max-turns", "2"]).unwrap();
+    let end = s.run("aim", "", &AtomicBool::new(false), |_| Ok(Usage::default()), unexpected).unwrap();
+    assert_eq!((end.code, end.turns), (2, 2));
+}
+
+#[test]
+fn tokens_include_children_and_stop_on_equality_or_overrun() {
+    let dir = Folder::new("tokens");
+    let mut s = dir.session();
+    for cap in [220, 219] {
+        s.config.max_tokens = cap;
+        let mut checks = 0;
+        let out = s.run("aim", "", &AtomicBool::new(false), answer, |_, _, _| {
+            checks += 1;
+            Ok(result(1))
+        }).unwrap();
+        assert_eq!((checks, out.code, out.turns, out.tokens), (1, 2, 2, 220));
+        assert!(out.last_failure.unwrap().contains("exited 1"));
+        assert_eq!(s.engine.goal().status, Status::BudgetExhausted);
+    }
+}
+
+#[test]
+fn late_success_is_a_time_limit() {
+    let dir = Folder::new("late");
+    let mut s = dir.session();
+    s.config.max_elapsed_ms = 250;
+    let mut runs = 0;
+    let out = s.run("aim", "", &AtomicBool::new(false), answer, |_, budget, _| {
+        assert!(budget <= Duration::from_millis(250));
+        std::thread::sleep(budget + Duration::from_millis(5));
+        runs += 1;
+        Ok(result(0))
+    }).unwrap();
+    assert_eq!((runs, out.code), (1, 2));
+    assert!(out.elapsed_ms >= 250);
+}
+
+#[test]
+fn stop_before_during_and_after_answer() {
+    let dir = Folder::new("stop");
+    let mut s = dir.session();
+    let stop = AtomicBool::new(true);
+    let out = s.run("task", "", &stop, |_| panic!("dispatched"), unexpected).unwrap();
+    assert_eq!((out.code, out.turns), (3, 0));
+    stop.store(false, Ordering::Release);
+    let out = s.run("task", "", &stop, |_| {
+        stop.store(true, Ordering::Release);
+        Ok(bill())
+    }, unexpected).unwrap();
+    assert_eq!((out.code, out.tokens), (3, 110));
+    stop.store(false, Ordering::Release);
+    let out = s.run("task", "", &stop, answer, |_, _, flag| {
+        flag.store(true, Ordering::Release);
+        Ok(result(0))
+    }).unwrap();
+    assert_eq!(out.code, 3);
+    assert_eq!(s.engine.goal().status, Status::Paused);
+}
+
+#[test]
+fn gate_or_provider_error_never_completes() {
+    let dir = Folder::new("errors");
+    let mut s = dir.session();
+    let stop = AtomicBool::new(false);
+    assert!(s.run("task", "", &stop, |_| Err(Error::other("provider")), unexpected).is_err());
+    assert_eq!(s.engine.goal().status, Status::Paused);
+    assert!(s.run("task", "", &stop, answer, |_, _, _| Err(Error::other("launch"))).is_err());
+    assert_eq!(s.engine.goal().status, Status::Paused);
+    assert_eq!(s.engine.goal().used_tokens, 110);
+}
+
+fn edit(kind: Kind, value: Option<&str>) -> Edit {
+    Edit { kind, name: "same".into(), content: value.map(str::to_string), reason: "fix repeated mistake".into() }
+}
+
+fn commit(s: &mut Session, edit: Edit) -> Result<String> {
+    s.refine("/refine", "base", &AtomicBool::new(false), |_| Ok((Some(edit), bill())))
+}
+
+fn undo(s: &mut Session) -> Result<String> {
+    s.refine("/refine undo", "base", &AtomicBool::new(false), unused)
+}
+
+#[test]
+fn explicit_only_unless_user_enabled() {
+    let dir = Folder::new("auto");
+    let mut s = dir.session();
+    let stop = AtomicBool::new(false);
+    for setting in [None, Some(Setting::User(false)), Some(Setting::Project(true))] {
+        s.auto_refine(setting, "base", &stop, unused).unwrap();
+    }
+    assert!(!dir.file().exists());
+    s.auto_refine(Some(Setting::User(true)), "base", &stop, |msg| {
+        assert!(msg.contains("base"));
+        Ok((Some(edit(Kind::Note, Some("apply me"))), bill()))
+    }).unwrap();
+    assert_eq!(s.planner.goal().turn_count, 1);
+    assert_eq!(s.planner.goal().used_tokens, 110);
+    assert!(s.system_message("base").unwrap().contains("apply me"));
+    assert!(s.refine("/refine other", "", &stop, unused).is_err());
+}
+
+#[test]
+fn replay_restores_exact_snapshots_across_three_namespaces() {
+    let dir = Folder::new("replay");
+    let mut s = dir.session();
+    let original = "𝄞\n\"first\"\r\n  ";
+    commit(&mut s, edit(Kind::Note, Some(original))).unwrap();
+    let first = s.system_message("base").unwrap();
+    commit(&mut s, edit(Kind::Skill, Some("workflow"))).unwrap();
+    commit(&mut s, edit(Kind::Child, Some("review"))).unwrap();
+    let three = s.system_message("base").unwrap();
+    assert!(three.contains("workflow") && three.contains("review"));
+    commit(&mut s, edit(Kind::Note, Some("second"))).unwrap();
+    commit(&mut s, edit(Kind::Skill, None)).unwrap();
+    assert!(!s.system_message("base").unwrap().contains("workflow"));
+    drop(s);
+    let mut s = dir.session();
+    undo(&mut s).unwrap();
+    undo(&mut s).unwrap();
+    assert_eq!(s.system_message("base").unwrap(), three);
+    let history = s.refine("/refine history", "", &AtomicBool::new(false), unused).unwrap();
+    let doc = Document::parse(&history).unwrap();
+    assert_eq!(doc.root().len(), 7);
+    assert_eq!(doc.root().at(3).unwrap().get("prior").unwrap().text().unwrap(), original);
+    assert_eq!(doc.root().at(6).unwrap().get("content").unwrap().text().unwrap(), original);
+    for row in doc.root().items() {
+        assert!(!row.get("reason").unwrap().text().unwrap().trim().is_empty());
+        assert!(row.get("prior").is_some());
+    }
+    drop(s);
+    let mut s = dir.session();
+    undo(&mut s).unwrap();
+    undo(&mut s).unwrap();
+    assert_eq!(s.system_message("base").unwrap(), first);
+    undo(&mut s).unwrap();
+    assert_eq!(s.system_message("base").unwrap(), "base");
+    assert!(undo(&mut s).is_err());
+    assert_eq!(fs::metadata(dir.file()).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn invalid_interrupted_and_empty_proposals_leave_history_intact() {
+    let dir = Folder::new("invalid");
+    let mut s = dir.session();
+    commit(&mut s, edit(Kind::Note, Some("keep"))).unwrap();
+    let before = fs::read(dir.file()).unwrap();
+    let mut proposal = edit(Kind::Note, Some("different"));
+    proposal.reason = " \n\t".into();
+    assert!(commit(&mut s, proposal).is_err());
+    assert!(commit(&mut s, edit(Kind::Note, Some("keep"))).is_err());
+    assert!(commit(&mut s, edit(Kind::Child, None)).is_err());
+    let stop = AtomicBool::new(false);
+    s.refine("/refine", "", &stop, |_| Ok((None, bill()))).unwrap();
+    assert!(s.refine("/refine", "", &stop, |_| {
+        stop.store(true, Ordering::Release);
+        Ok((Some(edit(Kind::Note, None)), bill()))
+    }).is_err());
+    assert_eq!(fs::read(dir.file()).unwrap(), before);
+}
+
+#[test]
+fn private_lock_and_bad_prior_fail_closed() {
+    let dir = Folder::new("lock");
+    let mut s = dir.session();
+    assert!(Session::open(&dir.0, Config::default()).is_err());
+    commit(&mut s, edit(Kind::Note, Some("v1"))).unwrap();
+    commit(&mut s, edit(Kind::Note, Some("v2"))).unwrap();
+    drop(s);
+    let valid = fs::read_to_string(dir.file()).unwrap();
+    let bad = valid.replace(r#""prior":"v1""#, r#""prior":"v0""#);
+    assert_ne!(valid, bad);
+    fs::write(dir.file(), &bad).unwrap();
+    assert!(Session::open(&dir.0, Config::default()).is_err());
+    assert_eq!(fs::read_to_string(dir.file()).unwrap(), bad);
+    fs::remove_file(dir.file()).unwrap();
+    symlink("goal.json", dir.file()).unwrap();
+    assert!(Session::open(&dir.0, Config::default()).is_err());
+}
+
+#[test]
+fn failed_publication_does_not_change_the_next_prompt() {
+    let dir = Folder::new("publish");
+    let mut s = dir.session();
+    fs::create_dir(dir.file()).unwrap();
+    assert!(commit(&mut s, edit(Kind::Note, Some("no"))).is_err());
+    assert_eq!(s.system_message("base").unwrap(), "base");
+    assert!(fs::read_dir(dir.0.join("refine")).unwrap()
+        .all(|r| !r.unwrap().file_name().to_string_lossy().starts_with(".refine-")));
+}
+
+#[test]
+fn full_journal_keeps_room_for_all_outstanding_undos() {
+    let dir = Folder::new("full");
+    let mut s = dir.session();
+    let mut accepted = 0;
+    let big = "\0".repeat(65_536);
+    for n in 0..12 {
+        let mut e = edit(Kind::Note, Some(&big));
+        e.name = n.to_string();
+        if commit(&mut s, e).is_err() { break; }
+        accepted += 1;
+    }
+    assert!(accepted > 0 && accepted < 12);
+    drop(s);
+    let mut s = dir.session();
+    for _ in 0..accepted { undo(&mut s).unwrap(); }
+    assert_eq!(s.system_message("base").unwrap(), "base");
+}
