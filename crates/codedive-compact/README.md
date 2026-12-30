@@ -35,7 +35,10 @@ write against disk before retrying. No old line is rewritten.
 ## Side stream
 
 Call `btw` with `/btw question` and a separate `SideProvider`. Consume `deltas`
-and call `join` outside the lock. The worker gets an owned request snapshot
+and call `join_with_usage` outside the lock. Read the completion's `answer`
+and append its optional `cost_row` through the session writer even on provider
+failure. This row totals all attempts, including tool retries. Use `join` for
+answer-only callers. The worker gets an owned request snapshot
 including the pending prompt and earlier completed side exchanges. Its provider
 streams text and returns the complete assistant row. Tool calls get local errors.
 A successful answer automatically joins the current side thread in memory.
