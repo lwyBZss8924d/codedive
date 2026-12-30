@@ -1,0 +1,173 @@
+#![dialect(Rust)]
+
+//! Bounded per-turn retry and same-model failover. A dispatch sends exactly one request.
+mod delay;
+mod failure;
+mod routes;
+
+use codedive_message::{Role, SessionRow, StopReason};
+use failure::Kind;
+use std::sync::atomic::{AtomicBool, Ordering};
+pub use delay::{Clock, RealClock, RetryDelay, MAX_DELAY_MS, retry_after_ms};
+pub use failure::Failure;
+pub use routes::{ConfigError, Route, Routes};
+
+pub const MAX_TOTAL_PROVIDER_RETRIES: u8 = 8;
+pub const MAX_REQUESTS: u8 = MAX_TOTAL_PROVIDER_RETRIES + 1;
+
+/// Reset erases only the current assistant's tentative text. Provider replaces the status label.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Provider(String),
+    Append(String),
+    Reset,
+    Retry { attempt: u8, max_attempts: u8, delay_ms: u64 },
+}
+
+pub struct Stream<'a, F> {
+    emit: &'a mut F,
+    stop: &'a AtomicBool,
+    shown: String,
+}
+
+impl<F: FnMut(Event)> Stream<'_, F> {
+    pub fn cancelled(&self) -> bool { self.stop.load(Ordering::Acquire) }
+
+    pub fn delta(&mut self, text: &str) {
+        if !text.is_empty() && !self.cancelled() {
+            self.shown.push_str(text);
+            (self.emit)(Event::Append(text.to_string()));
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.shown.is_empty() {
+            (self.emit)(Event::Reset);
+            self.shown.clear();
+        }
+    }
+
+    fn settle(&mut self, text: &str) {
+        if !text.starts_with(&self.shown) { self.clear(); }
+        if text.len() > self.shown.len() {
+            (self.emit)(Event::Append(text[self.shown.len()..].to_string()));
+        }
+    }
+}
+
+/// Ok(None) means the stream ended before a terminal event.
+pub type Attempt = Result<Option<SessionRow>, Failure>;
+
+pub struct Reply {
+    pub provider: String,
+    pub requests: u8,
+    pub row: SessionRow,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Cancelled,
+    Failed {
+        provider: String, requests: u8, status: Option<u16>, detail: String,
+        retry_after_ms: Option<u64>, too_long: bool,
+    },
+}
+
+fn terminal(row: &SessionRow) -> Result<String, Failure> {
+    let Some(message) = row.message().filter(|m| m.role() == Some(Role::Assistant)) else {
+        return Err(Failure::terminal("expected an assistant message"));
+    };
+    let text = message.text().unwrap_or_default();
+    match message.stop_reason() {
+        Some(StopReason::Stop | StopReason::Length | StopReason::ToolUse) => Ok(text),
+        None => Err(Failure::interrupted("missing stream terminator")),
+        Some(reason) => {
+            let raw = message.stop_reason_raw()
+                .or_else(|| message.value().get("stopReason").and_then(|v| v.text()))
+                .unwrap_or_default();
+            let detail = message.error_message().filter(|s| !s.is_empty())
+                .or_else(|| (!text.is_empty()).then_some(text))
+                .unwrap_or_else(|| raw.clone());
+            if reason == StopReason::Aborted { return Err(Failure::terminal(&detail)); }
+            Err(Failure::assistant(message.value(), &raw, &detail))
+        }
+    }
+}
+
+impl Routes {
+    /// The callback gets the same immutable history on every attempt. Only the winning
+    /// row may be journaled or used for tool execution.
+    pub fn run<C, F, S>(&mut self, history: &[SessionRow], stop: &AtomicBool, clock: &mut C,
+        mut emit: F, mut send: S) -> Result<Reply, Error>
+    where
+        C: Clock,
+        F: FnMut(Event),
+        S: FnMut(&Route, &[SessionRow], &mut Stream<'_, F>) -> Attempt,
+    {
+        let mut requests = 0;
+        let mut index = self.active;
+        let mut retries = 0;
+        let mut auth_retried = false;
+        let policy = &self.policy;
+        let mut stream = Stream { stop, emit: &mut emit, shown: String::new() };
+        loop {
+            if stream.cancelled() { return Err(Error::Cancelled); }
+            let route = &self.ordered[index];
+            let provider = self.redact(&route.provider);
+            if retries == 0 && !auth_retried { (stream.emit)(Event::Provider(provider.clone())); }
+            if stream.cancelled() { return Err(Error::Cancelled); }
+            // Keep the last draft visible throughout the wait, including a cancelled wait.
+            stream.clear();
+            if stream.cancelled() { return Err(Error::Cancelled); }
+            requests += 1;
+            let result = send(route, history, &mut stream);
+            let failure = match result {
+                Ok(Some(row)) => match terminal(&row) {
+                    Ok(text) => {
+                        if !stream.cancelled() || text.starts_with(&stream.shown) {
+                            stream.settle(&text);
+                        }
+                        self.active = index;
+                        return Ok(Reply { provider, requests, row });
+                    }
+                    Err(error) => error,
+                },
+                Ok(None) => Failure::interrupted("incomplete provider stream"),
+                Err(error) => error,
+            };
+            if stream.cancelled() { return Err(Error::Cancelled); }
+            let auth = failure.kind == Kind::Auth;
+            let delay = policy.delay(if auth { 0 } else { retries },
+                failure.retry_after_ms.unwrap_or(0), clock.jitter_percent());
+            let switch = match failure.kind {
+                Kind::Auth => auth_retried,
+                Kind::Transient => retries >= policy.retries,
+                _ => true,
+            } || matches!(delay, RetryDelay::ExceedsCap { .. });
+            if !policy.enabled || requests == MAX_REQUESTS
+                || matches!(failure.kind, Kind::TooLong | Kind::Permanent)
+                || (switch && (!policy.failover || index + 1 == self.ordered.len())) {
+                return Err(Error::Failed { provider, requests, status: failure.status,
+                    detail: self.redact(&failure.detail), retry_after_ms: failure.retry_after_ms,
+                    too_long: failure.kind == Kind::TooLong });
+            }
+            let delay_ms = if switch {
+                index += 1;
+                retries = 0;
+                auth_retried = false;
+                0
+            } else {
+                if auth { auth_retried = true; } else { retries += 1; }
+                let RetryDelay::Wait { delay_ms } = delay else { unreachable!() };
+                delay_ms
+            };
+            let max_attempts = if policy.failover { MAX_TOTAL_PROVIDER_RETRIES }
+                else { policy.retries.max(requests) };
+            (stream.emit)(Event::Retry { attempt: requests, max_attempts, delay_ms });
+            if !delay::wait(clock, stop, delay_ms) { return Err(Error::Cancelled); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
