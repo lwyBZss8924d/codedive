@@ -3,7 +3,7 @@
 use codedive_json::{Document, Kind, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigError { InvalidCatalog, UnknownPrimary, MissingModel, InvalidEndpoint, MissingCredential }
+pub enum ConfigError { InvalidCatalog, UnknownPrimary, MissingModel, InvalidEndpoint, MissingCredential, InvalidSettings }
 
 // No Debug on routes or credentials.
 pub struct Route {
@@ -20,8 +20,41 @@ impl Route {
 
 pub struct Routes {
     pub(super) ordered: Vec<Route>,
-    pub(super) retries: u8,
+    pub(super) active: usize,
+    pub(super) policy: Policy,
     secrets: Vec<String>,
+}
+
+pub(super) struct Policy {
+    pub enabled: bool,
+    pub failover: bool,
+    pub retries: u8,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub max_retry_delay_ms: u64,
+}
+
+impl Policy {
+    fn new(failover: bool) -> Self {
+        Self {
+            enabled: true, failover, retries: 3,
+            base_delay_ms: if failover { 1000 } else { 2000 },
+            max_delay_ms: if failover { 30_000 } else { u64::MAX },
+            max_retry_delay_ms: crate::MAX_DELAY_MS,
+        }
+    }
+}
+
+fn setting<'a>(parent: Option<Value<'a>>, key: &str) -> Option<Value<'a>> {
+    parent?.get(key).filter(|v| v.kind() != Kind::Null)
+}
+
+fn millis(value: Option<Value<'_>>, default: u64) -> Result<u64, ConfigError> {
+    value.map_or(Ok(default), |v| v.unsigned().ok_or(ConfigError::InvalidSettings))
+}
+
+fn enabled(value: Option<Value<'_>>) -> Result<bool, ConfigError> {
+    setting(value, "enabled").map_or(Ok(true), |v| v.boolean().ok_or(ConfigError::InvalidSettings))
 }
 
 fn visible(s: &str) -> bool {
@@ -32,11 +65,11 @@ fn valid_base(url: &str) -> bool {
     if !visible(url) || url.contains(['?', '#', '@', '\\']) { return false; }
     let Some((scheme, rest)) = url.split_once("://") else { return false; };
     let authority = rest.split('/').next().unwrap_or("");
-    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+    let port = if let Some(ip) = authority.strip_prefix('[') {
         let Some((addr, suffix)) = ip.split_once(']') else { return false; };
         if addr.parse::<std::net::Ipv6Addr>().is_err() { return false; }
-        if suffix.is_empty() { (addr, None) }
-        else if let Some(port) = suffix.strip_prefix(':') { (addr, Some(port)) }
+        if suffix.is_empty() { None }
+        else if let Some(port) = suffix.strip_prefix(':') { Some(port) }
         else { return false; }
     } else {
         let (name, port) = match authority.split_once(':') {
@@ -44,13 +77,13 @@ fn valid_base(url: &str) -> bool {
             None => (authority, None),
         };
         if !name.split('.').all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
-            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) { return false; }
-        (name, port)
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))) { return false; }
+        port
     };
     if let Some(port) = port {
         if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().unwrap_or(0) == 0 { return false; }
     }
-    scheme == "https" || (scheme == "http" && matches!(host, "127.0.0.1" | "::1" | "localhost"))
+    matches!(scheme, "http" | "https")
 }
 
 fn route(entry: Value<'_>, provider: &str, model: &str) -> Result<Route, ConfigError> {
@@ -91,15 +124,47 @@ impl Routes {
             }
         }
         secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        Ok(Self { ordered, retries: 3, secrets })
+        let policy = Policy::new(ordered.len() > 1);
+        Ok(Self { ordered, active: 0, policy, secrets })
     }
 
     pub fn candidates(&self) -> &[Route] { &self.ordered }
 
     pub fn with_max_retries(mut self, retries: u8) -> Self {
-        self.retries = retries.min(3);
+        self.policy.retries = retries.min(crate::MAX_REQUESTS - 1);
         self
     }
+
+    /// Apply the resolved settings document when starting a session.
+    pub fn with_settings(mut self, source: &str) -> Result<Self, ConfigError> {
+        let doc = Document::parse(source).map_err(|_| ConfigError::InvalidSettings)?;
+        let root = Some(doc.root());
+        let retry = setting(root, "retry");
+        let provider = setting(retry, "provider");
+        let backup = setting(retry, "failover");
+        for object in [root, retry, provider, backup].into_iter().flatten() {
+            if object.kind() != Kind::Object { return Err(ConfigError::InvalidSettings); }
+        }
+        let failover = self.ordered.len() > 1 && enabled(backup)?;
+        let mut policy = Policy::new(failover);
+        let ladder = if failover { backup } else { retry };
+        policy.enabled = enabled(retry)?;
+        policy.retries = millis(setting(ladder, "maxRetries"), 3)?.min(u64::from(crate::MAX_REQUESTS - 1)) as u8;
+        policy.base_delay_ms = millis(setting(ladder, "baseDelayMs"), policy.base_delay_ms)?;
+        if failover {
+            policy.max_delay_ms = millis(setting(backup, "maxDelayMs"), policy.max_delay_ms)?;
+        }
+        let cap = setting(provider, "maxRetryDelayMs")
+            .or_else(|| setting(provider, "maxDelayMs"))
+            .or_else(|| setting(retry, "maxDelayMs"));
+        policy.max_retry_delay_ms = millis(cap, policy.max_retry_delay_ms)?;
+        self.policy = policy;
+        self.restart();
+        Ok(self)
+    }
+
+    /// A new user prompt starts on the primary. Tool rounds keep the successful provider.
+    pub fn restart(&mut self) { self.active = 0; }
 
     pub(super) fn redact(&self, text: &str) -> String {
         let mut clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();

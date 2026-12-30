@@ -1,71 +1,119 @@
 #![dialect(Rust)]
 
-use codedive_json::Document;
-use crate::{MAX_DELAY_MS, retry_after_ms};
+use codedive_json::{Document, Value};
+use crate::retry_after_ms;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind { Transient, Auth, Exhausted, Permanent, TooLong }
 
 // The raw provider detail stays private until the route table can redact it.
 pub struct Failure {
     pub(super) detail: String,
     pub(super) status: Option<u16>,
-    pub(super) floor_ms: u64,
-    transient: bool,
+    pub(super) kind: Kind,
+    pub retry_after_ms: Option<u64>,
 }
 
-fn permanent(code: &str, text: &str) -> bool {
-    let code = code.to_ascii_lowercase();
-    if matches!(code.as_str(),
-        "invalid_request_error" | "invalid_api_key" | "authentication_error" | "permission_denied" |
-        "quota_exceeded" | "quota_exhausted" | "insufficient_quota" | "servicequotaexceededexception" |
-        "insufficient_credits" | "insufficient_balance" | "billing_exhausted" | "usage_limit_reached" |
-        "usage_not_included" | "billing_hard_limit_reached" | "billing_not_active" | "payment_required" |
-        "content_filter" | "content_filter_error" | "content_policy_violation" |
-        "safety" | "safety_refusal" | "refusal" | "refused" | "blocked") {
-        return true;
+fn overflow(text: &str) -> bool {
+    if text.contains("rate limit") || text.contains("too many requests")
+        || text.starts_with("throttling error:") || text.starts_with("service unavailable:") {
+        return false;
     }
-    let lower = text.to_ascii_lowercase();
-    ["insufficient_quota", "insufficient quota", "exceeded your current quota", "quota exhausted",
-        "quota exceeded", "billing hard limit", "billing_hard_limit", "billing not active",
-        "billing exhausted", "insufficient balance", "insufficient credits", "credit balance is too low",
-        "payment required", "out of credits",
-        "content filter", "content_filter", "content policy", "safety refusal", "request refused"]
-        .iter().any(|s| lower.contains(s))
+    let text = text.replace('_', " ");
+    ["prompt is too long", "prompt too long", "input is too long for requested model",
+        "exceeds the context window", "context window exceeded", "context window exceeds limit",
+        "maximum prompt length is ", "reduce the length of the messages", "maximum context length",
+        "exceeds the available context size", "greater than the context length",
+        "exceeded model token limit", "combined input and output tokens", "reduce the input length",
+        "context length exceeded", "too many tokens", "token limit exceeded", "request too large",
+        "request body too large", "request entity too large", "request body is too large",
+        "request entity is too large", "exceeds the body size limit", "payload too large",
+        "api error (413):", "400 (no body)", "400 status code (no body)"]
+        .iter().any(|s| text.contains(s))
+        || text.starts_with("413 ") || text.starts_with("413:")
+        || (text.contains("input token count") && text.contains("exceeds the maximum"))
+        || (text.contains("accepts at most ") && text.contains(" combined"))
+        || text.split_once("exceeds the limit of ").is_some_and(|(_, n)| n.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-fn retry_code(code: &str) -> bool {
-    matches!(code.to_ascii_lowercase().as_str(), "rate_limit_exceeded" | "rate_limit_error" |
-        "timeout" | "timeout_error" | "server_error" | "api_error" | "overloaded_error" |
-        "service_unavailable" | "throttlingexception" | "modelstreamerrorexception" |
-        "modeltimeoutexception" | "modelnotreadyexception" | "internalserverexception" |
-        "serviceunavailableexception")
+fn classify(status: Option<u16>, codes: &[String], detail: &str) -> Kind {
+    use Kind::*;
+    let lower = detail.trim().to_ascii_lowercase();
+    let text = if lower.starts_with('<') { "" } else { lower.as_str() };
+    let has = |names: &[&str]| names.contains(&text) || codes.iter().any(|c| names.contains(&c.as_str()));
+    if status == Some(413) || overflow(text) || codes.iter().any(|c| overflow(c)) { return TooLong; }
+    if status == Some(404) && text.contains("no endpoints found that support tool use") {
+        return Permanent;
+    }
+    if matches!(status, Some(402 | 403)) || has(&["refusal", "refused", "permission", "permission_denied",
+        "safety", "safety_refusal", "content_filter", "content_filter_error", "content_policy_violation",
+        "blocked", "payment_required", "agent_lifecycle_failure", "aborted"])
+        || ["content filter", "content policy", "safety refusal", "request refused", "payment required"]
+            .iter().any(|s| text.contains(s)) {
+        return Permanent;
+    }
+    if status == Some(401) || has(&["auth", "authentication_error", "invalid_api_key"]) { return Auth; }
+    if has(&["quota_exhausted", "insufficient_quota", "insufficient_credits", "insufficient_balance",
+        "billing_exhausted", "usage_limit_reached", "usage_not_included", "billing_hard_limit_reached",
+        "billing_not_active"])
+        || ["insufficient_quota", "insufficient quota", "exceeded your current quota", "quota exhausted",
+            "billing hard limit", "billing_hard_limit", "billing not active", "billing exhausted",
+            "insufficient balance", "insufficient credits", "credit balance is too low", "out of credits"]
+            .iter().any(|s| text.contains(s)) {
+        return Exhausted;
+    }
+    if status == Some(400) || (status != Some(404) && has(&["invalid_request", "invalid_request_error"])) {
+        return Permanent;
+    }
+    Transient
 }
 
 impl Failure {
-    pub fn retryable(&self) -> bool { self.transient }
+    pub fn retryable(&self) -> bool { matches!(self.kind, Kind::Transient | Kind::Auth) }
 
     pub fn terminal(detail: &str) -> Self {
-        Self { detail: detail.to_string(), status: None, floor_ms: 0, transient: false }
+        let kind = if overflow(&detail.to_ascii_lowercase()) { Kind::TooLong } else { Kind::Permanent };
+        Self { detail: detail.to_string(), status: None, retry_after_ms: None, kind }
     }
 
     /// For transport failures such as premature EOF, timeout or a socket reset.
-    pub fn interrupted(detail: &str) -> Self {
-        Self { transient: !permanent("", detail), ..Self::terminal(detail) }
-    }
+    pub fn interrupted(detail: &str) -> Self { Self::stream("", detail) }
 
     pub fn with_retry_after(mut self, ms: u64) -> Self {
-        self.floor_ms = self.floor_ms.max(ms.min(MAX_DELAY_MS));
+        self.retry_after_ms = self.retry_after_ms.max(Some(ms));
         self
     }
 
-    /// A decoded provider error event. Unknown codes fail closed.
+    /// A decoded provider error event. Unrecognized failures use the bounded ladder.
     pub fn stream(code: &str, message: &str) -> Self {
-        let text = if message.is_empty() { code } else { message };
-        Self { transient: retry_code(code) && !permanent(code, text), ..Self::terminal(text) }
+        let detail = if message.is_empty() { code } else { message }.to_string();
+        let status = code.parse::<u16>().ok().filter(|s| (400..600).contains(s));
+        let kind = classify(status, &[code.to_ascii_lowercase()], &detail);
+        Self { detail, status, retry_after_ms: None, kind }
+    }
+
+    pub(super) fn assistant(message: Value<'_>, raw: &str, detail: &str) -> Self {
+        let mut failure = Self::stream(raw, detail);
+        if let Some(diagnostics) = message.get("diagnostics") {
+            for item in diagnostics.items() {
+                let name = item.get("type").or_else(|| item.get("kind")).and_then(|v| v.text());
+                if name.as_deref() == Some("agent_lifecycle_failure") { return Self::terminal(detail); }
+                if name.as_deref() != Some("provider_stream_failure") { continue; }
+                let Some(info) = item.get("details") else { continue; };
+                failure.status = info.get("status").and_then(|v| v.unsigned())
+                    .and_then(|n| u16::try_from(n).ok()).or(failure.status);
+                failure.retry_after_ms = info.get("retryAfterMs").and_then(|v| v.unsigned());
+                let code = info.get("kind").and_then(|v| v.text()).unwrap_or_default();
+                failure.kind = classify(failure.status, &[code.to_ascii_lowercase(), raw.to_ascii_lowercase()], detail);
+            }
+        }
+        failure
     }
 
     /// Use the receipt's Unix time for a date header. Subsequent waits are monotonic.
     pub fn http(status: u16, headers: &[(&str, &str)], body: &[u8], unix_ms: u64) -> Self {
         let mut detail;
-        let mut blocked = false;
+        let mut codes = Vec::new();
         if let Ok(doc) = Document::parse_bytes(body) {
             let root = doc.root();
             let err = root.get("error").unwrap_or(root);
@@ -76,7 +124,7 @@ impl Failure {
             for obj in [err, root] {
                 for key in ["code", "type", "__type", "status"] {
                     if let Some(code) = obj.get(key).and_then(|v| v.text()) {
-                        blocked |= permanent(&code, "");
+                        codes.push(code.to_ascii_lowercase());
                         if detail.is_empty() { detail = code; }
                     }
                 }
@@ -85,7 +133,9 @@ impl Failure {
             detail = String::from_utf8_lossy(body).into_owned();
         }
         if detail.trim().is_empty() { detail = format!("HTTP {status}"); }
-        let transient = matches!(status, 408 | 409 | 429 | 500..=599) && !blocked && !permanent(detail.trim(), &detail);
-        Self { detail, status: Some(status), floor_ms: retry_after_ms(headers, unix_ms).unwrap_or(0), transient }
+        let html = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type")
+            && v.trim().to_ascii_lowercase().starts_with("text/html"));
+        let kind = classify(Some(status), &codes, if html { "" } else { &detail });
+        Self { detail, status: Some(status), retry_after_ms: retry_after_ms(headers, unix_ms), kind }
     }
 }

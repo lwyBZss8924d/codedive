@@ -6,12 +6,14 @@ mod failure;
 mod routes;
 
 use codedive_message::{Role, SessionRow, StopReason};
+use failure::Kind;
 use std::sync::atomic::{AtomicBool, Ordering};
-pub use delay::{Clock, RealClock, MAX_DELAY_MS, retry_after_ms};
+pub use delay::{Clock, RealClock, RetryDelay, MAX_DELAY_MS, retry_after_ms};
 pub use failure::Failure;
 pub use routes::{ConfigError, Route, Routes};
 
-pub const MAX_REQUESTS: u8 = 8;
+pub const MAX_TOTAL_PROVIDER_RETRIES: u8 = 8;
+pub const MAX_REQUESTS: u8 = MAX_TOTAL_PROVIDER_RETRIES + 1;
 
 /// Reset erases only the current assistant's tentative text. Provider replaces the status label.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,7 +21,7 @@ pub enum Event {
     Provider(String),
     Append(String),
     Reset,
-    Wait(u64),
+    Retry { attempt: u8, max_attempts: u8, delay_ms: u64 },
 }
 
 pub struct Stream<'a, F> {
@@ -65,7 +67,10 @@ pub struct Reply {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Cancelled,
-    Failed { provider: String, requests: u8, status: Option<u16>, detail: String },
+    Failed {
+        provider: String, requests: u8, status: Option<u16>, detail: String,
+        retry_after_ms: Option<u64>, too_long: bool,
+    },
 }
 
 fn terminal(row: &SessionRow) -> Result<String, Failure> {
@@ -76,13 +81,15 @@ fn terminal(row: &SessionRow) -> Result<String, Failure> {
     match message.stop_reason() {
         Some(StopReason::Stop | StopReason::Length | StopReason::ToolUse) => Ok(text),
         None => Err(Failure::interrupted("missing stream terminator")),
-        Some(_) => {
+        Some(reason) => {
+            let raw = message.stop_reason_raw()
+                .or_else(|| message.value().get("stopReason").and_then(|v| v.text()))
+                .unwrap_or_default();
             let detail = message.error_message().filter(|s| !s.is_empty())
                 .or_else(|| (!text.is_empty()).then_some(text))
-                .or_else(|| message.stop_reason_raw())
-                .or_else(|| message.value().get("stopReason").and_then(|v| v.text()))
-                .unwrap_or_else(|| "provider rejected request".to_string());
-            Err(Failure::terminal(&detail))
+                .unwrap_or_else(|| raw.clone());
+            if reason == StopReason::Aborted { return Err(Failure::terminal(&detail)); }
+            Err(Failure::assistant(message.value(), &raw, &detail))
         }
     }
 }
@@ -90,7 +97,7 @@ fn terminal(row: &SessionRow) -> Result<String, Failure> {
 impl Routes {
     /// The callback gets the same immutable history on every attempt. Only the winning
     /// row may be journaled or used for tool execution.
-    pub fn run<C, F, S>(&self, history: &[SessionRow], stop: &AtomicBool, clock: &mut C,
+    pub fn run<C, F, S>(&mut self, history: &[SessionRow], stop: &AtomicBool, clock: &mut C,
         mut emit: F, mut send: S) -> Result<Reply, Error>
     where
         C: Clock,
@@ -98,25 +105,29 @@ impl Routes {
         S: FnMut(&Route, &[SessionRow], &mut Stream<'_, F>) -> Attempt,
     {
         let mut requests = 0;
-        let mut index = 0;
+        let mut index = self.active;
         let mut retries = 0;
+        let mut auth_retried = false;
+        let policy = &self.policy;
+        let mut stream = Stream { stop, emit: &mut emit, shown: String::new() };
         loop {
-            if stop.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+            if stream.cancelled() { return Err(Error::Cancelled); }
             let route = &self.ordered[index];
             let provider = self.redact(&route.provider);
-            if retries == 0 { emit(Event::Provider(provider.clone())); }
-            let mut stream = Stream { stop, emit: &mut emit, shown: String::new() };
+            if retries == 0 && !auth_retried { (stream.emit)(Event::Provider(provider.clone())); }
+            if stream.cancelled() { return Err(Error::Cancelled); }
+            // Keep the last draft visible throughout the wait, including a cancelled wait.
+            stream.clear();
             if stream.cancelled() { return Err(Error::Cancelled); }
             requests += 1;
             let result = send(route, history, &mut stream);
-            if stream.cancelled() {
-                stream.clear();
-                return Err(Error::Cancelled);
-            }
             let failure = match result {
                 Ok(Some(row)) => match terminal(&row) {
                     Ok(text) => {
-                        stream.settle(&text);
+                        if !stream.cancelled() || text.starts_with(&stream.shown) {
+                            stream.settle(&text);
+                        }
+                        self.active = index;
                         return Ok(Reply { provider, requests, row });
                     }
                     Err(error) => error,
@@ -124,25 +135,36 @@ impl Routes {
                 Ok(None) => Failure::interrupted("incomplete provider stream"),
                 Err(error) => error,
             };
-            stream.clear();
-            let switch = retries == self.retries;
-            if !failure.retryable() || requests == MAX_REQUESTS || (switch && index + 1 == self.ordered.len()) {
+            if stream.cancelled() { return Err(Error::Cancelled); }
+            let auth = failure.kind == Kind::Auth;
+            let delay = policy.delay(if auth { 0 } else { retries },
+                failure.retry_after_ms.unwrap_or(0), clock.jitter_percent());
+            let switch = match failure.kind {
+                Kind::Auth => auth_retried,
+                Kind::Transient => retries >= policy.retries,
+                _ => true,
+            } || matches!(delay, RetryDelay::ExceedsCap { .. });
+            if !policy.enabled || requests == MAX_REQUESTS
+                || matches!(failure.kind, Kind::TooLong | Kind::Permanent)
+                || (switch && (!policy.failover || index + 1 == self.ordered.len())) {
                 return Err(Error::Failed { provider, requests, status: failure.status,
-                    detail: self.redact(&failure.detail) });
+                    detail: self.redact(&failure.detail), retry_after_ms: failure.retry_after_ms,
+                    too_long: failure.kind == Kind::TooLong });
             }
-            let backoff = if switch {
+            let delay_ms = if switch {
                 index += 1;
                 retries = 0;
+                auth_retried = false;
                 0
             } else {
-                retries += 1;
-                1000u64 << retries
+                if auth { auth_retried = true; } else { retries += 1; }
+                let RetryDelay::Wait { delay_ms } = delay else { unreachable!() };
+                delay_ms
             };
-            let ms = backoff.max(failure.floor_ms);
-            if ms > 0 {
-                emit(Event::Wait(ms));
-                if !delay::wait(clock, stop, ms) { return Err(Error::Cancelled); }
-            }
+            let max_attempts = if policy.failover { MAX_TOTAL_PROVIDER_RETRIES }
+                else { policy.retries.max(requests) };
+            (stream.emit)(Event::Retry { attempt: requests, max_attempts, delay_ms });
+            if !delay::wait(clock, stop, delay_ms) { return Err(Error::Cancelled); }
         }
     }
 }
