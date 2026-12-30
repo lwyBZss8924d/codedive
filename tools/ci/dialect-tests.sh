@@ -7,9 +7,7 @@ cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
-if [[ $(uname -sm) == "Linux x86_64" ]]; then
-    bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
-fi
+bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
 for unit in json message session cli; do
     src=crates/codedive-$unit/src
@@ -34,16 +32,25 @@ for unit in json message session cli; do
         args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
     fi
     if [[ $unit == cli ]]; then
-        args+=(--extern "codedive_session=$scratch/libcodedive_session.rlib" -L "dependency=$scratch")
+        args+=(--extern "codedive_session=$scratch/libcodedive_session.rlib"
+               --extern "codedive_sys=$scratch/libcodedive_sys.rlib" -L "dependency=$scratch")
     fi
     if [[ $unit == cli ]]; then
-        rustc "+$toolchain" "${args[@]}" -o "$scratch/print-control"
+        if [[ $(uname -sm) == "Linux x86_64" ]]; then
+            rustc "+$toolchain" "${args[@]}" -o "$scratch/print-control"
+        else
+            rustc "+$toolchain" "${args[@]}" --emit metadata -o "$scratch/print-control.rmeta"
+        fi
     else
         rustc "+$toolchain" "${args[@]}" --crate-type lib -o "$scratch/lib$name.rlib"
     fi
     rustc "+$toolchain" "${args[@]}" --test -o "$scratch/test-$unit"
     "$scratch/test-$unit" --nocapture
 done
+if [[ $(uname -sm) != "Linux x86_64" ]]; then
+    echo "Executable CLI controls require Linux x86-64."
+    exit 0
+fi
 bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
 if [[ $(uname -s) == Linux ]]; then
@@ -51,4 +58,6 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/lease.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/recovery.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/durability.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/events.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/queue.ts "$scratch/print-control"
 fi

@@ -1,0 +1,255 @@
+//! Per-session turn state. A queued turn has its own identity even if
+//! it repeats the text of an earlier turn. Only a completed file sync
+//! produces the durable completion event.
+
+use crate::config::Settings;
+use crate::transport;
+use crate::turn::{Feed, Reply, Update};
+use codedive_json::{Document, Kind, quote};
+use codedive_session::{Assistant, Session};
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const QUEUE: usize = 32;
+const RETRY: Duration = Duration::from_millis(250);
+
+pub type Line = Arc<Vec<u8>>;
+
+pub fn line(body: String) -> Line {
+    let mut bytes = body.into_bytes();
+    bytes.push(b'\n');
+    Arc::new(bytes)
+}
+
+pub fn failure(message: &str) -> Line {
+    line(format!("{{\"type\":\"error\",\"message\":{}}}", quote(message)))
+}
+
+struct Prompt { id: u64, text: String }
+
+pub struct Chat {
+    pub id: String,
+    settings: Arc<Settings>,
+    log: Session,
+    queue: VecDeque<Prompt>,
+    next: u64,
+    current: u64,
+    prompt: String,
+    text: String,
+    sequence: u64,
+    completed: u64,
+    last_error: Option<String>,
+    pub events: Vec<Line>,
+    feed: Option<Feed>,
+    saving: Option<Reply>,
+    retry: Option<Instant>,
+    warning: Option<String>,
+    pub closing: bool,
+}
+
+impl Chat {
+    pub fn new(settings: Settings, log: Session) -> io::Result<Self> {
+        let id = log.path().file_stem().and_then(|s| s.to_str())
+                    .ok_or_else(|| io::Error::other("invalid session file name"))?.to_string();
+        Ok(Self {
+            id, settings: Arc::new(settings), log, queue: VecDeque::new(), next: 1,
+            current: 0, prompt: String::new(), text: String::new(), sequence: 0,
+            completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None,
+            warning: None, closing: false,
+        })
+    }
+
+    pub fn fd(&self) -> i32 { self.feed.as_ref().map_or(-1, Feed::fd) }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.retry.or_else(|| self.saving.as_ref().map(|_| Instant::now()))
+    }
+
+    fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() }
+
+    pub fn snapshot(&self) -> Line {
+        let state = if self.saving.is_some() { "saving" }
+            else if self.feed.is_some() { "running" } else { "idle" };
+        let warning = self.warning.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
+        let error = self.last_error.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
+        line(format!(concat!("{{\"type\":\"snapshot\",\"seq\":{},\"id\":{},\"pid\":{},",
+            "\"completedSeq\":{},\"lastError\":{},",
+            "\"state\":\"{}\",\"turn\":{},\"queued\":{},\"model\":{},",
+            "\"prompt\":{},\"text\":{},\"warning\":{}}}"),
+            self.sequence, quote(&self.id), std::process::id(), self.completed, error, state,
+            self.current, self.queue.len(),
+            quote(&self.settings.model), quote(&self.prompt), quote(&self.text), warning))
+    }
+
+    fn emit(&mut self, kind: &str, turn: u64, fields: &str) {
+        self.sequence += 1;
+        self.events.push(line(format!("{{\"type\":\"{}\",\"seq\":{},\"turn\":{}{}}}",
+                                      kind, self.sequence, turn, fields)));
+    }
+
+    fn warn(&mut self, reason: &str) {
+        if self.warning.as_deref() == Some(reason) { return; }
+        let _ = writeln!(io::stderr(), "codedive: {}", reason);
+        self.warning = Some(reason.to_string());
+        self.emit("warning", self.current, &format!(",\"message\":{}", quote(reason)));
+    }
+
+    pub fn request(&mut self, raw: &[u8]) -> io::Result<Line> {
+        let doc = Document::parse_bytes(raw).map_err(|_| io::Error::other("invalid JSON request"))?;
+        let req = doc.root();
+        if req.kind() != Kind::Object { return Err(io::Error::other("expected JSON command object")); }
+        let mut seen = 0u8;
+        for (key, _) in req.members() {
+            let bit = match key.as_str() {
+                "type" => 1, "turn" => 2, "model" => 4, "text" => 8,
+                _ => return Err(io::Error::other("unknown command field")),
+            };
+            if seen & bit != 0 { return Err(io::Error::other("duplicate command field")); }
+            seen |= bit;
+        }
+        match req.get("type").and_then(|v| v.text()).as_deref() {
+            Some("prompt") => {
+                let text = req.get("text").and_then(|v| v.text()).filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| io::Error::other("empty prompt"))?;
+                self.admit(text)
+            }
+            Some("cancel") => {
+                let id = req.get("turn").and_then(|v| v.unsigned())
+                    .ok_or_else(|| io::Error::other("cancel requires a turn number"))?;
+                if let Some(source) = self.feed.as_ref().filter(|_| id == self.current) {
+                    source.cancel();
+                } else if let Some(index) = self.queue.iter().position(|p| p.id == id) {
+                    self.queue.remove(index);
+                    self.emit("cancelled", id, "");
+                } else {
+                    return Err(io::Error::other("no such active or queued turn"));
+                }
+                Ok(line(format!("{{\"type\":\"cancelling\",\"turn\":{}}}", id)))
+            }
+            Some("model") => {
+                if req.get("model").and_then(|v| v.text()).as_deref() != Some(self.settings.model.as_str()) {
+                    return Err(io::Error::other("unknown model for this session"));
+                }
+                Ok(line(format!("{{\"type\":\"model\",\"model\":{}}}", quote(&self.settings.model))))
+            }
+            Some("shutdown") => {
+                if !self.idle() || !self.queue.is_empty() { return Err(io::Error::other("session has pending work")); }
+                self.closing = true;
+                Ok(line(String::from("{\"type\":\"closing\"}")))
+            }
+            _ => Err(io::Error::other("unknown session command")),
+        }
+    }
+
+    fn admit(&mut self, text: String) -> io::Result<Line> {
+        if self.closing { return Err(io::Error::other("session closing")); }
+        if !self.settings.key.is_empty() && text.contains(self.settings.key.as_str()) {
+            return Err(io::Error::other("request content includes the configured credential"));
+        }
+        if let Some(reason) = &self.warning { return Err(io::Error::other(reason.clone())); }
+        if self.queue.len() >= QUEUE { return Err(io::Error::other("session prompt queue is full")); }
+        let id = self.next;
+        let prompt = Prompt { id, text };
+        let kind = if self.idle() && self.queue.is_empty() {
+            self.launch(&prompt)?;
+            "accepted"
+        } else {
+            // A queue position is not a durable append. Check the same
+            // request policy before retaining any prompt in memory.
+            codedive_sys::require_space(self.log.storage_fd())?;
+            transport::prepare(&self.settings, self.log.context(), &quote(&prompt.text))?;
+            self.queue.push_back(prompt);
+            self.emit("waiting", id, "");
+            "queued"
+        };
+        self.next += 1;
+        Ok(line(format!("{{\"type\":\"{}\",\"turn\":{}}}", kind, id)))
+    }
+
+    fn launch(&mut self, prompt: &Prompt) -> io::Result<()> {
+        codedive_sys::require_space(self.log.storage_fd())?;
+        let content = quote(&prompt.text);
+        let body = transport::prepare(&self.settings, self.log.context(), &content)?;
+        self.log.admit(&content)?;
+        self.current = prompt.id;
+        self.prompt = prompt.text.clone();
+        self.text.clear();
+        self.emit("start", prompt.id, &format!(",\"prompt\":{}", content));
+        match Feed::start(self.settings.clone(), body) {
+            Ok(feed) => self.feed = Some(feed),
+            Err(e) => self.saving = Some(Reply::failed(&e.to_string())),
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self) {
+        while self.idle() {
+            let Some(prompt) = self.queue.pop_front() else { break; };
+            if let Err(error) = self.launch(&prompt) {
+                self.emit("refused", prompt.id, &format!(",\"message\":{}", quote(&error.to_string())));
+            }
+        }
+    }
+
+    fn persist(&mut self) -> io::Result<()> {
+        if self.log.needs_flush() { return self.log.flush(); }
+        let Some(reply) = &self.saving else { return Ok(()); };
+        self.log.push_answer(&Assistant {
+            provider: &self.settings.provider, model: &self.settings.model,
+            text: &self.text, thinking: &reply.thinking, usage: reply.usage.as_deref(),
+            truncated: reply.truncated, error: reply.error.as_deref(),
+        })
+    }
+
+    fn consume(&mut self) -> io::Result<()> {
+        let Some(feed) = &mut self.feed else { return Ok(()); };
+        match feed.read()? {
+            Update::Wait => {}
+            Update::Text(text) => {
+                if !text.is_empty() {
+                    self.text.push_str(&text);
+                    self.emit("delta", self.current, &format!(",\"text\":{}", quote(&text)));
+                    if self.warning.is_none() {
+                        if let Err(error) = self.log.draft(&self.text) { self.warn(&error.to_string()); }
+                    }
+                }
+            }
+            Update::End(reply) => {
+                self.feed = None;
+                self.saving = Some(if reply.error.is_none() && reply.text != self.text {
+                    Reply::failed("incomplete provider worker stream")
+                } else { reply });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tick(&mut self, readable: bool) -> io::Result<()> {
+        if readable {
+            if let Err(e) = self.consume() {
+                if let Some(feed) = self.feed.take() { feed.cancel(); }
+                self.saving = Some(Reply::failed(&e.to_string()));
+            }
+        }
+        if self.retry.is_some_and(|time| time > Instant::now()) { return Ok(()); }
+        while self.saving.is_some() {
+            if let Err(e) = self.persist() {
+                self.warn(&e.to_string());
+                self.retry = Some(Instant::now() + RETRY);
+                return Ok(());
+            }
+            self.warning = None;
+            self.retry = None;
+            let reply = self.saving.take().ok_or_else(|| io::Error::other("missing completed answer"))?;
+            let error = reply.error.as_ref().map_or_else(|| String::from("null"), |s| quote(s));
+            self.emit("done", self.current, &format!(",\"saved\":true,\"error\":{},\"truncated\":{}",
+                                                    error, reply.truncated));
+            self.completed = self.sequence;
+            self.last_error = reply.error;
+            self.log.refresh()?;
+            self.advance();
+        }
+        Ok(())
+    }
+}

@@ -45,8 +45,15 @@ async function firstLine(stream: ReadableStream<Uint8Array>) {
 
 async function invoke(args: string[], input?: string, earlyClose = false, timeout?: number) {
   const command = args.includes("-p") ? ["--no-session", ...args] : args;
+  const variables: Record<string, string> = { ...env, FIXTURE_CREDENTIAL: marker };
+  // The Codedive adapter supplies just one explicit directory.
+  if (args.includes("PROMPT57")) {
+    delete variables.CODEDIVE_HOME;
+    delete variables.PRIME_AGENT_CODING_AGENT_DIR;
+    variables.CODEDIVE_STATE_DIR = home;
+  }
   const child = Bun.spawn([binary, ...command], {
-    cwd: project, env: { ...env, FIXTURE_CREDENTIAL: marker },
+    cwd: project, env: variables,
     stdin: input === undefined ? "ignore" : new Blob([input]),
     stdout: "pipe", stderr: "pipe",
   });

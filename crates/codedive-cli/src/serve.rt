@@ -1,0 +1,187 @@
+//! One local socket for a leased session. The file lease is already
+//! held when the socket is created and outlives its removal.
+
+use crate::chat::{self, Chat, Line};
+use crate::config;
+use crate::peer::Peer;
+use codedive_json::quote;
+use codedive_session::Session;
+use codedive_sys::terminal;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const MAX_CLIENTS: usize = 64;
+
+struct Endpoint {
+    listener: UnixListener,
+    _directory: File,
+    path: PathBuf,
+    address: String,
+    identity: (u64, u64),
+}
+
+impl Endpoint {
+    fn bind(root: &Path, name: &str) -> io::Result<Self> {
+        let directory = File::open(root)?;
+        let path = root.join(name);
+        // A procfs alias measures only the descriptor and short basename,
+        // even if the path to the private directory exceeds sun_path.
+        let address = if let Some(text) = path.to_str().filter(|s| s.len() < 108) {
+            text.to_string()
+        } else {
+            format!("/proc/{}/fd/{}/{}", std::process::id(), directory.as_raw_fd(), name)
+        };
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.mode() & 0o170000 != 0o140000 {
+                    return Err(io::Error::other("session socket path contains a non-socket"));
+                }
+                match UnixStream::connect(&address) {
+                    Ok(_) => return Err(io::Error::other("session socket is already in use")),
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let listener = UnixListener::bind(&address)?;
+        let meta = fs::symlink_metadata(&path)?;
+        let endpoint = Self { listener, _directory: directory, path, address, identity: (meta.dev(), meta.ino()) };
+        endpoint.listener.set_nonblocking(true)?;
+        Ok(endpoint)
+    }
+
+    fn accept(&self, chat: &Chat, clients: &mut Vec<Peer>) -> io::Result<()> {
+        let mut snapshot: Option<Line> = None;
+        for _ in 0..16 {
+            let socket = match self.listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted) => continue,
+                Err(e) => return Err(e),
+            };
+            let Ok(mut client) = Peer::new(socket) else { continue; };
+            if clients.len() >= MAX_CLIENTS {
+                let _ = client.reply(chat::failure("too many session clients"));
+                let _ = client.flush();
+                continue;
+            }
+            client.snapshot(snapshot.get_or_insert_with(|| chat.snapshot()).clone());
+            clients.push(client);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // Remove only this listener, never an unrelated replacement.
+        if let Ok(meta) = fs::symlink_metadata(&self.path) {
+            if (meta.dev(), meta.ino()) == self.identity { let _ = fs::remove_file(&self.path); }
+        }
+    }
+}
+
+fn wait_for(endpoint: &Endpoint, chat: &Chat, clients: &[Peer], deadline: Duration)
+    -> io::Result<Vec<(bool, bool)>>
+{
+    let now = Instant::now();
+    let mut delay = Duration::from_secs(24 * 60 * 60);
+    if let Some(end) = chat.deadline() { delay = delay.min(end.saturating_duration_since(now)); }
+    let mut interests = vec![(endpoint.listener.as_raw_fd(), true, false), (chat.fd(), true, false)];
+    for client in clients {
+        interests.push((client.fd(), !client.read_closed(), client.wants_write()));
+        // A flush can finish the last bytes of an old snapshot and
+        // leave no writable interest. The replacement is still work.
+        if client.ready() || (!client.read_closed() && client.resync()) { delay = Duration::ZERO; }
+        if let Some(start) = client.since() {
+            delay = delay.min(deadline.saturating_sub(now.saturating_duration_since(start)));
+        }
+    }
+    terminal::multiplex(&interests, delay)
+}
+
+fn requests(client: &mut Peer, chat: &mut Chat, readable: bool, limit: Duration) -> io::Result<()> {
+    let now = Instant::now();
+    if client.since().is_some_and(|start| now.saturating_duration_since(start) >= limit) {
+        return Err(io::Error::other("session message timeout"));
+    }
+    if readable || client.ready() {
+        for raw in client.pull(now)? {
+            let response = chat.request(&raw).unwrap_or_else(|e| chat::failure(&e.to_string()));
+            client.reply(response)?;
+            if chat.closing { break; }
+        }
+    }
+    Ok(())
+}
+
+fn serve(endpoint: &Endpoint, chat: &mut Chat, deadline: Duration) -> io::Result<()> {
+    let mut clients: Vec<Peer> = Vec::new();
+    loop {
+        let ready = wait_for(endpoint, chat, &clients, deadline)?;
+        chat.tick(ready[1].0)?;
+        let mut index = 2;
+        clients.retain_mut(|client| {
+            let flags = ready[index];
+            index += 1;
+            if chat.closing { return true; }
+            if flags.1 && client.flush().is_err() { return false; }
+            requests(client, chat, flags.0, deadline).is_ok()
+        });
+
+        // Publish to the previous membership before taking any new
+        // snapshots. A client cannot see the same delta twice.
+        let mut snapshot: Option<Line> = None;
+        clients.retain_mut(|client| {
+            if !client.read_closed() {
+                for event in &chat.events { client.event(event.clone()); }
+                if client.resync() {
+                    client.snapshot(snapshot.get_or_insert_with(|| chat.snapshot()).clone());
+                }
+            }
+            if client.wants_write() && client.flush().is_err() { return false; }
+            !client.read_closed() || client.wants_write()
+        });
+        chat.events.clear();
+        if chat.closing { return Ok(()); }
+        if ready[0].0 { endpoint.accept(chat, &mut clients)?; }
+    }
+}
+
+pub fn run(args: &[String]) -> io::Result<()> {
+    let mut args = args.to_vec();
+    let mut timeout = Duration::from_secs(10);
+    if let Some(i) = args.iter().position(|arg| arg == "--message-timeout-ms") {
+        let ms = args.get(i + 1).and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| (1..=60000).contains(n))
+            .ok_or_else(|| io::Error::other("message timeout must be 1 to 60000 ms"))?;
+        timeout = Duration::from_millis(ms);
+        args.drain(i..=i + 1);
+    }
+    let options = config::Options::parse(&args)?;
+    if options.no_session || options.print || !options.words.is_empty() {
+        return Err(io::Error::other("session serve expects provider and session options"));
+    }
+    let (resume, continuing) = (options.resume.clone(), options.continuing);
+    let settings = config::load(options)?;
+    let root = config::session_dir()?;
+    let session = Session::open(&root, resume.as_deref(), continuing)
+        .map_err(|e| io::Error::other(format!("{}: {}", root.display(), e)))?;
+    let name = session.socket_name()?;
+    let mut chat = Chat::new(settings, session)?;
+    let endpoint = Endpoint::bind(&root, &name)?;
+    {
+        let mut out = io::stdout().lock();
+        writeln!(out, "{{\"socket\":{},\"id\":{},\"pid\":{}}}",
+                 quote(&endpoint.address), quote(&chat.id), std::process::id())?;
+        out.flush()?;
+    }
+    serve(&endpoint, &mut chat, timeout)
+}
