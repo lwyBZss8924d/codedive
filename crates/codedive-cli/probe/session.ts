@@ -1,6 +1,6 @@
 // Step 5 print/session probe. All files and replies belong to this offline fixture.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 
 const binary = Bun.argv[2];
@@ -206,6 +206,27 @@ try {
   const beforeEphemeral = snapshot();
   await turn(ephemeralProject, [], "Temporary print prompt.", "Temporary answer.", ["--no-session"]);
   assert.deepEqual(snapshot(), beforeEphemeral, "--no-session wrote session files");
+
+  // An explicit provider directory suffices for a stateless invocation,
+  // even when a container has no HOME and no Codedive state location.
+  const override = join(scratch, "provider");
+  mkdirSync(override, { mode: 0o700 });
+  writeFileSync(join(override, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "unit" }));
+  writeFileSync(join(override, "models.json"), JSON.stringify({
+    providers: { fixture: { baseUrl: "http://127.0.0.1:" + port + "/v1" } },
+  }));
+  const bare = "Stateless without HOME.";
+  active = exactPlan([user(bare)], () => stream(answerFrames("override selected")));
+  const child = Bun.spawn([binary, "--offline", "--no-session", "-p", bare], {
+    cwd: ephemeralProject, env: { PATH: env.PATH, PRIME_AGENT_CODING_AGENT_DIR: override },
+    stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  const result = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+    .then(([code, stdout, stderr]) => ({ code, stdout, stderr, signal: child.signalCode }));
+  try { answerOnly(await bounded("stateless override", result), "override selected"); }
+  finally { active = undefined; await reap({ child, result }); }
+  assert.deepEqual(readdirSync(override).sort(), ["models.json", "settings.json"]);
+  assert.deepEqual(readdirSync(ephemeralProject), []);
 
   const failPrompt = "Synthetic transient failure.";
   const failText = "Fixture provider temporarily unavailable";
