@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+use super::{Error, Result, object};
+use codedive_http::response;
+use codedive_json::Document;
+use mcp_auth_policy::{Route, permit};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub struct Url {
+    pub origin: String,
+    pub path: String,
+    host: String,
+    authority: String,
+    port: u16,
+    tls: bool,
+}
+
+pub fn classify(ip: IpAddr) -> Route {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            mcp_auth_policy::ipv4(a, b, c)
+        }
+        IpAddr::V6(v) => {
+            let [a, b, ..] = v.segments();
+            mcp_auth_policy::ipv6(a, b, v.is_loopback())
+        }
+    }
+}
+
+impl Url {
+    pub fn parse(raw: &str, local: bool) -> Result<Self> {
+        if raw.len() > 4096 || !raw.bytes().all(|c| c.is_ascii_graphic() && !b"#\\\"<>".contains(&c)) {
+            return Err(Error::Destination);
+        }
+        let (scheme, rest) = raw.split_once("://").ok_or(Error::Destination)?;
+        let tls = match scheme { "https" => true, "http" if local => false, _ => return Err(Error::Destination) };
+        let (auth, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (host, suffix) = if let Some(s) = auth.strip_prefix('[') {
+            let (ip, suffix) = s.split_once(']').ok_or(Error::Destination)?;
+            ip.parse::<Ipv6Addr>().map_err(|_| Error::Destination)?;
+            (ip, suffix)
+        } else { auth.split_at(auth.find(':').unwrap_or(auth.len())) };
+        let default = if tls { 443 } else { 80 };
+        let port = if suffix.is_empty() { default } else {
+            let s = suffix.strip_prefix(':').ok_or(Error::Destination)?;
+            let p = s.parse::<u16>().map_err(|_| Error::Destination)?;
+            if p == 0 || p.to_string() != s { return Err(Error::Destination); }
+            p
+        };
+        let mut host = host.to_ascii_lowercase();
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !permit(classify(ip), true, tls, local) { return Err(Error::Destination); }
+            host = ip.to_string();
+        } else if !tls || host.len() > 253 || !host.contains('.') || host.ends_with(".local") ||
+            host.ends_with(".localhost") || !host.rsplit('.').next().unwrap().starts_with(|c: char| c.is_ascii_alphabetic()) ||
+            host.split('.').any(|s| s.is_empty() || s.len() > 63 || s.starts_with('-') || s.ends_with('-') ||
+                !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')) {
+            return Err(Error::Destination);
+        }
+        let mut authority = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        if port != default { authority.push_str(&format!(":{port}")); }
+        let path = if tail.starts_with('/') { tail.to_string() } else { format!("/{tail}") };
+        let parts = path.split('?').next().unwrap();
+        if parts.starts_with("//") || parts.split('/').any(|s| matches!(s, "." | "..")) ||
+            parts.to_ascii_lowercase().contains("%2e") { return Err(Error::Destination); }
+        Ok(Self { origin: format!("{scheme}://{authority}"), path, host, port, authority, tls })
+    }
+
+    pub fn canonical(&self) -> String {
+        if self.path == "/" { self.origin.clone() } else { format!("{}{}", self.origin, self.path) }
+    }
+
+    fn route(&self, local: bool, same: bool, end: Instant) -> Result<SocketAddr> {
+        let ips = if let Ok(ip) = self.host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, self.port)]
+        } else {
+            let address = (self.host.clone(), self.port);
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(address.to_socket_addrs().map(|addrs| addrs.collect::<Vec<_>>()));
+            })?;
+            rx.recv_timeout(left(end)?).map_err(|_| Error::Timeout)??
+        };
+        // A DNS name can never opt into the literal loopback exception.
+        let dev = local && self.host.parse::<IpAddr>().is_ok();
+        if ips.iter().any(|a| !permit(classify(a.ip()), same, self.tls, dev)) { return Err(Error::Destination); }
+        ips.first().copied().ok_or(Error::Transport)
+    }
+}
+
+pub struct Response {
+    pub status: u16,
+    pub challenge: String,
+    pub session: String,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn json(&self) -> Result<Document> {
+        if !(200..300).contains(&self.status) { return Err(Error::Protocol); }
+        object(&self.body)
+    }
+}
+
+pub fn left(end: Instant) -> io::Result<Duration> {
+    let remaining = end.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline")); }
+    Ok(remaining)
+}
+
+pub struct Plain(pub TcpStream, pub Instant);
+
+impl Read for Plain {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.set_read_timeout(Some(left(self.1)?))?;
+        self.0.read(buf)
+    }
+}
+
+impl Write for Plain {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.set_write_timeout(Some(left(self.1)?))?;
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
+}
+
+fn send(mut stream: impl Read + Write, request: &str) -> Result<Response> {
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    let reply = response::read(stream)?;
+    let status = reply.status;
+    if (300..400).contains(&status) { return Err(Error::Destination); }
+    let header = |key: &str| String::from_utf8(reply.header(key).unwrap_or_default().to_vec()).map_err(|_| Error::Protocol);
+    let challenge = header("www-authenticate")?;
+    let session = header("mcp-session-id")?;
+    if !session.bytes().all(|c| c.is_ascii_graphic()) || session.len() > 1024 ||
+        reply.header("content-encoding").is_some() { return Err(Error::Protocol); }
+    let mut body = Vec::new();
+    reply.body(|part| {
+        if body.len() + part.len() > 1024 * 1024 { return Err(io::Error::other("body limit")); }
+        body.extend_from_slice(part);
+        Ok(())
+    })?;
+    Ok(Response { status, challenge, session, body })
+}
+
+/// The host provides only an authenticated TLS stream for this name and already checked socket.
+pub type Connect<T> = fn(&str, SocketAddr, Duration) -> io::Result<T>;
+
+pub struct Transport<T> {
+    pub endpoint: Url,
+    pub local: bool,
+    pub connect: Connect<T>,
+    pub timeout: Duration,
+}
+
+impl<T: Read + Write> Transport<T> {
+    pub fn check(&self, raw: &str) -> Result<Url> {
+        let url = Url::parse(raw, self.local)?;
+        if url.origin != self.endpoint.origin { return Err(Error::Destination); }
+        Ok(url)
+    }
+
+    pub fn browser(&self, raw: &str) -> Result<()> {
+        let url = self.check(raw)?;
+        url.route(self.local, true, Instant::now() + self.timeout)?;
+        Ok(())
+    }
+
+    pub fn request(&self, raw: &str, mime: &str, body: &str, headers: &str) -> Result<Response> {
+        let end = Instant::now() + self.timeout;
+        let url = self.check(raw)?;
+        if !headers.is_empty() && url.canonical() != self.endpoint.canonical() { return Err(Error::Destination); }
+        let route = url.route(self.local, url.origin == self.endpoint.origin, end)?;
+        let method = if mime.is_empty() { "GET" } else { "POST" };
+        let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", url.path, url.authority);
+        if headers.is_empty() { req.push_str("Accept: application/json\r\n"); }
+        else { req.push_str(headers); }
+        if !mime.is_empty() { req.push_str(&format!("Content-Type: {mime}\r\nContent-Length: {}\r\n", body.len())); }
+        req.push_str("\r\n");
+        req.push_str(body);
+        if url.tls { send((self.connect)(&url.host, route, left(end)?)?, &req) }
+        else { send(Plain(TcpStream::connect_timeout(&route, left(end)?)?, end), &req) }
+    }
+}

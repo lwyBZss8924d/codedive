@@ -1,0 +1,249 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod oauth;
+mod pkce;
+mod store;
+mod wire;
+
+use codedive_json::{Document, Kind, Value, quote};
+use mcp_auth_policy::{Event, transition};
+pub use mcp_auth_policy::State;
+pub use pkce::challenge;
+use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use store::{Binding, Grant, Store};
+pub use wire::Connect;
+use wire::{Transport, Url};
+
+const JSON: &str = "application/json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Config, Destination, Protocol, Transport, Timeout, Callback, Binding, Storage,
+    SignIn, Disabled, Busy, Waiting, Tool,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+            _ => Error::Transport,
+        }
+    }
+}
+
+fn object(bytes: &[u8]) -> Result<Document> {
+    let doc = Document::parse_bytes(bytes).map_err(|_| Error::Protocol)?;
+    let mut keys = BTreeSet::new();
+    if doc.root().kind() != Kind::Object || doc.root().members().any(|(k, _)| !keys.insert(k)) {
+        return Err(Error::Protocol);
+    }
+    Ok(doc)
+}
+
+fn valid(s: &str) -> bool { !s.is_empty() && s.len() <= 8192 && !s.chars().any(|c| c.is_control()) }
+
+fn required(v: Value<'_>, name: &str) -> Result<String> {
+    v.get(name).and_then(|x| x.text()).filter(|s| valid(s)).ok_or(Error::Protocol)
+}
+
+fn token(s: String) -> Result<String> {
+    if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)) { return Err(Error::Protocol); }
+    Ok(s)
+}
+
+fn now() -> Result<u64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_secs()).map_err(|_| Error::Storage)
+}
+
+pub struct Config {
+    pub name: String,
+    pub url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub scopes: String,
+    pub callback_port: u16,
+    pub allow_loopback: bool,
+    pub timeout: Duration,
+}
+
+impl Config {
+    pub fn new(name: &str, url: &str) -> Self {
+        Self { name: name.to_string(), url: url.to_string(), client_id: String::new(), client_secret: String::new(),
+            scopes: String::new(), callback_port: 0, allow_loopback: false, timeout: Duration::from_secs(8) }
+    }
+}
+
+pub enum Action<'a> {
+    Enable, Disable, Reconnect, SignIn, Device, Poll, Paste(&'a str), SignOut,
+    List, Call(&'a str, &'a str),
+}
+
+pub enum Output {
+    Changed, Browser(String), Device { url: String, user_code: String }, Pending,
+    Tools(String), Result(String), InvalidJson(String),
+}
+
+fn invalid_json(raw: &str) -> Output {
+    Output::InvalidJson(format!(r#"{{"INVALID_JSON":{}}}"#, quote(raw)))
+}
+
+pub struct Service<T> {
+    config: Config,
+    net: Transport<T>,
+    store: Store,
+    pending: Option<oauth::Pending>,
+    state: State,
+}
+
+fn alias(command: &str) -> Result<()> {
+    if matches!(command, "/mcp" | "/plugins") { Ok(()) } else { Err(Error::Config) }
+}
+
+pub fn menu<T>(command: &str, services: &[&Service<T>]) -> Result<String> {
+    alias(command)?;
+    let mut out = String::new();
+    for service in services {
+        let label = match service.state {
+            State::Disabled => "disabled",
+            State::NeedsSignIn => "needs-sign-in",
+            State::Connected => "connected",
+            State::Failed => "failed",
+        };
+        out.push_str(&format!("{} {label}\n", service.config.name));
+    }
+    Ok(out)
+}
+
+fn reflected(v: Value<'_>, value: &str) -> bool {
+    match v.kind() {
+        Kind::String => v.text().is_some_and(|s| s.contains(value)),
+        Kind::Object => v.members().any(|(k, x)| k.contains(value) || reflected(x, value)),
+        Kind::Array => v.items().any(|x| reflected(x, value)),
+        _ => false,
+    }
+}
+
+impl<T: Read + Write> Service<T> {
+    pub fn new(config: Config, parent: &Path, connect: Connect<T>) -> Result<Self> {
+        if config.name.is_empty() || config.name.len() > 128 ||
+            !config.name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) ||
+            config.timeout.is_zero() || config.timeout > Duration::from_secs(60) ||
+            config.client_id.is_empty() && !config.client_secret.is_empty() ||
+            [&config.scopes, &config.client_id, &config.client_secret].iter().any(|s| !s.is_empty() && !valid(s)) {
+            return Err(Error::Config);
+        }
+        let endpoint = Url::parse(&config.url, config.allow_loopback)?;
+        let net = Transport { endpoint, local: config.allow_loopback, connect, timeout: config.timeout };
+        let store = Store::new(parent, &config.name)?;
+        Ok(Self { config, net, store, pending: None, state: State::NeedsSignIn })
+    }
+
+    pub fn state(&self) -> State { self.state }
+
+    pub fn act(&mut self, command: &str, action: Action<'_>) -> Result<Output> {
+        alias(command)?;
+        let result = self.run(action);
+        let event = match &result {
+            Ok(Output::Tools(_) | Output::Result(_)) => Event::Verified,
+            Ok(_) | Err(Error::Disabled | Error::Tool) => return result,
+            Err(Error::SignIn | Error::Binding) => Event::Unauthorized,
+            Err(_) => Event::Fault,
+        };
+        self.state = transition(self.state, event);
+        result
+    }
+
+    pub fn cell(&mut self, function: &str, input: &str) -> Result<Output> {
+        if input.len() > 1024 * 1024 { return Err(Error::Config); }
+        let Ok(doc) = Document::parse(input) else { return Ok(invalid_json(input)); };
+        let args = doc.root();
+        if args.at(0).and_then(|v| v.text()).as_deref() != Some(&self.config.name) { return Err(Error::Config); }
+        match (function, args.len()) {
+            ("mcp.list_tools", 1) => self.act("/mcp", Action::List),
+            ("mcp.call_tool", 2 | 3) => {
+                let name = args.at(1).and_then(|v| v.text()).ok_or(Error::Config)?;
+                self.act("/mcp", Action::Call(&name, args.at(2).map(|v| v.raw()).unwrap_or("{}")))
+            }
+            _ => Err(Error::Config),
+        }
+    }
+
+    fn run(&mut self, action: Action<'_>) -> Result<Output> {
+        match action {
+            Action::Disable => { self.pending = None; self.state = transition(self.state, Event::Disable); }
+            Action::Enable => {
+                if self.state == State::Disabled { self.state = transition(self.state, Event::Enable); }
+            }
+            Action::SignOut => {
+                self.pending = None;
+                self.store.lock()?.clear()?;
+                self.state = transition(self.state, Event::SignOut);
+            }
+            _ if self.state == State::Disabled => return Err(Error::Disabled),
+            Action::SignIn => return self.begin(false),
+            Action::Device => return self.begin(true),
+            Action::Poll | Action::Paste(_) => {
+                let input = if let Action::Paste(s) = action { Some(s) } else { None };
+                if !self.finish(input)? { return Ok(Output::Pending); }
+                return self.tools(None);
+            }
+            Action::Reconnect | Action::List => return self.tools(None),
+            Action::Call(name, raw) => {
+                if !valid(name) { return Err(Error::Tool); }
+                if raw.len() > 1024 * 1024 { return Err(Error::Config); }
+                if object(raw.as_bytes()).is_err() { return Ok(invalid_json(raw)); }
+                return self.tools(Some((name, raw)));
+            }
+        }
+        Ok(Output::Changed)
+    }
+
+    // Each operation negotiates a fresh session, never replaying a tool on failure.
+    fn tools(&self, call: Option<(&str, &str)>) -> Result<Output> {
+        let access = self.access()?;
+        let mut headers = format!("Accept: application/json, text/event-stream\r\nAuthorization: Bearer {access}\r\n");
+        let post = |headers: &str, body: &str, id: u64| -> Result<(String, Document)> {
+            let reply = self.net.request(&self.net.endpoint.canonical(), JSON, body, headers)?;
+            if reply.status == 401 {
+                let tx = self.store.lock()?;
+                if tx.grant.as_ref().is_some_and(|g| g.access == access) { tx.clear()?; }
+                return Err(Error::SignIn);
+            }
+            if id == 0 && matches!(reply.status, 200 | 202 | 204) { return Ok((String::new(), object(b"{}")?)); }
+            let doc = reply.json()?;
+            let v = doc.root();
+            if required(v, "jsonrpc")? != "2.0" || v.get("id").and_then(|n| n.unsigned()) != Some(id) ||
+                v.get("error").is_some() || reflected(v, &access) || reply.session.contains(&access) {
+                return Err(Error::Protocol);
+            }
+            Ok((reply.session, object(v.get("result").ok_or(Error::Protocol)?.raw().as_bytes())?))
+        };
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codedive","version":"0.1.0"}}}"#;
+        let (session, init) = post(&headers, init, 1)?;
+        let version = required(init.root(), "protocolVersion")?;
+        if !matches!(version.as_str(), "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25") {
+            return Err(Error::Protocol);
+        }
+        headers.push_str(&format!("MCP-Protocol-Version: {version}\r\n"));
+        if !session.is_empty() { headers.push_str(&format!("Mcp-Session-Id: {session}\r\n")); }
+        post(&headers, r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#, 0)?;
+        let (_, list) = post(&headers, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, 2)?;
+        let tools = list.root().get("tools").filter(|t| t.kind() == Kind::Array).ok_or(Error::Protocol)?;
+        let Some((name, args)) = call else { return Ok(Output::Tools(tools.raw().to_string())); };
+        if !tools.items().any(|item| item.get("name").and_then(|v| v.text()).as_deref() == Some(name)) {
+            return Err(Error::Tool);
+        }
+        let body = format!(r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":{},"arguments":{args}}}}}"#, quote(name));
+        let (_, reply) = post(&headers, &body, 3)?;
+        if reply.root().get("isError").and_then(|v| v.boolean()) == Some(true) { return Err(Error::Tool); }
+        Ok(Output::Result(reply.raw().to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests;

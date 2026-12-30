@@ -1,0 +1,231 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_mcp_auth::{Action, Config, Error, Output, Service, State, challenge, menu};
+use codedive_json::Document;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn field<'a>(text: &'a str, name: &str) -> &'a str {
+    text.split('&').filter_map(|kv| kv.split_once('=')).find(|(key, _)| *key == name).unwrap().1
+}
+
+fn serve(listener: TcpListener) {
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let mut expected = String::new();
+    let mut callback = String::new();
+    let mut renewals = 0;
+    let mut calls = 0;
+    let mut grants = 0;
+    for incoming in listener.incoming() {
+        let mut socket = incoming.unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut input = BufReader::new(&socket);
+        let mut line = String::new();
+        input.read_line(&mut line).unwrap();
+        let target = line.split_whitespace().nth(1).unwrap();
+        if target == "/stop" { break; }
+        let mut length = 0;
+        let mut auth = false;
+        let mut session = false;
+        loop {
+            let mut h = String::new();
+            assert!(input.read_line(&mut h).unwrap() > 0);
+            if h == "\r\n" { break; }
+            if let Some(n) = h.strip_prefix("Content-Length: ") { length = n.trim().parse().unwrap(); }
+            if h.starts_with("Authorization:") {
+                assert_eq!(target, "/mcp");
+                let key = if grants == 2 { "device-test" } else if renewals == 0 { "initial-test" } else { "renewed-test" };
+                assert!(h.trim() == format!("Authorization: Bearer {key}"));
+                auth = true;
+            }
+            if h.trim() == "Mcp-Session-Id: local-session" { session = true; }
+        }
+        assert!(length <= 16384);
+        let mut body = vec![0; length];
+        input.read_exact(&mut body).unwrap();
+        let body = String::from_utf8(body).unwrap();
+        let mut status = 200;
+        let mut headers = String::new();
+        let data = match target {
+            "/rogue" => {
+                status = 401;
+                headers = "WWW-Authenticate: Bearer resource_metadata=\"https://other.invalid/metadata\"\r\n".to_string();
+                String::new()
+            }
+            "/redirect" => {
+                status = 302;
+                headers = "Location: https://other.invalid/\r\n".to_string();
+                String::new()
+            }
+            "/hang" => { thread::sleep(Duration::from_millis(400)); continue; }
+            "/mcp" if !auth => {
+                assert!(line.starts_with("GET "));
+                status = 401;
+                headers = format!("WWW-Authenticate: Bearer realm=\"test\", resource_metadata=\"{root}/meta\"\r\n");
+                String::new()
+            }
+            "/meta" => format!(r#"{{"resource":"{root}/mcp","authorization_servers":["{root}/tenant"],"scopes_supported":["echo"]}}"#),
+            "/.well-known/oauth-authorization-server/tenant" | "/.well-known/openid-configuration/tenant" => {
+                status = 404;
+                String::new()
+            }
+            "/tenant/.well-known/openid-configuration" => format!(r#"{{"issuer":"{root}/tenant","authorization_endpoint":"{root}/authorize","token_endpoint":"{root}/token","device_authorization_endpoint":"{root}/device","code_challenge_methods_supported":["S256"]}}"#),
+            "/device" => format!(r#"{{"device_code":"device-fixture","user_code":"LOCAL","verification_uri":"{root}/verify","interval":1,"expires_in":30}}"#),
+            path if path.starts_with("/authorize?") => {
+                let params = path.split_once('?').unwrap().1;
+                assert_eq!(field(params, "code_challenge_method"), "S256");
+                assert_eq!(field(params, "scope"), "echo");
+                expected = field(params, "code_challenge").to_string();
+                callback = field(params, "redirect_uri").to_string();
+                status = 302;
+                headers = format!("Location: {}?code=ok%2Btest&state={}\r\n",
+                    callback.replace("%3A", ":").replace("%2F", "/"), field(params, "state"));
+                String::new()
+            }
+            "/token" => {
+                assert_eq!(field(&body, "client_id"), "fixture");
+                assert!(field(&body, "resource").ends_with("%2Fmcp"));
+                match field(&body, "grant_type") {
+                    "authorization_code" => {
+                        assert!(field(&body, "code") == "ok%2Btest" && field(&body, "redirect_uri") == callback);
+                        let verifier = field(&body, "code_verifier").as_bytes().try_into().unwrap();
+                        assert!(expected.as_bytes() == challenge(verifier));
+                        grants += 1;
+                        r#"{"access_token":"initial-test","refresh_token":"refresh-test","expires_in":33,"token_type":"Bearer"}"#.to_string()
+                    }
+                    "refresh_token" => {
+                        assert!(field(&body, "refresh_token") == "refresh-test");
+                        renewals += 1;
+                        r#"{"access_token":"renewed-test","refresh_token":"rotation-test","expires_in":3600}"#.to_string()
+                    }
+                    "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code" => {
+                        assert!(field(&body, "device_code") == "device-fixture");
+                        grants += 1;
+                        r#"{"access_token":"device-test"}"#.to_string()
+                    }
+                    _ => panic!("unexpected exchange"),
+                }
+            }
+            "/mcp" => {
+                assert!(auth);
+                let doc = Document::parse(&body).unwrap();
+                let rpc = doc.root();
+                match rpc.get("method").unwrap().text().unwrap().as_str() {
+                    "initialize" => {
+                        headers = "Mcp-Session-Id: local-session\r\n".to_string();
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"local"}}}"#.to_string()
+                    }
+                    "notifications/initialized" if session => { status = 202; String::new() }
+                    "tools/list" if session => r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}"#.to_string(),
+                    "tools/call" if session => {
+                        calls += 1;
+                        let params = rpc.get("params").unwrap();
+                        assert_eq!(params.get("name").unwrap().text().unwrap(), "echo");
+                        let text = params.get("arguments").unwrap().get("text").unwrap().raw();
+                        format!(r#"{{"jsonrpc":"2.0","id":3,"result":{{"content":[{{"type":"text","text":{text}}}]}}}}"#)
+                    }
+                    _ => panic!("unexpected RPC"),
+                }
+            }
+            _ => panic!("unexpected request"),
+        };
+        write!(socket, "HTTP/1.1 {status} Mock\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+    }
+    assert_eq!((grants, renewals, calls), (2, 1, 1));
+}
+
+fn local(dir: &Path, addr: SocketAddr, path: &str) -> Service<TcpStream> {
+    let mut config = Config::new(path, &format!("http://{addr}/{path}"));
+    config.client_id = "fixture".to_string();
+    config.allow_loopback = true;
+    if path == "hang" { config.timeout = Duration::from_millis(80); }
+    Service::new(config, dir, |_, _, _| Err(io::Error::other("unexpected TLS"))).unwrap()
+}
+
+fn browser(url: &str, addr: SocketAddr, service: &mut Service<TcpStream>) {
+    let target = url.strip_prefix(&format!("http://{addr}")).unwrap();
+    let mut agent = TcpStream::connect(addr).unwrap();
+    write!(agent, "GET {target} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    let mut response = String::new();
+    agent.read_to_string(&mut response).unwrap();
+    let uri = response.lines().find_map(|s| s.strip_prefix("Location: http://")).unwrap();
+    let (host, path) = uri.split_once('/').unwrap();
+    assert!(host.starts_with("127.0.0.1:") && path.starts_with("callback?"));
+    let mut callback = TcpStream::connect(host).unwrap();
+    write!(callback, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    assert!(matches!(service.act("/mcp", Action::Poll), Ok(Output::Tools(s)) if s.contains("echo")));
+    response.clear();
+    callback.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"));
+}
+
+fn main() {
+    let root = std::env::temp_dir().join(format!("codedive-mcp-probe-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || serve(listener));
+    let mut svc = local(&root, addr, "mcp");
+    let mut rogue = local(&root, addr, "rogue");
+    let mut redirect = local(&root, addr, "redirect");
+    assert!(matches!(rogue.act("/mcp", Action::SignIn), Err(Error::Destination)));
+    assert!(matches!(redirect.act("/plugins", Action::SignIn), Err(Error::Destination)));
+    assert!(matches!(svc.act("/mcp", Action::Reconnect), Err(Error::SignIn)));
+    let Output::Browser(_) = svc.act("/plugins", Action::SignIn).unwrap() else { panic!() };
+    assert!(matches!(svc.act("/mcp", Action::Paste("https://other.invalid/?code=x&state=x")), Err(Error::Callback)));
+    assert!(!root.join("mcp-mcp/grant").exists());
+    let Output::Browser(url) = svc.act("/mcp", Action::SignIn).unwrap() else { panic!() };
+    assert!(matches!(svc.act("/mcp", Action::Poll), Ok(Output::Pending)));
+    browser(&url, addr, &mut svc);
+    let grant = root.join("mcp-mcp/grant");
+    assert_eq!(fs::metadata(&grant).unwrap().mode() & 0o7777, 0o600);
+    assert!(matches!(svc.cell("mcp.list_tools", r#"["mcp"]"#), Ok(Output::Tools(s)) if s.contains("echo")));
+    assert!(matches!(svc.cell("mcp.call_tool", r#"["mcp","echo",{"text":"round trip"}]"#), Ok(Output::Result(s)) if s.contains("round trip")));
+    let bad = " {\"text\":1,} ";
+    assert!(matches!(svc.act("/mcp", Action::Call("echo", bad)), Ok(Output::InvalidJson(s)) if s.contains("INVALID_JSON")));
+    let mut idle = local(&root, addr, "idle");
+    let rows = menu("/mcp", &[&svc, &idle, &rogue]).unwrap();
+    assert_eq!(rows, menu("/plugins", &[&svc, &idle, &rogue]).unwrap());
+    assert_eq!(rows, "mcp connected\nidle needs-sign-in\nrogue failed\n");
+    print!("{rows}");
+    thread::sleep(Duration::from_secs(3));
+    let mut waiters = Vec::new();
+    for _ in 0..10 {
+        let dir = root.clone();
+        waiters.push(thread::spawn(move || {
+            let mut service = local(&dir, addr, "mcp");
+            assert!(matches!(service.act("/plugins", Action::Reconnect), Ok(Output::Tools(_))));
+        }));
+    }
+    for worker in waiters { worker.join().unwrap(); }
+    svc.act("/plugins", Action::Disable).unwrap();
+    assert!(matches!(svc.act("/mcp", Action::List), Err(Error::Disabled)));
+    svc.act("/mcp", Action::Enable).unwrap();
+    svc.act("/plugins", Action::Reconnect).unwrap();
+    svc.act("/mcp", Action::SignOut).unwrap();
+    assert!(!grant.exists() && svc.state() == State::NeedsSignIn);
+    let Output::Device { url, user_code } = svc.act("/plugins", Action::Device).unwrap() else { panic!() };
+    assert!(url.ends_with("/verify") && user_code == "LOCAL");
+    assert!(matches!(svc.act("/plugins", Action::Poll), Ok(Output::Pending)));
+    thread::sleep(Duration::from_millis(1050));
+    assert!(matches!(svc.act("/plugins", Action::Poll), Ok(Output::Tools(_))));
+    svc.act("/plugins", Action::SignOut).unwrap();
+    let mut hang = local(&root, addr, "hang");
+    let start = Instant::now();
+    let slow = thread::spawn(move || assert!(matches!(hang.act("/mcp", Action::SignIn), Err(Error::Timeout))));
+    idle.act("/plugins", Action::Disable).unwrap();
+    assert!(idle.state() == State::Disabled);
+    slow.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    TcpStream::connect(addr).unwrap().write_all(b"GET /stop HTTP/1.1\r\n\r\n").unwrap();
+    peer.join().unwrap();
+    assert!(!grant.exists());
+    fs::remove_dir_all(root).unwrap();
+    println!("PASS row61 callback S256 device echo 10 clients 1 renewal sign-out redirects timeout");
+}
