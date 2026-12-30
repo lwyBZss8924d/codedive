@@ -1,0 +1,174 @@
+#![dialect(Rust)]
+
+use super::{invalid, text::{Lines, Numbered, locate}, unicode::normalized};
+use std::io;
+
+pub struct Section<'a> {
+    pub path: &'a str,
+    pub action: Action<'a>,
+}
+
+pub enum Action<'a> {
+    Add(String),
+    Update(Option<&'a str>, Vec<Hunk<'a>>),
+    Delete,
+}
+
+#[derive(Default)]
+pub struct Hunk<'a> {
+    hint: Option<&'a str>,
+    lines: Vec<(char, &'a str)>,
+    eof: bool,
+}
+
+fn path(name: &str) -> io::Result<&str> {
+    if name.trim().is_empty() || name.trim() != name { return Err(invalid("invalid file marker")); }
+    Ok(name)
+}
+
+pub fn parse(input: &str) -> io::Result<Vec<Section<'_>>> {
+    if input.contains('\0') { return Err(invalid("NUL in patch")); }
+    let lines: Vec<_> = input.trim().lines().collect();
+    if lines.is_empty() || lines[0].trim() != "*** Begin Patch" {
+        return Err(invalid("patch must start with *** Begin Patch"));
+    }
+    if lines.last().unwrap().trim() != "*** End Patch" {
+        return Err(invalid("missing *** End Patch"));
+    }
+    let end = lines.len() - 1;
+    let mut at = 1;
+    let mut sections = Vec::new();
+    let mut environment = false;
+    while at < end {
+        let line = lines[at].trim();
+        at += 1;
+        if line.is_empty() { continue; }
+        if let Some(id) = line.strip_prefix("*** Environment ID:") {
+            if environment || !sections.is_empty() || id.trim().is_empty() {
+                return Err(invalid("invalid environment marker"));
+            }
+            environment = true;
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("*** Delete File: ") {
+            sections.push(Section { path: path(name)?, action: Action::Delete });
+        } else if let Some(name) = line.strip_prefix("*** Add File: ") {
+            let mut content = String::new();
+            while at < end && !lines[at].trim_start().starts_with("*** ") {
+                let value = lines[at];
+                if !value.is_empty() {
+                    content.push_str(value.strip_prefix('+').ok_or_else(|| invalid("add lines must start with '+'"))?);
+                }
+                content.push('\n');
+                at += 1;
+            }
+            sections.push(Section { path: path(name)?, action: Action::Add(content) });
+        } else if let Some(name) = line.strip_prefix("*** Update File: ") {
+            let mut destination = None;
+            if let Some(to) = lines[at].trim_end().strip_prefix("*** Move to: ") {
+                destination = Some(path(to)?);
+                at += 1;
+            }
+            let mut hunks: Vec<Hunk<'_>> = Vec::new();
+            while at < end {
+                let raw = lines[at];
+                let marker = raw.trim_end();
+                if marker == "*** End of File" {
+                    let hunk = hunks.last_mut().ok_or_else(|| invalid("EOF outside hunk"))?;
+                    if hunk.eof { return Err(invalid("duplicate EOF marker")); }
+                    hunk.eof = true;
+                } else if marker.starts_with("*** ") {
+                    break;
+                } else if marker == "@@" || marker.starts_with("@@ ") {
+                    hunks.push(Hunk { hint: marker.strip_prefix("@@ "), ..Hunk::default() });
+                } else if raw.is_empty() && hunks.is_empty() {
+                    // A blank separator before the first hunk is not context.
+                } else {
+                    if hunks.is_empty() { hunks.push(Hunk::default()); }
+                    let hunk = hunks.last_mut().unwrap();
+                    if hunk.eof {
+                        if !marker.is_empty() { return Err(invalid("expected new hunk after EOF")); }
+                    } else if raw.is_empty() {
+                        hunk.lines.push((' ', ""));
+                    } else if raw.starts_with([' ', '+', '-']) {
+                        hunk.lines.push((raw.as_bytes()[0] as char, &raw[1..]));
+                    } else {
+                        return Err(invalid(format!("invalid hunk line {}", at + 1)));
+                    }
+                }
+                at += 1;
+            }
+            if hunks.is_empty() && destination.is_none() { return Err(invalid("empty update")); }
+            sections.push(Section { path: path(name)?, action: Action::Update(destination, hunks) });
+        } else {
+            return Err(invalid(format!("unexpected patch line {at}")));
+        }
+    }
+    if sections.is_empty() { return Err(invalid("patch contains no file sections")); }
+    Ok(sections)
+}
+
+impl Hunk<'_> {
+    fn position(&self, lines: &[&str], mut cursor: usize) -> io::Result<(usize, usize)> {
+        let old: Vec<_> = self.lines.iter().filter(|line| line.0 != '+').map(|line| line.1).collect();
+        if let Some(hint) = self.hint {
+            cursor = locate(lines, &[hint], cursor, false, true, 0)?
+                .ok_or_else(|| invalid(format!("context hint '{hint}' not found")))?;
+            if old.is_empty() || normalized(old[0]) != normalized(hint) { cursor += 1; }
+        }
+        if self.lines.is_empty() { return Ok((cursor, 0)); }
+        if old.is_empty() { return Ok((lines.len(), 0)); }
+        if let Some(pos) = locate(lines, &old, cursor, self.eof, false, 0)? {
+            return Ok((pos, old.len()));
+        }
+        // A last empty context line may denote the final newline.
+        if old.len() > 1 && old.last() == Some(&"") {
+            let n = old.len() - 1;
+            if let Some(pos) = locate(lines, &old[..n], cursor, self.eof, false, 0)? {
+                return Ok((pos, n));
+            }
+        }
+        Err(invalid(format!("context lines not found: '{}'. Re-read the file.", old.join("'\n'"))))
+    }
+}
+
+// All coordinates refer to the untouched file. Never match against a line
+// inserted by a preceding hunk, and never reformat loosely matched context.
+pub fn update(path: &str, original: &str, hunks: &[Hunk<'_>], diff: &mut Numbered) -> io::Result<String> {
+    let file = Lines::new(original);
+    let changed = hunks.iter().any(|h| h.lines.iter().any(|line| line.0 != ' '));
+    let mut output = file.bom.to_string();
+    let copy = |s: &mut String, pos: usize| {
+        s.push_str(file.body[pos]);
+        let end = file.endings[pos];
+        s.push_str(if changed && end.is_empty() { file.preferred } else { end });
+    };
+    let mut cursor = 0;
+    let mut next = 1;
+    for (i, hunk) in hunks.iter().enumerate() {
+        let (pos, count) = hunk.position(&file.body, cursor)
+            .map_err(|e| invalid(format!("Update File \"{path}\" hunk {}: {e}", i + 1)))?;
+        for j in cursor..pos { copy(&mut output, j); }
+        next += pos - cursor;
+        cursor = pos;
+        for (j, &(op, text)) in hunk.lines.iter().enumerate() {
+            if op == '+' || cursor == pos + count {
+                if op == '+' || (op == ' ' && hunk.lines[j + 1..].iter().any(|line| line.0 != '-')) {
+                    output.push_str(text);
+                    output.push_str(file.preferred);
+                    diff.push(op, next, text);
+                    next += 1;
+                }
+                continue;
+            }
+            diff.push(op, cursor + 1, file.body[cursor]);
+            if op == ' ' {
+                copy(&mut output, cursor);
+                next += 1;
+            }
+            cursor += 1;
+        }
+    }
+    for j in cursor..file.body.len() { copy(&mut output, j); }
+    Ok(output)
+}

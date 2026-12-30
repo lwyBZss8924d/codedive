@@ -1,0 +1,263 @@
+#![dialect(Rust)]
+
+//! Session-scoped text tools. No subprocess or shell is used to edit files.
+
+mod digest;
+mod disk;
+mod patch;
+mod text;
+mod tools;
+mod unicode;
+
+pub use tools::tool_definitions;
+use disk::{Snapshot, Stamp, Workspace};
+use patch::Action;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+use text::{Lines, Numbered, checked};
+
+pub const READ_BUDGET: usize = 65_536;
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+#[derive(Debug)]
+pub struct Diff {
+    pub path: String,
+    pub diff: String,
+}
+
+#[derive(Debug)]
+pub struct Output {
+    pub text: String,
+    pub diffs: Vec<Diff>,
+}
+
+impl Output {
+    fn new(mut text: String, diffs: Vec<Diff>) -> Self {
+        for change in &diffs {
+            if !change.diff.is_empty() {
+                text.push_str(&format!("\n{}\n{}", change.path, change.diff));
+            }
+        }
+        Self { text, diffs }
+    }
+}
+
+struct Write {
+    key: String,
+    before: Option<Stamp>,
+    mode: Option<u32>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Plan {
+    writes: Vec<Write>,
+    removals: Vec<(String, Stamp)>,
+}
+
+pub struct ReadLedger {
+    workspace: Workspace,
+    seen: BTreeMap<String, Stamp>,
+}
+
+fn comparison_key(key: &str) -> String {
+    if std::env::consts::OS == "macos" { unicode::normalized(key).to_lowercase() }
+    else { key.to_string() }
+}
+
+impl ReadLedger {
+    pub fn new(root: &Path) -> io::Result<Self> {
+        Ok(Self { workspace: Workspace::open(root)?, seen: BTreeMap::new() })
+    }
+
+    /// Offset is a one-based line number. Only a successful read grants edit access.
+    pub fn read(&mut self, path: &str, offset: usize, limit: usize) -> io::Result<String> {
+        self.read_slice(path, offset, limit, READ_BUDGET)
+    }
+
+    pub fn read_slice(&mut self, path: &str, offset: usize, limit: usize, budget: usize) -> io::Result<String> {
+        if offset == 0 || limit == 0 || budget == 0 || budget > READ_BUDGET {
+            return Err(invalid("invalid read range or budget"));
+        }
+        let key = self.workspace.key(path)?;
+        let file = self.workspace.existing(&key, false)?.load(false)?;
+        let lines = Lines::new(checked(&file.bytes)?);
+        if offset > lines.body.len().max(1) { return Err(invalid("offset exceeds line count")); }
+        let mut result = String::new();
+        for (i, line) in lines.body.iter().enumerate().skip(offset - 1).take(limit) {
+            let prefix = format!("{}: ", i + 1);
+            let left = budget - result.len();
+            if prefix.len() + line.len() + 1 > left {
+                if left < 3 {
+                    result.push_str(&"..."[..left]);
+                } else {
+                    let mut part = format!("{prefix}{line}");
+                    let mut n = left - 3;
+                    while !part.is_char_boundary(n) { n -= 1; }
+                    part.truncate(n);
+                    result.push_str(&part);
+                    result.push_str("...");
+                }
+                break;
+            }
+            result.push_str(&prefix);
+            result.push_str(line);
+            result.push('\n');
+        }
+        self.seen.insert(comparison_key(&key), file.stamp);
+        Ok(result)
+    }
+
+    /// Use only at a successful open/read boundary. Prefer record_read_bytes
+    /// when the cell can pass the complete bytes it actually observed.
+    pub fn record_external_read(&mut self, path: &str) -> io::Result<()> {
+        let key = self.workspace.key(path)?;
+        let file = self.workspace.existing(&key, false)?.load(false)?;
+        self.seen.insert(comparison_key(&key), file.stamp);
+        Ok(())
+    }
+
+    pub fn record_read_bytes(&mut self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        let key = self.workspace.key(path)?;
+        let file = self.workspace.existing(&key, false)?.load(false)?;
+        if file.bytes != bytes { return Err(invalid("read bytes no longer match the file")); }
+        self.seen.insert(comparison_key(&key), file.stamp);
+        Ok(())
+    }
+
+    fn source(&self, key: &str, require_read: bool) -> io::Result<Snapshot> {
+        let known = self.seen.get(&comparison_key(key));
+        if require_read && known.is_none() {
+            return Err(invalid(format!("Read {key} before editing it")));
+        }
+        let file = self.workspace.existing(key, true)?.load(true)?;
+        if known.is_some_and(|snapshot| snapshot != &file.stamp) {
+            return Err(invalid(format!("{key} changed on disk since it was last read")));
+        }
+        Ok(file)
+    }
+
+    pub fn edit(&mut self, path: &str, old_str: &str, new_str: &str) -> io::Result<Output> {
+        let key = self.workspace.key(path)?;
+        let _lock = self.workspace.lock()?;
+        let file = self.source(&key, true)?;
+        let change = text::replace(checked(&file.bytes)?, old_str, new_str)?;
+        let mut lines = Numbered::default();
+        lines.lines('-', change.start_line, &change.removed);
+        lines.lines('+', change.start_line, &change.inserted);
+        let write = Write {
+            key: key.clone(), mode: Some(file.stamp.mode), before: Some(file.stamp),
+            bytes: change.output.into_bytes(),
+        };
+        self.commit(Plan { writes: vec![write], removals: Vec::new() })?;
+        Ok(Output::new(format!("Edited {key}"), vec![Diff { path: key, diff: lines.render() }]))
+    }
+
+    /// Reserve both ends of a move, including conflicts with a planned directory.
+    fn claim(&self, paths: &mut BTreeSet<String>, path: &str) -> io::Result<String> {
+        let key = self.workspace.key(path)?;
+        let name = comparison_key(&key);
+        for other in paths.iter() {
+            if other == &name { return Err(invalid(format!("path used twice: {key}"))); }
+            if Path::new(&name).starts_with(other) || Path::new(other).starts_with(&name) {
+                return Err(invalid(format!("parent directory conflict between \"{key}\" and \"{other}\"")));
+            }
+        }
+        paths.insert(name);
+        Ok(key)
+    }
+
+    pub fn apply_patch(&mut self, patch: &str) -> io::Result<Output> {
+        let sections = patch::parse(patch)?;
+        let _lock = self.workspace.lock()?;
+        let mut paths = BTreeSet::new();
+        let mut plan = Plan::default();
+        let mut summaries = Vec::new();
+        let mut deletes = Vec::new();
+        let mut diffs = Vec::new();
+        let (mut added, mut removed) = (0, 0);
+        for section in sections {
+            let key = self.claim(&mut paths, section.path)?;
+            let mut diff = Numbered::default();
+            let mut display = key.clone();
+            match section.action {
+                Action::Add(content) => {
+                    self.workspace.absent(&key)?;
+                    diff.lines('+', 1, &content);
+                    summaries.push(format!("added {key} (+{})", diff.added));
+                    plan.writes.push(Write { key, mode: None, before: None, bytes: content.into_bytes() });
+                }
+                Action::Delete => {
+                    let file = self.source(&key, false)?;
+                    let content = String::from_utf8_lossy(&file.bytes);
+                    let binary = checked(&file.bytes).is_err();
+                    for (i, line) in Lines::new(&content).body.iter().enumerate() {
+                        diff.push('-', i + 1, if binary { "[binary]" } else { line });
+                    }
+                    deletes.push(format!("deleted {key} (-{})", diff.removed));
+                    plan.removals.push((key, file.stamp));
+                }
+                Action::Update(dest, hunks) => {
+                    let file = self.source(&key, false)?;
+                    let output = patch::update(&key, checked(&file.bytes)?, &hunks, &mut diff)?;
+                    let mode = Some(file.stamp.mode);
+                    let counts = format!("(+{}/-{})", diff.added, diff.removed);
+                    let before = if let Some(to) = dest {
+                        display = self.claim(&mut paths, to)?;
+                        self.workspace.absent(&display)?;
+                        summaries.push(format!("moved {key} -> {display} {counts}"));
+                        plan.removals.push((key, file.stamp));
+                        None
+                    } else {
+                        summaries.push(format!("updated {key} {counts}"));
+                        Some(file.stamp)
+                    };
+                    plan.writes.push(Write { key: display.clone(), mode, before, bytes: output.into_bytes() });
+                }
+            }
+            added += diff.added;
+            removed += diff.removed;
+            diffs.push(Diff { path: display, diff: diff.render() });
+        }
+        summaries.extend(deletes);
+        let summary = format!("Applied patch: {} file(s) touched, +{added}/-{removed} lines\n  {}",
+                              diffs.len(), summaries.join("\n  "));
+        self.commit(plan)?;
+        Ok(Output::new(summary, diffs))
+    }
+
+    fn commit(&mut self, plan: Plan) -> io::Result<()> {
+        for (key, before) in &plan.removals {
+            self.workspace.existing(key, true)?.check_removal(before)?;
+        }
+        let mut staged = Vec::new();
+        for w in &plan.writes {
+            staged.push(self.workspace.stage(&w.key, &w.bytes, w.mode)?);
+        }
+        // Revalidate the entire set before publishing the first replacement.
+        for (w, temp) in plan.writes.iter().zip(&staged) {
+            let target = self.workspace.existing(&w.key, true)?;
+            temp.verify_parent(&target)?;
+            temp.validate(w.before.as_ref())?;
+        }
+        for (key, before) in &plan.removals {
+            self.workspace.existing(key, true)?.verify(before)?;
+        }
+        for (mut temp, w) in staged.into_iter().zip(plan.writes) {
+            let stamp = temp.publish(w.before.as_ref())?;
+            self.seen.insert(comparison_key(&w.key), stamp);
+        }
+        for (key, before) in plan.removals {
+            self.workspace.existing(&key, true)?.remove(&before)?;
+            self.seen.remove(&comparison_key(&key));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

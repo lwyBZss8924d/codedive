@@ -1,0 +1,627 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::{Document, quote};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::PathBuf;
+
+struct Trial {
+    root: PathBuf,
+    ledger: ReadLedger,
+}
+
+impl Trial {
+    fn new() -> Self {
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap()
+            .join(format!("codedive-edit-test-{}", disk::nonce().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let ledger = ReadLedger::new(&root).unwrap();
+        Self { root, ledger }
+    }
+
+    fn write(&self, path: &str, data: &str) {
+        fs::write(self.root.join(path), data).unwrap();
+    }
+
+    fn expect(&self, path: &str, data: &str) {
+        assert_eq!(fs::read(self.root.join(path)).unwrap(), data.as_bytes());
+    }
+
+    fn mode(&self, path: &str, bits: u32) {
+        fs::set_permissions(self.root.join(path), Permissions::from_mode(bits)).unwrap();
+    }
+
+    fn metadata(&self, path: &str) -> fs::Metadata {
+        fs::symlink_metadata(self.root.join(path)).unwrap()
+    }
+
+    fn patch(&mut self, sections: &str) -> io::Result<Output> {
+        self.ledger.apply_patch(&format!("*** Begin Patch\n{sections}\n*** End Patch"))
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+}
+
+fn read_file(text: &str) -> Trial {
+    let mut t = Trial::new();
+    t.write("a", text);
+    t.ledger.read("a", 1, 5).unwrap();
+    t
+}
+
+#[test]
+fn schema_lists_three_named_tools() {
+    let schema = tool_definitions();
+    let tools = schema.root();
+    assert_eq!(tools.len(), 3);
+    for (i, name) in ["read", "edit", "apply_patch"].iter().enumerate() {
+        let tool = tools.at(i).unwrap();
+        assert_eq!(tool.get("name").unwrap().text().as_deref(), Some(*name));
+        let params = tool.get("parameters").unwrap();
+        assert_eq!(params.get("additionalProperties").unwrap().boolean(), Some(false));
+        assert_eq!(params.get("required").unwrap().len(), if i == 1 { 3 } else { 1 });
+    }
+}
+
+#[test]
+fn numbered_slice_and_snippet_diff() {
+    let mut t = Trial::new();
+    t.write("a", "top\nalpha beta\nend\n");
+    assert_eq!(t.ledger.read("a", 2, 1).unwrap(), "2: alpha beta\n");
+    let out = t.ledger.edit("a", "beta", "gamma").unwrap();
+    assert_eq!(out.diffs[0].diff, "-2 beta\n+2 gamma");
+    assert!(out.text.contains(&out.diffs[0].diff));
+    t.expect("a", "top\nalpha gamma\nend\n");
+}
+
+#[test]
+fn row23_cell_open_and_named_calls() {
+    for named in [false, true] {
+        let mut t = Trial::new();
+        for (name, data) in [("one.txt", "alpha beta\n"), ("two.txt", "dup dup\n"), ("unread.txt", "never read\n")] {
+            t.write(name, data);
+            if name != "unread.txt" {
+                if named {
+                    let args = format!(r#"{{"path":{}}}"#, quote(name));
+                    t.ledger.dispatch_tool("read", &args).unwrap();
+                } else {
+                    let observed = fs::read(t.root.join(name)).unwrap();
+                    t.ledger.record_read_bytes(name, &observed).unwrap();
+                }
+            }
+        }
+        for (name, old, pass) in [("one.txt", "beta", true), ("one.txt", "missing", false),
+                                   ("two.txt", "dup", false), ("unread.txt", "never", false)] {
+            let args = format!(r#"{{"path":{},"old_str":{},"new_str":"gamma"}}"#, quote(name), quote(old));
+            assert_eq!(t.ledger.dispatch_tool("edit", &args).is_ok(), pass);
+        }
+        t.expect("one.txt", "alpha gamma\n");
+        t.expect("two.txt", "dup dup\n");
+        t.expect("unread.txt", "never read\n");
+    }
+}
+
+#[test]
+fn cell_open_hook_allows_chained_edits() {
+    let mut t = Trial::new();
+    t.write("a", "one");
+    t.ledger.record_external_read("./a").unwrap();
+    t.ledger.edit("a", "one", "two").unwrap();
+    t.ledger.edit("./a", "two", "three").unwrap();
+    t.expect("a", "three");
+}
+
+#[test]
+fn partial_or_stale_external_bytes_do_not_grant_access() {
+    let mut t = Trial::new();
+    t.write("a", "alpha");
+    for bytes in [b"alp".as_slice(), b"ALPHA"] {
+        assert!(t.ledger.record_read_bytes("a", bytes).is_err());
+        assert!(t.ledger.edit("a", "alpha", "beta").is_err());
+    }
+    t.expect("a", "alpha");
+}
+
+#[test]
+fn stale_after_same_length_external_change() {
+    let mut t = read_file("old data");
+    t.write("a", "new data");
+    assert!(t.ledger.edit("a", "data", "lost").is_err());
+    t.expect("a", "new data");
+    t.ledger.read("a", 1, 1).unwrap();
+    t.ledger.edit("a", "data", "version").unwrap();
+    t.expect("a", "new version");
+}
+
+#[test]
+fn identical_bytes_on_replaced_inode_are_stale() {
+    let mut t = read_file("data");
+    t.write("b", "data");
+    fs::rename(t.root.join("b"), t.root.join("a")).unwrap();
+    assert!(t.ledger.edit("a", "data", "lost").is_err());
+    t.expect("a", "data");
+}
+
+#[test]
+fn digest_is_sha256() {
+    assert_eq!(digest::checksum(b"abc"), [0xba7816bf,0x8f01cfea,0x414140de,0x5dae2223,
+        0xb00361a3,0x96177a9c,0xb410ff61,0xf20015ad]);
+    assert_eq!(digest::checksum(&[b'a'; 56])[0], 0xb35439a4);
+}
+
+#[test]
+fn separate_sessions_do_not_share_grants() {
+    let mut t = read_file("one");
+    let mut other = ReadLedger::new(&t.root).unwrap();
+    assert!(other.edit("a", "one", "two").is_err());
+    other.read("a", 1, 1).unwrap();
+    t.ledger.edit("a", "one", "two").unwrap();
+    assert!(other.edit("a", "two", "three").is_err());
+    t.expect("a", "two");
+}
+
+#[test]
+fn overlapping_or_empty_search_rejected() {
+    let mut t = read_file("aaa");
+    for s in ["aa", "a", "", "a\0"] { assert!(t.ledger.edit("a", s, "b").is_err()); }
+    t.expect("a", "aaa");
+}
+
+#[test]
+fn loose_match_reindents_multiline_body() {
+    let mut t = read_file("    abc   \n    def \nend\n");
+    t.ledger.edit("a", "abc\ndef", "ghi\n    jkl").unwrap();
+    t.expect("a", "    ghi\n        jkl\nend\n");
+}
+
+#[test]
+fn loose_match_ambiguity_is_fatal() {
+    let mut t = read_file("  a \n  b\n\ta\n\tb   \n");
+    assert!(t.ledger.edit("a", "a\nb", "lost").is_err());
+    t.expect("a", "  a \n  b\n\ta\n\tb   \n");
+}
+
+#[test]
+fn exact_precedes_loose() {
+    let mut t = read_file("abc\ndef\nabc   \n def\n");
+    t.ledger.edit("a", "abc\ndef", "one").unwrap();
+    t.expect("a", "one\nabc   \n def\n");
+}
+
+#[test]
+fn edits_preserve_bom_mixed_endings_and_mode() {
+    let mut t = Trial::new();
+    t.write("a", "\u{feff}first\r\none\r\ntwo\r\nlast\n");
+    t.mode("a", 0o755);
+    assert_eq!(t.ledger.read("a", 1, 1).unwrap(), "1: first\n");
+    let old = t.metadata("a").ino();
+    t.ledger.edit("a", "one\ntwo", "x\ny").unwrap();
+    t.expect("a", "\u{feff}first\r\nx\r\ny\r\nlast\n");
+    assert_ne!(old, t.metadata("a").ino());
+    assert_eq!(t.metadata("a").mode() & 0o7777, 0o755);
+    t.ledger.edit("a", "first\r\n", "start\n").unwrap();
+    t.expect("a", "\u{feff}start\r\nx\r\ny\r\nlast\n");
+}
+
+#[test]
+fn budget_ends_at_utf8_boundary() {
+    let mut t = read_file("🌱🌱🌱\nnext");
+    for budget in 1..20 {
+        assert!(t.ledger.read_slice("a", 1, 2, budget).unwrap().len() <= budget);
+    }
+    assert_eq!(t.ledger.read_slice("a", 1, 1, 11).unwrap(), "1: 🌱...");
+}
+
+#[test]
+fn invalid_range_never_authorizes_edit() {
+    let mut t = Trial::new();
+    t.write("a", "one");
+    for (off, n) in [(0,1), (1,0), (2,1)] { assert!(t.ledger.read("a", off, n).is_err()); }
+    assert!(t.ledger.edit("a", "one", "two").is_err());
+}
+
+#[test]
+fn binary_and_invalid_utf8_rejected() {
+    let mut t = Trial::new();
+    for data in [b"a\0b".as_slice(), b"a\xff", b"\xff\xfe\0bad"] {
+        fs::write(t.root.join("a"), data).unwrap();
+        assert!(t.ledger.read("a", 1, 1).is_err());
+        let error = t.patch("*** Update File: a\n-a\n+b").unwrap_err();
+        let expected = if data.contains(&255) { "not valid UTF-8" } else { "binary file" };
+        assert!(error.to_string().contains(expected));
+        assert_eq!(fs::read(t.root.join("a")).unwrap(), data);
+    }
+}
+
+#[test]
+fn dispatch_aliases_and_numbered_json() {
+    let mut t = read_file("one");
+    for (a, b) in [("old_string","new_string"), ("oldText","newText")] {
+        let args = format!(r#"{{"path":"a","{a}":"one","{b}":"one!"}}"#);
+        let doc = t.ledger.dispatch_tool("edit", &args).unwrap();
+        let diff = doc.root().get("details").unwrap().get("diffs").unwrap().at(0).unwrap();
+        assert_eq!(diff.get("diff").unwrap().text().unwrap(), "-1 one\n+1 one!");
+        assert_eq!(diff.get("path").unwrap().text().unwrap(), "a");
+    }
+    t.expect("a", "one!!");
+}
+
+#[test]
+fn dispatch_rejects_invalid_arguments() {
+    let mut t = read_file("one");
+    for args in ["{", "[]", r#"{"path":"a","old_str":"one","new_str":"b","INVALID_JSON":"x"}"#,
+        r#"{"path":"a","path":"b","old_str":"one","new_str":"b"}"#,
+        r#"{"path":"a","old_str":"one","oldText":"one","new_str":"b"}"#,
+        r#"{"path":"a","old_str":"one","new_str":1}"#] {
+        assert!(t.ledger.dispatch_tool("edit", args).is_err());
+    }
+    assert!(t.ledger.dispatch_tool("read", r#"{"path":"a","offset":-1}"#).is_err());
+    assert!(t.ledger.dispatch_tool("shell", "{}").is_err());
+    t.expect("a", "one");
+}
+
+#[test]
+fn failed_second_hunk_leaves_both_files_and_directories_untouched() {
+    let mut t = Trial::new();
+    t.write("a", "aaa\nbbb\n");
+    t.write("b", "xxx\nyyy\n");
+    let id = t.metadata("a").ino();
+    let err = t.patch(concat!("*** Add File: dir/new\n+fresh\n",
+        "*** Update File: a\n@@\n-aaa\n+AAA\n",
+        "*** Update File: b\n@@\n-xxx\n+XXX\n@@\n-zzz\n+ZZZ")).unwrap_err();
+    assert!(err.to_string().contains("hunk 2"));
+    assert!(err.to_string().contains("'zzz'"));
+    t.expect("a", "aaa\nbbb\n");
+    t.expect("b", "xxx\nyyy\n");
+    assert_eq!(t.metadata("a").ino(), id);
+    assert_eq!(fs::read_dir(&t.root).unwrap().count(), 2);
+    assert!(!t.root.join("dir").exists());
+    assert!(t.ledger.edit("a", "aaa", "AAA").is_err());
+}
+
+#[test]
+fn row24_two_updates_are_numbered_and_refresh_grants() {
+    let mut t = Trial::new();
+    t.write("a", "first\nred\n");
+    t.write("b", "blue\n");
+    let patch = "*** Begin Patch\n*** Update File: a\n@@\n-red\n+RED\n*** Update File: b\n-blue\n+BLUE\n*** End Patch";
+    let args = format!(r#"{{"patch":{}}}"#, quote(patch));
+    let out = t.ledger.dispatch_tool("apply_patch", &args).unwrap();
+    let parsed = Document::parse(out.raw()).unwrap();
+    let diffs = parsed.root().get("details").unwrap().get("diffs").unwrap();
+    let text = parsed.root().get("content").unwrap().at(0).unwrap().get("text").unwrap().text().unwrap();
+    for (i, diff) in ["-2 red\n+2 RED", "-1 blue\n+1 BLUE"].iter().enumerate() {
+        assert_eq!(diffs.at(i).unwrap().get("diff").unwrap().text().as_deref(), Some(*diff));
+        assert!(text.contains(*diff));
+    }
+    t.expect("a", "first\nRED\n");
+    t.expect("b", "BLUE\n");
+    t.ledger.edit("b", "BLUE", "blue").unwrap();
+}
+
+#[test]
+fn stale_second_target_cancels_patch() {
+    let mut t = read_file("first\n");
+    t.write("b", "kept\n");
+    t.write("a", "external\n");
+    assert!(t.patch("*** Delete File: b\n*** Update File: a\n-external\n+overwritten").is_err());
+    t.expect("a", "external\n");
+    t.expect("b", "kept\n");
+}
+
+#[test]
+fn mixed_endings_patch_preserves_bom_context_and_mode() {
+    let mut t = Trial::new();
+    t.write("a", "\u{feff}top\r\n   context  \nold\r\nlast\r");
+    t.mode("a", 0o755);
+    t.patch("*** Update File: a\n@@\n context\n-old\n+new\n+more").unwrap();
+    t.expect("a", "\u{feff}top\r\n   context  \nnew\r\nmore\r\nlast\r");
+    assert_eq!(t.metadata("a").mode() & 0o777, 0o755);
+}
+
+#[test]
+fn crlf_authored_patch_with_multiple_hunks() {
+    let mut t = read_file("x\ny\nz\n");
+    t.patch("*** Update File: a\r\n@@\r\n-x\r\n+X\r\n@@\r\n-z\r\n+Z").unwrap();
+    t.expect("a", "X\ny\nZ\n");
+}
+
+#[test]
+fn move_with_edits_preserves_mode_and_grants() {
+    let mut t = Trial::new();
+    t.write("a", "one\r\ntwo\r\n");
+    t.mode("a", 0o755);
+    let out = t.patch("*** Update File: a\n*** Move to: sub/b\n@@\n-two\n+new").unwrap();
+    assert!(out.text.contains("moved a -> sub/b (+1/-1)"));
+    assert!(!t.root.join("a").exists());
+    t.expect("sub/b", "one\r\nnew\r\n");
+    assert_eq!(t.metadata("sub/b").mode() & 0o777, 0o755);
+    t.ledger.edit("sub/b", "new", "ok").unwrap();
+    t.write("a", "one");
+    assert!(t.ledger.edit("a", "one", "two").is_err());
+}
+
+#[test]
+fn pure_move_preserves_unterminated_line() {
+    let mut t = read_file("raw");
+    t.patch("*** Update File: a\n*** Move to: b").unwrap();
+    t.expect("b", "raw");
+    t.patch("*** Update File: b\n@@\n+appended").unwrap();
+    t.expect("b", "raw\nappended\n");
+}
+
+#[test]
+fn summary_add_delete_update_and_blank_line() {
+    let mut t = read_file("line\n");
+    t.write("b", "line\nline\n");
+    let out = t.patch("*** Add File: dir/new\n+one\n\n*** Delete File: b\n*** Update File: a\n-line\n+changed").unwrap();
+    assert!(out.text.starts_with("Applied patch: 3 file(s) touched, +3/-3 lines\n  added dir/new (+2)\n  updated a (+1/-1)\n  deleted b (-2)"));
+    t.expect("dir/new", "one\n\n");
+    t.expect("a", "changed\n");
+    assert!(!t.root.join("b").exists());
+}
+
+#[test]
+fn deletion_of_binary_has_safe_preview() {
+    let mut t = Trial::new();
+    fs::write(t.root.join("binary"), b"\xff\0\r\nxyz").unwrap();
+    let out = t.patch("*** Delete File: binary").unwrap();
+    assert!(out.text.contains("deleted binary (-2)"));
+    assert!(!out.text.contains('\0'));
+    assert!(!t.root.join("binary").exists());
+}
+
+#[test]
+fn exact_anchor_filters_duplicates() {
+    let mut t = read_file("a\nb\na\n");
+    assert!(t.patch("*** Update File: a\n@@\n-a\n+X").unwrap_err().to_string().contains("2 places"));
+    t.patch("*** Update File: a\n@@\n-a\n+X\n*** End of File").unwrap();
+    t.expect("a", "a\nb\nX\n");
+}
+
+#[test]
+fn seek_hint_and_repeated_context() {
+    let mut t = read_file("outer\nsame\nmark\nsame\n");
+    t.patch("*** Update File: a\n@@ mark\n-same\n+other").unwrap();
+    t.patch("*** Update File: a\n@@ outer\n outer\n-same\n+first").unwrap();
+    t.expect("a", "outer\nfirst\nmark\nother\n");
+    assert!(t.patch("*** Update File: a\n@@ absent\n+extra").is_err());
+}
+
+#[test]
+fn hunk_cannot_match_an_earlier_insertion() {
+    let mut t = read_file("one\n");
+    assert!(t.patch("*** Update File: a\n@@\n-one\n+two\n@@\n-two\n+three").is_err());
+    t.expect("a", "one\n");
+}
+
+#[test]
+fn trailing_empty_sentinel_preserves_extra_additions() {
+    let mut t = read_file("alpha\n");
+    t.patch("*** Update File: a\n@@\n alpha\n").unwrap();
+    t.expect("a", "alpha\n");
+    t.patch("*** Update File: a\n@@\n alpha\n\n+beta\n+").unwrap();
+    t.expect("a", "alpha\n\nbeta\n\n");
+}
+
+#[test]
+fn patch_prefers_exact_and_then_trailing_whitespace() {
+    let mut t = read_file("x  \n x\nx\n");
+    t.patch("*** Update File: a\n-x\n+exact").unwrap();
+    t.patch("*** Update File: a\n-x\n+trimmed").unwrap();
+    t.expect("a", "trimmed\n x\nexact\n");
+}
+
+#[test]
+fn whitespace_ambiguous_hunk_refused() {
+    let mut t = read_file("x  \nx\t\n");
+    assert!(t.patch("*** Update File: a\n-x\n+ambiguous").is_err());
+    t.expect("a", "x  \nx\t\n");
+}
+
+#[test]
+fn unicode_normalization_is_last_and_does_not_rewrite_context() {
+    let mut t = read_file("α\u{2002}— ‘Hello’\n    ａ ﬀ café 각\n");
+    t.patch("*** Update File: a\n@@\n α - 'Hello'\n-a ff cafe\u{301} \u{1100}\u{1161}\u{11a8}\n+done").unwrap();
+    t.expect("a", "α\u{2002}— ‘Hello’\ndone\n");
+}
+
+#[test]
+fn unicode_combining_order_and_punctuation() {
+    assert_eq!(unicode::normalized("c\u{301}\u{327}"), unicode::normalized("ç\u{301}"));
+    let mut t = read_file("    return “hello”\n");
+    t.patch("*** Update File: a\n-  return \"hello\"\n+    return \"world\"").unwrap();
+    t.expect("a", "    return \"world\"\n");
+}
+
+#[test]
+fn invalid_syntax_never_stages_files() {
+    let mut t = read_file("one\n");
+    for invalid in ["", "bad", "*** Update File: a", "*** Add File: b\nunmarked", "@@\n-new",
+        "*** Delete File: a\n+extra", "*** Add File: b\n@@", "*** End of File",
+        "*** Update File: a\n@@bad", "*** Update File: a\n@@\n one\n*** End of File\n+extra",
+        "*** Move to: b", "*** Environment ID:\n*** Delete File: a", "*** End Patch\n*** Delete File: a"] {
+        assert!(t.patch(invalid).is_err(), "accepted {invalid}");
+    }
+    for bad in ["*** Begin Patch\n*** Delete File: a", "*** Delete File: a\n*** End Patch"] {
+        assert!(t.ledger.apply_patch(bad).is_err());
+    }
+    t.expect("a", "one\n");
+    assert_eq!(fs::read_dir(&t.root).unwrap().count(), 1);
+}
+
+#[test]
+fn aliases_and_repeated_targets_refused() {
+    let mut t = read_file("old\n");
+    let absolute = t.root.join("a").display().to_string();
+    for patch in ["*** Delete File: a\n*** Add File: a\n+new",
+        "*** Update File: a\n*** Move to: b\n*** Add File: b\n+new",
+        "*** Update File: a\n*** Move to: ./a",
+        "*** Update File: a\n-old\n+1\n*** Update File: ./a\n-old\n+2",
+        "*** Add File: b\n+new\n*** Add File: ./b\n+2",
+        &format!("*** Delete File: a\n*** Delete File: {absolute}")] {
+        assert!(t.patch(patch).is_err());
+    }
+    t.expect("a", "old\n");
+    assert!(!t.root.join("b").exists());
+}
+
+#[test]
+fn ancestor_collisions_preflight_before_directory_creation() {
+    let mut t = read_file("one\n");
+    for patch in ["*** Add File: path\n+1\n*** Add File: path/sub\n+2",
+        "*** Update File: a\n*** Move to: path/sub\n*** Add File: path\n+2"] {
+        assert!(t.patch(patch).is_err());
+    }
+    assert!(!t.root.join("path").exists());
+    t.expect("a", "one\n");
+}
+
+#[test]
+fn no_overwrite_or_missing_target() {
+    let mut t = read_file("one\n");
+    t.write("b", "two\n");
+    for patch in ["*** Add File: a\n+lost", "*** Update File: a\n*** Move to: b",
+        "*** Delete File: missing", "*** Update File: missing\n+text"] {
+        assert!(t.patch(patch).is_err());
+    }
+    t.expect("a", "one\n");
+    t.expect("b", "two\n");
+}
+
+#[test]
+fn traversal_absolute_outside_and_nul_refused() {
+    let mut t = read_file("one\n");
+    let outside = read_file("outside");
+    for name in ["../a", "sub/../a", "a\0x", "", ".", "a/", &outside.root.join("a").display().to_string()] {
+        assert!(t.ledger.read(name, 1, 2).is_err());
+        assert!(t.ledger.edit(name, "one", "other").is_err());
+        assert!(t.patch(&format!("*** Delete File: a\n*** Add File: {name}\n+bad")).is_err());
+    }
+    outside.expect("a", "outside");
+    t.expect("a", "one\n");
+}
+
+#[test]
+fn symlinks_including_dangling_and_directory_links_refused() {
+    let mut t = read_file("one\n");
+    let outside = read_file("outside");
+    symlink(&outside.root, t.root.join("dir")).unwrap();
+    symlink(outside.root.join("a"), t.root.join("leaf")).unwrap();
+    symlink("absent", t.root.join("broken")).unwrap();
+    for name in ["leaf", "dir/a", "broken"] {
+        assert!(t.ledger.read(name, 1, 1).is_err());
+        assert!(t.ledger.record_external_read(name).is_err());
+        assert!(t.patch(&format!("*** Delete File: a\n*** Delete File: {name}")).is_err());
+    }
+    for name in ["leaf", "dir/sub/new", "broken"] {
+        assert!(t.patch(&format!("*** Add File: {name}\n+bad")).is_err());
+        assert!(t.patch(&format!("*** Update File: a\n*** Move to: {name}")).is_err());
+    }
+    assert!(!outside.root.join("sub").exists());
+    outside.expect("a", "outside");
+    t.expect("a", "one\n");
+}
+
+#[test]
+fn directory_and_hard_links_are_not_editable() {
+    let mut t = read_file("data");
+    fs::create_dir(t.root.join("folder")).unwrap();
+    fs::hard_link(t.root.join("a"), t.root.join("alias")).unwrap();
+    for name in ["a", "alias", "folder"] {
+        assert!(t.ledger.read(name, 1, 1).is_err());
+        assert!(t.patch(&format!("*** Delete File: {name}")).is_err());
+    }
+    assert!(t.ledger.edit("a", "data", "lost").is_err());
+    t.expect("a", "data");
+}
+
+#[test]
+fn readonly_file_and_directory_preflight() {
+    let mut t = read_file("one\n");
+    t.write("b", "two\n");
+    t.mode("b", 0o444);
+    fs::create_dir(t.root.join("folder")).unwrap();
+    t.mode("folder", 0o555);
+    for tail in ["*** Update File: b\n-two\n+bad", "*** Add File: folder/child/file\n+bad"] {
+        assert!(t.patch(&format!("*** Update File: a\n-one\n+lost\n{tail}")).is_err());
+    }
+    t.mode("folder", 0o755);
+    assert!(!t.root.join("folder/child").exists());
+    t.expect("a", "one\n");
+    t.expect("b", "two\n");
+}
+
+#[test]
+fn long_filename_uses_independent_staging_name() {
+    let mut t = Trial::new();
+    let name = "x".repeat(250);
+    t.patch(&format!("*** Add File: {name}\n+new")).unwrap();
+    t.ledger.edit(&name, "new", "changed").unwrap();
+    t.expect(&name, "changed\n");
+    assert_eq!(fs::read_dir(&t.root).unwrap().count(), 1);
+}
+
+#[test]
+fn inaccessible_delete_parent_blocks_earlier_writes() {
+    let mut t = read_file("old\n");
+    fs::create_dir(t.root.join("d")).unwrap();
+    t.write("d/b", "kept");
+    t.mode("d", 0o577);
+    // A privileged test runner may be allowed to write despite these bits.
+    if fs::write(t.root.join("d/probe"), b"").is_err() {
+        let result = t.patch("*** Update File: a\n-old\n+changed\n*** Delete File: d/b");
+        t.mode("d", 0o755);
+        assert!(result.is_err());
+        t.expect("a", "old\n");
+        t.expect("d/b", "kept");
+    }
+    t.mode("d", 0o755);
+}
+
+#[test]
+fn patch_cannot_escape_a_stale_read_via_case_alias() {
+    let mut t = read_file("old\n");
+    if t.root.join("A").exists() {
+        t.write("A", "edited\n");
+        assert!(t.patch("*** Update File: A\n-edited\n+lost").is_err());
+        t.expect("a", "edited\n");
+    }
+}
+
+#[test]
+fn staged_parent_must_remain_the_same() {
+    let t = Trial::new();
+    let disk = &t.ledger.workspace;
+    let stage = disk.stage("dir/new", b"data", None).unwrap();
+    fs::rename(t.root.join("dir"), t.root.join("elsewhere")).unwrap();
+    fs::create_dir(t.root.join("dir")).unwrap();
+    assert!(stage.verify_parent(&disk.existing("dir/new", true).unwrap()).is_err());
+    drop(stage);
+    assert!(!t.root.join("dir/new").exists());
+}
+
+#[test]
+fn root_symlinks_and_replaced_roots_are_rejected() {
+    let mut t = read_file("data");
+    let other = Trial::new();
+    symlink(&t.root, other.root.join("link")).unwrap();
+    assert!(ReadLedger::new(&other.root.join("link")).is_err());
+    fs::rename(&t.root, other.root.join("moved")).unwrap();
+    fs::create_dir(&t.root).unwrap();
+    t.write("a", "new\n");
+    assert!(t.patch("*** Update File: a\n-new\n+wrong").is_err());
+    t.expect("a", "new\n");
+}
+
+#[test]
+fn removal_does_not_authorize_recreated_file() {
+    let mut t = read_file("one\n");
+    t.patch("*** Delete File: a").unwrap();
+    t.write("a", "one\n");
+    assert!(t.ledger.edit("a", "one", "two").is_err());
+    t.expect("a", "one\n");
+}

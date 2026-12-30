@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+use super::{invalid, unicode};
+use std::io;
+
+pub const BOM: &str = "\u{feff}";
+
+pub fn checked(bytes: &[u8]) -> io::Result<&str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("file is not valid UTF-8"))?;
+    if bytes.contains(&0) { return Err(invalid("binary file")); }
+    Ok(text)
+}
+
+pub struct Lines<'a> {
+    pub body: Vec<&'a str>,
+    pub endings: Vec<&'a str>,
+    pub preferred: &'a str,
+    pub bom: &'a str,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(text: &'a str) -> Self {
+        let mut input = text;
+        let mut file = Self { body: Vec::new(), endings: Vec::new(), preferred: "\n", bom: "" };
+        if let Some(rest) = text.strip_prefix(BOM) {
+            file.bom = BOM;
+            input = rest;
+        }
+        while !input.is_empty() {
+            let n = input.find(['\r', '\n']).unwrap_or(input.len());
+            let (line, rest) = input.split_at(n);
+            let width = if rest.starts_with("\r\n") { 2 } else if rest.is_empty() { 0 } else { 1 };
+            let (ending, tail) = rest.split_at(width);
+            if file.body.is_empty() && !ending.is_empty() { file.preferred = ending; }
+            file.body.push(line);
+            file.endings.push(ending);
+            input = tail;
+        }
+        file
+    }
+
+    fn offset(&self, line: usize) -> usize {
+        self.bom.len() + (0..line).map(|i| self.body[i].len() + self.endings[i].len()).sum::<usize>()
+    }
+}
+
+pub fn lf(s: &str) -> String { s.replace("\r\n", "\n").replace('\r', "\n") }
+
+fn key(text: &str, tier: usize) -> String {
+    match tier {
+        0 => text.to_string(),
+        1 => text.trim_end().to_string(),
+        2 => text.trim().to_string(),
+        _ => unicode::normalized(text),
+    }
+}
+
+// KMP keeps ambiguous or absent matches linear even for repeated context.
+pub fn locate(lines: &[&str], pattern: &[&str], from: usize, eof: bool, hint: bool,
+              first_tier: usize) -> io::Result<Option<usize>> {
+    if pattern.is_empty() || pattern.len() > lines.len().saturating_sub(from) { return Ok(None); }
+    let start = if eof { lines.len() - pattern.len() } else { from };
+    for tier in first_tier..4 {
+        let wanted: Vec<_> = pattern.iter().map(|s| key(s, tier)).collect();
+        let mut back = vec![0; wanted.len()];
+        let mut len = 0;
+        for i in 1..wanted.len() {
+            while len > 0 && wanted[i] != wanted[len] { len = back[len - 1]; }
+            if wanted[i] == wanted[len] { len += 1; }
+            back[i] = len;
+        }
+        len = 0;
+        let mut count = 0;
+        let mut found = None;
+        for (i, line) in lines.iter().enumerate().skip(start) {
+            let value = key(line, tier);
+            while len > 0 && value != wanted[len] { len = back[len - 1]; }
+            if value == wanted[len] { len += 1; }
+            if len == wanted.len() {
+                count += 1;
+                found = Some(i + 1 - len);
+                if hint { return Ok(found); }
+                len = back[len - 1];
+            }
+        }
+        if count > 1 {
+            return Err(invalid(format!("context matches {count} places, add context to make it unambiguous")));
+        }
+        if found.is_some() { return Ok(found); }
+    }
+    Ok(None)
+}
+
+fn indent(s: &str) -> &str { &s[..s.len() - s.trim_start_matches([' ', '\t']).len()] }
+
+fn reindent(new: &str, old: &str, actual: &str) -> String {
+    let (wanted, present) = (indent(old), indent(actual));
+    if wanted == present { return new.to_string(); }
+    new.split('\n').map(|line| {
+        if let Some(tail) = line.strip_prefix(wanted) {
+            if !line.is_empty() { return format!("{present}{tail}"); }
+        }
+        line.to_string()
+    }).collect::<Vec<_>>().join("\n")
+}
+
+pub struct Replacement {
+    pub output: String,
+    pub start_line: usize,
+    pub removed: String,
+    pub inserted: String,
+}
+
+pub fn replace(text: &str, old: &str, new: &str) -> io::Result<Replacement> {
+    if old.is_empty() || old.contains('\0') || new.contains('\0') {
+        return Err(invalid("expected nonempty search and text replacement"));
+    }
+    let file = Lines::new(text);
+    let input = lf(&text[file.bom.len()..]);
+    let old = lf(old);
+    let mut new = lf(new);
+    let (first, start, end) = if let Some(at) = input.find(&old) {
+        let next = at + old.chars().next().unwrap().len_utf8();
+        if input[next..].contains(&old) {
+            return Err(invalid("multiple occurrences, need exactly 1"));
+        }
+        let before = &input[..at];
+        let first = before.matches('\n').count();
+        let start = file.offset(first) + before.rsplit('\n').next().unwrap_or("").len();
+        let last = first + old.matches('\n').count();
+        let end = if last == first { start + old.len() }
+            else { file.offset(last) + old.rsplit('\n').next().unwrap_or("").len() };
+        (first, start, end)
+    } else {
+        if old.trim().is_empty() { return Err(invalid("string not found")); }
+        let pattern: Vec<_> = old.split_terminator('\n').collect();
+        let first = locate(&file.body, &pattern, 0, false, false, 1)?
+            .ok_or_else(|| invalid("string not found"))?;
+        let last = first + pattern.len() - 1;
+        let mut end = file.offset(last + 1);
+        if !old.ends_with('\n') { end -= file.endings[last].len(); }
+        else if file.endings[last].is_empty() { return Err(invalid("string not found")); }
+        new = reindent(&new, pattern[0], file.body[first]);
+        (first, file.offset(first), end)
+    };
+    let output = format!("{}{}{}", &text[..start], new.replace('\n', file.preferred), &text[end..]);
+    Ok(Replacement { output, start_line: first + 1, removed: lf(&text[start..end]), inserted: new })
+}
+
+#[derive(Default)]
+pub struct Numbered {
+    pub added: usize,
+    pub removed: usize,
+    rows: Vec<(char, usize, String)>,
+}
+
+impl Numbered {
+    pub fn push(&mut self, sign: char, number: usize, text: &str) {
+        if sign == '+' { self.added += 1; }
+        if sign == '-' { self.removed += 1; }
+        self.rows.push((sign, number, text.to_string()));
+    }
+
+    pub fn lines(&mut self, sign: char, start: usize, text: &str) {
+        for (i, line) in text.split_terminator('\n').enumerate() {
+            self.push(sign, start + i, line);
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let width = self.rows.iter().map(|r| r.1).max().unwrap_or(1).to_string().len();
+        self.rows.iter().map(|(sign, number, text)| {
+            let n = number.to_string();
+            format!("{}{}{} {}", sign, " ".repeat(width - n.len()), n, text)
+        }).collect::<Vec<_>>().join("\n")
+    }
+}
