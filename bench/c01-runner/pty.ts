@@ -130,16 +130,17 @@ function unixPeer(fd: number, inode: number) {
   const end = buf.readUInt32LE(0);
   if (kernel[1] || end > n || end < 32 || buf.readUInt16LE(4) !== 20 || buf.readUInt32LE(8) !== inode ||
       buf[16] !== 1 || buf[17] !== 1 || buf[18] !== 1 || buf.readUInt32LE(20) !== inode) return;
-  let path, peer;
+  let path, peer, shutdown;
   for (let pos = 32; pos < end;) {
     const size = buf.readUInt16LE(pos);
     if (size < 4 || pos + size > end) return;
     const type = buf.readUInt16LE(pos + 2);
     if (type === 0) path = buf.toString("utf8", pos + 4, pos + size).split("\0")[0];
     if (type === 2 && size === 8) peer = buf.readUInt32LE(pos + 4);
+    if (type === 6 && size === 5) shutdown = buf[pos + 4]; // UNIX_DIAG_SHUTDOWN
     pos += (size + 3) & ~3;
   }
-  if (peer) return { peer, path };
+  if (peer && shutdown === 0) return { peer, path };
 }
 
 type Connection = { pid: number; client: string; server: string; pair: string };
@@ -151,7 +152,9 @@ function macPeers(pid: number, path?: string) {
   const bytes = mac!.proc_pidinfo(pid, 1, 0, fds, fds.byteLength);
   for (let i = 0; i < bytes / 4; i += 2) {
     if (fds[i + 1] !== 2 || mac!.proc_pidfdinfo(pid, fds[i], 3, info, info.length) !== info.length) continue;
-    if (info.readInt32LE(184) !== 1 || !(info.readUInt16LE(192) & 2)) continue;
+    // SS_ISCONNECTED can remain set alongside SS_CANTSENDMORE or SS_CANTRCVMORE.
+    const state = info.readUInt16LE(192);
+    if (info.readInt32LE(184) !== 1 || !(state & 2) || (state & 0x30)) continue;
     if (path && info.toString("utf8", 537, 641).split("\0")[0] !== path) continue;
     const handle = info.readBigUInt64LE(160), peer = info.readBigUInt64LE(264);
     if (handle && peer) peers.set(handle.toString(16), peer.toString(16));
@@ -334,7 +337,6 @@ class Grid {
 
   overwrite(from: number, to: number, written = false) {
     if (!written || from !== this.runTo) this.finishRun();
-    if (from >= to) return;
     // The overwritten cell may be inherited even when the rest of its marker changed.
     const affectedRows = this.writes.subarray(Math.floor(from / cols) * cols, Math.ceil(to / cols) * cols);
     if (affectedRows.includes(2)) {
@@ -353,6 +355,8 @@ class Grid {
 
   private shift(from: number, to: number, by: number) {
     const n = Math.abs(by);
+    // At an insertion boundary only a marker straddling the cursor gets split.
+    if (by > 0) this.overwrite(from, from);
     this.overwrite(by > 0 ? to - n : from, by > 0 ? to : from + n);
     if (by > 0) {
       this.writes.copyWithin(from + n, from, to - n);
@@ -919,18 +923,24 @@ export async function drive(
         const before = screen.text();
         const beforeLines = before.split("\n");
         const previous = new Set(beforeLines);
-        const indicators = beforeLines.map(row => row.trimEnd()).filter(row => /^[>›]/.test(row));
-        const newSelection = (row: string) => !previous.has(row) && /^[>›][ \t]+(?!@)\S/.test(row) &&
-          !row.trimEnd().endsWith("@") && !indicators.some(old =>
-            row.startsWith(old) || row.replaceAll("@", "") === old.replaceAll("@", ""));
         const alreadySelected = selected.test(before);
         started = now();
         await screen.send("@");
-        await screen.wait(frame => !alreadySelected && (selected.test(frame) ||
-          (!previous.has("src/") && frame.split(/\n{2,}/).some(block => {
-            const items = block.split("\n");
-            return items.includes("src/") && items.some(newSelection);
-          }))));
+        await screen.wait(frame => {
+          if (alreadySelected) return false;
+          if (selected.test(frame)) return true;
+          if (previous.has("src/")) return false;
+          let listed = false, highlighted = false;
+          for (const [i, row] of frame.split("\n").entries()) {
+            if (!row) listed = highlighted = false;
+            if (row === "src/") listed = true;
+            // An edited prompt stays on its own row. A separate picker can use the same glyph.
+            if (/^[>›][ \t]+(?!@)\S/.test(row) && !/^[>›]/.test(beforeLines[i]) &&
+                !previous.has(row) && !/@(?:$|[_\s])/.test(row)) highlighted = true;
+            if (listed && highlighted) return true;
+          }
+          return false;
+        });
       } else if (scenario === "switch") {
         const marker = "corpus switch marker ";
         const tail = (letter: string) => new RegExp(marker + letter + " " + seed.toString(16) + "\\b");
