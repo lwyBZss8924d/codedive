@@ -1,0 +1,144 @@
+#![dialect(Rust)]
+
+use super::*;
+use super::ledger::{next_batch, stat};
+use std::fs;
+use std::io;
+
+fn record(id: u64, at_ms: u64) -> Job {
+    Job {
+        id, name: format!("job-{id}"), command: "printf 'line one\\n'\n# 応答\t\"🦀\"".into(),
+        shell: Process { pid: 345, start_time: 123 },
+        worker: Process { pid: 123, start_time: 120 },
+        persistent: false, stop: None,
+        exit: Some(Completion { at_ms, code: -9, acknowledged: false }),
+    }
+}
+
+#[test]
+fn stat_uses_field_22_after_the_last_parenthesis() {
+    let bytes = b"345 (a )\n\xff name)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123 456";
+    assert_eq!(stat(bytes), Some(Process { pid: 345, start_time: 123 }));
+    assert_eq!(stat(b"345 (z) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123"), None);
+    assert_eq!(stat(b"345 (short) R 1 2 3"), None);
+    assert_eq!(stat(b"no pid"), None);
+}
+
+#[test]
+fn missing_and_recycled_processes_have_no_authority() {
+    for (pid, birth) in [(0, 10), (1, 10), (4, 0)] {
+        assert!(!identity(pid, birth, pid, birth));
+    }
+    for (p, t) in [(3, 12), (3, 14), (4, 13), (0, 0)] {
+        assert!(!identity(3, 13, p, t));
+        for persistent in [true, false] {
+            for explicit in [true, false] {
+                assert!(!signal(3, 13, p, t, persistent, explicit));
+            }
+        }
+    }
+}
+
+#[test]
+fn signal_requires_both_the_owned_handle_and_a_fresh_observation() {
+    let mut j = record(1, 0);
+    let live = j.shell;
+    let reused = Process { start_time: live.start_time + 1, ..live };
+    j.stop = Some(true);
+    assert!(!j.can_stop(live, live));
+    j.exit = None;
+    for persistent in [true, false] {
+        j.persistent = persistent;
+        for stop in [None, Some(false), Some(true)] {
+            j.stop = stop;
+            assert!(!j.can_stop(reused, live));
+            assert!(!j.can_stop(live, reused));
+            assert_eq!(j.can_stop(live, live), stop == Some(true) || (!persistent && stop.is_some()));
+        }
+    }
+}
+
+#[test]
+fn finished_is_terminal_even_for_the_original_worker() {
+    assert!(finishable(false, 5, 7, 5, 7));
+    assert!(!finishable(false, 5, 7, 5, 8));
+    assert!(!finishable(true, 5, 7, 5, 7));
+}
+
+#[test]
+fn serialized_records_are_canonical_and_keep_exact_script_bytes() {
+    let mut j = record(1, 99);
+    for stop in [Some(true), Some(false), None] {
+        j.stop = stop;
+        let encoded = j.encode();
+        assert_eq!(Job::decode(&encoded).unwrap(), j);
+        assert!(Job::decode(encoded.trim_end()).is_none());
+        assert!(Job::decode(&encoded.replace(",345,", ",0,")).is_none());
+        assert!(Job::decode(&encoded.replace("-9", "300")).is_none());
+        assert!(Job::decode(&encoded.replace("false", "false,false")).is_none());
+    }
+    j.persistent = true;
+    j.stop = Some(false);
+    assert!(Job::decode(&j.encode()).is_none());
+}
+
+#[test]
+fn one_second_is_half_open_and_never_slides() {
+    assert!(!together(1, 0));
+    assert!(together(u64::MAX - 1, u64::MAX));
+    let mut jobs = vec![record(1, 1002), record(2, 3), record(3, 1003), record(4, 3), record(5, 2002)];
+    jobs[3].exit.as_mut().unwrap().code = 47;
+    assert!(next_batch(&jobs, 2).is_none());
+    assert!(next_batch(&jobs, 1002).is_none());
+    let first = next_batch(&jobs, 1003).unwrap();
+    assert_eq!(first.jobs, [jobs[1].clone(), jobs[3].clone(), jobs[0].clone()]);
+    for job in first.jobs { jobs[(job.id - 1) as usize].exit.as_mut().unwrap().acknowledged = true; }
+    assert!(next_batch(&jobs, 2002).is_none());
+    assert_eq!(next_batch(&jobs, 2003).unwrap().jobs, [jobs[2].clone(), jobs[4].clone()]);
+}
+
+#[test]
+fn every_exit_survives_a_burst_splitting_across_windows() {
+    let mut ready = Vec::new();
+    let mut open = Vec::new();
+    let mut first = 0;
+    for id in 0..4096 {
+        let arrival = (id / 7) * 77;
+        let (closed, next) = collect_exit(open, first, arrival, id);
+        if !closed.is_empty() { first = arrival; }
+        ready.extend(closed);
+        open = next;
+    }
+    ready.extend(open);
+    assert_eq!(ready, (0..4096).collect::<Vec<_>>());
+}
+
+#[test]
+fn reopen_replays_only_unacknowledged_exits_and_rejects_torn_data() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("jobs-replay-{}-{}", std::process::id(), now_ms()?));
+    let ledger = Ledger::open(&root)?;
+    let store = root.join("jobs.v1");
+    let expected = format!("jobs.v1 2\n{}{}", record(1, 1).encode(), record(2, 999).encode());
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
+    fs::OpenOptions::new().mode(0o600).create_new(true).write(true).open(&store)?.write_all(expected.as_bytes())?;
+    fs::write(root.join(".jobs.pending"), "interrupted publication")?;
+    let batch = ledger.agent_inbox()?.unwrap();
+    assert_eq!(batch.jobs.len(), 2);
+    let reopened = Ledger::open(&root)?;
+    assert_eq!(reopened.agent_inbox()?.as_ref(), Some(&batch));
+    let mut wrong = reopened.agent_inbox()?.unwrap();
+    wrong.jobs.pop();
+    assert!(ledger.acknowledge(&wrong).is_err());
+    assert_eq!(fs::read_to_string(&store)?, expected);
+    ledger.acknowledge(&batch)?;
+    assert!(reopened.acknowledge(&batch).is_err());
+    assert!(Ledger::open(&root)?.agent_inbox()?.is_none());
+    assert_eq!(ledger.get(2)?.exit.unwrap().code, -9);
+    assert!(ledger.finish(1, batch.jobs[0].worker, 1).is_err());
+    fs::write(&store, expected.trim_end())?;
+    assert!(Ledger::open(&root).is_err());
+    fs::write(&store, format!("jobs.v1 2\n{}", record(1, 1).encode()))?;
+    assert!(Ledger::open(&root).is_err());
+    fs::remove_dir_all(root)
+}

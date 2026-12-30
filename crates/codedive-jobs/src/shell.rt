@@ -1,0 +1,171 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_jobs::{Job, Ledger, Process, should_stop};
+use codedive_sys::{Child, Program, State, Stream, monitor_entry, terminal};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const WORKER: &str = "--codedive-job-worker";
+const WAIT: Duration = Duration::from_secs(10);
+const TICK: Duration = Duration::from_millis(20);
+
+fn error() -> io::Error { io::Error::other("job registration or worker identity failed") }
+fn expired() -> io::Error { io::Error::new(io::ErrorKind::TimedOut, "job transition timed out") }
+
+fn program(path: &str, args: Vec<String>, cwd: PathBuf, timeout: Duration) -> Program {
+    Program { path: path.into(), args, cwd, timeout, env: vec![("PATH".into(), "/usr/bin:/bin".into())] }
+}
+
+/// Handle the two private re-entry modes before parsing public arguments.
+pub fn worker_entry() -> io::Result<bool> {
+    if monitor_entry()? { return Ok(true); }
+    let mut args = std::env::args_os().skip(1);
+    if !args.next().is_some_and(|a| a == WORKER) { return Ok(false); }
+    let root = args.next().ok_or_else(error)?;
+    if args.next().is_some() { return Err(error()); }
+    run_worker(Path::new(&root))?;
+    Ok(true)
+}
+
+fn run_worker(root: &Path) -> io::Result<()> {
+    let ledger = Ledger::open(root)?;
+    let worker = Process::observe(std::process::id())?;
+    // Bash waits for the script on stdin. No command can run before durable registration.
+    let mut child = Child::start(&program("/bin/bash", vec!["-s".into()], std::env::current_dir()?,
+        Duration::from_millis(u64::MAX)))?;
+    let shell = Process::observe(child.pid() as u32)?;
+    let mut stdout = io::stdout();
+    for process in [shell, worker] {
+        stdout.write_all(&process.pid.to_be_bytes())?;
+        stdout.write_all(&process.start_time.to_be_bytes())?;
+    }
+    stdout.flush()?;
+    let mut release = [0; 8];
+    io::stdin().read_exact(&mut release)?;
+    let id = u64::from_be_bytes(release);
+    let (mut current, mut version) = ledger.watch(id)?;
+    if current.shell != shell || current.worker != worker || current.exit.is_some() { return Err(error()); }
+    let mut output = ledger.writer(&current)?;
+    let command = current.command.clone();
+    let mut script = command.as_bytes();
+    let mut stopping = false;
+    let mut check = Instant::now();
+    loop {
+        if let State::Complete(exit) = child.poll(|_, bytes| output.write_all(bytes))? {
+            output.sync_all()?;
+            let code = exit.code.or_else(|| exit.signal.map(|s| -s)).ok_or_else(error)?;
+            return ledger.finish(id, worker, code);
+        }
+        if !stopping && Instant::now() >= check {
+            if version.metadata()?.nlink() == 0 {
+                (current, version) = ledger.watch(id)?;
+            }
+            if current.worker == worker && current.stop.is_some() {
+                // Use the original handle even after a restart of the requesting client.
+                if let Ok(live) = Process::observe(shell.pid) {
+                    if current.can_stop(shell, live) {
+                        child.stop()?;
+                        stopping = true;
+                    }
+                }
+            }
+            check = Instant::now() + TICK;
+        }
+        if !stopping && !script.is_empty() {
+            match child.write(script) {
+                Ok(n) => script = &script[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => script = &[],
+                Err(e) => return Err(e),
+            }
+            if script.is_empty() { child.close_input(); }
+        }
+        terminal::wait(&child.readers(), TICK)?;
+    }
+}
+
+fn ready(launcher: &mut Child) -> io::Result<(Process, Process)> {
+    let start = Instant::now();
+    let mut bytes = Vec::new();
+    let mut err = Vec::new();
+    loop {
+        let state = launcher.poll(|stream, data| {
+            let dest = if stream == Stream::Out { &mut bytes } else { &mut err };
+            if dest.len() + data.len() > 4096 { return Err(error()); }
+            dest.extend_from_slice(data);
+            Ok(())
+        })?;
+        if bytes.len() == 24 {
+            let read = |data: &[u8]| Process {
+                pid: u32::from_be_bytes(data[..4].try_into().unwrap()),
+                start_time: u64::from_be_bytes(data[4..12].try_into().unwrap()),
+            };
+            return Ok((read(&bytes[..12]), read(&bytes[12..])));
+        }
+        if let State::Complete(_) = state {
+            return Err(io::Error::other(format!("job launcher exited early {}", String::from_utf8_lossy(&err))));
+        }
+        if start.elapsed() > WAIT { return Err(expired()); }
+        terminal::wait(&launcher.readers(), TICK)?;
+    }
+}
+
+/// Authorized Bash scripts only. This is process supervision, not a command sandbox.
+pub fn run_in_background(ledger: &Ledger, name: &str, command: &str, persistent: bool, cwd: &Path) -> io::Result<Job> {
+    if ledger.list()?.iter().any(|j| j.name == name && j.exit.is_none()) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "active job name"));
+    }
+    // Keep the setsid parent waiting until the child is in its own session.
+    // Re-exec the exact calling binary, even during a package replacement.
+    let args = vec!["--fork".into(), "--wait".into(), format!("/proc/{}/exe", std::process::id()),
+        WORKER.into(), ledger.root().to_str().ok_or_else(error)?.to_string()];
+    let mut launcher = Child::start(&program("/usr/bin/setsid", args, cwd.into(), WAIT + WAIT))?;
+    let (shell, worker) = ready(&mut launcher)?;
+    let job = ledger.register(name, command, persistent, shell, worker)?;
+    let bytes = job.id.to_be_bytes();
+    let mut release = &bytes[..];
+    let start = Instant::now();
+    while !release.is_empty() {
+        match launcher.write(release) {
+            Ok(0) => return Err(error()),
+            Ok(n) => release = &release[n..],
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(TICK),
+            Err(e) => return Err(e),
+        }
+        if start.elapsed() > WAIT { return Err(expired()); }
+    }
+    // Dropping the launcher cancels its own group. The detached worker keeps the
+    // sole shell monitor until that monitor has drained and reaped the command.
+    Ok(job)
+}
+
+fn stop(ledger: &Ledger, id: u64, explicit: bool) -> io::Result<Job> {
+    let start = Instant::now();
+    let requested = ledger.request_stop(id, explicit);
+    loop {
+        let job = ledger.get(id)?;
+        if job.exit.is_some() { return Ok(job); }
+        // A natural exit can race the identity check. Allow the worker to publish it.
+        if start.elapsed() > Duration::from_millis(300) { if let Err(e) = requested { return Err(e); } }
+        if start.elapsed() > WAIT { return Err(expired()); }
+        std::thread::sleep(TICK);
+    }
+}
+
+pub fn kill(ledger: &Ledger, id: u64) -> io::Result<Job> {
+    stop(ledger, id, true)
+}
+
+/// Wait for each ephemeral monitor to publish its terminal record, even if a peer failed.
+pub fn shutdown(ledger: &Ledger) -> io::Result<()> {
+    let mut result = Ok(());
+    for job in ledger.list()? {
+        if job.exit.is_none() && should_stop(job.persistent, false) {
+            if let Err(e) = stop(ledger, job.id, false) { result = Err(e); }
+        }
+    }
+    result
+}

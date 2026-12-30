@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+
+//! One directory per saved session. Serialize writers across CLI invocations.
+use super::{collect_exit, finishable, identity, should_stop, signal, together};
+use codedive_json::{Document, quote};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const STORE: &str = "jobs.v1";
+const STAGE: &str = ".jobs.pending";
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const LOST: i32 = -256;
+
+fn bad() -> io::Error { io::Error::new(ErrorKind::InvalidData, "invalid job ledger") }
+fn stale() -> io::Error { io::Error::other("missing or unverified shell identity") }
+fn absent() -> io::Error { io::Error::new(ErrorKind::NotFound, "no such job") }
+
+pub fn now_ms() -> io::Result<u64> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| bad())?;
+    u64::try_from(elapsed.as_millis()).map_err(|_| bad())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Process {
+    pub pid: u32,
+    pub start_time: u64,
+}
+
+// The comm field can contain spaces, parentheses, newlines and non-UTF8 bytes.
+fn stat_fields(bytes: &[u8]) -> Option<(Process, bool)> {
+    let split = bytes.iter().rposition(|&b| b == b')')?;
+    let pid = std::str::from_utf8(bytes.split(|&b| b == b' ').next()?).ok()?.parse().ok()?;
+    let mut fields = std::str::from_utf8(&bytes[split + 1..]).ok()?.split_whitespace();
+    let dead = matches!(fields.next()?, "Z" | "X" | "x");
+    // First item after state is field 4, starttime is field 22.
+    let start_time = fields.nth(18)?.parse().ok()?;
+    Some((Process { pid, start_time }, dead))
+}
+
+pub(super) fn stat(bytes: &[u8]) -> Option<Process> {
+    let (process, dead) = stat_fields(bytes)?;
+    (!dead).then_some(process)
+}
+
+impl Process {
+    pub fn observe(pid: u32) -> io::Result<Self> {
+        if pid <= 1 { return Err(stale()); }
+        let bytes = fs::read(format!("/proc/{pid}/stat"))?;
+        stat(&bytes).filter(|p| identity(pid, p.start_time, p.pid, p.start_time)).ok_or_else(stale)
+    }
+
+    fn matches(self, p: Process) -> bool {
+        identity(self.pid, self.start_time, p.pid, p.start_time)
+    }
+
+    fn live(self) -> io::Result<()> {
+        if self.matches(Self::observe(self.pid)?) { Ok(()) } else { Err(stale()) }
+    }
+
+    fn gone(self) -> io::Result<bool> {
+        match fs::read(format!("/proc/{}/stat", self.pid)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+            Ok(bytes) => {
+                let (observed, dead) = stat_fields(&bytes).ok_or_else(stale)?;
+                Ok(dead || !self.matches(observed))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub at_ms: u64,
+    /// Exit status, negative signal, or -256 for lost supervision.
+    pub code: i32,
+    pub acknowledged: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub id: u64,
+    pub name: String,
+    pub command: String,
+    pub persistent: bool,
+    pub shell: Process,
+    pub worker: Process,
+    /// Some(false) denotes shutdown, Some(true) denotes explicit cancellation.
+    pub stop: Option<bool>,
+    pub exit: Option<Completion>,
+}
+
+fn valid(name: &str, command: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && !command.trim().is_empty() && !command.contains('\0') && command.len() <= 16 * 1024
+}
+
+impl Job {
+    pub(super) fn encode(&self) -> String {
+        let stop = match self.stop { None => "null", Some(true) => "true", Some(false) => "false" };
+        let exit = self.exit.map_or("null".into(), |e| format!("[{},{},{}]", e.at_ms, e.code, e.acknowledged));
+        format!("[{},{},{},{},{},{},{},{},{stop},{exit}]\n", self.id, quote(&self.name), quote(&self.command),
+            self.persistent, self.shell.pid, self.shell.start_time, self.worker.pid, self.worker.start_time)
+    }
+
+    pub(super) fn decode(line: &str) -> Option<Job> {
+        let doc = Document::parse(line).ok()?;
+        let row = doc.root();
+        let process = |i| {
+            let pid = u32::try_from(row.at(i)?.unsigned()?).ok()?;
+            let start_time = row.at(i + 1)?.unsigned()?;
+            identity(pid, start_time, pid, start_time).then_some(Process { pid, start_time })
+        };
+        let e = row.at(9)?;
+        let exit = if e.raw() == "null" { None } else {
+            let code = e.at(1)?.raw().parse::<i32>().ok()?;
+            if !(-256..=255).contains(&code) { return None; }
+            Some(Completion { at_ms: e.at(0)?.unsigned()?, code, acknowledged: e.at(2)?.boolean()? })
+        };
+        let job = Job {
+            id: row.at(0)?.unsigned()?, name: row.at(1)?.text()?, command: row.at(2)?.text()?,
+            persistent: row.at(3)?.boolean()?, shell: process(4)?, worker: process(6)?,
+            stop: row.at(8)?.boolean(), exit,
+        };
+        if !valid(&job.name, &job.command) || job.stop.is_some_and(|s| !should_stop(job.persistent, s))
+            || job.encode() != line { return None; }
+        Some(job)
+    }
+
+    /// Called again in the worker just before Child::stop on its own monitor.
+    pub fn can_stop(&self, owned: Process, observed: Process) -> bool {
+        self.exit.is_none() && self.shell.matches(owned) && self.stop.is_some_and(|explicit| {
+            signal(self.shell.pid, self.shell.start_time, observed.pid, observed.start_time, self.persistent, explicit)
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Batch {
+    pub first_ms: u64,
+    pub jobs: Vec<Job>,
+}
+
+pub(super) fn next_batch(jobs: &[Job], now: u64) -> Option<Batch> {
+    let mut waiting: Vec<(u64, u64)> = jobs.iter().filter_map(|j| {
+        let exit = j.exit?;
+        (!exit.acknowledged).then_some((exit.at_ms, j.id))
+    }).collect();
+    waiting.sort_unstable();
+    let first_ms = waiting.first()?.0;
+    if now < first_ms || together(first_ms, now) { return None; }
+    let mut pending = Vec::new();
+    for (at, id) in waiting {
+        let (closed, open) = collect_exit(pending, first_ms, at, id);
+        if !closed.is_empty() {
+            // This and later IDs remain unread in the ledger for the next call.
+            pending = closed;
+            break;
+        }
+        pending = open;
+    }
+    let jobs = pending.into_iter().map(|id| jobs[(id - 1) as usize].clone()).collect();
+    Some(Batch { first_ms, jobs })
+}
+
+pub struct Ledger {
+    root: PathBuf,
+    directory: (u64, u64),
+}
+
+struct Transaction<'a> {
+    ledger: &'a Ledger,
+    lock: File,
+    jobs: Vec<Job>,
+}
+
+impl Transaction<'_> {
+    fn job(&mut self, id: u64) -> io::Result<&mut Job> {
+        self.jobs.get_mut(id.checked_sub(1).ok_or_else(absent)? as usize).ok_or_else(absent)
+    }
+
+    fn commit(&self) -> io::Result<()> {
+        let mut data = format!("jobs.v1 {}\n", self.jobs.len());
+        for job in &self.jobs { data.push_str(&job.encode()); }
+        // Leave room for stop and terminal fields even if every job is still live.
+        let reserve = self.jobs.iter().filter(|j| j.exit.is_none()).count() * 48;
+        if data.len() + reserve > MAX_BYTES { return Err(io::Error::other("job ledger full")); }
+        let stage = self.ledger.root.join(STAGE);
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(stage, self.ledger.root.join(STORE))?;
+        self.lock.sync_all()
+    }
+}
+
+impl Ledger {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => File::open(fs::canonicalize(path)?.parent().ok_or_else(bad)?)?.sync_all()?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
+            return Err(io::Error::other("expected a private session directory (0700)"));
+        }
+        let ledger = Ledger { root: fs::canonicalize(path)?, directory: (meta.dev(), meta.ino()) };
+        ledger.transaction()?;
+        Ok(ledger)
+    }
+
+    pub fn root(&self) -> &Path { &self.root }
+
+    fn transaction(&self) -> io::Result<Transaction<'_>> {
+        let lock = File::open(&self.root)?;
+        lock.lock()?;
+        let meta = fs::symlink_metadata(&self.root)?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 || (meta.dev(), meta.ino()) != self.directory {
+            return Err(bad());
+        }
+        let mut jobs = Vec::new();
+        let path = self.root.join(STORE);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(info) => {
+                if !info.is_file() || info.nlink() != 1 || info.uid() != meta.uid()
+                    || info.mode() & 0o7777 != 0o600 || info.len() > MAX_BYTES as u64 { return Err(bad()); }
+                let data = fs::read_to_string(path)?;
+                let (header, rows) = data.split_once('\n').ok_or_else(bad)?;
+                for line in rows.split_inclusive('\n') {
+                    let job = Job::decode(line).ok_or_else(bad)?;
+                    if job.id != jobs.len() as u64 + 1 { return Err(bad()); }
+                    jobs.push(job);
+                }
+                if header != format!("jobs.v1 {}", jobs.len()) { return Err(bad()); }
+            }
+        }
+        match fs::remove_file(self.root.join(STAGE)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        Ok(Transaction { ledger: self, lock, jobs })
+    }
+
+    fn output_path(&self, job: &Job) -> PathBuf {
+        self.root.join(format!("{}-{}-{}.out", job.id, job.shell.pid, job.shell.start_time))
+    }
+
+    /// The worker has started a waiting shell. Publish its identity before releasing stdin.
+    pub fn register(&self, name: &str, command: &str, persistent: bool, shell: Process, worker: Process) -> io::Result<Job> {
+        if !valid(name, command) { return Err(io::Error::other("invalid job name or command")); }
+        let mut tx = self.transaction()?;
+        if tx.jobs.iter().any(|j| j.exit.is_none() && j.name == name) {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, "active job name"));
+        }
+        shell.live()?;
+        worker.live()?;
+        let job = Job { id: tx.jobs.len() as u64 + 1, name: name.into(), command: command.into(),
+            persistent, shell, worker, stop: None, exit: None };
+        OpenOptions::new().create_new(true).write(true).mode(0o600).open(self.output_path(&job))?.sync_all()?;
+        tx.jobs.push(job.clone());
+        tx.commit()?;
+        Ok(job)
+    }
+
+    fn checked_output(&self, job: &Job) -> io::Result<PathBuf> {
+        let path = self.output_path(job);
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 { return Err(bad()); }
+        Ok(path)
+    }
+
+    pub fn writer(&self, job: &Job) -> io::Result<File> {
+        OpenOptions::new().append(true).open(self.checked_output(job)?)
+    }
+
+    pub fn output(&self, id: u64, tail: u64) -> io::Result<Vec<u8>> {
+        let mut f = File::open(self.checked_output(&self.get(id)?)?)?;
+        let size = f.metadata()?.len();
+        f.seek(SeekFrom::Start(size.saturating_sub(tail)))?;
+        let mut bytes = Vec::new();
+        f.take(tail).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn get(&self, id: u64) -> io::Result<Job> {
+        Ok(self.transaction()?.job(id)?.clone())
+    }
+
+    /// Hold the snapshot inode, never the lock, between worker polls.
+    /// Each atomic replacement unlinks this exact version.
+    pub fn watch(&self, id: u64) -> io::Result<(Job, File)> {
+        let mut tx = self.transaction()?;
+        Ok((tx.job(id)?.clone(), File::open(self.root.join(STORE))?))
+    }
+
+    /// Missing supervisors cannot report success. Retain an explicit lost exit.
+    pub fn list(&self) -> io::Result<Vec<Job>> {
+        let mut tx = self.transaction()?;
+        let mut changed = false;
+        for job in &mut tx.jobs {
+            if job.exit.is_none() && job.worker.gone()? {
+                job.exit = Some(Completion { at_ms: now_ms()?, code: LOST, acknowledged: false });
+                changed = true;
+            }
+        }
+        if changed { tx.commit()?; }
+        Ok(tx.jobs)
+    }
+
+    pub fn attach(&self, name: &str) -> io::Result<Job> {
+        let job = self.list()?.into_iter().find(|j| j.name == name && j.persistent && j.exit.is_none()).ok_or_else(absent)?;
+        job.worker.live()?;
+        job.shell.live()?;
+        Ok(job)
+    }
+
+    pub fn request_stop(&self, id: u64, explicit: bool) -> io::Result<()> {
+        let mut tx = self.transaction()?;
+        let job = tx.job(id)?;
+        if job.exit.is_some() || !should_stop(job.persistent, explicit) { return Ok(()); }
+        job.worker.live()?;
+        let live = Process::observe(job.shell.pid)?;
+        if !signal(job.shell.pid, job.shell.start_time, live.pid, live.start_time, job.persistent, explicit) {
+            return Err(stale());
+        }
+        job.stop = Some(explicit);
+        tx.commit()
+    }
+
+    pub fn finish(&self, id: u64, worker: Process, code: i32) -> io::Result<()> {
+        let mut tx = self.transaction()?;
+        let job = tx.job(id)?;
+        if !finishable(job.exit.is_some(), job.worker.pid, job.worker.start_time, worker.pid, worker.start_time)
+            || worker.pid != std::process::id() || !(-255..=255).contains(&code) { return Err(stale()); }
+        worker.live()?;
+        job.exit = Some(Completion { at_ms: now_ms()?, code, acknowledged: false });
+        tx.commit()
+    }
+
+    /// Poll this from the inbox timer. Reads are repeatable until an explicit ack.
+    pub fn agent_inbox(&self) -> io::Result<Option<Batch>> {
+        Ok(next_batch(&self.list()?, now_ms()?))
+    }
+
+    pub fn acknowledge(&self, batch: &Batch) -> io::Result<()> {
+        let mut tx = self.transaction()?;
+        if next_batch(&tx.jobs, now_ms()?).as_ref() != Some(batch) {
+            return Err(io::Error::other("stale inbox batch"));
+        }
+        for job in &batch.jobs {
+            tx.job(job.id)?.exit.as_mut().ok_or_else(bad)?.acknowledged = true;
+        }
+        tx.commit()
+    }
+}
