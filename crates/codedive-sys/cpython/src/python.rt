@@ -1,0 +1,255 @@
+//! The CPython 3.11 ABI used by the optional child. Foreign objects stay
+//! on the interpreter thread. Every Py owns one strong reference. Borrowed
+//! pointers gain a reference before converting to Py. Raw return values
+//! passed to the interpreter transfer ownership back to it.
+
+use std::ptr::null_mut;
+
+pub type Raw = *mut u8;
+pub type Result<T> = std::result::Result<T, ()>;
+
+unsafe extern "C" {
+    fn Py_IncRef(value: Raw);
+    fn Py_DecRef(value: Raw);
+    fn PyImport_ImportModule(name: *const u8) -> Raw;
+    fn PyImport_AddModule(name: *const u8) -> Raw;
+    fn PyModule_GetDict(module: Raw) -> Raw;
+    fn PyEval_GetBuiltins() -> Raw;
+    fn PyLong_FromLong(n: i64) -> Raw;
+    fn PyLong_AsLong(n: Raw) -> i64;
+    fn PyUnicode_FromStringAndSize(text: *const u8, length: isize) -> Raw;
+    fn PyUnicode_AsUTF8AndSize(value: Raw, length: *mut isize) -> *const u8;
+    fn PyObject_Str(obj: Raw) -> Raw;
+    fn PyObject_Repr(obj: Raw) -> Raw;
+    fn PyObject_IsInstance(obj: Raw, class: Raw) -> i32;
+    fn PyObject_GetAttrString(obj: Raw, key: *const u8) -> Raw;
+    fn PyObject_SetAttrString(obj: Raw, key: *const u8, value: Raw) -> i32;
+    fn PyObject_Vectorcall(callable: Raw, args: *const Raw, count: usize, names: Raw) -> Raw;
+    fn PyDict_GetItemString(dict: Raw, name: *const u8) -> Raw;
+    fn PyDict_SetItemString(dict: Raw, name: *const u8, value: Raw) -> i32;
+    fn PyObject_SetItem(dict: Raw, name: Raw, value: Raw) -> i32;
+    fn PyObject_DelItem(dict: Raw, name: Raw) -> i32;
+    fn PyTuple_Size(tuple: Raw) -> isize;
+    fn PyTuple_GetItem(tuple: Raw, index: isize) -> Raw;
+    fn PyList_AsTuple(list: Raw) -> Raw;
+    fn PyException_SetTraceback(error: Raw, tb: Raw) -> i32;
+    fn PyErr_SetObject(class: Raw, message: Raw);
+    fn PyInstanceMethod_New(callable: Raw) -> Raw;
+    fn PyCFunction_NewEx(spec: *const Method, owner: Raw, module: Raw) -> Raw;
+    fn PyList_New(size: isize) -> Raw;
+    fn PyList_Size(list: Raw) -> isize;
+    fn PyList_GetItem(list: Raw, index: isize) -> Raw;
+    fn PyList_Append(list: Raw, item: Raw) -> i32;
+    fn PyEval_EvalCode(code: Raw, globals: Raw, locals: Raw) -> Raw;
+    fn PyErr_Occurred() -> Raw;
+    fn PyErr_Restore(typ: Raw, value: Raw, tb: Raw);
+    fn PyErr_Fetch(typ: *mut Raw, value: *mut Raw, tb: *mut Raw);
+    fn PyErr_NormalizeException(typ: *mut Raw, value: *mut Raw, tb: *mut Raw);
+    pub fn PyErr_Clear();
+    fn PyErr_CheckSignals() -> i32;
+    pub fn PyEval_SaveThread() -> Raw;
+    pub fn PyEval_RestoreThread(state: Raw);
+}
+
+pub struct Py(pub Raw);
+pub type Callback = extern "C" fn(Raw, Raw) -> Raw;
+
+#[repr(C)]
+pub struct Method {
+    name: *const u8, call: Callback, flags: i32, doc: *const u8,
+}
+
+impl Method {
+    // CPython stores the method definition by address. Reserve one per
+    // operation at startup and keep it until this interpreter exits.
+    pub fn permanent(name: &'static [u8], call: Callback, flags: i32) -> &'static Self {
+        Box::leak(Box::new(Self { name: name.as_ptr(), call, flags, doc: std::ptr::null() }))
+    }
+    pub fn bind(&'static self, owner: &Py) -> Result<Py> {
+        Py::take(unsafe { PyCFunction_NewEx(self, owner.0, null_mut()) })
+    }
+}
+
+pub fn raise<T>(name: &'static [u8], message: &str) -> Result<T> {
+    let class = Py::builtin(name)?;
+    let value = Py::string(message)?;
+    unsafe { PyErr_SetObject(class.0, value.0); }
+    Err(())
+}
+
+// Transfer an exception raised inside a loop callback to its waiting
+// future, retaining the user's traceback even when the callback unwinds.
+pub fn fetch_error() -> Result<Py> {
+    let (mut kind, mut error, mut trace) = (null_mut(), null_mut(), null_mut());
+    unsafe {
+        PyErr_Fetch(&mut kind, &mut error, &mut trace);
+        if !kind.is_null() { PyErr_NormalizeException(&mut kind, &mut error, &mut trace); }
+    }
+    let (_kind, value, tb) = (Py::take(kind), Py::take(error), Py::take(trace));
+    let value = value?;
+    if let Ok(tb) = tb { status(unsafe { PyException_SetTraceback(value.0, tb.0) })?; }
+    Ok(value)
+}
+
+impl Drop for Py {
+    fn drop(&mut self) { unsafe { Py_DecRef(self.0) } }
+}
+
+fn status(n: i32) -> Result<()> { if n == 0 { Ok(()) } else { Err(()) } }
+
+impl Py {
+    pub fn take(value: Raw) -> Result<Self> {
+        if value.is_null() { Err(()) } else { Ok(Self(value)) }
+    }
+    pub fn borrow(value: Raw) -> Result<Self> {
+        if value.is_null() { return Err(()); }
+        unsafe { Py_IncRef(value); }
+        Ok(Self(value))
+    }
+    pub fn give(self) -> Raw {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+    pub fn string(s: &str) -> Result<Self> {
+        Self::take(unsafe { PyUnicode_FromStringAndSize(s.as_ptr(), s.len() as isize) })
+    }
+    pub fn method(&self) -> Result<Self> {
+        Self::take(unsafe { PyInstanceMethod_New(self.0) })
+    }
+    pub fn number(n: i64) -> Result<Self> { Self::take(unsafe { PyLong_FromLong(n) }) }
+    pub fn import(module: &'static [u8]) -> Result<Self> {
+        Self::take(unsafe { PyImport_ImportModule(module.as_ptr()) })
+    }
+    pub fn builtin(key: &'static [u8]) -> Result<Self> {
+        let builtins = Self::borrow(unsafe { PyEval_GetBuiltins() })?;
+        builtins.get(key)
+    }
+    pub fn module(name: &'static [u8]) -> Result<Self> {
+        Self::borrow(unsafe { PyImport_AddModule(name.as_ptr()) })
+    }
+    pub fn globals() -> Result<Self> {
+        let module = Self::borrow(unsafe { PyImport_AddModule(b"__main__\0".as_ptr()) })?;
+        Self::borrow(unsafe { PyModule_GetDict(module.0) })
+    }
+    pub fn get(&self, key: &'static [u8]) -> Result<Self> {
+        Self::borrow(unsafe { PyDict_GetItemString(self.0, key.as_ptr()) })
+    }
+    pub fn insert(&self, key: &'static [u8], value: &Self) -> Result<()> {
+        status(unsafe { PyDict_SetItemString(self.0, key.as_ptr(), value.0) })
+    }
+    pub fn item(&self, key: &Self, value: &Self) -> Result<()> {
+        status(unsafe { PyObject_SetItem(self.0, key.0, value.0) })
+    }
+    pub fn delete(&self, key: &Self) -> Result<()> {
+        status(unsafe { PyObject_DelItem(self.0, key.0) })
+    }
+    pub fn arg(&self, i: usize) -> Result<Self> {
+        Self::borrow(unsafe { PyTuple_GetItem(self.0, i as isize) })
+    }
+    pub fn argc(&self) -> Result<usize> {
+        usize::try_from(unsafe { PyTuple_Size(self.0) }).map_err(|_| ())
+    }
+    pub fn tuple(values: &[&Py]) -> Result<Self> {
+        let items = Self::list()?;
+        for item in values { items.push(item)?; }
+        Self::take(unsafe { PyList_AsTuple(items.0) })
+    }
+    pub fn attr(&self, key: &'static [u8]) -> Result<Self> {
+        Self::take(unsafe { PyObject_GetAttrString(self.0, key.as_ptr()) })
+    }
+    pub fn set(&self, key: &'static [u8], value: &Self) -> Result<()> {
+        status(unsafe { PyObject_SetAttrString(self.0, key.as_ptr(), value.0) })
+    }
+    pub fn instance(&self, class: &Self) -> Result<bool> {
+        match unsafe { PyObject_IsInstance(self.0, class.0) } { 1 => Ok(true), 0 => Ok(false), _ => Err(()) }
+    }
+    pub fn call(&self, args: &[&Self]) -> Result<Self> {
+        let values: Vec<Raw> = args.iter().map(|v| v.0).collect();
+        Self::take(unsafe { PyObject_Vectorcall(self.0, values.as_ptr(), values.len(), null_mut()) })
+    }
+    pub fn invoke(&self, key: &'static [u8], args: &[&Self]) -> Result<Self> {
+        self.attr(key)?.call(args)
+    }
+    pub fn list() -> Result<Self> { Self::take(unsafe { PyList_New(0) }) }
+    pub fn push(&self, item: &Self) -> Result<()> { status(unsafe { PyList_Append(self.0, item.0) }) }
+    pub fn count(&self) -> Result<usize> {
+        usize::try_from(unsafe { PyList_Size(self.0) }).map_err(|_| ())
+    }
+    pub fn at(&self, i: usize) -> Result<Self> {
+        Self::borrow(unsafe { PyList_GetItem(self.0, i as isize) })
+    }
+    pub fn eval(&self, globals: &Self) -> Result<Self> {
+        Self::take(unsafe { PyEval_EvalCode(self.0, globals.0, globals.0) })
+    }
+    pub fn integer(&self) -> Result<i64> {
+        let n = unsafe { PyLong_AsLong(self.0) };
+        if n == -1 && !unsafe { PyErr_Occurred() }.is_null() { return Err(()); }
+        Ok(n)
+    }
+    pub fn unicode(&self) -> Result<&str> {
+        let mut n = 0;
+        let data = unsafe { PyUnicode_AsUTF8AndSize(self.0, &mut n) };
+        if data.is_null() || n < 0 { return Err(()); }
+        std::str::from_utf8(unsafe { std::slice::from_raw_parts(data, n as usize) }).map_err(|_| ())
+    }
+    pub fn repr(&self) -> Result<String> {
+        let text = Self::take(unsafe { PyObject_Repr(self.0) })?;
+        Ok(text.unicode()?.to_string())
+    }
+    pub fn text(&self) -> Result<String> {
+        let text = Self::take(unsafe { PyObject_Str(self.0) })?;
+        Ok(text.unicode()?.to_string())
+    }
+}
+
+pub fn restore<T>(error: Py) -> Result<T> {
+    let kind = error.attr(b"__class__\0")?;
+    let tb = error.attr(b"__traceback__\0")?;
+    let none = Py::builtin(b"None\0")?;
+    unsafe {
+        PyErr_Restore(kind.give(), error.give(), if tb.0 == none.0 { null_mut() } else { tb.give() });
+    }
+    Err(())
+}
+
+pub fn clear_signals() {
+    unsafe { PyErr_CheckSignals(); PyErr_Clear(); }
+}
+
+pub fn exception() -> (String, String, String) {
+    let (mut kind, mut error, mut trace) = (null_mut(), null_mut(), null_mut());
+    unsafe {
+        PyErr_Fetch(&mut kind, &mut error, &mut trace);
+        if !kind.is_null() { PyErr_NormalizeException(&mut kind, &mut error, &mut trace); }
+    }
+    let (kind, value, trace) = (Py::take(kind), Py::take(error), Py::take(trace));
+    let name = kind.as_ref().ok().and_then(|t| t.attr(b"__name__\0").ok()).and_then(|v| v.text().ok())
+        .unwrap_or_else(|| String::from("CellError"));
+    let message = value.as_ref().ok().and_then(|v| v.text().ok()).unwrap_or_else(|| {
+        unsafe { PyErr_Clear(); }
+        String::from("<exception str() failed>")
+    });
+    let render = || -> Result<String> {
+        let (ty, value) = (kind?, value?);
+        let tb = trace.or_else(|_| Py::builtin(b"None\0"))?;
+        let fmt = Py::import(b"traceback\0")?;
+        let mut cursor = tb;
+        let none = Py::builtin(b"None\0")?;
+        // Hide evaluator frames, keep all user and library frames after
+        // the first cell. Parse errors retain their source and caret.
+        while cursor.0 != none.0 {
+            let frame = cursor.attr(b"tb_frame\0")?;
+            let file = frame.attr(b"f_code\0")?.attr(b"co_filename\0")?;
+            if file.unicode()?.starts_with("<cell-") { break; }
+            cursor = cursor.attr(b"tb_next\0")?;
+        }
+        let lines = if cursor.0 == none.0 {
+            fmt.invoke(b"format_exception_only\0", &[&ty, &value])?
+        } else { fmt.invoke(b"format_exception\0", &[&ty, &value, &cursor])? };
+        Py::string("")?.invoke(b"join\0", &[&lines])?.text()
+    };
+    let detail = render().unwrap_or_else(|_| format!("{}: {}", name, message));
+    unsafe { PyErr_Clear(); }
+    (name, message, detail)
+}

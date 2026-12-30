@@ -1,0 +1,386 @@
+//! One controller socket, one receiver, and whole-frame writes. The receiver
+//! can interrupt the interpreter even when blocked in a host callback.
+
+use crate::engine::Engine;
+use crate::python;
+use codedive_json::{Document, Kind, quote};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::{Mutex, mpsc};
+
+const LIMIT: u64 = 16 * 1024 * 1024;
+
+unsafe extern "C" {
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    fn getsockopt(fd: i32, level: i32, name: i32, result: *mut i32, len: *mut u32) -> i32;
+    fn pthread_self() -> usize;
+    fn pthread_kill(thread: usize, signal: i32) -> i32;
+    fn _exit(code: i32);
+}
+
+fn bad() -> io::Error { io::Error::other("invalid cell channel") }
+
+fn channel() -> io::Result<UnixStream> {
+    let (mut kind, mut size) = (0, 4);
+    // Linux SO_TYPE/SOCK_STREAM and F_SETFD/FD_CLOEXEC.
+    if unsafe { getsockopt(3, 1, 3, &mut kind, &mut size) } != 0 || kind != 1 ||
+        unsafe { fcntl(3, 2, 1) } != 0 { return Err(bad()); }
+    Ok(unsafe { UnixStream::from_raw_fd(3) })
+}
+
+struct Active {
+    id: String,
+    running: bool,
+    cancelled: bool,
+    callback: Option<(String, mpsc::SyncSender<String>)>,
+}
+
+static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+static WRITER: Mutex<Option<UnixStream>> = Mutex::new(None);
+
+fn send(line: String) -> io::Result<()> {
+    if line.len() >= 32 * 1024 * 1024 || line.contains('\n') { return Err(bad()); }
+    let mut writer = WRITER.lock().map_err(|_| bad())?;
+    let stream = writer.as_mut().ok_or_else(bad)?;
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")
+}
+
+fn event(kind: &str, id: &str, fields: &str) -> io::Result<()> {
+    send(format!("{{\"event\":\"{}\",\"id\":{},{} }}", kind, quote(id), fields))
+}
+
+pub fn unowned(kind: &str, text: &str) -> io::Result<()> {
+    send(format!("{{\"event\":\"{}\",\"id\":null,\"text\":{}}}", kind, quote(text)))
+}
+
+pub fn stream(id: &str, kind: &str, mut text: &str) -> io::Result<()> {
+    while !text.is_empty() {
+        let split = text.char_indices().nth(65_536).map_or(text.len(), |(at, _)| at);
+        let part = &text[..split];
+        if !id.is_empty() { event(kind, id, &format!("\"text\":{}", quote(part)))?; }
+        else { unowned(kind, part)?; }
+        text = &text[split..];
+    }
+    Ok(())
+}
+
+pub fn display(id: &str, data: &str) -> io::Result<()> {
+    if id.is_empty() { return Err(bad()); }
+    event("display", id, &format!("\"data\":{}", data))
+}
+
+// The caller releases the GIL before waiting. A matching interrupt removes
+// the only sender, so a cancelled callback never needs a reply to unblock.
+pub fn call(id: &str, key: &str, data: &str) -> io::Result<String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    {
+        let mut running = ACTIVE.lock().map_err(|_| bad())?;
+        let task = running.as_mut().filter(|t| t.id == id && t.running && !t.cancelled).ok_or_else(bad)?;
+        if task.callback.is_some() { return Err(bad()); }
+        task.callback = Some((key.into(), tx));
+    }
+    event("host_request", key, &format!("\"data\":{}", data))?;
+    rx.recv().map_err(|_| bad())
+}
+
+fn protocol_error(message: &str) -> io::Result<()> {
+    send(format!("{{\"event\":\"error\",\"id\":null,\"ename\":\"ProtocolError\",\"evalue\":{},\"traceback\":[]}}", quote(message)))
+}
+
+pub fn cancelled() -> bool {
+    ACTIVE.lock().ok().is_some_and(|task| task.as_ref().is_some_and(|t| t.cancelled))
+}
+
+// A blocking operation runs on the interpreter thread. Only an actual
+// yield to its event loop can accept a second command. An offer withdrawn
+// by the receiver cannot run later when the blocking operation completes.
+struct Command { id: String, kind: String, code: Option<String>, path: Option<String> }
+
+static SUSPENDED: Mutex<Vec<Active>> = Mutex::new(Vec::new());
+static OFFER: Mutex<Option<(Command, mpsc::SyncSender<()>)>> = Mutex::new(None);
+
+fn release() -> io::Result<Active> {
+    let mut slot = ACTIVE.lock().map_err(|_| bad())?;
+    let finished = slot.take().ok_or_else(bad)?;
+    *slot = SUSPENDED.lock().map_err(|_| bad())?.pop();
+    Ok(finished)
+}
+
+fn interrupt(id: Option<String>, interpreter: usize) -> io::Result<()> {
+    let mut active = ACTIVE.lock().map_err(|_| bad())?;
+    let mut suspended = SUSPENDED.lock().map_err(|_| bad())?;
+    let Some(task) = active.as_mut() else { return Ok(()); };
+    if id.as_ref().is_none_or(|target| target == &task.id) {
+        if !task.cancelled {
+            task.cancelled = true;
+            task.callback = None;
+            if task.running { unsafe { pthread_kill(interpreter, 2); } }
+        }
+    } else if let Some(other) = suspended.iter_mut().find(|t| Some(&t.id) == id.as_ref()) {
+        // Never signal the cell which borrowed this thread. Cancel the
+        // requested task when its owner regains control of the loop.
+        other.cancelled = true;
+    }
+    Ok(())
+}
+
+fn new_task(command: &Command) -> Active {
+    Active { id: command.id.clone(), running: false, cancelled: false, callback: None }
+}
+
+fn offer(trigger: &mut UnixStream, next: Command, previous: &str) -> io::Result<()> {
+    let (send, accepted) = mpsc::sync_channel(1);
+    *OFFER.lock().map_err(|_| bad())? = Some((next, send));
+    trigger.write_all(&[2])?;
+    if accepted.recv_timeout(std::time::Duration::from_millis(125)).is_err() {
+        let pending = OFFER.lock().map_err(|_| bad())?.take();
+        if let Some((rejected, _)) = pending {
+            reject(&rejected.id, ("KernelBusy".into(),
+                format!("cell '{}' is running blocking code", previous), String::new()))?;
+        }
+    }
+    Ok(())
+}
+
+pub struct Driver {
+    pub wake: UnixStream,
+    pipes: crate::raw::RawPipes,
+    queued: bool,
+}
+
+impl Driver {
+    fn accept(&mut self, engine: &mut Engine) -> io::Result<()> {
+        let Some((next, ack)) = OFFER.lock().map_err(|_| bad())?.take() else { return Ok(()); };
+        {
+            let mut active = ACTIVE.lock().map_err(|_| bad())?;
+            if let Some(task) = active.take() {
+                SUSPENDED.lock().map_err(|_| bad())?.push(task);
+            }
+            *active = Some(new_task(&next));
+        }
+        let _ = ack.send(());
+        request(engine, self, next)?;
+        let resume = ACTIVE.lock().map_err(|_| bad())?.as_ref().map(|task| task.id.clone());
+        if let Some(id) = resume { engine.streams.start(&id).map_err(|_| bad())?; }
+        Ok(())
+    }
+
+    pub fn on_yield(&mut self, engine: &mut Engine) -> io::Result<bool> {
+        let mut mark = [0];
+        match self.wake.read(&mut mark) {
+            Ok(1) if mark == [2] => { self.accept(engine)?; Ok(true) }
+            Ok(1) => { self.queued = true; Ok(false) }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            _ => Err(bad()),
+        }
+    }
+}
+
+fn listen(socket: UnixStream, trigger: &mut UnixStream, sender: mpsc::SyncSender<Command>, interpreter: usize) -> io::Result<()> {
+    let mut input = BufReader::new(socket);
+    loop {
+        let mut data = Vec::new();
+        let n = input.by_ref().take(LIMIT).read_until(b'\n', &mut data)?;
+        if n == 0 { return Ok(()); }
+        if data.last() != Some(&b'\n') { return Err(bad()); }
+        let Ok(doc) = Document::parse_bytes(&data) else {
+            protocol_error("invalid request JSON")?;
+            continue;
+        };
+        let field = |key| doc.root().get(key).and_then(|v| v.text());
+        let Some(kind) = field("type") else {
+            protocol_error("request type must be a string")?;
+            continue;
+        };
+        if kind == "interrupt" {
+            let id = field("id");
+            if id.is_none() && doc.root().get("id").is_some() {
+                protocol_error("interrupt request id must be a string")?;
+            } else { interrupt(id, interpreter)?; }
+            continue;
+        }
+        if kind == "shutdown" {
+            let Some(id) = field("id") else { return Ok(()); };
+            // Give a host request waiting for a reply an error and a
+            // terminal frame before acknowledging controller shutdown.
+            {
+                let mut slot = ACTIVE.lock().map_err(|_| bad())?;
+                if let Some(task) = slot.as_mut() { task.callback = None; }
+            }
+            sender.send(Command { id, kind, code: None, path: None }).map_err(|_| bad())?;
+            trigger.write_all(&[1])?;
+            continue;
+        }
+        let Some(id) = field("id").filter(|s| !s.is_empty() && s.len() <= 1024) else {
+            protocol_error("request needs a bounded string id")?;
+            continue;
+        };
+        if kind == "host_reply" {
+            let Some(data) = doc.root().get("data").filter(|v| v.kind() == Kind::Object) else {
+                protocol_error("host_reply needs a data object")?;
+                continue;
+            };
+            let mut active = ACTIVE.lock().map_err(|_| bad())?;
+            if let Some(task) = active.as_mut() {
+                if task.callback.as_ref().is_some_and(|(key, _)| key == &id) {
+                    if let Some((_, tx)) = task.callback.take() { let _ = tx.send(data.raw().into()); }
+                }
+            }
+            continue;
+        }
+        let code = field("code");
+        if kind == "execute" && code.is_none() {
+            protocol_error("execute request needs a code string")?;
+            continue;
+        }
+        let command = Command { id, kind, code, path: field("path") };
+        {
+            let mut slot = ACTIVE.lock().map_err(|_| bad())?;
+            if let Some(task) = slot.as_ref() {
+                let suspended = SUSPENDED.lock().map_err(|_| bad())?;
+                let duplicate = command.id == task.id || suspended.iter().any(|t| t.id == command.id);
+                let eligible = command.kind == "execute" && suspended.len() < 7;
+                let other = task.id.clone();
+                drop(suspended);
+                drop(slot);
+                if duplicate { protocol_error("duplicate request id")?; }
+                else if eligible { offer(trigger, command, &other)?; }
+                else { reject(&command.id, ("KernelBusy".into(),
+                    format!("cell '{}' is still active", other), String::new()))?; }
+                continue;
+            }
+            *slot = Some(new_task(&command));
+        }
+        sender.send(command).map_err(|_| bad())?;
+        trigger.write_all(&[1])?;
+    }
+}
+
+fn capped(value: &str) -> String {
+    if let Some((end, _)) = value.char_indices().nth(1_048_576) {
+        return format!("{}\n[... result truncated at 1048576 characters ...]", &value[..end]);
+    }
+    value.to_string()
+}
+
+// Preserve the newest lines, including the exception class and message.
+fn traceback(text: &str) -> String {
+    let mut budget = 1_048_576usize;
+    let (mut start, mut kept) = (text.len(), Vec::new());
+    let mut count = 0;
+    while start > 0 && budget != 0 && count < 1024 {
+        let end = start - usize::from(text.as_bytes()[start - 1] == b'\n');
+        let at = text[..end].rfind('\n').map_or(0, |n| n + 1);
+        let line = &text[at..start];
+        let size = line.chars().count();
+        if !kept.is_empty() && size > budget { break; }
+        kept.push(quote(&capped(line)));
+        budget = budget.saturating_sub(size);
+        start = at;
+        count += 1;
+    }
+    if start > 0 { kept.push(quote("[... traceback truncated ...]\n")); }
+    kept.reverse();
+    kept.join(",")
+}
+
+fn reject(id: &str, details: (String, String, String)) -> io::Result<()> {
+    let (name, message, trace) = details;
+    let trace = if trace.is_empty() { format!("{}: {}", name, message) } else { trace };
+    let parts = traceback(&trace);
+    event("error", id, &format!("\"ename\":{},\"evalue\":{},\"traceback\":[{}]",
+        quote(&capped(&name)), quote(&capped(&message)), parts))?;
+    event("done", id, "\"status\":\"error\"")
+}
+
+fn request(engine: &mut Engine, driver: &mut Driver, command: Command) -> io::Result<()> {
+    let id = &command.id;
+    if command.kind != "execute" {
+        if command.kind != "shutdown" { release()?; }
+        if command.kind == "shutdown" {
+            event("done", id, "\"status\":\"ok\"")?;
+            unsafe { _exit(0); }
+            return Ok(());
+        }
+        if command.kind == "restore" {
+            if let Some(path) = command.path {
+                match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return event("done", id, "\"status\":\"ok\",\"restored\":[],\"failed\":[],\"reason\":\"snapshot not found\"");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if command.kind == "list_names" {
+            return match engine.names() {
+                Ok(names) => event("done", id, &format!("\"status\":\"ok\",\"names\":{}", names)),
+                Err(()) => reject(id, python::exception()),
+            };
+        }
+        return reject(id, ("NotImplementedError".into(), "unsupported cell operation".into(), String::new()));
+    }
+    let code = command.code.ok_or_else(bad)?;
+    let run = {
+        let mut slot = ACTIVE.lock().map_err(|_| bad())?;
+        let current = slot.as_mut().ok_or_else(bad)?;
+        current.running = !current.cancelled;
+        current.running
+    };
+    let result = if run { engine.streams.start(id).and_then(|_| engine.run(&code, driver)) } else { Err(()) };
+    let interrupted = release()?.cancelled;
+    let failure = if interrupted {
+        let detail = if result.is_err() { python::exception().2 } else { String::new() };
+        python::clear_signals();
+        Some(("KeyboardInterrupt".into(), String::new(), detail))
+    } else if result.is_err() { Some(python::exception()) } else { None };
+    engine.streams.finish();
+    driver.pipes.drain()?;
+    if let Some(details) = failure { return reject(id, details); }
+    if let Ok(Some(text)) = result {
+        event("result", id, &format!("\"text\":{}", quote(&capped(&text))))?;
+    }
+    event("done", id, "\"status\":\"ok\"")
+}
+
+pub fn serve() -> io::Result<()> {
+    let socket = channel()?;
+    *WRITER.lock().map_err(|_| bad())? = Some(socket.try_clone()?);
+    let pipes = crate::raw::RawPipes::start()?;
+    let mut engine = Engine::new().map_err(|_| bad())?;
+    let (mut trigger, wake) = UnixStream::pair()?;
+    wake.set_nonblocking(true)?;
+    let (tx, commands) = mpsc::sync_channel(1);
+    let interpreter = unsafe { pthread_self() };
+    std::thread::Builder::new().spawn(move || {
+        // Hold both wake and sender until _exit. Dropping wake on EOF
+        // lets the main thread race a clean disconnect with a failure.
+        let status = listen(socket, &mut trigger, tx.clone(), interpreter);
+        unsafe { _exit(if status.is_ok() { 0 } else { 1 }); }
+    })?;
+    let version = python::Py::import(b"sys\0").and_then(|sys| sys.attr(b"version\0"))
+        .and_then(|v| v.text()).map_err(|_| bad())?;
+    send(format!("{{\"event\":\"ready\",\"protocol\":3,\"python\":{}}}", quote(&version)))?;
+    let mut driver = Driver { pipes, wake, queued: false };
+    loop {
+        let mut mark = [0];
+        if driver.queued {
+            mark[0] = 1;
+            driver.queued = false;
+        } else {
+            match driver.wake.read(&mut mark) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    engine.idle(&driver.wake).map_err(|_| bad())?;
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(1) => {}
+                _ => return Err(bad()),
+            }
+        }
+        if mark == [2] { driver.accept(&mut engine)?; }
+        else { request(&mut engine, &mut driver, commands.recv().map_err(|_| bad())?)?; }
+    }
+}

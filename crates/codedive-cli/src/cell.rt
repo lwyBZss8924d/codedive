@@ -55,9 +55,37 @@ pub(super) fn trusted(root: &Path, shell: bool) -> io::Result<Document> {
 }
 
 struct Options {
+    native: bool,
+    available: bool,
     program: Program,
     shell: bool,
     deny: Vec<String>,
+}
+
+const EXTENSION: &str = "sitecustomize.cpython-311-x86_64-linux-gnu.so";
+
+fn location(spec: Value<'_>, key: &str) -> io::Result<PathBuf> {
+    let value = spec.get(key).and_then(Value::text)
+        .filter(|s| !s.contains('\0')).ok_or_else(settings_error)?;
+    let path = PathBuf::from(value);
+    if !path.is_absolute() { return Err(settings_error()); }
+    Ok(path)
+}
+
+// Use an explicit directory containing just the compiled extension. Never
+// add the workspace, an inherited module path or an empty search element.
+fn python_present(exe: &Path, directory: &Path) -> io::Result<bool> {
+    if !exe.try_exists()? || !directory.try_exists()? || !directory.join(EXTENSION).try_exists()? {
+        return Ok(false);
+    }
+    let info = fs::metadata(exe)?;
+    if !info.is_file() || info.mode() & 0o111 == 0 { return Ok(false); }
+    let dir = fs::symlink_metadata(directory)?;
+    let lib = fs::symlink_metadata(directory.join(EXTENSION))?;
+    if directory.to_str().is_none_or(|s| s.contains(':')) || !dir.is_dir() ||
+        dir.mode() & 0o022 != 0 || !lib.is_file() || lib.mode() & 0o022 != 0 ||
+        fs::read_dir(directory)?.count() != 1 { return Err(settings_error()); }
+    Ok(true)
 }
 
 impl Options {
@@ -67,20 +95,28 @@ impl Options {
         let mut matches = doc.root().members().filter(|(key, _)| key == "cell");
         let (_, spec) = matches.next().ok_or_else(disabled)?;
         if matches.next().is_some() { return Err(settings_error()); }
-        names(spec, &["program", "args", "deny"]).map_err(|_| settings_error())?;
-        let path = PathBuf::from(spec.get("program").and_then(Value::text)
-            .filter(|s| !s.contains('\0')).ok_or_else(settings_error)?);
-        if !path.is_absolute() { return Err(settings_error()); }
-        let args = strings(spec, "args")?;
         let deny = strings(spec, "deny")?;
         if deny.iter().any(|name| !host::known(name)) { return Err(settings_error()); }
-        // The argv is literal. The environment does not inherit the model
-        // profile, tool secrets, search path or interpreter startup options.
-        let env = vec![(String::from("PATH"), String::from("/usr/bin:/bin")),
-                       (String::from("LANG"), String::from("C.UTF-8"))];
+        let mut env = vec![(String::from("PATH"), String::from("/usr/bin:/bin")),
+                           (String::from("LANG"), String::from("C.UTF-8"))];
+        let (path, args, available) = if spec.get("python").is_some() {
+            names(spec, &["python", "library", "deny"]).map_err(|_| settings_error())?;
+            if trusted(root, true)?.root().raw() != doc.root().raw() { return Err(settings_error()); }
+            let exe = location(spec, "python")?;
+            let dir = location(spec, "library")?;
+            let present = python_present(&exe, &dir)?;
+            env.push(("PYTHONPATH".into(), dir.to_str().ok_or_else(settings_error)?.to_string()));
+            // Safe path, no user site, no bytecode cache. No Python source
+            // is passed in argv. The Rattle extension owns the v3 protocol.
+            let args = ["-P", "-s", "-B", "-X", "codedive-cell=3"].iter().map(|s| s.to_string()).collect();
+            (exe, args, present)
+        } else {
+            names(spec, &["program", "args", "deny"]).map_err(|_| settings_error())?;
+            (location(spec, "program")?, strings(spec, "args")?, true)
+        };
         let program = Program { path, args, env, cwd: std::env::current_dir()?,
                                 timeout: Duration::from_secs(24 * 60 * 60) };
-        Ok(Self { program, deny, shell: false })
+        Ok(Self { native: spec.get("python").is_some(), program, deny, shell: false, available })
     }
 }
 
@@ -111,16 +147,23 @@ impl Cells {
     }
 
     // Pin the same program and permission set across the tool loop.
-    pub fn configure(&mut self, denied: &mut Vec<String>, shell: bool) -> io::Result<()> {
+    pub fn configure(&mut self, denied: &mut Vec<String>, shell: bool) -> io::Result<bool> {
         let mut selected = Options::load(&config::session_dir()?)?;
         for name in &selected.deny {
             if !denied.contains(name) { denied.push(name.clone()); }
         }
+        if selected.native && shell && !jobs::NAMES.iter().any(|tool| denied.iter().any(|rule| rule == tool)) {
+            selected.program.args.push("-X".into());
+            selected.program.args.push("codedive-bash=1".into());
+        }
         selected.shell = shell;
         selected.deny = denied.clone();
+        let available = selected.available;
         self.options = Some(selected);
-        Ok(())
+        Ok(available)
     }
+
+    pub fn native(&self) -> bool { self.options.as_ref().is_some_and(|opts| opts.native) }
 
     pub fn busy(&self) -> bool { self.runtime.as_ref().is_some_and(|state| state.pending.is_some()) }
     pub fn current(&self) -> Option<&str> {
@@ -191,7 +234,8 @@ impl Cells {
         if self.options.is_none() {
             self.options = Some(Options::load(&config::session_dir()?)?);
         }
-        let options = self.options.as_ref().ok_or_else(settings_error)?;
+        let options = self.options.as_ref().filter(|opts| opts.available)
+            .ok_or_else(|| io::Error::other("cell interpreter or library is unavailable"))?;
         if action == "tools" {
             names(req, &["type", "action"])?;
             return Ok(format!("{{\"type\":\"tools\",\"tools\":{}}}", host::tools(&options.deny, options.shell)));
@@ -219,8 +263,13 @@ impl Cells {
         let (Some(options), Some(state)) = (&self.options, &mut self.runtime) else { return emitted; };
         if let Err(e) = state.advance(options, &mut emitted, jobs, key) {
             if let Some((_, mut wait)) = state.shell.take() { let _ = jobs.stop(&mut wait); }
+            let uncertain = options.native && jobs.retire_cell().is_err();
             if let Some(job) = state.pending.take() {
-                let reason = if job.interrupted { String::from("cell interrupted") } else { e.to_string() };
+                let mut reason = if job.interrupted { String::from("cell interrupted") } else { e.to_string() };
+                if options.native {
+                    reason.push_str(". Python session ended. The next cell starts a new interpreter without the previous variables. Check effects before retrying.");
+                    if uncertain { reason.push_str(" Shell cleanup is unconfirmed."); }
+                }
                 emitted.push((job.id.clone(), format!(
                     "{{\"event\":\"done\",\"id\":{},\"status\":\"error\",\"reason\":{}}}",
                     quote(&job.id), quote(&reason))));
@@ -256,10 +305,22 @@ impl Runtime {
                 Err(e) => Err(e),
             }
         } else { host::call(&options.program.cwd, &options.deny, &name, data) };
-        self.respond(&key, result)
+        self.respond(&key, result, secret)
     }
 
-    fn respond(&mut self, key: &str, result: io::Result<String>) -> io::Result<()> {
+    fn respond(&mut self, key: &str, result: io::Result<String>, secret: &str) -> io::Result<()> {
+        // A tool may read a project file containing the provider credential.
+        // Refuse that entire reply before submitting bytes to the child.
+        let result = if secret.is_empty() { result } else {
+            let quoted = quote(secret);
+            let contains = |s: &str| s.contains(secret) || s.contains(&quoted[1..quoted.len()-1]);
+            if contains(key) { return Err(invalid()); }
+            match &result {
+                Ok(value) if contains(value) => Err(io::Error::other("credential in host reply")),
+                Err(error) if contains(&error.to_string()) => Err(io::Error::other("credential in host error")),
+                _ => result,
+            }
+        };
         let reply = match result {
             Ok(value) => format!("\"status\":\"ok\",\"result\":{}", value),
             Err(e) => format!("\"status\":\"error\",\"error\":{}", quote(&e.to_string())),
@@ -275,8 +336,8 @@ impl Runtime {
             } else {
                 match jobs.result(&wait, secret) {
                     Ok(None) => self.shell = Some((id, wait)),
-                    Ok(Some(text)) => self.respond(&id, Ok(text))?,
-                    Err(e) => self.respond(&id, Err(e))?,
+                    Ok(Some(text)) => self.respond(&id, Ok(text), secret)?,
+                    Err(e) => self.respond(&id, Err(e), secret)?,
                 }
             }
         }
@@ -307,6 +368,12 @@ impl Runtime {
             // result to a later request.
             if matches!(kind.as_str(), "stdout" | "stderr" | "display") &&
                 obj.get("id").is_some_and(|id| id.kind() == Kind::Null) { continue; }
+            // A native asyncio task can write after its creator finished.
+            // A stale output frame can never answer a later model call.
+            if options.native && matches!(kind.as_str(), "stdout" | "stderr" | "display") {
+                let incoming = string(obj, "id")?;
+                if self.pending.as_ref().is_none_or(|job| job.id != incoming) { continue; }
+            }
             let job = self.pending.as_ref().ok_or_else(invalid)?;
             if kind == "host_request" {
                 if job.interrupted { return Err(io::Error::other("callback after interrupt")); }

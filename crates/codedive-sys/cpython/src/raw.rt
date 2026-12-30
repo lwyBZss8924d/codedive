@@ -1,0 +1,274 @@
+//! Linux x86-64 raw stdout and stderr capture for the cell process.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+use std::time::Duration;
+
+const BLOCK: usize = 16 * 1024;
+const F_GETFD: i32 = 1;
+const F_SETFD: i32 = 2;
+const F_DUPFD_CLOEXEC: i32 = 1030;
+const FIONREAD: u64 = 0x541b;
+const POLLIN: i16 = 1;
+
+#[repr(C)]
+struct WaitFd { fd: i32, events: i16, revents: i16 }
+
+unsafe extern "C" {
+    fn getpid() -> i32;
+    fn _exit(code: i32);
+    fn __errno_location() -> *mut i32;
+    fn fcntl(fd: i32, command: i32, value: i32) -> i32;
+    fn dup2(old: i32, new: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn ioctl(fd: i32, request: u64, value: *mut c_void) -> i32;
+    fn poll(fds: *mut WaitFd, count: u64, timeout: i32) -> i32;
+}
+
+fn errno() -> io::Error { io::Error::from_raw_os_error(unsafe { *__errno_location() }) }
+
+fn invalid() -> io::Error { io::Error::new(ErrorKind::InvalidData, "invalid raw output state") }
+
+fn checked(mut call: impl FnMut() -> i32) -> io::Result<i32> {
+    loop {
+        let result = call();
+        if result >= 0 { return Ok(result); }
+        let error = errno();
+        if error.kind() != ErrorKind::Interrupted { return Err(error); }
+    }
+}
+
+fn private(fd: i32) -> io::Result<OwnedFd> {
+    let fd = checked(|| unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 4) })?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn control(socket: UnixStream) -> io::Result<UnixStream> {
+    if socket.as_raw_fd() >= 4 { return Ok(socket); }
+    let fd = private(socket.as_raw_fd())?;
+    Ok(unsafe { UnixStream::from_raw_fd(fd.into_raw_fd()) })
+}
+
+#[derive(Default)]
+struct Utf8 { suffix: [u8; 3], length: usize }
+
+impl Utf8 {
+    fn feed(&mut self, incoming: &[u8], mut emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        if incoming.len() > BLOCK { return Err(invalid()); }
+        let mut joined = [0u8; BLOCK + 3];
+        let mut bytes = incoming;
+        if self.length != 0 {
+            let end = self.length + incoming.len();
+            joined[..self.length].copy_from_slice(&self.suffix[..self.length]);
+            joined[self.length..end].copy_from_slice(incoming);
+            bytes = &joined[..end];
+        }
+        self.length = 0;
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return if text.is_empty() { Ok(()) } else { emit(text) };
+        }
+
+        let mut text = String::new();
+        loop {
+            match std::str::from_utf8(bytes) {
+                Ok(rest) => { text.push_str(rest); break; }
+                Err(error) => {
+                    let (valid, remaining) = bytes.split_at(error.valid_up_to());
+                    text.push_str(std::str::from_utf8(valid).map_err(|_| invalid())?);
+                    if let Some(bad) = error.error_len() {
+                        text.push('\u{fffd}');
+                        bytes = &remaining[bad..];
+                    } else {
+                        self.length = remaining.len();
+                        self.suffix[..self.length].copy_from_slice(remaining);
+                        break;
+                    }
+                }
+            }
+        }
+        // Even one replacement per input byte fits in one 64 KiB frame.
+        if text.is_empty() { Ok(()) } else { emit(&text) }
+    }
+
+    fn finish(&mut self, mut emit: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        if self.length == 0 { return Ok(()); }
+        self.length = 0;
+        emit("\u{fffd}")
+    }
+}
+
+struct Source { kind: &'static str, input: File, closed: bool, utf8: Utf8 }
+
+impl Source {
+    fn pipe(kind: &'static str) -> io::Result<(Self, OwnedFd)> {
+        let (reader, writer) = io::pipe()?;
+        let input = File::from(private(reader.as_raw_fd())?);
+        let output = private(writer.as_raw_fd())?;
+        Ok((Self { kind, input, closed: false, utf8: Utf8::default() }, output))
+    }
+
+    fn fd(&self) -> i32 {
+        if self.closed { -1 } else { self.input.as_raw_fd() }
+    }
+
+    fn available(&self) -> io::Result<usize> {
+        if self.closed { return Ok(0); }
+        let mut bytes = 0i32;
+        let arg = (&mut bytes as *mut i32).cast::<c_void>();
+        checked(|| unsafe { ioctl(self.fd(), FIONREAD, arg) })?;
+        usize::try_from(bytes).map_err(|_| invalid())
+    }
+
+    fn read(&mut self, limit: usize) -> io::Result<usize> {
+        let mut bytes = [0u8; BLOCK];
+        let count = loop {
+            match self.input.read(&mut bytes[..limit.min(BLOCK)]) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                result => break result?,
+            }
+        };
+        let kind = self.kind;
+        if count == 0 {
+            self.closed = true;
+            self.utf8.finish(|text| crate::protocol::unowned(kind, text))?;
+        } else {
+            self.utf8.feed(&bytes[..count], |text| crate::protocol::unowned(kind, text))?;
+        }
+        Ok(count)
+    }
+
+    fn boundary(&mut self, mut left: usize) -> io::Result<()> {
+        while left != 0 {
+            let count = self.read(left)?;
+            if count == 0 { return Err(invalid()); }
+            left -= count;
+        }
+        let kind = self.kind;
+        self.utf8.finish(|text| crate::protocol::unowned(kind, text))
+    }
+}
+
+fn wait_fd(fd: i32) -> WaitFd { WaitFd { fd, events: POLLIN, revents: 0 } }
+
+fn collect(mut out: Source, mut err: Source, mut peer: UnixStream) -> io::Result<()> {
+    loop {
+        let mut events = [wait_fd(peer.as_raw_fd()), wait_fd(out.fd()), wait_fd(err.fd())];
+        checked(|| unsafe { poll(events.as_mut_ptr(), events.len() as u64, -1) })?;
+        if events[0].revents != 0 {
+            let mut command = [0u8; 1];
+            peer.read_exact(&mut command)?;
+            if command != [1] { return Err(invalid()); }
+            let (stdout, stderr) = (out.available()?, err.available()?);
+            out.boundary(stdout)?;
+            err.boundary(stderr)?;
+            peer.write_all(&command)?;
+            continue;
+        }
+        if events[1].revents != 0 { out.read(BLOCK)?; }
+        if events[2].revents != 0 { err.read(BLOCK)?; }
+    }
+}
+
+/// Install once before executing user code. The output descriptors stay
+/// redirected for this process lifetime. The reader only owns private FDs.
+pub struct RawPipes { owner: i32, barrier: Mutex<Option<UnixStream>> }
+
+impl RawPipes {
+    pub fn start() -> io::Result<Self> {
+        let original = match checked(|| unsafe { fcntl(1, F_GETFD, 0) }) {
+            Ok(flags) => Some((private(1)?, flags)),
+            Err(error) if error.raw_os_error() == Some(9) => None,
+            Err(error) => return Err(error),
+        };
+        let (out, stdout) = Source::pipe("stdout")?;
+        let (err, stderr) = Source::pipe("stderr")?;
+        let (caller, worker) = UnixStream::pair()?;
+        let caller = control(caller)?;
+        let worker = control(worker)?;
+        caller.set_read_timeout(Some(Duration::from_secs(5)))?;
+        caller.set_write_timeout(Some(Duration::from_secs(5)))?;
+        std::thread::Builder::new().spawn(move || { let _ = collect(out, err, worker); })?;
+
+        checked(|| unsafe { dup2(stdout.as_raw_fd(), 1) })?;
+        if let Err(error) = checked(|| unsafe { dup2(stderr.as_raw_fd(), 2) }) {
+            if let Some((original, flags)) = original {
+                if checked(|| unsafe { dup2(original.as_raw_fd(), 1) }).is_ok() {
+                    let _ = checked(|| unsafe { fcntl(1, F_SETFD, flags) });
+                }
+            } else {
+                let _ = unsafe { close(1) };
+            }
+            return Err(error);
+        }
+        Ok(Self { owner: unsafe { getpid() }, barrier: Mutex::new(Some(caller)) })
+    }
+
+    /// Forward bytes already written to the capture pipes before the caller
+    /// sends done. The interpreter flushes CPython buffers first.
+    pub fn drain(&self) -> io::Result<()> {
+        if unsafe { getpid() } != self.owner {
+            // No runtime locks, allocation or protocol writes in a fork child.
+            unsafe { _exit(1); }
+            return Err(io::Error::from_raw_os_error(10));
+        }
+        let mut barrier = self.barrier.lock().map_err(|_| invalid())?;
+        let peer = barrier.as_mut().ok_or_else(invalid)?;
+        let result = (|| {
+            let mut ack = [0u8; 1];
+            peer.write_all(&[1])?;
+            peer.read_exact(&mut ack)?;
+            if ack == [1] { Ok(()) } else { Err(invalid()) }
+        })();
+        if result.is_err() { *barrier = None; }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receive(decoder: &mut Utf8, pieces: &[&[u8]]) -> io::Result<String> {
+        let mut output = String::new();
+        for bytes in pieces {
+            decoder.feed(bytes, |text| { output.push_str(text); Ok(()) })?;
+        }
+        Ok(output)
+    }
+
+    #[test]
+    fn every_utf8_split_round_trips_control_and_text_bytes() -> io::Result<()> {
+        let original = "A\0\u{1}€雪🙂";
+        for split in 0..=original.len() {
+            let (first, second) = original.as_bytes().split_at(split);
+            assert_eq!(receive(&mut Utf8::default(), &[first, second])?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_replaces_and_clears_incomplete_sequences() -> io::Result<()> {
+        let mut decoder = Utf8::default();
+        assert_eq!(receive(&mut decoder, &[b"a\xff\xe2\x82"])?, "a\u{fffd}");
+        let mut final_text = String::new();
+        decoder.finish(|text| { final_text.push_str(text); Ok(()) })?;
+        decoder.finish(|text| { final_text.push_str(text); Ok(()) })?;
+        assert_eq!(final_text, "\u{fffd}");
+        assert_eq!(receive(&mut decoder, &[b"\xac"])?, "\u{fffd}");
+        Ok(())
+    }
+
+    #[test]
+    fn worst_case_replacements_fit_the_frame_cap() -> io::Result<()> {
+        let mut decoder = Utf8::default();
+        let mut seen = 0;
+        decoder.feed(&[255u8; BLOCK], |text| { seen += text.len(); Ok(()) })?;
+        assert_eq!(seen, 3 * BLOCK);
+        assert!(seen <= 64 * 1024);
+        Ok(())
+    }
+}
