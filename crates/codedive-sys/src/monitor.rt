@@ -1,0 +1,182 @@
+//! A monitor is a documented mode of the calling binary. Its only
+//! control connection is inherited from the process owner at launch.
+//! Stdout and stderr go directly to the owner, bypassing the monitor.
+
+use crate::{spawn, terminal, Program};
+use std::ffi::{c_int, c_uint, c_void};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub(super) const STOP_REQUEST: i32 = -1;
+pub(super) const TIME_LIMIT: i32 = -2;
+pub(super) const KILL_SENT: i32 = -3;
+pub(super) const CANCEL: u8 = 1;
+pub(super) const MODE: &str = "--codedive-process-monitor";
+const GRACE: Duration = Duration::from_millis(250);
+const FIELD_LIMIT: usize = 131072;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FIELDS: usize = 16384;
+
+unsafe extern "C" {
+    fn getsockopt(fd: c_int, level: c_int, option: c_int, data: *mut c_void, len: *mut c_uint) -> c_int;
+    fn getppid() -> c_int;
+    fn geteuid() -> c_uint;
+}
+
+fn bad() -> io::Error { io::Error::other("invalid process monitor request") }
+
+fn inherited() -> io::Result<UnixStream> {
+    // Linux SOL_SOCKET options SO_DOMAIN, SO_TYPE and SO_PEERCRED.
+    // Refuse a manual invocation without the parent's connected socket.
+    let mut words = [0u32; 3];
+    for (option, expected) in [(39, 4), (3, 4), (17, 12)] {
+        let mut len: c_uint = expected;
+        let rc = unsafe { getsockopt(3, 1, option, words.as_mut_ptr().cast::<c_void>(), &mut len) };
+        if rc != 0 || len != expected || (option != 17 && words[0] != 1) { return Err(bad()); }
+    }
+    let parent = unsafe { getppid() };
+    if parent <= 0 || words[0] != parent as u32 || words[1] != unsafe { geteuid() } { return Err(bad()); }
+    // This entry point is called at startup. FD 3 is not owned by
+    // another stream in this process. The target receives only fds 0..2.
+    Ok(unsafe { UnixStream::from_raw_fd(3) })
+}
+
+fn field(buffer: &mut Vec<u8>, value: &str) -> io::Result<()> {
+    if value.len() > FIELD_LIMIT || value.as_bytes().contains(&0) ||
+        value.len() + buffer.len() + 1 > MAX_BYTES { return Err(bad()); }
+    buffer.extend_from_slice(value.as_bytes());
+    buffer.push(0);
+    Ok(())
+}
+
+pub(super) fn encode(command: &Program) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    if command.args.len() > MAX_FIELDS || command.env.len() > MAX_FIELDS ||
+        !command.path.is_absolute() || !command.cwd.is_absolute() { return Err(bad()); }
+    let ms = command.timeout.as_millis();
+    if ms == 0 || ms > u64::MAX as u128 { return Err(bad()); }
+    field(&mut buffer, &ms.to_string())?;
+    field(&mut buffer, command.path.to_str().ok_or_else(bad)?)?;
+    field(&mut buffer, command.cwd.to_str().ok_or_else(bad)?)?;
+    field(&mut buffer, &command.args.len().to_string())?;
+    for arg in &command.args { field(&mut buffer, arg)?; }
+    for (key, value) in &command.env {
+        if key.is_empty() || key.contains('=') { return Err(bad()); }
+        field(&mut buffer, key)?;
+        field(&mut buffer, value)?;
+    }
+    Ok(buffer)
+}
+
+fn receive(channel: &mut UnixStream) -> io::Result<Program> {
+    let mut header = [0; 4];
+    channel.read_exact(&mut header)?;
+    let size = u32::from_be_bytes(header) as usize;
+    if size == 0 || size > MAX_BYTES { return Err(bad()); }
+    let mut bytes = vec![0; size];
+    channel.read_exact(&mut bytes)?;
+    let packet = std::str::from_utf8(&bytes).map_err(|_| bad())?;
+    let mut fields = packet.strip_suffix('\0').ok_or_else(bad)?.split('\0');
+    let ms = fields.next().ok_or_else(bad)?.parse::<u64>().map_err(|_| bad())?;
+    let path = PathBuf::from(fields.next().ok_or_else(bad)?);
+    let cwd = PathBuf::from(fields.next().ok_or_else(bad)?);
+    let count = fields.next().ok_or_else(bad)?.parse::<usize>().map_err(|_| bad())?;
+    if count > MAX_FIELDS || ms == 0 { return Err(bad()); }
+    let mut args = Vec::new();
+    for _ in 0..count { args.push(fields.next().ok_or_else(bad)?.to_string()); }
+    let mut env = Vec::new();
+    while let Some(key) = fields.next() {
+        if env.len() >= MAX_FIELDS { return Err(bad()); }
+        env.push((key.to_string(), fields.next().ok_or_else(bad)?.to_string()));
+    }
+    Ok(Program { path, cwd, args, env, timeout: Duration::from_millis(ms) })
+}
+
+fn notify(channel: &mut UnixStream, word: i32) -> bool {
+    channel.write_all(&word.to_be_bytes()).is_ok()
+}
+
+struct Group {
+    pid: i32,
+    owned: bool,
+}
+
+impl Group {
+    // The live or unreaped leader pins the group ID until the final
+    // signal. No signal is sent once the PID has been returned to the OS.
+    fn finish(&mut self) -> io::Result<i32> {
+        spawn::signal_group(self.pid, 9)?;
+        let status = loop {
+            if let Some(status) = spawn::reap(self.pid)? { break status; }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        self.owned = false;
+        while !spawn::reap_group(self.pid)? { std::thread::sleep(Duration::from_millis(2)); }
+        Ok(status)
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if self.owned && spawn::exited(self.pid).is_ok() { let _ = self.finish(); }
+    }
+}
+
+pub(super) fn run() -> io::Result<()> {
+    let mut channel = inherited()?;
+    channel.set_read_timeout(Some(Duration::from_secs(10)))?;
+    channel.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let cmd = receive(&mut channel)?;
+    let deadline = Instant::now().checked_add(cmd.timeout).ok_or_else(bad)?;
+    spawn::reset_child_signal()?;
+    spawn::subreaper()?;
+    let pid = match spawn::spawn(&cmd.path, &cmd.args, &cmd.cwd, &cmd.env, &[0, 1, 2]) {
+        Ok(pid) => pid,
+        Err(e) => {
+            notify(&mut channel, -e.raw_os_error().unwrap_or(22));
+            return Ok(());
+        }
+    };
+    let mut group = Group { pid, owned: true };
+    let watch = spawn::watch(pid);
+    let mut disconnected = !notify(&mut channel, pid);
+    let mut stopping: Option<Instant> = None;
+    let mut force = false;
+    loop {
+        if spawn::exited(pid)? {
+            let status = group.finish()?;
+            notify(&mut channel, status);
+            return Ok(());
+        }
+        let now = Instant::now();
+        if stopping.is_none() && (disconnected || now >= deadline) {
+            spawn::signal_group(pid, 15)?;
+            stopping = Some(now + GRACE);
+            notify(&mut channel, if disconnected { STOP_REQUEST } else { TIME_LIMIT });
+        }
+        if !force && stopping.is_some_and(|due| now >= due) {
+            spawn::signal_group(pid, 9)?;
+            force = true;
+            notify(&mut channel, KILL_SENT);
+        }
+        // Keep long-running commands asleep until cancellation, exit or
+        // the next deadline. Fall back to bounded checks without a pidfd.
+        let wait = if force { Duration::from_secs(60) }
+            else { stopping.unwrap_or(deadline).saturating_duration_since(now) };
+        let wait = if watch.is_some() { wait } else { wait.min(Duration::from_millis(20)) };
+        let owner_fd = if stopping.is_none() { channel.as_raw_fd() } else { -1 };
+        let target_fd = watch.as_ref().map_or(-1, |fd| fd.as_raw_fd());
+        if terminal::wait(&[owner_fd, target_fd], wait)?[0] {
+            // Only cancellation may follow the request. Closing the
+            // owner's descriptor (including on owner death) cancels too.
+            let mut byte = [0];
+            match channel.read(&mut byte) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                _ => disconnected = true,
+            }
+        }
+    }
+}
