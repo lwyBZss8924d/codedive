@@ -1,0 +1,616 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::quote;
+use codedive_message::{Role, SessionRow};
+
+/// A chat in the session file format of Prime. Its rows are r1, r2 and so on.
+struct Chat {
+    rows: Vec<SessionRow>,
+    parent: Option<String>,
+}
+
+const TIME: &str = "2026-12-30T00:00:00.000Z";
+
+fn row(kind: &str, id: &str, parent: Option<&str>, fields: &str) -> SessionRow {
+    let parent = parent.map_or("null".to_string(), quote);
+    SessionRow::parse(&format!(r#"{{"type":"{kind}","id":"{id}","parentId":{parent},"timestamp":"{TIME}",{fields}}}"#)).unwrap()
+}
+
+/// An answer as the provider crates return it. Its content is one text and maybe tool calls.
+fn reply(text: &str, calls: &str, stop: &str, tokens: u64) -> String {
+    let content = format!(r#"[{{"type":"text","text":{}}}{calls}]"#, quote(text));
+    format!(
+        r#""message":{{"role":"assistant","content":{content},"api":"a","provider":"p","model":"m","usage":{{"input":{tokens},"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":{tokens},"cost":{{"input":0.5,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.5}}}},"stopReason":"{stop}","timestamp":1}}"#
+    )
+}
+
+fn answer(text: &str) -> SessionRow {
+    SessionRow::parse(&format!(r#"{{"type":"message",{}}}"#, reply(text, "", "stop", 10))).unwrap()
+}
+
+fn stopped(text: &str, stop: &str) -> SessionRow {
+    SessionRow::parse(&format!(r#"{{"type":"message",{}}}"#, reply(text, "", stop, 10))).unwrap()
+}
+
+fn call(id: &str, name: &str, arguments: &str) -> String {
+    format!(r#",{{"type":"toolCall","id":"{id}","name":"{name}","arguments":{arguments}}}"#)
+}
+
+impl Chat {
+    fn new() -> Self {
+        Self { rows: Vec::new(), parent: None }
+    }
+
+    fn add(&mut self, kind: &str, fields: &str) {
+        let id = format!("r{}", self.rows.len() + 1);
+        self.rows.push(row(kind, &id, self.parent.as_deref(), fields));
+        self.parent = Some(id);
+    }
+
+    fn user(&mut self, text: &str) {
+        self.add("message", &format!(r#""message":{{"role":"user","content":{},"timestamp":1}}"#, quote(text)));
+    }
+
+    fn says(&mut self, text: &str) {
+        self.add("message", &reply(text, "", "stop", 0));
+    }
+
+    fn calls(&mut self, text: &str, calls: &str) {
+        self.add("message", &reply(text, calls, "toolUse", 0));
+    }
+
+    fn result(&mut self, id: &str, name: &str, text: &str) {
+        let content = format!(r#"[{{"type":"text","text":{}}}]"#, quote(text));
+        self.add("message", &format!(r#""message":{{"role":"toolResult","toolCallId":"{id}","toolName":"{name}","content":{content},"isError":false,"timestamp":1}}"#));
+    }
+
+    fn note(&mut self, kind: &str, text: &str) {
+        self.add("custom_message", &format!(r#""customType":"{kind}","content":{},"display":true"#, quote(text)));
+    }
+
+    /// Goes through a compaction with these summaries, as the caller does it.
+    fn compact(&mut self, room: &Room, settings: &Settings, summaries: &[&str]) -> Compaction {
+        let mut plan = plan(&self.rows, None, room, settings, None, true).unwrap();
+        assert_eq!(plan.requests().len(), summaries.len());
+        for (i, text) in summaries.iter().enumerate() {
+            assert_eq!(plan.answer(i, &answer(text)), Ok(true));
+        }
+        let id = format!("r{}", self.rows.len() + 1);
+        let done = plan.finish(&self.rows, None, &id, TIME).unwrap();
+        self.rows.push(SessionRow::parse(done.row.raw()).unwrap());
+        self.parent = Some(id);
+        done
+    }
+
+    /// Role and text of every message of the next request.
+    fn sent(&self) -> Vec<String> {
+        shown(&messages(&self.rows, None).list())
+    }
+}
+
+fn shown(list: &[codedive_message::Message<'_>]) -> Vec<String> {
+    list.iter()
+        .map(|m| {
+            let role = match m.role() {
+                Some(Role::User) => "user",
+                Some(Role::Assistant) => "assistant",
+                Some(Role::ToolResult) => "result",
+                _ => panic!("role {}", m.value().raw()),
+            };
+            let content = m.value().get("content").unwrap();
+            let text = content.text().unwrap_or_else(|| {
+                let part = |b: codedive_json::Value<'_>| b.get("text").or(b.get("id")).map_or("?".into(), |v| v.text().unwrap());
+                content.items().map(part).collect::<Vec<_>>().join("|")
+            });
+            format!("{role}: {text}")
+        })
+        .collect()
+}
+
+fn keep(tokens: u64) -> Settings {
+    Settings { keep_recent_tokens: tokens, ..Settings::default() }
+}
+
+const WIDE: Room = Room { window: 1_000_000, max_output: 32_000, overhead: 0 };
+
+fn talk(request: &Request) -> &str {
+    let start = request.text.strip_prefix("<conversation>\n").unwrap();
+    start.split_once("\n</conversation>\n\n").unwrap().0
+}
+
+/// The numbers come from the reference program.
+#[test]
+fn a_compaction_is_due_above_the_limit_of_prime() {
+    for (window, max_output, percent, reserve, keep, expected) in [
+        (100_000, 2_000, 95.0, 16_384, 20_000, 81_616),
+        (60_000, 2_000, 95.0, 16_384, 20_000, 41_616),
+        (200_000, 32_000, 95.0, 16_384, 20_000, 151_616),
+        (1_000_000, 32_000, 95.0, 16_384, 20_000, 950_000),
+        (1_000_000, 32_000, 10.0, 16_384, 20_000, 100_000),
+        (1_000_000, 32_000, 1.0, 16_384, 20_000, 52_769),
+        (1_000_000, 32_000, f64::NAN, 16_384, 20_000, 950_000),
+        (1_000_000, 32_000, 0.5, 16_384, 20_000, 950_000),
+        (200_000, 0, 100.0, 0, 0, 195_904),
+        (30_000, 32_000, 95.0, 16_384, 20_000, 0),
+        (0, 0, 95.0, 16_384, 20_000, 0),
+        (u64::MAX, 0, 100.0, u64::MAX, u64::MAX, 0),
+    ] {
+        let settings = Settings { enabled: true, threshold_percent: percent, reserve_tokens: reserve, keep_recent_tokens: keep };
+        let room = Room { window, max_output, overhead: 0 };
+        assert_eq!(limit(&room, &settings), expected);
+        assert_eq!(is_due(expected + 1, &room, &settings), expected > 0);
+        assert!(!is_due(expected, &room, &settings));
+        assert!(!is_due(u64::MAX, &room, &Settings { enabled: false, ..settings }));
+    }
+}
+
+#[test]
+fn the_size_is_the_newest_count_and_an_estimate_for_later_rows() {
+    let mut chat = Chat::new();
+    chat.user("12345678");
+    assert_eq!(context_tokens(&chat.rows, None, 100), 102);
+    chat.add("message", &reply("done", "", "stop", 500));
+    chat.user("12345");
+    assert_eq!(context_tokens(&chat.rows, None, 100), 502);
+    // Neither a failed answer nor one without a count says how large the chat is.
+    chat.add("message", &reply("four", "", "error", 9_000));
+    chat.says("four");
+    assert_eq!(context_tokens(&chat.rows, None, 100), 503);
+    assert_eq!(context_tokens(&chat.rows, Some("r1"), 100), 102);
+    // The count before a compaction says nothing about the chat after it.
+    chat.add("compaction", r#""summary":"12345678","firstKeptEntryId":"r5""#);
+    assert_eq!(context_tokens(&chat.rows, None, 100), 103);
+}
+
+/// Two turns: one with tools and one without. The text is that of the reference program for
+/// the same rows with their results.
+fn tools() -> Chat {
+    let mut chat = Chat::new();
+    chat.user("fix the bug");
+    let calls = call("c1", "python_repl", r#"{"code":"x = 1","n":2}"#) + &call("c2", "edit", r#"{"path":"a.rs"}"#);
+    chat.calls("I look", &calls);
+    chat.add("message", r#""message":{"role":"toolResult","toolCallId":"c2","toolName":"edit","content":[{"type":"text","text":"no"}],"isError":true,"timestamp":1}"#);
+    chat.add("message", r#""message":{"role":"toolResult","toolCallId":"c1","toolName":"python_repl","content":[],"details":{"diffs":[{"path":"d.rs"}]},"isError":false,"timestamp":1}"#);
+    chat.says("done");
+    chat.user("thanks");
+    chat.says("welcome");
+    chat
+}
+
+#[test]
+fn the_summary_request_shows_every_call_with_its_result() {
+    let chat = tools();
+    let plan = plan(&chat.rows, None, &WIDE, &keep(3), Some(" keep the names "), false).unwrap();
+    let [request] = plan.requests() else { panic!() };
+    assert_eq!(
+        talk(request),
+        "[User]: fix the bug\n\n[Assistant]: I look\n\n[Assistant tool calls]: #1 python_repl(code=\"x = 1\", n=2); #2 edit(path=\"a.rs\")\n\n[Tool result (edit, error) #2]: no\n\n[Tool result (python_repl) #1]: (empty)\n\n[Assistant]: done"
+    );
+    assert_eq!(request.max_output, 13_107);
+    for part in ["## Goal", "## Constraints & Preferences", "### Done", "### In Progress", "### Blocked", "## Outstanding Work", "## Key Decisions", "## Next Steps", "## Critical Context", "Python kernel", "\nwelcome\n</recent-state-anchor>", "\nkeep the names\n</user-instructions>"] {
+        assert!(request.text.contains(part), "{part}");
+    }
+    assert!(!request.text.contains("<previous-summary>"));
+}
+
+#[test]
+fn the_row_has_the_format_of_prime() {
+    let mut chat = tools();
+    let done = chat.compact(&WIDE, &keep(3), &["S"]);
+    assert_eq!(
+        done.row.raw(),
+        r#"{"type":"compaction","id":"r8","parentId":"r7","timestamp":"2026-12-30T00:00:00.000Z","summary":"S\n\n<modified-files>\na.rs\nd.rs\n</modified-files>","firstKeptEntryId":"r6","tokensBefore":24,"details":{"readFiles":[],"modifiedFiles":["a.rs","d.rs"]},"fromHook":false,"usage":{"input":10,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":10,"cost":{"input":0.5,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.5}}}"#
+    );
+    assert_eq!(done.notice, "A summary has replaced the older part of the chat (5 messages). The session file still holds all of it.");
+    let sent = chat.sent();
+    assert!(sent[0].starts_with("user: [compaction-summary]") && sent[0].contains("<summary>\nS\n"));
+    assert_eq!(sent[1..], ["user: thanks", "assistant: welcome"]);
+}
+
+#[test]
+fn a_cut_inside_a_turn_gives_the_turn_a_summary_of_its_own() {
+    let mut chat = tools();
+    chat.user("second task");
+    chat.calls("step", &call("c3", "bash", "{}"));
+    chat.result("c3", "bash", "out");
+    chat.says("all done");
+    let mut twin = Chat { rows: chat.rows.iter().map(|r| SessionRow::parse(r.raw()).unwrap()).collect(), parent: None };
+    let made = plan(&chat.rows, None, &WIDE, &keep(1), None, false).unwrap();
+    assert!(talk(&made.requests()[0]).ends_with("[Assistant]: welcome"));
+    assert_eq!(talk(&made.requests()[1]), "[User]: second task\n\n[Assistant]: step\n\n[Assistant tool calls]: #1 bash()\n\n[Tool result (bash) #1]: out");
+    assert_eq!(made.requests()[1].max_output, 8_192);
+    for part in ["## Original Request", "## Early Progress", "## Outstanding Work", "## Context for Suffix"] {
+        assert!(made.requests()[1].text.contains(part), "{part}");
+    }
+    let done = chat.compact(&WIDE, &keep(1), &["H", "P"]);
+    let summary = done.row.value().get("summary").unwrap().text().unwrap();
+    assert!(summary.starts_with("H\n\n---\n\n**Turn Context (split turn):**\n\nP\n\n<modified-files>"));
+    assert_eq!(chat.sent()[1..], ["assistant: all done"]);
+    // Without room for two good summaries there is one.
+    let small = Room { window: 50_000, max_output: 8_192, overhead: 0 };
+    twin.compact(&small, &keep(1), &["one"]);
+    assert_eq!(twin.sent()[1..], ["assistant: all done"]);
+}
+
+/// The acceptance check of this step: 40 turns, and one answer larger than what stays.
+#[test]
+fn no_turn_of_a_long_chat_is_lost() {
+    let room = Room { window: 60_000, max_output: 8_192, overhead: 3_000 };
+    let mut chat = Chat::new();
+    for turn in 1..=40 {
+        chat.user(&format!("question {turn}."));
+        chat.says(&format!("answer {turn}. {}", "word ".repeat(if turn == 38 { 24_000 } else { 100 })));
+    }
+    assert!(is_due(context_tokens(&chat.rows, None, room.overhead), &room, &Settings::default()));
+    let made = plan(&chat.rows, None, &room, &Settings::default(), None, false).unwrap();
+    let asked: String = made.requests().iter().map(|r| talk(r)).collect();
+    let all = made.requests().len();
+    chat.compact(&room, &Settings::default(), &["S", "S"][..all]);
+    let sent = chat.sent().join("\n");
+    for turn in 1..=40 {
+        for text in [format!("question {turn}."), format!("answer {turn}. ")] {
+            assert_eq!(asked.matches(&text).count() + sent.matches(&text).count(), 1, "{text}");
+        }
+    }
+    chat.user("next");
+    assert!(!is_due(context_tokens(&chat.rows, None, room.overhead), &room, &Settings::default()));
+}
+
+/// Numbers without a pattern, the same in every run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % sides
+    }
+}
+
+#[test]
+fn a_compaction_leaves_a_quarter_of_the_room_free() {
+    // A token has four, two or one characters, and every summary is as long as it may be.
+    for (window, overhead, density) in [(60_000, 11_800, 1), (60_000, 3_000, 2), (100_000, 11_800, 4), (40_000, 6_000, 1)] {
+        let room = Room { window, max_output: 4_000, overhead };
+        let settings = Settings::default();
+        let limit = limit(&room, &settings);
+        let mut dice = Dice(window + density);
+        let mut chat = Chat::new();
+        let mut compactions = 0;
+        let size = |chat: &Chat| {
+            let list = messages(&chat.rows, None);
+            let sum: usize = list.list().iter().map(|m| m.value().get("content").unwrap().raw().len()).sum();
+            overhead + sum as u64 * density / 4
+        };
+        for _ in 0..150 {
+            chat.user(&"ask ".repeat(1 + dice.roll(300) as usize));
+            if dice.roll(3) == 0 {
+                chat.calls("look", &call("c", "bash", "{}"));
+                chat.result("c", "bash", &"out ".repeat(dice.roll(4_000 / density) as usize));
+            }
+            let words = "word".repeat(1 + dice.roll(4_000 / density) as usize);
+            let count = size(&chat) + words.len() as u64 * density / 4;
+            chat.add("message", &reply(&words, "", "stop", count));
+            if !is_due(context_tokens(&chat.rows, None, overhead), &room, &settings) {
+                continue;
+            }
+            let made = plan(&chat.rows, None, &room, &settings, None, false).unwrap();
+            assert!(made.requests().iter().all(|r| r.tokens <= window));
+            let length = |r: &Request| (r.max_output * 4 / density) as usize;
+            let summaries: Vec<String> = made.requests().iter().map(|r| "S".repeat(length(r))).collect();
+            chat.compact(&room, &settings, &summaries.iter().map(String::as_str).collect::<Vec<_>>());
+            assert!(size(&chat) <= limit - (limit - overhead) / 4, "{} of {limit}", size(&chat));
+            compactions += 1;
+        }
+        assert!(compactions > 3, "{compactions}");
+    }
+}
+
+/// Every result directly follows its call, and every call has one.
+fn paired(list: &[codedive_message::Message<'_>]) {
+    let mut open: Vec<String> = Vec::new();
+    for message in list {
+        if let Some(result) = message.tool_result() {
+            let id = result.tool_call_id().unwrap();
+            let at = open.iter().position(|call| *call == id).expect("a result without its call");
+            open.remove(at);
+            continue;
+        }
+        assert!(open.is_empty(), "calls without a result: {open:?}");
+        open = branch::calls(message.value()).into_iter().map(|(id, _)| id).collect();
+    }
+    assert!(open.is_empty(), "calls without a result: {open:?}");
+}
+
+#[test]
+fn no_cut_parts_a_call_from_its_result() {
+    let mut chat = Chat::new();
+    chat.user("one");
+    chat.calls("two", &(call("c1", "bash", "{}") + &call("c2", "bash", "{}")));
+    chat.result("c2", "bash", "three");
+    chat.user("while the tool runs");
+    chat.result("c1", "bash", "four");
+    chat.calls("five", &(call("c3", "bash", "{}") + &call("c4", "bash", r#"{"INVALID_JSON":"{\"a"}"#)));
+    chat.result("c3", "bash", "six");
+    chat.user("seven");
+    chat.result("c0", "bash", "a result of no call");
+    chat.says("eight");
+    paired(&messages(&chat.rows, None).list());
+    for tokens in 1..60 {
+        let Ok(made) = plan(&chat.rows, None, &WIDE, &keep(tokens), None, true) else { continue };
+        let text: String = made.requests().iter().map(|r| talk(r)).collect();
+        for number in 1..=4 {
+            let calls = text.matches(&format!("#{number} bash(")).count();
+            assert_eq!(text.matches(&format!(") #{number}]: ")).count(), calls);
+        }
+        let mut twin = Chat { rows: chat.rows.iter().map(|r| SessionRow::parse(r.raw()).unwrap()).collect(), parent: None };
+        twin.compact(&WIDE, &keep(tokens), &["S", "S"][..made.requests().len()]);
+        paired(&messages(&twin.rows, None).list());
+    }
+    let sent = chat.sent();
+    assert_eq!(sent[1..6], ["assistant: two|c1|c2", "result: three", "result: four", "user: while the tool runs", "assistant: five|c3|c4"]);
+    assert_eq!(sent[6..], ["result: six", "result: No result provided", "user: seven", "assistant: eight"]);
+}
+
+#[test]
+fn a_bad_answer_never_replaces_the_chat() {
+    let chat = tools();
+    let mut plan = plan(&chat.rows, None, &WIDE, &keep(3), None, false).unwrap();
+    let mut fails = |answer: &SessionRow, reason: &str| {
+        let failure = plan.answer(0, answer).unwrap_err();
+        assert_eq!(failure.to_string(), format!("The summary of the chat failed: {reason}"));
+        assert!(plan.finish(&chat.rows, None, "r8", TIME).is_err());
+    };
+    fails(&stopped(" \n", "stop"), "the answer is empty");
+    fails(&stopped("half a summary", "aborted"), "the request was stopped or had an error");
+    fails(&stopped("half a summary", "toolUse"), "the model called a tool instead");
+    fails(&stopped("half a summary", "new reason"), "the request was stopped or had an error");
+    fails(&chat.rows[0], "the request was stopped or had an error");
+    let error = stopped("", "error").raw().replace(r#""stopReason""#, r#""errorMessage":"overloaded","stopReason""#);
+    fails(&SessionRow::parse(&error).unwrap(), "overloaded");
+    // The request can be sent again. An answer that is cut off gets one more try.
+    let asked = plan.requests()[0].text.clone();
+    assert_eq!(plan.answer(0, &stopped("cut", "length")), Ok(false));
+    assert!(plan.requests()[0].text.starts_with(&asked) && plan.requests()[0].text.ends_with("less detail into it."));
+    let failure = plan.answer(0, &stopped("cut", "length")).unwrap_err();
+    assert!(failure.to_string().contains("too long"));
+    assert!(plan.finish(&chat.rows, None, "r8", TIME).is_err());
+    assert!(plan.answer(7, &answer("S")).is_err());
+    assert_eq!(plan.answer(0, &answer("S")), Ok(true));
+    // All ten answers are paid for.
+    let done = plan.finish(&chat.rows, None, "r8", TIME).unwrap();
+    assert_eq!(done.row.value().get("usage").unwrap().get("totalTokens").unwrap().unsigned(), Some(90));
+    let cost = plan.cost_row("p", "m", "r8", Some("r7"), TIME).unwrap();
+    assert!(cost.raw().contains(r#""customType":"model_usage","data":{"source":"compaction_discarded","provider":"p","modelId":"m","usage":{"input":90,"#));
+}
+
+#[test]
+fn rows_that_arrive_during_the_summary_stay() {
+    let mut chat = tools();
+    let mut made = plan(&chat.rows, None, &WIDE, &keep(3), None, false).unwrap();
+    assert_eq!(made.answer(0, &answer("S")), Ok(true));
+    chat.user("wait");
+    let done = made.finish(&chat.rows, None, "r9", TIME).unwrap();
+    assert!(done.row.raw().contains(r#""parentId":"r8""#) && done.row.raw().contains(r#""firstKeptEntryId":"r6""#));
+    // On a branch without the end of the planned chat, or behind another compaction, it is void.
+    assert_eq!(made.finish(&chat.rows, Some("r5"), "r9", TIME).err(), Some(Failure::Changed));
+    assert_eq!(made.finish(&chat.rows, Some("no such row"), "r9", TIME).err(), Some(Failure::Changed));
+    chat.rows.push(done.row);
+    assert_eq!(made.finish(&chat.rows, None, "r10", TIME).err(), Some(Failure::Changed));
+    assert_eq!(plan(&chat.rows, None, &WIDE, &keep(3), None, true).err(), Some(Refusal::AlreadyCompacted));
+}
+
+#[test]
+fn later_compactions_work_on_the_summary_before() {
+    let mut chat = tools();
+    chat.compact(&WIDE, &keep(3), &["FIRST"]);
+    chat.calls("more", &call("c9", "edit", r#"{"path":"b.rs"}"#));
+    chat.result("c9", "edit", "ok");
+    chat.says("changed");
+    let made = plan(&chat.rows, None, &WIDE, &keep(1), None, false).unwrap();
+    // The kept rows begin a turn. Prime makes no use of the old summary here and loses it.
+    let [request] = made.requests() else { panic!() };
+    assert!(request.text.contains("\n</conversation>\n\n<previous-summary>\nFIRST\n</previous-summary>\n\n"));
+    assert!(talk(request).starts_with("[User]: thanks\n\n[Assistant]: welcome\n\n[Assistant]: more"));
+    let second = chat.compact(&WIDE, &keep(1), &["SECOND"]);
+    assert!(second.row.raw().contains(r#""modifiedFiles":["a.rs","b.rs","d.rs"]"#));
+    chat.user("last");
+    chat.says("end");
+    let third = plan(&chat.rows, None, &WIDE, &keep(1), None, false).unwrap();
+    assert!(third.requests()[0].text.contains("<previous-summary>\nSECOND\n</previous-summary>"));
+    assert_eq!(chat.sent()[1..], ["assistant: changed", "user: last", "assistant: end"]);
+    assert_eq!(chat.rows.len(), 14);
+}
+
+#[test]
+fn no_progress_if_only_an_old_summary_and_an_unanswered_prompt_remain() {
+    let mut chat = Chat::new();
+    chat.add("compaction", r#""summary":"old","firstKeptEntryId":"r1""#);
+    chat.note("compaction_outcome", "hidden");
+    chat.user("still waiting");
+    assert_eq!(plan(&chat.rows, None, &WIDE, &keep(1), None, true).err(), Some(Refusal::TooShort));
+}
+
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+
+#[derive(Default)]
+struct Wire {
+    sent: Vec<Vec<String>>,
+    summaries: Vec<String>,
+    disk: String,
+    failures: usize,
+    reject_write: bool,
+    hold: Option<(mpsc::Sender<bool>, mpsc::Receiver<bool>)>,
+}
+
+impl TurnIo for Wire {
+    fn summarize(&mut self, request: &Request) -> SessionRow {
+        self.summaries.push(request.text.clone());
+        answer(&format!("checkpoint {}", self.summaries.len()))
+    }
+
+    fn request(&mut self, context: &[codedive_message::Message<'_>]) -> Result<SessionRow, (u16, String)> {
+        self.sent.push(shown(context));
+        if let Some((ready, resume)) = self.hold.take() {
+            ready.send(true).unwrap();
+            resume.recv().unwrap();
+        }
+        if self.sent.len() <= self.failures {
+            if self.failures == 2 && self.sent.len() == 1 {
+                let row = stopped("", "error").raw().replace(r#""stopReason""#,
+                    r#""diagnostics":[{"type":"provider_stream_failure","details":{"status":400}}],"errorMessage":"context_length_exceeded","stopReason""#);
+                return Ok(SessionRow::parse(&row).unwrap());
+            }
+            return Err((400, "context_length_exceeded".into()));
+        }
+        Ok(answer("main reply"))
+    }
+
+    fn stamp(&mut self) -> (String, String) {
+        (format!("c{}", self.summaries.len()), TIME.into())
+    }
+
+    fn append(&mut self, line: &str) -> Result<(), String> {
+        if self.reject_write {
+            return Err("disk full".into());
+        }
+        self.disk.push_str(line);
+        Ok(())
+    }
+}
+
+fn log(rows: &[SessionRow]) -> String {
+    rows.iter().map(|row| format!("{}\n", row.raw())).collect()
+}
+
+fn pending(tokens: u64) -> (Mutex<Session>, Wire) {
+    let mut chat = Chat::new();
+    chat.user("early task");
+    chat.add("message", &reply("early result", "", "stop", tokens));
+    chat.user("pending prompt");
+    let io = Wire { disk: log(&chat.rows), ..Wire::default() };
+    (Mutex::new(Session::new(chat.rows)), io)
+}
+
+#[test]
+fn threshold_reopens_from_the_append_only_checkpoint() {
+    let room = Room { window: 100_000, max_output: 2_000, overhead: 0 };
+    let (session, mut io) = pending(81_616);
+    let before = io.disk.clone();
+    turn(&session, &room, &Settings::default(), &mut io).unwrap();
+    assert!(io.disk.starts_with(&before));
+    assert_eq!(io.disk.lines().count(), 4);
+    let reloaded: Vec<_> = io.disk.lines().map(|line| SessionRow::parse(line).unwrap()).collect();
+    assert_eq!(log(session.lock().unwrap().rows()), io.disk);
+    assert_eq!(shown(&messages(&reloaded, None).list()), io.sent[0]);
+    assert_eq!(io.sent[0].len(), 2);
+    assert!(io.sent[0][0].contains("checkpoint 1"));
+    assert_eq!(io.sent[0][1], "user: pending prompt");
+}
+
+#[test]
+fn manual_focus_and_failed_append_are_transactional() {
+    let (session, mut io) = pending(0);
+    let off = Settings { enabled: false, ..Settings::default() };
+    assert_eq!(compact(&session, "/compacted", &WIDE, &off, &mut io), Err(Error::Command));
+    io.reject_write = true;
+    assert_eq!(compact(&session, "/compact", &WIDE, &off, &mut io), Err(Error::Write("disk full".into())));
+    assert_eq!(log(session.lock().unwrap().rows()), io.disk);
+    io.reject_write = false;
+    compact(&session, "/compact  preserve paths ", &WIDE, &off, &mut io).unwrap();
+    assert!(io.summaries[1].contains("\npreserve paths\n</user-instructions>"));
+    assert!(io.disk.contains(r#""customInstructions":"preserve paths""#));
+    assert!(!io.disk.contains("/compact"));
+}
+
+#[test]
+fn retry_rebuilds_the_context_once_and_never_reposts_the_prompt() {
+    for failures in [1, 2] {
+        let (session, mut io) = pending(0);
+        io.failures = failures;
+        let result = turn(&session, &WIDE, &Settings::default(), &mut io);
+        if failures == 2 {
+            assert_eq!(result.err(), Some(Error::Provider(400, "context_length_exceeded".into())));
+        } else {
+            assert!(result.unwrap().raw().contains("main reply"));
+        }
+        assert_eq!(io.sent.len(), 2);
+        assert_eq!(io.summaries.len(), 1);
+        assert_eq!(io.sent[1].len(), 2);
+        assert!(io.sent[0][0].contains("early task") && !io.sent[1][0].contains("early task"));
+        assert_eq!(io.sent[1][1], "user: pending prompt");
+        assert_eq!(io.disk.matches("pending prompt").count(), 1);
+        assert!(!io.disk.contains("context_length_exceeded"));
+    }
+    assert!(!overflow(400, "invalid api parameter"));
+    assert!(!overflow(429, "too many tokens"));
+    assert!(overflow(400, "Maximum context length is 10000 tokens"));
+}
+
+#[test]
+fn blocked_tools_are_confined_to_the_side_stream_and_bounded() {
+    let (session, io) = pending(0);
+    let mut side = SideQuestion::new(session.lock().unwrap().rows(), None, &[], "secret question");
+    let tool = row("message", "tool", None, &reply("secret answer", &call("a", "edit", "{}"), "toolUse", 10));
+    for _ in 0..2 {
+        assert!(matches!(side.answer(&tool), Reply::Again));
+        assert!(shown(&side.list()).last().unwrap().contains("Tools are switched off"));
+    }
+    assert!(matches!(side.answer(&tool), Reply::Done(text) if text == "secret answer"));
+    let cost = side.cost_row("p", "m", "u", None, TIME).unwrap();
+    assert!(!cost.raw().contains("secret"));
+    assert_eq!(log(session.lock().unwrap().rows()), io.disk);
+}
+
+struct Side(bool);
+
+impl SideProvider for Side {
+    fn stream(&mut self, context: &[codedive_message::Message<'_>], tx: &mpsc::Sender<String>) -> SessionRow {
+        let list = shown(context);
+        assert_eq!(list[2], "user: pending prompt");
+        assert!(list[3].contains("<side_question>") && list[3].contains("private one"));
+        if self.0 {
+            assert_eq!(list.len(), 6);
+            assert_eq!(list[4], "assistant: side answer");
+            assert_eq!(list[5], "user: <side_question>\nprivate two\n</side_question>");
+        } else {
+            assert_eq!(list.len(), 4);
+        }
+        tx.send("side ".into()).unwrap();
+        tx.send("answer".into()).unwrap();
+        answer("side answer")
+    }
+}
+
+#[test]
+fn two_side_streams_finish_while_the_main_provider_is_held() {
+    let (session, mut io) = pending(0);
+    let shared = Arc::new(session);
+    let main = shared.clone();
+    let (ready, started) = mpsc::channel();
+    let (resume, held) = mpsc::channel();
+    io.hold = Some((ready, held));
+    let job = thread::spawn(move || {
+        turn(&main, &WIDE, &Settings::default(), &mut io).unwrap();
+        io
+    });
+    started.recv().unwrap();
+    assert!(btw(&shared, "/btw  ", Side(false)).is_err());
+    for (line, follow) in [("/btw private one", false), ("/btw private two", true)] {
+        let run = btw(&shared, line, Side(follow)).unwrap();
+        assert_eq!(run.deltas.recv().unwrap(), "side ");
+        assert_eq!(run.deltas.recv().unwrap(), "answer");
+        assert_eq!(run.join().unwrap(), "side answer");
+    }
+    resume.send(true).unwrap();
+    let mut io = job.join().unwrap();
+    assert_eq!(log(shared.lock().unwrap().rows()), io.disk);
+    turn(&shared, &WIDE, &Settings::default(), &mut io).unwrap();
+    assert_eq!(io.sent[0], io.sent[1]);
+    assert_eq!(io.sent[1].len(), 3);
+    assert!(!io.disk.contains("private") && !io.disk.contains("side answer"));
+    shared.lock().unwrap().close_side();
+    let fresh = btw(&shared, "/btw private one", Side(false)).unwrap();
+    assert_eq!(fresh.join().unwrap(), "side answer");
+}

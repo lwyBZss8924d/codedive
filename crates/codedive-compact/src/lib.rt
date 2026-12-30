@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+//! Provider context, compaction checkpoints and isolated side streams for JSONL sessions.
+//! The caller supplies the transports, timestamps, IDs and durable append operation.
+
+mod branch;
+mod plan;
+mod side;
+mod session;
+mod spent;
+mod text;
+
+use branch::{Branch, Live, compaction, current, field, live, measured, part};
+use codedive_message::SessionRow;
+
+pub use branch::{Messages, messages};
+pub use plan::{Compaction, Failure, Plan, Refusal, Request, plan};
+pub use session::{Error, Session, SideProvider, SideStream, TurnIo, btw, compact, overflow, turn};
+pub use side::{Exchange, Reply, SideQuestion};
+
+/// The user's settings for compaction. The defaults are those of Prime.
+pub struct Settings {
+    pub enabled: bool,
+    pub threshold_percent: f64,
+    pub reserve_tokens: u64,
+    pub keep_recent_tokens: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_percent: 95.0,
+            reserve_tokens: 16_384,
+            keep_recent_tokens: 20_000,
+        }
+    }
+}
+
+/// What the model in use allows, in tokens.
+pub struct Room {
+    /// The context window, or 0 if it is unknown.
+    pub window: u64,
+    /// The largest answer that a request of the chat asks for, or 0 if it is unknown.
+    pub max_output: u64,
+    /// The size of the system prompt and the tool list, see `text_tokens`.
+    pub overhead: u64,
+}
+
+/// The estimate for a text whose tokens nobody has counted: four characters each.
+pub fn text_tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(4)
+}
+
+/// A compaction is due above this many tokens, and 0 means never.
+pub fn limit(room: &Room, settings: &Settings) -> u64 {
+    let percent = settings.threshold_percent;
+    let percent = if (1.0..=100.0).contains(&percent) { percent } else { 95.0 };
+    let asked = (room.window as f64 * (percent / 100.0)) as u64;
+    // Below this, a compaction would summarize the same messages again and again.
+    let least = settings
+        .keep_recent_tokens
+        .saturating_add(settings.reserve_tokens.saturating_mul(2))
+        .saturating_add(1);
+    let most = room
+        .window
+        .saturating_sub(room.max_output)
+        .saturating_sub(settings.reserve_tokens.max(4_096));
+    asked.max(least).min(most)
+}
+
+pub fn is_due(tokens: u64, room: &Room, settings: &Settings) -> bool {
+    let limit = limit(room, settings);
+    settings.enabled && limit > 0 && tokens > limit
+}
+
+/// The size of the next request: what the provider counted for the newest answer, plus an
+/// estimate for the rows after it. It reads no further back than that answer. If nobody has
+/// counted since the newest compaction, it is an estimate of the whole request.
+pub fn context_tokens(rows: &[SessionRow], leaf: Option<&str>, overhead: u64) -> u64 {
+    let mut counted = None;
+    let mut later = Vec::new();
+    for at in Branch::new(rows, leaf) {
+        counted = measured(&rows[at]);
+        if counted.is_some() || compaction(&rows[at]).is_some() {
+            break;
+        }
+        later.push(at);
+    }
+    later.reverse();
+    let live = if counted.is_some() { Live { rows: later, summary: None } } else { live(rows, leaf) };
+    let (order, digest) = current(rows, &live);
+    let summary = live.summary.and_then(|at| field(rows[at].value(), "summary"));
+    let texts = summary.iter().chain(&digest).map(|text| text_tokens(text));
+    let parts = order.iter().filter_map(|&at| part(&rows[at])).filter(|part| part.sent());
+    let sum: u64 = texts.chain(parts.map(|part| part.tokens(true))).sum();
+    counted.unwrap_or(overhead).saturating_add(sum)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,401 @@
+#![dialect(Rust)]
+
+//! The rows of one branch, and the messages that the model gets to see of them.
+
+use super::text;
+use codedive_json::{Kind, Value, quote};
+use codedive_message::{Message, Role, SessionRow};
+
+/// The branch from its newest row back to the root. A parent stands above its child in the
+/// file, so that a damaged file cannot form a circle.
+pub(super) struct Branch<'a> {
+    rows: &'a [SessionRow],
+    next: Option<usize>,
+}
+
+impl<'a> Branch<'a> {
+    pub fn new(rows: &'a [SessionRow], leaf: Option<&str>) -> Self {
+        let next = match leaf {
+            Some(id) => find(rows, id),
+            None => rows.iter().rposition(|row| row.id().is_some()),
+        };
+        Self { rows, next }
+    }
+}
+
+impl Iterator for Branch<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let at = self.next?;
+        self.next = self.rows[at].parent_id().and_then(|id| find(&self.rows[..at], &id));
+        Some(at)
+    }
+}
+
+fn find(rows: &[SessionRow], id: &str) -> Option<usize> {
+    rows.iter().rposition(|row| row.id().as_deref() == Some(id))
+}
+
+pub(super) fn field(object: Value<'_>, key: &str) -> Option<String> {
+    object.get(key)?.text()
+}
+
+/// The first row that a compaction row keeps. None for every other row.
+pub(super) fn compaction(row: &SessionRow) -> Option<String> {
+    if row.kind().as_deref() != Some("compaction") {
+        return None;
+    }
+    field(row.value(), "summary")?;
+    field(row.value(), "firstKeptEntryId")
+}
+
+/// The rows that the next request is made of, oldest first.
+pub(super) struct Live {
+    pub rows: Vec<usize>,
+    /// The newest compaction row. Its summary stands for everything before `rows`.
+    pub summary: Option<usize>,
+}
+
+pub(super) fn live(rows: &[SessionRow], leaf: Option<&str>) -> Live {
+    let mut found = Vec::new();
+    let mut summary = None;
+    let mut first = String::new();
+    let mut end = 0;
+    for at in Branch::new(rows, leaf) {
+        found.push(at);
+        if summary.is_none() {
+            end = found.len();
+            if let Some(id) = compaction(&rows[at]) {
+                summary = Some(at);
+                first = id;
+            }
+        }
+        if summary.is_some() && rows[at].id().as_deref() == Some(first.as_str()) {
+            end = found.len();
+            break;
+        }
+    }
+    // Like in Prime, a summary whose first kept row is not on the branch keeps nothing.
+    found.truncate(end);
+    found.reverse();
+    Live { rows: found, summary }
+}
+
+/// These rows are for the user. The model never sees them.
+const NOTICES: [&str; 9] = [
+    "session_slash_command",
+    "session_slash_command_result",
+    "compaction_outcome",
+    "mcp_connection_outcome",
+    "refinement_outcome",
+    "provider_retry_outcome",
+    "model_prompt_error",
+    "skill_problems",
+    "model_resolution_warning",
+];
+
+/// A row with something to say: its role, and the object with its content.
+pub(super) struct Part<'a> {
+    pub role: Role,
+    pub body: Value<'a>,
+    /// Not a `message` row but a row type of its own.
+    pub own: bool,
+}
+
+/// None for bookkeeping rows, and for damaged rows, which no provider would accept.
+pub(super) fn part(row: &SessionRow) -> Option<Part<'_>> {
+    let (role, body, own) = match row.kind()?.as_str() {
+        "message" => {
+            let message = row.message()?;
+            (message.role()?, message.value(), false)
+        }
+        "custom_message" => (Role::Custom, row.value(), true),
+        "branch_summary" => (Role::BranchSummary, row.value(), true),
+        _ => return None,
+    };
+    let is_text = |key: &str| body.get(key).is_some_and(|v| v.kind() == Kind::String);
+    let sound = match &role {
+        Role::User | Role::Custom => is_text("content") || blocks(body, false),
+        Role::Assistant => blocks(body, true),
+        Role::ToolResult => is_text("toolCallId") && blocks(body, false),
+        Role::BashExecution => is_text("command") && is_text("output"),
+        Role::BranchSummary | Role::CompactionSummary => is_text("summary"),
+        Role::Other(_) => false,
+    };
+    if sound { Some(Part { role, body, own }) } else { None }
+}
+
+fn blocks(body: Value<'_>, assistant: bool) -> bool {
+    let Some(content) = body.get("content").filter(|v| v.kind() == Kind::Array) else {
+        return false;
+    };
+    content.items().all(|block| {
+        let is = |key: &str, kind: Kind| block.get(key).is_some_and(|v| v.kind() == kind);
+        match field(block, "type").as_deref() {
+            Some("text") => is("text", Kind::String),
+            Some("image" | "video") if !assistant => {
+                is("data", Kind::String) && is("mimeType", Kind::String)
+            }
+            Some("thinking") if assistant => is("thinking", Kind::String),
+            Some("toolCall") if assistant => {
+                is("id", Kind::String) && is("name", Kind::String) && is("arguments", Kind::Object)
+            }
+            _ => !assistant,
+        }
+    })
+}
+
+impl Part<'_> {
+    /// Whether the next request holds this part.
+    pub fn sent(&self) -> bool {
+        match self.role {
+            Role::Assistant => !failed(self.body),
+            Role::BashExecution => {
+                self.body.get("excludeFromContext").and_then(|v| v.boolean()) != Some(true)
+            }
+            Role::BranchSummary => field(self.body, "summary").is_some_and(|text| !text.is_empty()),
+            Role::Custom => {
+                let kind = field(self.body, "customType").unwrap_or_default();
+                !NOTICES.contains(&kind.as_str())
+            }
+            _ => true,
+        }
+    }
+
+    /// Prime's estimate. Prime counts nothing for an image of the user, so this is a choice.
+    pub fn tokens(&self, images: bool) -> u64 {
+        self.size(chars, images).div_ceil(4)
+    }
+
+    /// An estimate that reads no text. It counts bytes, which is closer to the truth for text
+    /// that is not English.
+    pub fn weight(&self) -> u64 {
+        self.size(bytes, true).div_ceil(4)
+    }
+
+    fn size(&self, count: fn(Value<'_>) -> u64, images: bool) -> u64 {
+        let of = |object: Value<'_>, key: &str| object.get(key).map_or(0, count);
+        match self.role {
+            Role::BashExecution => return of(self.body, "command") + of(self.body, "output"),
+            Role::BranchSummary | Role::CompactionSummary => return of(self.body, "summary"),
+            _ => {}
+        }
+        let Some(content) = self.body.get("content") else { return 0 };
+        if content.kind() == Kind::String {
+            return count(content);
+        }
+        let block = |block: Value<'_>| match field(block, "type").as_deref() {
+            Some("text") => of(block, "text"),
+            Some("thinking") => of(block, "thinking"),
+            Some("toolCall") => of(block, "name") + of(block, "arguments"),
+            Some("image") if images || self.role != Role::User => 4_800,
+            Some("video") => 131_072,
+            _ => 0,
+        };
+        content.items().map(block).sum()
+    }
+}
+
+fn chars(value: Value<'_>) -> u64 {
+    match value.text() {
+        Some(text) => text.chars().count() as u64,
+        None => value.raw().chars().count() as u64,
+    }
+}
+
+fn bytes(value: Value<'_>) -> u64 {
+    value.raw().len() as u64
+}
+
+/// The text blocks of an answer.
+pub(super) fn said(body: Value<'_>) -> Vec<String> {
+    let blocks = body.get("content").into_iter().flat_map(|content| content.items());
+    blocks.filter(|b| field(*b, "type").as_deref() == Some("text")).filter_map(|b| field(b, "text")).collect()
+}
+
+/// An answer that failed or was stopped does not return to the model.
+pub(super) fn failed(body: Value<'_>) -> bool {
+    matches!(field(body, "stopReason").as_deref(), Some("error" | "aborted"))
+}
+
+/// What the provider counted for this answer and everything before it. A provider that sends
+/// no usage leaves zeros in the row, and they are no count.
+pub(super) fn measured(row: &SessionRow) -> Option<u64> {
+    let message = row.message().filter(|m| m.role() == Some(Role::Assistant))?;
+    let known = message.value().get("usageKnown").and_then(|v| v.boolean());
+    if failed(message.value()) || known == Some(false) {
+        return None;
+    }
+    let usage = message.value().get("usage")?;
+    let count = |key: &str| usage.get(key).and_then(|v| v.unsigned()).unwrap_or(0);
+    let parts = ["input", "output", "cacheRead", "cacheWrite"];
+    let sum = || parts.iter().fold(0u64, |sum, key| sum.saturating_add(count(key)));
+    Some(match count("totalTokens") { 0 => sum(), total => total }).filter(|n| *n > 0)
+}
+
+/// A message of a request: a row of the chat, or one that is built from it.
+pub(super) enum Item<'a> {
+    Row(&'a SessionRow),
+    Built(SessionRow),
+}
+
+impl Item<'_> {
+    pub fn message(&self) -> Option<Message<'_>> {
+        match self {
+            Self::Row(row) => row.message(),
+            Self::Built(row) => row.message(),
+        }
+    }
+}
+
+pub(super) fn build<'a>(message: &str) -> Option<Item<'a>> {
+    SessionRow::parse(&format!(r#"{{"type":"message","message":{{{message}}}}}"#)).ok().map(Item::Built)
+}
+
+pub(super) fn user<'a>(text: &str) -> Option<Item<'a>> {
+    build(&format!(r#""role":"user","content":{}"#, quote(text)))
+}
+
+/// An error in place of the result that a call did not get.
+pub(super) fn no_result<'a>(id: &str, name: &str, reason: &str) -> Option<Item<'a>> {
+    build(&format!(
+        r#""role":"toolResult","toolCallId":{},"toolName":{},"content":[{{"type":"text","text":{}}}],"isError":true"#,
+        quote(id),
+        quote(name),
+        quote(reason)
+    ))
+}
+
+fn convert<'a>(row: &'a SessionRow, part: &Part<'_>) -> Option<Item<'a>> {
+    let summary = || field(part.body, "summary").unwrap_or_default();
+    match part.role {
+        Role::Custom => {
+            build(&format!(r#""role":"user","content":{}"#, part.body.get("content")?.raw()))
+        }
+        Role::BashExecution => user(&text::bash(part.body)),
+        Role::BranchSummary => user(&text::branch(&summary())),
+        Role::CompactionSummary => user(&text::summary(&summary(), None)),
+        _ => Some(Item::Row(row)),
+    }
+}
+
+/// Id and name of every tool call in an answer.
+pub(super) fn calls(body: Value<'_>) -> Vec<(String, String)> {
+    let Some(content) = body.get("content") else { return Vec::new() };
+    content
+        .items()
+        .filter(|block| field(*block, "type").as_deref() == Some("toolCall"))
+        .filter_map(|block| Some((field(block, "id")?, field(block, "name")?)))
+        .collect()
+}
+
+/// Turns rows into messages that every provider accepts: each result directly follows its
+/// call, a call without a result gets an error, and a result without a call goes.
+pub(super) fn assemble<'a>(rows: &'a [SessionRow], order: &[usize]) -> Vec<Item<'a>> {
+    let mut list = Vec::new();
+    // The calls that wait for a result, and what stands between them and it.
+    let mut open: Vec<(String, String)> = Vec::new();
+    let mut held = Vec::new();
+    for &at in order {
+        let Some(part) = part(&rows[at]) else { continue };
+        let answer = part.role == Role::Assistant;
+        if !part.sent() {
+            continue;
+        }
+        if answer {
+            close(&mut list, &mut open, &mut held);
+            open = calls(part.body);
+            // Such a call never ran, and no provider takes it back.
+            open.retain(|(_, name)| !name.trim().is_empty());
+            list.push(Item::Row(&rows[at]));
+        } else if part.role == Role::ToolResult {
+            let id = field(part.body, "toolCallId");
+            let Some(call) = open.iter().position(|(call, _)| Some(call) == id.as_ref()) else {
+                continue;
+            };
+            open.remove(call);
+            list.push(Item::Row(&rows[at]));
+            if open.is_empty() {
+                list.append(&mut held);
+            }
+        } else if let Some(item) = convert(&rows[at], &part) {
+            if open.is_empty() { list.push(item) } else { held.push(item) }
+        }
+    }
+    close(&mut list, &mut open, &mut held);
+    list
+}
+
+fn close<'a>(list: &mut Vec<Item<'a>>, open: &mut Vec<(String, String)>, held: &mut Vec<Item<'a>>) {
+    for (id, name) in open.drain(..) {
+        list.extend(no_result(&id, &name, "No result provided"));
+    }
+    list.append(held);
+}
+
+/// The messages of a request, only of the roles user, assistant and toolResult.
+pub struct Messages<'a> {
+    pub(super) items: Vec<Item<'a>>,
+}
+
+impl Messages<'_> {
+    pub fn list(&self) -> Vec<Message<'_>> {
+        self.items.iter().filter_map(Item::message).collect()
+    }
+}
+
+/// The rows that describe a state as a whole: the memories, or the Python kernel.
+pub(super) fn restates(row: &SessionRow) -> Option<String> {
+    if row.kind().as_deref() != Some("custom_message") {
+        return None;
+    }
+    field(row.value(), "customType").filter(|kind| kind == DIGEST || kind == "ipython_state")
+}
+
+const DIGEST: &str = "harness_digest";
+
+/// The rows without those that a newer description of the same state replaces, and the
+/// memories that Prime puts into a compaction row, if they are the newest.
+pub(super) fn current(rows: &[SessionRow], live: &Live) -> (Vec<usize>, Option<String>) {
+    let mut seen: Vec<String> = Vec::new();
+    let mut digest = None;
+    let mut order = Vec::new();
+    for &at in live.rows.iter().rev() {
+        if live.summary == Some(at) && !seen.iter().any(|kind| kind == DIGEST) {
+            digest = field(rows[at].value(), "harnessDigest");
+            seen.extend(digest.as_ref().map(|_| DIGEST.to_string()));
+        }
+        let state = restates(&rows[at]);
+        if state.as_ref().is_none_or(|kind| !seen.contains(kind)) {
+            order.push(at);
+        }
+        seen.extend(state);
+    }
+    order.reverse();
+    (order, digest)
+}
+
+/// The messages to send for the branch that ends in `leaf`, or in the last row.
+pub fn messages<'a>(rows: &'a [SessionRow], leaf: Option<&str>) -> Messages<'a> {
+    let live = live(rows, leaf);
+    let (order, digest) = current(rows, &live);
+    let mut items: Vec<Item<'a>> = Vec::new();
+    if let Some(at) = live.summary {
+        let words = field(rows[at].value(), "summary").unwrap_or_default();
+        items.extend(user(&text::summary(&words, digest.as_deref())));
+    }
+    items.extend(assemble(rows, &order));
+    Messages { items }
+}
+
+impl Messages<'_> {
+    /// Copy only the request, so streams never retain a borrow of the main log.
+    pub(super) fn snapshot(self) -> Messages<'static> {
+        let items = self.items.into_iter().map(|item| match item {
+            Item::Row(row) => Item::Built(SessionRow::parse(row.raw()).unwrap()),
+            Item::Built(row) => Item::Built(row),
+        }).collect();
+        Messages { items }
+    }
+}
