@@ -26,6 +26,17 @@ fn a_failed_prompt_stays_in_the_chat_without_its_failed_answer() -> io::Result<(
 }
 
 #[test]
+fn abort_replays_visible_text_without_thinking_or_tool_fragments() -> io::Result<()> {
+    let args = Assistant { provider: "local", model: "test", text: "partial 文", thinking: "hidden",
+        usage: None, truncated: false, error: Some("cancelled") };
+    let answer = rows::assistant(None, &args)?;
+    assert!(answer.data.contains(r#""stopReason":"aborted""#));
+    let history = rows::history(Path::new("fixture.jsonl"), 50, answer.data.as_bytes());
+    assert_eq!(history.context, r#"{"role":"assistant","content":"partial 文"},"#);
+    Ok(())
+}
+
+#[test]
 fn image_round_trip_keeps_content_order() -> io::Result<()> {
     let content = r#"[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}}]"#;
     let user = rows::user(None, content)?;
@@ -172,6 +183,38 @@ fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> 
         assert!(log.waiting("model")?.is_empty());
         assert_eq!(log.context().matches("\"same\"").count(), 2);
         assert!(!log.context().contains("cancelled"));
+
+        let follow = log.enqueue("model", 10, "later".into())?;
+        let old = log.queue_prompt("model", 11, "old".into(), Lane::Steering)?;
+        let first = log.queue_prompt("model", 12, "first".into(), Lane::Steering)?;
+        let edited = log.revise("model", &old, "revised".into(), Lane::Steering, 13)?;
+        assert_eq!(edited.ticket, old.ticket);
+        let list = std::collections::VecDeque::from(vec![first, edited, follow]);
+        log.layout(&list, true)?;
+        drop(log);
+        let mut log = Transcript::new(Some(Session::open(&dir, Some(path_text), false)?));
+        let (mut queue, parked) = log.restore_queue("model")?;
+        assert!(parked);
+        assert_eq!(queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["first", "revised", "later"]);
+        let changed = log.revise("model", &queue[2], "last".into(), Lane::Steering, 13)?;
+        let _ = log.revise("model", &changed, "final".into(), Lane::FollowUp, 14)?;
+        let _ = log.queue_prompt("model", 15, "tail".into(), Lane::Steering)?;
+        queue = log.waiting("model")?;
+        assert_eq!(queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["first", "revised", "tail", "final"]);
+        log.layout(&queue, false)?;
+        let group = queue.drain(..3).collect::<Vec<_>>();
+        log.promote_group(&group)?;
+        assert!(log.promote_group(&group).is_err());
+        drop(log);
+        let log = Transcript::new(Some(Session::open(&dir, Some(path_text), false)?));
+        let (rest, parked) = log.restore_queue("model")?;
+        assert_eq!(rest.len(), 1);
+        assert!(!parked);
+        assert_eq!(rest[0].turn, 10);
+        assert_eq!(rest[0].text, "final");
+        assert!(log.context().ends_with(concat!(
+            r#"{"role":"user","content":"first"},{"role":"user","content":"revised"},"#,
+            r#"{"role":"user","content":"tail"},"#)));
         Ok(())
     })();
     checked.and(fs::remove_dir_all(&dir))

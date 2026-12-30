@@ -289,8 +289,9 @@ try {
   assert.deepEqual(readable(afterCancel.slice(0, expected.length)), expected, "cancellation rewrote settled context");
   assert.equal(afterCancel.length, expected.length + 2);
   assert.deepEqual(readable(afterCancel.slice(-2))[0], user(cancelled.prompt));
-  assert(afterCancel.at(-1)?.role === "assistant" && afterCancel.at(-1)?.stopReason === "error");
-  expected.push(user(cancelled.prompt));
+  assert(afterCancel.at(-1)?.role === "assistant" && afterCancel.at(-1)?.stopReason === "aborted");
+  assert.deepEqual(readable(afterCancel.slice(-1)), [assistant(cancelled.held!)]);
+  expected.push(user(cancelled.prompt), assistant(cancelled.held!));
   const next = schedule("Continue after cancel", "next answer", { omitResult: true });
   await done(observer, await submit(left, next.prompt));
   const saved = journal()!;
