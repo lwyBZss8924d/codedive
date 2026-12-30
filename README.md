@@ -50,7 +50,11 @@ Set `steeringMode` or `followUpMode` in `settings.json` to `all` or `one-at-a-ti
 
 When a manager already exists, its launch settings stay in effect. The terminal checks explicit provider, model, base URL, thinking, system prompt and offline constraints before sending any input. If the manager or worker conflicts with your selection, the draft stays offline. Use a separate private state directory and socket for a different configuration. You can also stop the old manager after checking its active sessions.
 
-Use `codedive list --json` to find a live ID, then `codedive ui --resume ID` to reconnect. A refused prompt stays editable. If the session has not acknowledged a submission within four seconds, the screen disconnects. Check the transcript before sending that prompt again. On a terminal with bracketed paste, a multiline paste enters the draft as a single edit.
+Use `codedive list --json` to find the `activeSessionId` of a running chat. In a second terminal with the same state directory, run `codedive attach ID`. The new display shows the saved conversation and the answer so far, even while the provider is silent. The chat keeps its original project directory. Check which chat you selected before sending commands.
+
+Each display has its own input draft. Both see submitted prompts, queued work and tool results. Either can stop the current answer with Escape. Ctrl+D with an empty draft detaches only that display. To join a stopped chat, run `codedive ui --resume ID` from its original project directory. `attach` accepts a live ID only. It never opens a file path or creates a new session.
+
+A refused prompt stays editable. If the session has not acknowledged a submission within four seconds, the screen disconnects. Check the transcript before sending that prompt again. On a terminal with bracketed paste, a multiline paste enters the draft as a single edit.
 
 Use `--sync` on terminals that support synchronized output. The optional `--catalog` records use of a fresh public catalog snapshot in the private state directory. The context size comes from the selected model's row. Local undated catalogs can supply a size without a benchmark receipt.
 
@@ -187,7 +191,7 @@ codedive list --json
 
 `open` returns `activeSessionId`, `socket` and `pid`. Connect a client to that socket using the JSON lines protocol above. `list` returns the manager PID and an array named `sessions`. Each live session runs in a separate process. A print command can run at the same time. Only one process may write a given chat.
 
-* To reconnect, use `codedive open --resume ID --json`. If that chat is no longer live, the manager starts it from the saved transcript. If a reply to `open` is lost, check `list` before starting another chat.
+* To connect a terminal to an existing worker, run `codedive [--socket PATH] attach ID [--sync] [--catalog]`. To request a socket record, use `codedive open --resume ID --json`. If that chat is no longer live, the manager starts it from the saved transcript. If a reply to `open` is lost, check `list` before starting another chat.
 * If imported files share an ID, select one with `codedive open --resume PATH --json`. Only one file with that ID can be live in the same state directory. A busy session keeps its ID even while absent from the list. Wait for the owner to exit before opening another copy. Leave the files under `session-owners/` in place. The kernel releases the locks when their owners exit.
 * Use `codedive stop ID` to stop one chat or `codedive shutdown --force` to end all live chats in the directory and stop the manager. Wait for saved completions first. These commands can interrupt an active turn and discard queued input. They leave the saved files in place.
 * The default management socket is `$CODEDIVE_HOME/door.sock`. Use `--socket /absolute/private/path` before the command to choose another socket for all clients. Only use a directory you control. Keep the same state directory for a given socket.
@@ -242,6 +246,10 @@ bun crates/codedive-cli/probe/steer-screen.ts "$bin"
 bun crates/codedive-cli/probe/saved-screen.ts "$bin"
 # Run directly under a reaping init with pidfds and a private Linux PID namespace
 bun crates/codedive-cli/probe/identity.ts "$bin"
+# Each command needs a separate disposable Linux PID namespace with
+# an init process, loopback only and Bun as the direct child of init.
+bun crates/codedive-cli/probe/attach.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
+bun crates/codedive-cli/probe/attach-many.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 # In an isolated Linux PID namespace with strace available
 bun crates/codedive-cli/probe/finish.ts "$bin"
 bun crates/codedive-cli/probe/stop-shell.ts "$bin"

@@ -26,14 +26,20 @@ struct Target {
     socket: PathBuf,
     id: Option<String>,
     defaults: Vec<String>,
+    live: Option<registry::Room>,
 }
 
 impl Target {
     fn attach(&self, mut remote: UnixStream) -> io::Result<()> {
         // The screen acknowledges the actual first frame before any startup I/O.
         remote.read_exact(&mut [0u8; 1])?;
-        let (record, mut manager) = match door::exchange(&self.socket, &self.root, "attach",
+        let op = if self.live.is_some() { "join" } else { "attach" };
+        let (record, mut manager) = match door::exchange(&self.socket, &self.root, op,
                                                          self.id.as_deref(), &self.defaults) {
+            Ok((text, _)) if self.live.as_ref().is_some_and(|room| !room.matches(&text)) => {
+                writeln!(remote, "{{\"error\":\"session changed while attaching\"}}")?;
+                return Ok(());
+            }
             Ok(pair) => pair,
             Err(error) => {
                 writeln!(remote, "{{\"error\":{}}}", quote(&error.to_string()))?;
@@ -55,6 +61,24 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     };
     let explicit = words.first().is_some_and(|s| s == "ui");
     let interactive = terminal::is_terminal(0) && terminal::is_terminal(1);
+    if let [name, tail @ ..] = words {
+        if name == "attach" {
+            let Some((id, flags)) = tail.split_first() else { return Err(bad()); };
+            if id.starts_with('-') || flags.iter().any(|s| !matches!(s.as_str(), "--sync" | "--catalog")) {
+                return Err(io::Error::other("expected attach ID [--sync] [--catalog]"));
+            }
+            if !interactive { return Err(io::Error::other("attach requires a terminal for input and output")); }
+            let root = config::session_dir()?;
+            let socket = socket.unwrap_or_else(|| root.join("door.sock"));
+            if !socket.is_absolute() { return Err(bad()); }
+            let room = registry::live(&root, id)?;
+            let mut screen = vec![String::from("__screen"), root.to_str().ok_or_else(bad)?.to_string(),
+                                  String::from("--linked"), id.clone(), room.channel()?.to_string()];
+            screen.extend_from_slice(flags);
+            let target = Target { root, socket, id: Some(id.clone()), defaults: Vec::new(), live: Some(room) };
+            return guard::run(&screen, move |channel| { let _ = target.attach(channel); }).map(Some);
+        }
+    }
     if !explicit {
         if !interactive || words.iter().any(|s| matches!(s.as_str(), "--print" | "-p" | "--no-session")) {
             return Ok(None);
@@ -107,7 +131,7 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     let defaults = door::options(&options)?;
     screen.push(String::from("--route"));
     screen.push(config::Options::parse(&defaults)?.requested_route());
-    let target = Target { root, socket, id, defaults };
+    let target = Target { root, socket, id, defaults, live: None };
     guard::run(&screen, move |channel| { let _ = target.attach(channel); }).map(Some)
 }
 
@@ -679,7 +703,13 @@ pub fn screen(args: &[String]) -> io::Result<()> {
     if let Some(i) = args.iter().position(|s| s == "--route") {
         ui.route = Some(Document::parse(args.get(i + 1).ok_or_else(bad)?).map_err(|_| bad())?);
     }
-    if let Some(i) = args.iter().position(|arg| arg == "--saved") {
+    if let Some(i) = args.iter().position(|arg| arg == "--linked") {
+        let id = args.get(i + 1).ok_or_else(bad)?;
+        let channel = args.get(i + 2).ok_or_else(bad)?;
+        ui.saved = Some(codedive_session::Saved::attached(&ui.root, id, channel)?);
+        // The initial snapshot supplies the committed history boundary.
+        // Reading beyond it could briefly duplicate an in-progress turn.
+    } else if let Some(i) = args.iter().position(|arg| arg == "--saved") {
         let path = args.get(i + 1).ok_or_else(bad)?;
         ui.saved = codedive_session::Saved::find(&ui.root, Some(path), &std::env::current_dir()?)?;
         ui.history(None)?;
