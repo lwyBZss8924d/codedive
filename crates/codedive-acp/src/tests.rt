@@ -1,0 +1,372 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::io::Cursor;
+
+type TestBridge = Bridge<Vec<u8>, Vec<u8>>;
+const INIT: &[u8] = br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#;
+const NEW: &[u8] = br#"{"jsonrpc":"2.0","id":"\u03b2","method":"session/new","params":{"cwd":"/work","mcpServers":[]}}"#;
+const OPENED: &[u8] = br#"{"type":"response","command":"new_session","id":"\u03B2","success":true,"data":{"sessionId":"one","lease":"exclusive"}}"#;
+const PROMPT: &[u8] = br#"{"jsonrpc":"2.0","id":120e-1,"method":"session/prompt","params":{"sessionId":"one","prompt":[{"type":"text","text":"ask"}]}}"#;
+const ACCEPT: &[u8] = br#"{"type":"response","command":"prompt","id":12,"success":true}"#;
+const CANCEL: &[u8] = br#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"one"}}"#;
+const ABORTED: &[u8] = br#"{"type":"response","command":"abort","success":true}"#;
+const END: &[u8] = br#"{"type":"agent_end","messages":[]}"#;
+const LOAD: &[u8] = br#"{"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":"saved","cwd":"/work"}}"#;
+
+fn take(bytes: &mut Vec<u8>) -> Vec<Document> {
+    let lines = String::from_utf8(std::mem::take(bytes)).unwrap();
+    assert!(lines.is_empty() || lines.ends_with('\n'));
+    lines.lines().map(|s| Document::parse(s).unwrap()).collect()
+}
+
+fn opened(multi: bool) -> TestBridge {
+    let mut b = Bridge::new(Vec::new(), Vec::new(), multi);
+    b.client_line(INIT).unwrap();
+    b.client_line(NEW).unwrap();
+    assert!(b.busy());
+    assert_eq!(take(&mut b.rpc)[0].root().get("id").unwrap().raw(), r#""\u03b2""#);
+    b.rpc_line(OPENED).unwrap();
+    let lines = take(&mut b.editor);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1].root().get("id").unwrap().raw(), r#""\u03b2""#);
+    assert!(!b.busy());
+    b
+}
+
+fn update(d: &Document) -> Value<'_> {
+    assert_eq!(text(d.root(), "method").as_deref(), Some("session/update"));
+    assert!(d.root().get("id").is_none());
+    d.root().get("params").unwrap().get("update").unwrap()
+}
+
+fn reason(d: &Document) -> String {
+    text(d.root().get("error").unwrap().get("data").unwrap(), "reason").unwrap()
+}
+
+#[test]
+fn initialization_recovery_and_notification_silence() {
+    let mut b = Bridge::new(Vec::new(), Vec::new(), false);
+    b.client_line(NEW).unwrap();
+    b.client_line(br#"{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1}}"#).unwrap();
+    b.client_line(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1"}}"#).unwrap();
+    b.client_line(CANCEL).unwrap();
+    b.client_line(NEW).unwrap();
+    b.client_line(INIT).unwrap();
+    b.client_line(br#"{"jsonrpc":"2.0","id":"q","method":"other"}"#).unwrap();
+    b.client_line(br#"{"jsonrpc":"2.0","method":"other"}"#).unwrap();
+    let lines = take(&mut b.editor);
+    assert_eq!(lines.len(), 5);
+    assert_eq!(reason(&lines[0]), "RequireInitialized");
+    assert_eq!(reason(&lines[1]), "Expected protocolVersion");
+    assert_eq!(reason(&lines[2]), "RequireInitialized");
+    assert_eq!(lines[3].root().get("result").unwrap().raw(), INITIALIZED);
+    assert_eq!(lines[4].root().get("error").unwrap().get("code").unwrap().raw(), "-32601");
+    assert!(b.rpc.is_empty());
+}
+
+#[test]
+fn bad_frames_and_oversize_suffix_do_not_consume_next_line() {
+    let mut input = b"\xff\n{\n[]\r\n{}\n".to_vec();
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"\u0069d":2,"method":"initialize"}"#);
+    input.push(b'\n');
+    input.extend(vec![b'x'; LIMIT + 1]);
+    input.extend_from_slice(NEW);
+    input.push(b'\n');
+    input.extend_from_slice(INIT);
+    let mut out = Vec::new();
+    let mut commands = Vec::new();
+    acp(Cursor::new(input), &mut out, io::empty(), &mut commands, false).unwrap();
+    let lines = take(&mut out);
+    assert_eq!(lines.len(), 7);
+    for (row, expected) in lines.iter().zip(["-32700","-32700","-32600","-32600","-32600","-32700"]) {
+        assert_eq!(row.root().get("id").unwrap().kind(), Kind::Null);
+        assert_eq!(row.root().get("error").unwrap().get("code").unwrap().raw(), expected);
+    }
+    assert!(lines[6].root().get("result").is_some());
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn numeric_and_string_ids_are_compared_by_value_and_echoed_verbatim() {
+    let mut b = opened(false);
+    for (id, reply) in [(r#""\u03b2""#, r#""β""#), ("12.00", "1.2e+1"), ("-0", "0.0"),
+                        ("9007199254740993", "90071992547409930e-1")] {
+        let command = std::str::from_utf8(PROMPT).unwrap().replace("120e-1", id);
+        b.client_line(command.as_bytes()).unwrap();
+        b.rpc_line(format!(r#"{{"type":"response","command":"prompt","id":{},"success":true}}"#, reply).as_bytes()).unwrap();
+        assert!(b.editor.is_empty());
+        b.rpc_line(END).unwrap();
+        let lines = take(&mut b.editor);
+        assert_eq!(lines[1].root().get("id").unwrap().raw(), id);
+        assert_eq!(lines[1].root().get("result").unwrap().raw(), r#"{"stopReason":"end_turn"}"#);
+    }
+    for (a, r) in [("9007199254740993", "9007199254740992"), ("12", r#""12""#), ("1", "-1")] {
+        assert!(!same_id(a, Document::parse(r).unwrap().root()));
+    }
+}
+
+#[test]
+fn prompt_blocks_and_invalid_shapes() {
+    let mut b = opened(false);
+    b.client_line(br#"{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"../secret","cwd":"/work"}}"#).unwrap();
+    b.client_line(br#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"one","prompt":[{"type":"image"}]}}"#).unwrap();
+    assert!(b.rpc.is_empty());
+    b.client_line(br#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"one","prompt":[{"type":"text","text":"a"},{"type":"resource","resource":{"uri":"file:///doc","text":"b"}},{"type":"resource_link","uri":"file:///link"},{"type":"image","data":"AA==","mimeType":"image/png"}]}}"#).unwrap();
+    let commands = take(&mut b.rpc);
+    assert_eq!(commands.len(), 1);
+    let c = commands[0].root();
+    assert_eq!(text(c, "message").unwrap(), "a\nfile:///doc\nb\nfile:///link");
+    assert_eq!(c.get("images").unwrap().len(), 1);
+}
+
+#[test]
+fn cancels_once_before_admission_and_waits_for_both_replies() {
+    for ack_first in [true, false] {
+        let mut b = opened(false);
+        b.client_line(CANCEL).unwrap();
+        b.client_line(PROMPT).unwrap();
+        b.client_line(br#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"other"}}"#).unwrap();
+        assert!(b.turn == Turn::Active);
+        b.client_line(CANCEL).unwrap();
+        b.client_line(CANCEL).unwrap();
+        let commands = take(&mut b.rpc);
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1].root().raw(), r#"{"type":"abort"}"#);
+        assert!(b.editor.is_empty());
+        b.client_line(LOAD).unwrap();
+        assert_eq!(reason(&take(&mut b.editor)[0]), "SessionBusy");
+        if ack_first { b.rpc_line(ABORTED).unwrap(); }
+        b.rpc_line(ACCEPT).unwrap();
+        b.rpc_line(END).unwrap();
+        if !ack_first {
+            assert!(b.busy());
+            assert_eq!(take(&mut b.editor).len(), 1);
+            b.rpc_line(ABORTED).unwrap();
+        }
+        let lines = take(&mut b.editor);
+        let reply = lines.last().unwrap().root();
+        assert_eq!(reply.get("id").unwrap().raw(), "120e-1");
+        assert_eq!(reply.get("result").unwrap().raw(), r#"{"stopReason":"cancelled"}"#);
+        assert!(!b.busy() && b.turn == Turn::Idle);
+        b.client_line(PROMPT).unwrap();
+        assert_eq!(take(&mut b.rpc).len(), 1);
+    }
+}
+
+#[test]
+fn failed_abort_does_not_fabricate_cancellation() {
+    let mut b = opened(false);
+    b.client_line(PROMPT).unwrap();
+    b.rpc_line(ACCEPT).unwrap();
+    b.client_line(CANCEL).unwrap();
+    b.rpc_line(br#"{"type":"response","command":"abort","success":false}"#).unwrap();
+    b.rpc_line(br#"{"type":"message_end","message":{"role":"assistant","stopReason":"length"}}"#).unwrap();
+    b.rpc_line(END).unwrap();
+    let lines = take(&mut b.editor);
+    assert!(lines[0].raw().contains("abort_failed"));
+    assert!(lines[2].raw().contains("max_tokens"));
+}
+
+#[test]
+fn busy_both_open_paths_prior_session_preserved() {
+    for (multi, lease) in [(false, "terminal"), (true, "terminal"), (false, "joined")] {
+        let mut b = opened(multi);
+        b.client_line(NEW).unwrap();
+        b.rpc_line(br#"{"type":"response","command":"new_session","id":"\u03b2","success":false,"error":"session is already active (pid 999)"}"#).unwrap();
+        b.client_line(LOAD).unwrap();
+        b.rpc_line(format!(r#"{{"type":"response","command":"switch_session","id":4,"success":true,"data":{{"sessionId":"saved","lease":"{}"}}}}"#, lease).as_bytes()).unwrap();
+        let lines = take(&mut b.editor);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|d| reason(d) == "BusyInTerminal" && !d.raw().contains("999")));
+        b.client_line(PROMPT).unwrap();
+        if lease == "joined" {
+            assert!(b.bound.is_none() && !b.busy());
+            assert_eq!(reason(&take(&mut b.editor)[0]), "Unknown ACP session");
+        } else {
+            assert!(b.turn == Turn::Active);
+        }
+    }
+}
+
+#[test]
+fn joined_history_uses_stream_shapes_and_precedes_load_reply() {
+    let mut b = opened(true);
+    b.client_line(LOAD).unwrap();
+    b.rpc_line(br#"{"type":"response","command":"switch_session","id":4,"success":true,"data":{"sessionId":"saved","lease":"joined"}}"#).unwrap();
+    let commands = take(&mut b.rpc);
+    assert_eq!(text(commands[0].root(), "sessionPath").unwrap(), "saved");
+    assert_eq!(commands[1].root().raw(), r#"{"id":4,"type":"get_messages"}"#);
+    assert!(b.editor.is_empty());
+    b.rpc_line(br#"{"type":"response","command":"get_messages","id":4.0,"success":true,"data":{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"look"},{"type":"toolCall","name":"read","id":"t","arguments":{"path":"f"}}]},{"role":"toolResult","toolCallId":"t","content":[{"type":"text","text":"done"}],"isError":false}]}}"#).unwrap();
+    let lines = take(&mut b.editor);
+    assert_eq!(lines.len(), 6);
+    for (d, name) in lines.iter().zip(["user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update"]) {
+        assert_eq!(text(update(d), "sessionUpdate").unwrap(), name);
+        assert_eq!(text(d.root().get("params").unwrap(), "sessionId").unwrap(), "saved");
+    }
+    assert_eq!(lines[5].root().raw(), r#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+    b.client_line(PROMPT).unwrap();
+    assert_eq!(reason(&take(&mut b.editor)[0]), "Unknown ACP session");
+}
+
+#[test]
+fn streamed_deltas_tool_input_and_failure() {
+    let mut b = opened(false);
+    b.client_line(PROMPT).unwrap();
+    b.rpc_line(ACCEPT).unwrap();
+    for event in [
+        r#"{"type":"message_start","message":{"role":"assistant"}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"plan"}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"β\n"}}"#,
+        r#"{"type":"tool_execution_start","toolName":"bash","toolCallId":"t","args":"{\n\"a\":1,}"}"#,
+        r#"{"type":"tool_execution_update","toolCallId":"t","partialResult":{"content":"partial"}}"#,
+        r#"{"type":"tool_execution_end","toolCallId":"t","result":{"content":"oops"},"isError":true}"#,
+    ] { b.rpc_line(event.as_bytes()).unwrap(); }
+    let rows = take(&mut b.editor);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(text(update(&rows[0]), "messageId"), text(update(&rows[1]), "messageId"));
+    assert_eq!(text(update(&rows[1]).get("content").unwrap(), "text").unwrap(), "β\n");
+    let args = update(&rows[2]).get("rawInput").unwrap();
+    assert_eq!(text(args, "INVALID_JSON").unwrap(), "{\n\"a\":1,}");
+    assert_eq!(text(update(&rows[3]), "status").unwrap(), "in_progress");
+    assert_eq!(text(update(&rows[4]), "status").unwrap(), "failed");
+}
+
+#[test]
+fn response_must_match_pending_command_and_value() {
+    for row in [
+        r#"{"type":"response","command":"new_session","id":"other","success":true}"#,
+        r#"{"type":"response","command":"switch_session","id":"β","success":true}"#,
+        r#"{"type":"response","command":"new_session","id":"β","success":true,"data":{"sessionId":"one"}}"#,
+    ] {
+        let mut b = opened(false);
+        b.client_line(NEW).unwrap();
+        assert!(b.rpc_line(row.as_bytes()).is_err());
+        assert!(b.editor.is_empty());
+    }
+}
+
+fn lines(parts: &[&[u8]]) -> Vec<u8> {
+    parts.join(&b'\n')
+}
+
+#[test]
+fn eof_drains_the_last_turn_without_a_trailing_lf() {
+    let input = lines(&[INIT, NEW, PROMPT, CANCEL]);
+    // The cancel line is incomplete until EOF. An earlier abort reply is unsolicited.
+    let early = lines(&[OPENED, ACCEPT, ABORTED, END]);
+    let error = acp(input.as_slice(), io::sink(), early.as_slice(), io::sink(), false).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    let events = lines(&[OPENED, ACCEPT, br#"{"type":"agent_start"}"#, ABORTED, END]);
+    let mut out = Vec::new();
+    acp(input.as_slice(), &mut out, events.as_slice(), io::sink(), false).unwrap();
+    let rows = take(&mut out);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.last().unwrap().root().get("result").unwrap().raw(), r#"{"stopReason":"cancelled"}"#);
+}
+
+struct Held<'a> { input: &'a [u8], closed: &'a std::cell::Cell<bool> }
+
+impl Read for Held<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.input.is_empty() { return Err(ErrorKind::WouldBlock.into()); }
+        self.input.read(buf)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) { self.closed.set(true); }
+}
+
+struct Broken;
+impl Write for Broken {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(ErrorKind::BrokenPipe.into()) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+#[test]
+fn errors_release_held_input_synchronously() {
+    let data = lines(&[INIT, NEW, b""]);
+    let closed = std::cell::Cell::new(false);
+    let held = || Held { input: &data, closed: &closed };
+    let e = acp(held(), Broken, io::empty(), io::sink(), false).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::BrokenPipe);
+    assert!(closed.replace(false));
+    let e = acp(held(), io::sink(), io::empty(), io::sink(), false).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::UnexpectedEof);
+    assert!(closed.get());
+}
+
+#[test]
+fn pipelined_prompt_waits_for_both_load_replies() {
+    let prompt = std::str::from_utf8(PROMPT).unwrap().replace("one", "saved");
+    let input = lines(&[INIT, LOAD, prompt.as_bytes(), b""]);
+    let events = lines(&[
+        br#"{"type":"response","command":"switch_session","id":4,"success":true,"data":{"sessionId":"saved","lease":"exclusive"}}"#,
+        br#"{"type":"response","command":"get_messages","id":4,"success":true,"data":{"messages":[]}}"#,
+        ACCEPT, END,
+    ]);
+    let mut out = Vec::new();
+    let mut commands = Vec::new();
+    acp(input.as_slice(), &mut out, events.as_slice(), &mut commands, false).unwrap();
+    let sent = take(&mut commands);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(text(sent[2].root(), "type").unwrap(), "prompt");
+    assert!(take(&mut out).last().unwrap().raw().contains("end_turn"));
+}
+
+#[test]
+fn startless_deltas_never_reuse_a_finished_message() {
+    let mut b = opened(false);
+    b.client_line(PROMPT).unwrap();
+    b.rpc_line(ACCEPT).unwrap();
+    let delta = br#"{"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","delta":"t"}}"#;
+    b.rpc_line(delta).unwrap();
+    b.rpc_line(br#"{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse"}}"#).unwrap();
+    b.rpc_line(delta).unwrap();
+    let rows = take(&mut b.editor);
+    assert_ne!(text(update(&rows[0]), "messageId"), text(update(&rows[1]), "messageId"));
+}
+
+#[test]
+fn joined_cancel_cannot_abort_a_terminal_prompt() {
+    for granted in [false, true] {
+        let mut b = opened(true);
+        b.client_line(LOAD).unwrap();
+        b.rpc_line(br#"{"type":"response","command":"switch_session","id":4,"success":true,"data":{"sessionId":"saved","lease":"joined","messages":[]}}"#).unwrap();
+        take(&mut b.rpc);
+        for line in [PROMPT, CANCEL, CANCEL] {
+            let frame = std::str::from_utf8(line).unwrap().replace("one", "saved");
+            b.client_line(frame.as_bytes()).unwrap();
+        }
+        assert_eq!(take(&mut b.rpc).len(), 1);
+        if granted {
+            b.rpc_line(ACCEPT).unwrap();
+            let commands = take(&mut b.rpc);
+            assert_eq!(commands.len(), 1);
+            assert_eq!(text(commands[0].root(), "type").unwrap(), "abort");
+            assert_eq!(text(commands[0].root(), "sessionId").unwrap(), "saved");
+            assert_eq!(commands[0].root().get("promptId").unwrap().raw(), "120e-1");
+            b.rpc_line(ABORTED).unwrap();
+            b.rpc_line(END).unwrap();
+        } else {
+            b.rpc_line(br#"{"type":"response","command":"prompt","id":12,"success":false,"error":"held"}"#).unwrap();
+            assert!(b.rpc.is_empty());
+        }
+        assert!(!b.busy());
+    }
+}
+
+#[test]
+fn exponent_comparison_does_not_round_expand_or_overflow() {
+    for (a, b, same) in [
+        ("10e99999999999999999999", "1E+100000000000000000000", true),
+        ("-1.00e-9223372036854775809", "-0.1e-9223372036854775808", true),
+        ("2e-10000000000000000000", "2e10000000000000000000", false),
+        ("-0e-9999999999999999999999", "0", true),
+        ("-100.050", "-100.05", true),
+    ] {
+        assert_eq!(same_id(a, Document::parse(b).unwrap().root()), same);
+    }
+}

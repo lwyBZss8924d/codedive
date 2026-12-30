@@ -1,0 +1,153 @@
+#![dialect(Rust)]
+
+use super::{Bridge, invalid, line, text, unique};
+use codedive_json::{Document, Kind, Value, quote};
+use std::io::{self, Write};
+
+fn content(v: Value<'_>) -> String {
+    let blocks = v.get("content").unwrap_or(v);
+    if let Some(s) = blocks.text() { return s; }
+    blocks.items().filter(|b| text(*b, "type").as_deref() == Some("text"))
+        .filter_map(|b| text(b, "text")).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+// Tool arguments may already be decoded, or still be the provider's JSON text.
+fn arguments(args: Value<'_>) -> String {
+    if args.kind() == Kind::Object { return args.raw().to_string(); }
+    let raw = args.text().unwrap_or_else(|| args.raw().to_string());
+    if let Ok(doc) = Document::parse(&raw) {
+        if doc.root().kind() == Kind::Object && unique(doc.root()) {
+            return doc.root().raw().replace(['\n', '\r'], " ");
+        }
+    }
+    format!(r#"{{"INVALID_JSON":{}}}"#, quote(&raw))
+}
+
+impl<W: Write, S: Write> Bridge<W, S> {
+    fn update(&mut self, kind: &str, fields: &str) -> io::Result<()> {
+        let session = &self.bound.as_ref().ok_or_else(invalid)?.id;
+        let update = format!(r#"{{"sessionUpdate":"{}"{}}}"#, kind, fields);
+        let params = format!(r#"{{"sessionId":{},"update":{}}}"#, quote(session), update);
+        line(&mut self.editor, &format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{}}}"#, params))
+    }
+
+    pub(super) fn status(&mut self, status: &str) -> io::Result<()> {
+        self.update("session_info_update", &format!(r#","_meta":{{"codedive":{{"status":{}}}}}"#, quote(status)))
+    }
+
+    fn start_message(&mut self) {
+        self.message += 1;
+        self.message_open = true;
+    }
+
+    fn chunk(&mut self, kind: &str, value: &str) -> io::Result<()> {
+        if value.is_empty() { return Ok(()); }
+        let mut fields = format!(r#","content":{{"type":"text","text":{}}}"#, quote(value));
+        if kind != "user_message_chunk" {
+            if !self.message_open { self.start_message(); }
+            fields.push_str(&format!(r#","messageId":"codedive-assistant-{}""#, self.message));
+        }
+        self.update(kind, &fields)
+    }
+
+    fn tool(&mut self, id: &str, name: &str, args: Value<'_>) -> io::Result<()> {
+        let (kind, title) = match name {
+            "python" | "python_repl" | "ipython" => ("execute", "Python cell"),
+            "bash" => ("execute", name),
+            "read" => ("read", name),
+            "edit" | "write" => ("edit", name),
+            _ => ("other", name),
+        };
+        let fields = format!(r#","toolCallId":{},"title":{},"kind":"{}","status":"in_progress","rawInput":{}"#,
+            quote(id), quote(title), kind, arguments(args));
+        self.update("tool_call", &fields)
+    }
+
+    fn tool_update(&mut self, id: &str, status: &str, output: &str) -> io::Result<()> {
+        let mut fields = format!(r#","toolCallId":{},"status":"{}""#, quote(id), status);
+        if !output.is_empty() {
+            let block = format!(r#"{{"type":"text","text":{}}}"#, quote(output));
+            fields.push_str(&format!(r#","content":[{{"type":"content","content":{}}}]"#, block));
+        }
+        self.update("tool_call_update", &fields)
+    }
+
+    fn tool_end(&mut self, v: Value<'_>, result: Value<'_>) -> io::Result<()> {
+        let id = text(v, "toolCallId").ok_or_else(invalid)?;
+        let failed = v.get("isError").and_then(Value::boolean).ok_or_else(invalid)?;
+        self.tool_update(&id, if failed { "failed" } else { "completed" }, &content(result))
+    }
+
+    pub(super) fn event(&mut self, kind: &str, v: Value<'_>) -> io::Result<()> {
+        match kind {
+            "message_start" => {
+                if v.get("message").and_then(|m| text(m, "role")).as_deref() == Some("assistant") {
+                    self.start_message();
+                }
+                Ok(())
+            }
+            "message_update" => {
+                if v.get("message").is_some_and(|m| text(m, "role").as_deref() != Some("assistant")) {
+                    return Ok(());
+                }
+                let d = v.get("assistantMessageEvent").ok_or_else(invalid)?;
+                let chunk = match text(d, "type").as_deref() {
+                    Some("text_delta") => "agent_message_chunk",
+                    Some("thinking_delta") => "agent_thought_chunk",
+                    _ => return Ok(()),
+                };
+                self.chunk(chunk, &text(d, "delta").ok_or_else(invalid)?)
+            }
+            "message_end" => {
+                let m = v.get("message").ok_or_else(invalid)?;
+                if text(m, "role").as_deref() == Some("assistant") {
+                    self.message_open = false;
+                    self.stop = match text(m, "stopReason").as_deref() {
+                        Some("length") => "max_tokens",
+                        Some("aborted") => "cancelled",
+                        _ => "end_turn",
+                    };
+                }
+                Ok(())
+            }
+            "tool_execution_start" => self.tool(&text(v, "toolCallId").ok_or_else(invalid)?,
+                &text(v, "toolName").ok_or_else(invalid)?, v.get("args").ok_or_else(invalid)?),
+            "tool_execution_update" | "tool_execution_progress" => {
+                let id = text(v, "toolCallId").ok_or_else(invalid)?;
+                let output = v.get("partialResult").map(content).unwrap_or_default();
+                self.tool_update(&id, "in_progress", &output)
+            }
+            "tool_execution_end" => self.tool_end(v, v.get("result").ok_or_else(invalid)?),
+            "agent_start" | "turn_start" | "turn_end" | "compaction_start" | "compaction_end"
+            | "auto_retry_start" | "auto_retry_end" | "model_changed" | "thinking_level_changed"
+            | "goal_changed" => self.status(kind),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn replay(&mut self, message: Value<'_>) -> io::Result<()> {
+        match text(message, "role").as_deref() {
+            Some("user") => self.chunk("user_message_chunk", &content(message)),
+            Some("toolResult") => self.tool_end(message, message),
+            Some("assistant") => {
+                self.start_message();
+                let blocks = message.get("content").ok_or_else(invalid)?;
+                if let Some(s) = blocks.text() { return self.chunk("agent_message_chunk", &s); }
+                for b in blocks.items() {
+                    match text(b, "type").as_deref() {
+                        Some("text") => self.chunk("agent_message_chunk", &text(b, "text").ok_or_else(invalid)?)?,
+                        Some("thinking") => self.chunk("agent_thought_chunk", &text(b, "thinking").ok_or_else(invalid)?)?,
+                        _ => {}
+                    }
+                }
+                // Live tool execution starts after the assistant finishes its message.
+                for b in blocks.items().filter(|b| text(*b, "type").as_deref() == Some("toolCall")) {
+                    self.tool(&text(b, "id").ok_or_else(invalid)?,
+                        &text(b, "name").ok_or_else(invalid)?, b.get("arguments").ok_or_else(invalid)?)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}

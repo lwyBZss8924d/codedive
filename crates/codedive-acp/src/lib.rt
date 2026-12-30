@@ -1,0 +1,437 @@
+#![dialect(Rust)]
+
+//! A line converter for the session's RPC stream. The session owns every turn.
+use acp_policy::{Admission, Gate, Turn, admit, cancel, check, settle};
+use codedive_json::{Document, Kind, Value, quote};
+use std::collections::BTreeSet;
+use std::io::{self, BufRead, BufReader, Error, ErrorKind, Read, Write};
+use std::time::Duration;
+
+mod updates;
+#[cfg(test)]
+mod tests;
+
+const LIMIT: usize = 1024 * 1024;
+const INITIALIZED: &str = r#"{"protocolVersion":1,"agentInfo":{"name":"codedive","version":"0.1.0-dev"},"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true}}}"#;
+
+fn invalid() -> Error { Error::new(ErrorKind::InvalidData, "invalid session RPC stream") }
+fn text(v: Value<'_>, key: &str) -> Option<String> { v.get(key)?.text() }
+
+fn session_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 255 && key != "." && key != ".."
+        && !key.contains(['/', '\\']) && !key.chars().any(char::is_control)
+}
+
+fn unique(root: Value<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        let mut names = BTreeSet::new();
+        for (key, item) in v.members() {
+            if !names.insert(key) { return false; }
+            stack.push(item);
+        }
+        stack.extend(v.items());
+    }
+    true
+}
+
+fn decimal(raw: &str) -> (bool, String, &str, i64) {
+    let (mantissa, exp) = raw.split_once(['e', 'E']).unwrap_or((raw, "0"));
+    let unsigned = mantissa.trim_start_matches('-');
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let digits = format!("{}{}", whole, fraction);
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() { return (false, String::new(), "0", 0); }
+    let significant = digits.trim_end_matches('0');
+    let shift = (digits.len() - significant.len()) as i64 - fraction.len() as i64;
+    (raw.starts_with('-'), significant.to_string(), exp, shift)
+}
+
+fn exponent_digits(exp: &str) -> impl Iterator<Item = i64> + '_ {
+    let sign = if exp.starts_with('-') { -1 } else { 1 };
+    exp.trim_start_matches(['+', '-']).bytes().rev().map(move |d| sign * i64::from(d - b'0'))
+}
+
+// Subtract scales one decimal place at a time. Even the exponent may exceed i64.
+fn same_number(a: &str, b: &str) -> bool {
+    let (negative, digits, exp, shift) = decimal(a);
+    let (other_negative, other_digits, other_exp, other_shift) = decimal(b);
+    if negative != other_negative || digits != other_digits { return false; }
+    let mut left = exponent_digits(exp);
+    let mut right = exponent_digits(other_exp);
+    let mut difference = shift - other_shift;
+    for _ in 0..exp.len().max(other_exp.len()) {
+        difference += left.next().unwrap_or(0) - right.next().unwrap_or(0);
+        if difference % 10 != 0 { return false; }
+        difference /= 10;
+    }
+    difference == 0
+}
+
+fn same_id(original: &str, reply: Value<'_>) -> bool {
+    if original == reply.raw() { return true; }
+    match reply.kind() {
+        Kind::String => Document::parse(original).ok().and_then(|d| d.root().text()) == reply.text(),
+        Kind::Number if !original.starts_with('"') => same_number(original, reply.raw()),
+        _ => false,
+    }
+}
+
+fn prompt(params: Value<'_>) -> Option<String> {
+    let blocks = params.get("prompt")?;
+    if blocks.kind() != Kind::Array || blocks.is_empty() { return None; }
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for b in blocks.items() {
+        match text(b, "type")?.as_str() {
+            "text" => texts.push(text(b, "text")?),
+            "resource_link" => texts.push(text(b, "uri")?),
+            "resource" => {
+                let resource = b.get("resource")?;
+                if let Some(uri) = text(resource, "uri") { texts.push(uri); }
+                texts.push(text(resource, "text")?);
+            }
+            "image" => {
+                let data = text(b, "data")?;
+                let mime = text(b, "mimeType")?;
+                if data.is_empty() || !mime.starts_with("image/") { return None; }
+                images.push(format!(r#"{{"type":"image","data":{},"mimeType":{}}}"#, quote(&data), quote(&mime)));
+            }
+            _ => return None,
+        }
+    }
+    let mut fields = format!(r#","message":{}"#, quote(&texts.join("\n")));
+    if !images.is_empty() { fields.push_str(&format!(r#","images":[{}]"#, images.join(","))); }
+    Some(fields)
+}
+
+fn line(out: &mut impl Write, body: &str) -> io::Result<()> {
+    out.write_all(body.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+enum Operation { New, Load(String), History, Prompt, Streaming }
+
+impl Operation {
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::New => "new_session",
+            Self::Load(_) => "switch_session",
+            Self::History => "get_messages",
+            Self::Prompt | Self::Streaming => "prompt",
+        }
+    }
+}
+
+struct Request { id: String, op: Operation }
+struct Binding { id: String, joined: bool }
+
+/// One bound session. Each accepted prompt keeps its original ID until agent_end.
+pub struct Bridge<W, S> {
+    editor: W,
+    rpc: S,
+    initialized: bool,
+    multi_attach: bool,
+    bound: Option<Binding>,
+    pending: Option<Request>,
+    turn: Turn,
+    abort_pending: bool,
+    ended: bool,
+    stop: &'static str,
+    message: u64,
+    message_open: bool,
+}
+
+impl<W: Write, S: Write> Bridge<W, S> {
+    pub fn new(editor: W, rpc: S, multi_attach: bool) -> Self {
+        Self {
+            editor, rpc, initialized: false, multi_attach, bound: None, pending: None,
+            turn: Turn::Idle, abort_pending: false, ended: false, stop: "end_turn",
+            message: 0, message_open: false,
+        }
+    }
+
+    pub fn busy(&self) -> bool { self.pending.is_some() || self.abort_pending }
+
+    /// Serialize session changes and replay. Prompt cancellation must stay readable.
+    pub fn opening(&self) -> bool {
+        matches!(self.pending.as_ref().map(|r| &r.op),
+            Some(Operation::New | Operation::Load(_) | Operation::History))
+    }
+
+    fn result(&mut self, id: &str, data: &str) -> io::Result<()> {
+        line(&mut self.editor, &format!(r#"{{"jsonrpc":"2.0","id":{},"result":{}}}"#, id, data))
+    }
+
+    fn error(&mut self, id: &str, code: i32, reason: &str) -> io::Result<()> {
+        let message = match code {
+            -32700 => "Parse error",
+            -32600 => "Invalid Request",
+            -32601 => "Method not found",
+            -32602 => "Invalid params",
+            _ => "Internal error",
+        };
+        let body = format!(r#"{{"code":{},"message":"{}","data":{{"reason":{}}}}}"#, code, message, quote(reason));
+        line(&mut self.editor, &format!(r#"{{"jsonrpc":"2.0","id":{},"error":{}}}"#, id, body))
+    }
+
+    fn submit(&mut self, id: &str, op: Operation, fields: &str) -> io::Result<()> {
+        let command = format!(r#"{{"id":{},"type":"{}"{}}}"#, id, op.verb(), fields);
+        if command.len() > LIMIT { return self.error(id, -32602, "Command too large"); }
+        line(&mut self.rpc, &command)?;
+        if matches!(op, Operation::Prompt) {
+            self.turn = Turn::Active;
+            self.ended = false;
+            self.message_open = false;
+            self.stop = "end_turn";
+        }
+        self.pending = Some(Request { id: id.to_string(), op });
+        Ok(())
+    }
+
+    fn abort(&mut self) -> io::Result<()> {
+        let binding = self.bound.as_ref().ok_or_else(invalid)?;
+        let request = self.pending.as_ref().ok_or_else(invalid)?;
+        if binding.joined {
+            // Until admission the running turn could belong to the terminal.
+            if matches!(request.op, Operation::Prompt) { return Ok(()); }
+            let body = format!(r#"{{"type":"abort","sessionId":{},"promptId":{}}}"#, quote(&binding.id), request.id);
+            line(&mut self.rpc, &body)?;
+        } else {
+            line(&mut self.rpc, r#"{"type":"abort"}"#)?;
+        }
+        self.abort_pending = true;
+        Ok(())
+    }
+
+    /// Accept one editor frame. A bad line has no session effects.
+    pub fn client_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() > LIMIT { return self.error("null", -32700, "Line too long"); }
+        let Ok(doc) = Document::parse_bytes(bytes) else {
+            return self.error("null", -32700, "Malformed JSON");
+        };
+        let v = doc.root();
+        let method = text(v, "method");
+        let id = v.get("id").filter(|id| id.kind() != Kind::Null);
+        if text(v, "jsonrpc").as_deref() != Some("2.0") || method.is_none()
+            || v.get("result").is_some() || v.get("error").is_some() || !unique(v)
+            || id.is_some_and(|v| !matches!(v.kind(), Kind::String | Kind::Number)) {
+            return self.error("null", -32600, "Invalid envelope");
+        }
+        let method = method.unwrap_or_default();
+        let params = v.get("params");
+        let session = params.and_then(|p| text(p, "sessionId"));
+        let same = self.bound.as_ref().is_some_and(|s| session.as_ref() == Some(&s.id));
+        if method == "session/cancel" && id.is_none() && self.initialized {
+            let (next, send) = cancel(self.turn, same);
+            self.turn = next;
+            if send { self.abort()?; }
+            return Ok(());
+        }
+        let Some(id) = id else { return Ok(()); };
+        let id = id.raw();
+        if check(self.initialized, method == "initialize") == Gate::RequireInitialized {
+            return self.error(id, -32600, "RequireInitialized");
+        }
+        if !matches!(method.as_str(), "initialize" | "session/new" | "session/load" | "session/prompt") {
+            return self.error(id, -32601, "Unknown method");
+        }
+        let Some(p) = params.filter(|x| x.kind() == Kind::Object) else {
+            return self.error(id, -32602, "Expected params");
+        };
+        if method == "initialize" {
+            if !p.get("protocolVersion").is_some_and(|n| n.kind() == Kind::Number) {
+                return self.error(id, -32602, "Expected protocolVersion");
+            }
+            self.initialized = true;
+            return self.result(id, INITIALIZED);
+        }
+        if self.busy() { return self.error(id, -32603, "SessionBusy"); }
+        if method == "session/prompt" {
+            if !same { return self.error(id, -32603, "Unknown ACP session"); }
+            let Some(fields) = prompt(p) else { return self.error(id, -32602, "Invalid prompt"); };
+            return self.submit(id, Operation::Prompt, &fields);
+        }
+        let Some(cwd) = text(p, "cwd").filter(|s| s.starts_with('/') && !s.contains('\0')) else {
+            return self.error(id, -32602, "Expected absolute cwd");
+        };
+        if p.get("mcpServers").is_some_and(|m| m.kind() != Kind::Array || !m.is_empty()) {
+            return self.error(id, -32602, "MCP configuration unsupported");
+        }
+        let mut fields = format!(r#","cwd":{},"multiAttach":{}"#, quote(&cwd), self.multi_attach);
+        let op = if method == "session/load" {
+            // A saved catalog key, never a file path supplied by the editor.
+            let Some(key) = session.filter(|k| session_key(k)) else {
+                return self.error(id, -32602, "Invalid sessionId");
+            };
+            fields.push_str(&format!(r#","sessionPath":{}"#, quote(&key)));
+            Operation::Load(key)
+        } else { Operation::New };
+        self.submit(id, op, &fields)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        let next = settle(self.turn, self.ended, self.abort_pending);
+        if next == self.turn { return Ok(()); }
+        let request = self.pending.take().ok_or_else(invalid)?;
+        if self.turn == Turn::Cancelling { self.stop = "cancelled"; }
+        self.turn = next;
+        self.ended = false;
+        self.result(&request.id, &format!(r#"{{"stopReason":"{}"}}"#, self.stop))
+    }
+
+    fn response(&mut self, v: Value<'_>) -> io::Result<()> {
+        let command = text(v, "command").ok_or_else(invalid)?;
+        let ok = v.get("success").and_then(Value::boolean).ok_or_else(invalid)?;
+        if command == "abort" {
+            if !self.abort_pending || v.get("id").is_some() { return Err(invalid()); }
+            self.abort_pending = false;
+            if !ok && self.turn == Turn::Cancelling {
+                self.turn = Turn::Active;
+                self.status("abort_failed")?;
+            }
+            return self.finish();
+        }
+        let request = self.pending.as_ref().ok_or_else(invalid)?;
+        if command != request.op.verb() || matches!(request.op, Operation::Streaming)
+            || !v.get("id").is_some_and(|id| same_id(&request.id, id)) {
+            return Err(invalid());
+        }
+        let Request { id, op } = self.pending.take().ok_or_else(invalid)?;
+        if !ok {
+            self.turn = Turn::Idle;
+            if matches!(op, Operation::History) { self.bound = None; }
+            let reason = text(v, "error").unwrap_or_default();
+            if reason == "BusyInTerminal" || reason.starts_with("session is already active") {
+                return self.error(&id, -32603, "BusyInTerminal");
+            }
+            if reason == "UnknownSession" { return self.error(&id, -32602, "UnknownSession"); }
+            return self.error(&id, -32603, "Session request failed");
+        }
+        if matches!(op, Operation::Prompt) {
+            self.pending = Some(Request { id, op: Operation::Streaming });
+            if self.turn == Turn::Cancelling && self.bound.as_ref().is_some_and(|s| s.joined) {
+                self.abort()?;
+            }
+            return Ok(());
+        }
+        let data = v.get("data").ok_or_else(invalid)?;
+        if !matches!(op, Operation::History) {
+            let key = text(data, "sessionId").filter(|s| session_key(s)).ok_or_else(invalid)?;
+            if let Operation::Load(expected) = &op {
+                if expected != &key { return Err(invalid()); }
+            }
+            let (held, joined) = match text(data, "lease").as_deref() {
+                Some("exclusive") => (false, false),
+                Some("terminal") => (true, false),
+                Some("joined") => (true, true),
+                _ => return Err(invalid()),
+            };
+            if admit(held, self.multi_attach, joined) == Admission::BusyInTerminal {
+                // An unexpected grant means we cannot rely on the old routing.
+                if joined { self.bound = None; }
+                return self.error(&id, -32603, "BusyInTerminal");
+            }
+            self.bound = Some(Binding { id: key.clone(), joined });
+            if matches!(op, Operation::New) {
+                return self.result(&id, &format!(r#"{{"sessionId":{}}}"#, quote(&key)));
+            }
+            if data.get("messages").is_none() {
+                return self.submit(&id, Operation::History, "");
+            }
+        }
+        let history = data.get("messages").filter(|m| m.kind() == Kind::Array).ok_or_else(invalid)?;
+        for message in history.items() { self.replay(message)?; }
+        self.result(&id, "{}")
+    }
+
+    /// Feed the session's public RPC stdout. On a broken stream discard this connection.
+    pub fn rpc_line(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let doc = Document::parse_bytes(bytes).map_err(|_| invalid())?;
+        let v = doc.root();
+        if !unique(v) { return Err(invalid()); }
+        let kind = text(v, "type").ok_or_else(invalid)?;
+        if kind == "response" { return self.response(v); }
+        if self.ended || !matches!(self.pending.as_ref().map(|r| &r.op), Some(Operation::Streaming)) {
+            return Err(invalid());
+        }
+        if kind == "agent_end" {
+            self.ended = true;
+            if v.get("aborted").and_then(Value::boolean) == Some(true) { self.stop = "cancelled"; }
+            self.status("agent_end")?;
+            return self.finish();
+        }
+        self.event(&kind, v)
+    }
+}
+
+// Read one buffer per side so an unfinished or oversized line cannot starve cancellation.
+#[derive(Default)]
+struct Framer {
+    bytes: Vec<u8>,
+    overflow: bool,
+}
+
+enum Frame { Wait, Progress, Line, Eof }
+
+impl Framer {
+    fn poll(&mut self, input: &mut impl BufRead, limit: usize) -> io::Result<Frame> {
+        let bytes = match input.fill_buf() {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) =>
+                return Ok(Frame::Wait),
+            result => result?,
+        };
+        let eof = bytes.is_empty();
+        if eof && self.bytes.is_empty() && !self.overflow { return Ok(Frame::Eof); }
+        let lf = bytes.iter().position(|&b| b == b'\n');
+        let n = lf.unwrap_or(bytes.len());
+        self.overflow |= self.bytes.len() + n > limit;
+        if !self.overflow { self.bytes.extend_from_slice(&bytes[..n]); }
+        input.consume(n + usize::from(lf.is_some()));
+        Ok(if eof || lf.is_some() { Frame::Line } else { Frame::Progress })
+    }
+}
+
+/// Pump frames only. Both live readers must yield WouldBlock or TimedOut when quiet.
+/// EOF drains the admitted command and its final updates. No reader outlives this call.
+pub fn acp(input: impl Read, output: impl Write, events: impl Read, commands: impl Write,
+           multi_attach: bool) -> io::Result<()> {
+    let mut bridge = Bridge::new(output, commands, multi_attach);
+    let mut editor = BufReader::new(input);
+    let mut rpc = BufReader::new(events);
+    let mut request = Framer::default();
+    let mut reply = Framer::default();
+    let mut eof = false;
+    loop {
+        let mut wait = true;
+        if !eof && !bridge.opening() {
+            match request.poll(&mut editor, LIMIT)? {
+                Frame::Line => {
+                    if request.overflow { bridge.error("null", -32700, "Line too long")?; }
+                    else { bridge.client_line(&request.bytes)?; }
+                    request = Framer::default();
+                    wait = false;
+                }
+                Frame::Eof => eof = true,
+                Frame::Wait => {}
+                Frame::Progress => wait = false,
+            }
+        }
+        if !bridge.busy() && eof { return Ok(()); }
+        if bridge.busy() {
+            match reply.poll(&mut rpc, 8 * LIMIT)? {
+                Frame::Line => {
+                    if reply.overflow { return Err(invalid()); }
+                    bridge.rpc_line(&reply.bytes)?;
+                    reply = Framer::default();
+                    wait = false;
+                }
+                Frame::Eof => return Err(Error::new(ErrorKind::UnexpectedEof, "session disconnected")),
+                Frame::Progress => wait = false,
+                Frame::Wait => {}
+            }
+        }
+        if wait { std::thread::sleep(Duration::from_millis(1)); }
+    }
+}
