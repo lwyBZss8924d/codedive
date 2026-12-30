@@ -1,0 +1,180 @@
+#![dialect(Rust)]
+
+use std::io::{self, ErrorKind, Write};
+use std::time::{Duration, Instant};
+
+const MAX_FRAME_CELLS: usize = 1_048_576;
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const CANCEL_SEQUENCE: &[u8] = b"\x18";
+const CLEAR_SCREEN: &[u8] = b"\x1b[0m\x1b[2J";
+const CLEAR_ROW: &[u8] = b"\x1b[2K";
+const OUTPUT_RETRY_LIMIT: Duration = Duration::from_millis(250);
+const OUTPUT_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Already laid-out, visible lines. Missing rows are blank and extra rows
+/// are clipped. The cursor is a zero-based (row, column) pair.
+pub struct Frame<'a> {
+    pub columns: u16,
+    pub rows: u16,
+    pub lines: &'a [&'a str],
+    pub cursor: (u16, u16),
+}
+
+struct Snapshot {
+    columns: u16,
+    rows: u16,
+    lines: Vec<Vec<u8>>,
+    cursor: (u16, u16),
+}
+
+/// Owns the display state for one ANSI terminal screen.
+/// Use synchronized updates only after capability detection.
+pub struct Renderer {
+    previous: Option<Snapshot>,
+    synchronized_updates: bool,
+    recover_output: bool,
+}
+
+impl Renderer {
+    pub fn new(synchronized_updates: bool) -> Self {
+        Self { previous: None, synchronized_updates, recover_output: false }
+    }
+
+    /// Force a full repaint after other code changes the screen or terminal.
+    pub fn invalidate(&mut self) {
+        self.previous = None;
+    }
+
+    /// Write changed rows and restore the requested cursor position. Return the
+    /// number of row payloads written, excluding a full-screen clear.
+    ///
+    /// Clip only at grapheme boundaries. Unsupported or unsafe clusters
+    /// become a single readable placeholder. The caller owns the terminal
+    /// session and should supply only the visible portion of the transcript.
+    /// Nonblocking backpressure gets one bounded retry window for the
+    /// remaining bytes and flush. A blocking writer still controls how long
+    /// its own calls take.
+    pub fn present(&mut self, output: &mut impl Write, frame: Frame<'_>) -> io::Result<usize> {
+        let (cursor_row, cursor_column) = frame.cursor;
+        if frame.columns as usize * frame.rows as usize > MAX_FRAME_CELLS
+            || cursor_row >= frame.rows || cursor_column >= frame.columns
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid terminal viewport"));
+        }
+        let previous = self.previous.as_ref().filter(|old| {
+            old.columns == frame.columns && old.rows == frame.rows
+        });
+        let mut next = Snapshot {
+            columns: frame.columns,
+            rows: frame.rows,
+            lines: Vec::with_capacity(frame.rows as usize),
+            cursor: frame.cursor,
+        };
+        let mut commands = Vec::new();
+        if self.recover_output {
+            commands.extend_from_slice(CANCEL_SEQUENCE);
+            if self.synchronized_updates {
+                commands.extend_from_slice(SYNC_END);
+            }
+        }
+        if self.synchronized_updates {
+            commands.extend_from_slice(SYNC_BEGIN);
+        }
+        if previous.is_none() {
+            commands.extend_from_slice(CLEAR_SCREEN);
+        }
+
+        let mut updated_rows = 0;
+        for row in 0..frame.rows {
+            let line = frame.lines.get(row as usize).copied().unwrap_or("");
+            let cells = crate::text::cells(line, frame.columns as usize);
+            let changed = match previous {
+                Some(old) => old.lines[row as usize] != cells,
+                None => !cells.is_empty(),
+            };
+            if changed {
+                move_cursor(&mut commands, row, 0);
+                if previous.is_some() {
+                    commands.extend_from_slice(CLEAR_ROW);
+                }
+                commands.extend_from_slice(cells.as_slice());
+                updated_rows += 1;
+            }
+            next.lines.push(cells);
+        }
+        if let Some(old) = previous {
+            if updated_rows == 0 && old.cursor == next.cursor {
+                return Ok(0);
+            }
+        }
+        move_cursor(&mut commands, cursor_row, cursor_column);
+        if self.synchronized_updates {
+            commands.extend_from_slice(SYNC_END);
+        }
+        if let Err(error) = write_frame(output, commands.as_slice()) {
+            self.invalidate();
+            self.recover_output = true;
+            // A short write can leave an incomplete control sequence or a
+            // held synchronized frame. Attempt recovery even if the caller
+            // does not retry, and send the same reset before the next frame.
+            let reset: &[u8] = if self.synchronized_updates { b"\x18\x1b[?2026l" } else { CANCEL_SEQUENCE };
+            let _ = output.write_all(reset).and_then(|()| output.flush());
+            return Err(error);
+        }
+        self.previous = Some(next);
+        self.recover_output = false;
+        Ok(updated_rows)
+    }
+}
+
+fn output_time_left(started: Instant) -> io::Result<Duration> {
+    let left = OUTPUT_RETRY_LIMIT.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(io::Error::new(ErrorKind::TimedOut, "terminal output retry deadline elapsed"));
+    }
+    Ok(left)
+}
+
+fn check_output_deadline(retrying_since: Option<Instant>) -> io::Result<()> {
+    if let Some(started) = retrying_since {
+        let _ = output_time_left(started)?;
+    }
+    Ok(())
+}
+
+fn wait_to_retry(retrying_since: &mut Option<Instant>, error: io::Error) -> io::Result<()> {
+    if error.kind() != ErrorKind::WouldBlock && error.kind() != ErrorKind::Interrupted {
+        return Err(error);
+    }
+    let started = *retrying_since.get_or_insert_with(Instant::now);
+    std::thread::sleep(output_time_left(started)?.min(OUTPUT_RETRY_INTERVAL));
+    Ok(())
+}
+
+fn write_frame(output: &mut impl Write, mut remaining: &[u8]) -> io::Result<()> {
+    let mut retrying_since = None;
+    while !remaining.is_empty() {
+        check_output_deadline(retrying_since)?;
+        match output.write(remaining) {
+            Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "terminal did not accept bytes")),
+            Ok(written) if written <= remaining.len() => remaining = &remaining[written..],
+            Ok(_) => return Err(io::Error::new(ErrorKind::InvalidData, "terminal reported excess written bytes")),
+            Err(error) => wait_to_retry(&mut retrying_since, error)?,
+        }
+    }
+    loop {
+        check_output_deadline(retrying_since)?;
+        match output.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) => wait_to_retry(&mut retrying_since, error)?,
+        }
+    }
+}
+
+fn move_cursor(commands: &mut Vec<u8>, row: u16, column: u16) {
+    commands.extend_from_slice(format!("\x1b[{};{}H", row + 1, column + 1).as_bytes());
+}
+
+#[cfg(test)]
+mod tests;

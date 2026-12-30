@@ -1,0 +1,198 @@
+#![dialect(Rust)]
+
+use super::{Editor, Event};
+use crate::keys::{Action, Action::*, Decoder};
+use crate::picker::FilePicker;
+use std::time::{Duration, Instant};
+
+fn edit(editor: &mut Editor, actions: Vec<Action>) {
+    for action in actions {
+        assert_eq!(editor.apply(action), None);
+        assert!(editor.text().is_char_boundary(editor.cursor_byte()));
+    }
+}
+
+#[test]
+fn one_mebibyte_paste_includes_decoding_insertion_and_layout() {
+    let line = format!("{}\nä中😃e\u{301}", "a".repeat(51));
+    let payload = line.repeat(16_384);
+    assert_eq!(payload.len(), 1_048_576);
+    let input = format!("\x1b[200~{}\x1b[201~", payload);
+    let mut decoder = Decoder::new();
+    let mut editor = Editor::new();
+    let start = Instant::now();
+    for chunk in input.as_bytes().chunks(4096) {
+        edit(&mut editor, decoder.feed(chunk));
+    }
+    let position = editor.position();
+    let elapsed = start.elapsed();
+    println!("1048576 bytes, 16384 lines, {} us", elapsed.as_micros());
+    assert_eq!(position, (16_384, 6));
+    assert_eq!(editor.text(), payload.as_str());
+    assert!(elapsed < Duration::from_millis(50));
+    edit(&mut editor, vec![Undo]);
+    assert!(editor.text().is_empty());
+    edit(&mut editor, vec![Redo]);
+    assert_eq!(editor.text(), payload.as_str());
+}
+
+#[test]
+fn paste_is_one_undo_and_no_enter() {
+    let mut decoder = Decoder::new();
+    let mut editor = Editor::new();
+    let actions = decoder.feed(b"\x1b[200~line 1\r\nline 2\nline 3\x1b[201~");
+    let expected = "line 1\nline 2\nline 3";
+    assert_eq!(actions, vec![Paste(expected.to_string())]);
+    edit(&mut editor, actions);
+    assert_eq!(editor.text(), expected);
+    assert_eq!(editor.position(), (2, 6));
+    edit(&mut editor, vec![Undo]);
+    assert_eq!(editor.text(), "");
+    edit(&mut editor, vec![Redo]);
+    assert_eq!(editor.apply(Enter), Some(Event::Submit(expected.to_string())));
+    assert_eq!(editor.position(), (0, 0));
+}
+
+#[test]
+fn paste_into_a_long_draft_is_reversible_and_never_executes_keys() {
+    let mut editor = Editor::new();
+    let mut decoder = Decoder::new();
+    let prefix = "界".repeat(512);
+    edit(&mut editor, decoder.feed(prefix.as_bytes()));
+    edit(&mut editor, vec![Char('!'), Left]);
+    let paste = "\x1b[200~one\r\ntwo\rthree\x04\x1b[A\x1b[201~";
+    for byte in paste.as_bytes() {
+        edit(&mut editor, decoder.feed(&[*byte]));
+    }
+    let sent = format!("{}one\ntwo\nthree\x04\x1b[A!", prefix);
+    assert_eq!(editor.text(), sent.as_str());
+    edit(&mut editor, vec![Undo]);
+    assert_eq!(editor.text(), format!("{}!", prefix).as_str());
+    assert_eq!(editor.cursor_byte(), prefix.len());
+    edit(&mut editor, vec![Redo]);
+    assert_eq!(editor.apply(FollowUp), Some(Event::FollowUp(sent)));
+}
+
+#[test]
+fn every_typed_character_and_horizontal_step_uses_terminal_columns() {
+    let mut editor = Editor::new();
+    for (ch, column) in "äöüß中文😃e\u{301}".chars().zip([1, 2, 3, 4, 6, 8, 10, 11, 11]) {
+        edit(&mut editor, vec![Char(ch)]);
+        assert_eq!(editor.position(), (0, column));
+    }
+    edit(&mut editor, vec![Paste("👩🏽\u{200d}💻".to_string())]);
+    assert_eq!(editor.position(), (0, 13));
+    for column in [11, 10, 8, 6, 4, 3, 2, 1, 0, 0] {
+        edit(&mut editor, vec![Left]);
+        assert_eq!(editor.position(), (0, column));
+    }
+    for column in [1, 2, 3, 4, 6, 8, 10, 11, 13, 13] {
+        edit(&mut editor, vec![Right]);
+        assert_eq!(editor.position(), (0, column));
+    }
+}
+
+#[test]
+fn editing_can_join_neighbors_without_stranding_the_cursor() {
+    let mut editor = Editor::new();
+    edit(&mut editor, vec![Paste("👩💻!".to_string()), Home, Right, Char('\u{200d}')]);
+    assert_eq!(editor.position(), (0, 2));
+    assert_eq!(editor.cursor_byte(), "👩\u{200d}💻".len());
+    edit(&mut editor, vec![Undo]);
+    assert_eq!(editor.cursor_byte(), "👩".len());
+    edit(&mut editor, vec![Redo, Backspace]);
+    assert_eq!(editor.text(), "!");
+    edit(&mut editor, vec![Char('e'), Char('\u{301}'), Left, Delete]);
+    assert_eq!(editor.text(), "!");
+    edit(&mut editor, vec![Char('e'), Newline, Char('\u{301}'), Home, Backspace]);
+    assert_eq!(editor.text(), "e\u{301}!");
+    assert_eq!(editor.position(), (0, 1));
+    edit(&mut editor, vec![Undo]);
+    assert_eq!(editor.position(), (1, 0));
+}
+
+#[test]
+fn vertical_motion_remembers_the_goal_and_never_enters_a_wide_cell() {
+    let mut editor = Editor::new();
+    edit(&mut editor, vec![Paste("abcd\nx\n中中\n\nabc".to_string())]);
+    for position in [(3, 0), (2, 2), (1, 1), (0, 3)] {
+        edit(&mut editor, vec![Up]);
+        assert_eq!(editor.position(), position);
+    }
+    for position in [(1, 1), (2, 2), (3, 0), (4, 3)] {
+        edit(&mut editor, vec![Down]);
+        assert_eq!(editor.position(), position);
+    }
+    edit(&mut editor, vec![Up, Up, End, Up, Up]);
+    assert_eq!(editor.position(), (0, 4));
+    edit(&mut editor, vec![Down, Home, Left]);
+    assert_eq!(editor.position(), (0, 4));
+    edit(&mut editor, vec![Right]);
+    assert_eq!(editor.position(), (1, 0));
+}
+
+#[test]
+fn draft_and_cursor_survive_history_and_recalled_edits() {
+    let mut editor = Editor::new();
+    edit(&mut editor, vec![Paste("first".to_string())]);
+    assert_eq!(editor.apply(Enter), Some(Event::Submit("first".to_string())));
+    edit(&mut editor, vec![Char('二'), Newline, Char('!')]);
+    assert_eq!(editor.apply(FollowUp), Some(Event::FollowUp("二\n!".to_string())));
+    edit(&mut editor, vec![Paste("now".to_string()), Left, Up]);
+    assert_eq!(editor.text(), "二\n!");
+    edit(&mut editor, vec![Up]);
+    assert_eq!(editor.position(), (0, 0));
+    edit(&mut editor, vec![Up, Backspace, HistoryNext]);
+    assert_eq!(editor.text(), "二\n!");
+    edit(&mut editor, vec![HistoryPrev]);
+    assert_eq!(editor.text(), "first");
+    edit(&mut editor, vec![Down, Down]);
+    assert_eq!(editor.text(), "now");
+    assert_eq!(editor.position(), (0, 2));
+    edit(&mut editor, vec![Undo]);
+    assert_eq!(editor.text(), "");
+}
+
+#[test]
+fn line_word_kills_and_redo_branch() {
+    let mut editor = Editor::new();
+    edit(&mut editor, vec![Paste("α\none 中文  three\nend".to_string()), Up, End, WordLeft]);
+    assert_eq!(editor.position(), (1, 10));
+    edit(&mut editor, vec![KillWord]);
+    assert_eq!(editor.text(), "α\none three\nend");
+    edit(&mut editor, vec![Undo, Redo, WordRight, KillStart]);
+    assert_eq!(editor.text(), "α\n\nend");
+    edit(&mut editor, vec![Undo, Home, WordRight, KillEnd, Redo]);
+    assert_eq!(editor.text(), "α\none\nend");
+}
+
+#[test]
+fn quit_only_on_empty_and_escape_does_not_edit() {
+    let mut decoder = Decoder::new();
+    for code in [b"\x04".as_slice(), b"\x1b[100;5u"] {
+        let mut editor = Editor::new();
+        edit(&mut editor, vec![Paste("e\u{301}中".to_string())]);
+        edit(&mut editor, decoder.feed(code));
+        assert_eq!(editor.apply(Stop), Some(Event::Stop));
+        assert_eq!(editor.text(), "e\u{301}中");
+        edit(&mut editor, vec![Home]);
+        edit(&mut editor, decoder.feed(code));
+        assert_eq!(editor.text(), "中");
+        edit(&mut editor, decoder.feed(code));
+        assert_eq!(editor.apply(decoder.feed(code).pop().unwrap()), Some(Event::Quit));
+    }
+}
+
+#[test]
+fn clear_picker_filter_and_keep_directory_results() {
+    let files = FilePicker::new(&["docs/", "src/", "src/lib.rt"]);
+    let mut editor = Editor::new();
+    let mut decoder = Decoder::new();
+    edit(&mut editor, decoder.feed(b"edit @src/"));
+    assert_eq!(files.search(editor.picker_query().unwrap(), 1), vec!["src/"]);
+    edit(&mut editor, decoder.feed(b"\x15"));
+    assert_eq!(editor.text(), "edit @");
+    assert_eq!(files.search(editor.picker_query().unwrap(), 3), vec!["src/", "docs/", "src/lib.rt"]);
+    edit(&mut editor, decoder.feed(b"\x15"));
+    assert!(editor.picker_query().is_none());
+}

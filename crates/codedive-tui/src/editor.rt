@@ -1,0 +1,251 @@
+#![dialect(Rust)]
+
+//! An editing session owns its draft, pending undo operations and sent prompts.
+//! Byte indices stay on extended grapheme boundaries. Columns are terminal cells.
+
+use crate::keys::Action;
+use crate::text;
+
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Submit(String),
+    FollowUp(String),
+    Stop,
+    Quit,
+}
+
+/// Replace one byte range and restore the indicated cursor. Keeping only the
+/// removed text makes even a large insertion cheap to undo.
+struct Change {
+    start: usize,
+    end: usize,
+    text: String,
+    cursor: usize,
+}
+
+#[derive(Default)]
+struct Draft {
+    text: String,
+    cursor: usize,
+    undo: Vec<Change>,
+    redo: Vec<Change>,
+}
+
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |i| at + i)
+}
+
+// Deleting a separator or adding a joiner can fuse the adjacent clusters.
+// Move to the end of the fused cluster instead of leaving a partial glyph.
+fn snap(text: &str, at: usize) -> usize {
+    if at == 0 || at == text.len() || text.as_bytes()[at] == b'\n' { return at; }
+    if text.as_bytes()[at - 1].is_ascii() && text.as_bytes()[at].is_ascii() { return at; }
+    let mut p = line_start(text, at);
+    while p < at { p += text::first_len(&text[p..]); }
+    p
+}
+
+impl Draft {
+    fn replace(&mut self, change: Change) -> Change {
+        let Change { start, end, text, cursor } = change;
+        let next = start + text.len();
+        let removed = if start == 0 && end == self.text.len() {
+            std::mem::replace(&mut self.text, text)
+        } else {
+            let old = self.text[start..end].to_string();
+            self.text.replace_range(start..end, &text);
+            old
+        };
+        let before = self.cursor;
+        self.cursor = snap(&self.text, cursor);
+        Change { start, end: next, text: removed, cursor: before }
+    }
+
+    fn edit(&mut self, start: usize, end: usize, text: String) {
+        if start == end && text.is_empty() { return; }
+        let cursor = start + text.len();
+        let undo = self.replace(Change { start, end, text, cursor });
+        self.undo.push(undo);
+        self.redo.clear();
+    }
+
+    fn next(&self) -> usize {
+        self.cursor + text::first_len(&self.text[self.cursor..])
+    }
+
+    fn previous(&self) -> usize {
+        let prefix = &self.text[..self.cursor];
+        if prefix.is_empty() { return 0; }
+        if prefix.ends_with('\n') || prefix.as_bytes()[self.cursor.saturating_sub(2)..].is_ascii() {
+            return self.cursor - 1;
+        }
+        let mut p = line_start(prefix, self.cursor);
+        loop {
+            let end = p + text::first_len(&prefix[p..]);
+            if end == self.cursor { return p; }
+            p = end;
+        }
+    }
+
+    fn word_left(&self) -> usize {
+        let mut start = 0;
+        let mut p = 0;
+        let mut space = true;
+        while p < self.cursor {
+            let rest = &self.text[p..];
+            let blank = rest.chars().next().unwrap().is_whitespace();
+            if space && !blank { start = p; }
+            space = blank;
+            p += text::first_len(rest);
+        }
+        start
+    }
+
+    fn word_right(&self) -> usize {
+        let mut p = self.cursor;
+        let mut word = false;
+        while p < self.text.len() {
+            let rest = &self.text[p..];
+            if rest.chars().next().unwrap().is_whitespace() {
+                if word { break; }
+            } else {
+                word = true;
+            }
+            p += text::first_len(rest);
+        }
+        p
+    }
+}
+
+#[derive(Default)]
+pub struct Editor {
+    draft: Draft,
+    goal: Option<usize>,
+    history: Vec<String>,
+    index: usize,
+    saved: Option<Draft>,
+}
+
+impl Editor {
+    pub fn new() -> Self { Self::default() }
+
+    pub fn text(&self) -> &str { self.draft.text.as_str() }
+
+    pub fn cursor_byte(&self) -> usize { self.draft.cursor }
+
+    /// Zero-based logical row and display column, before viewport wrapping.
+    pub fn position(&self) -> (usize, usize) {
+        let prefix = &self.text()[..self.cursor_byte()];
+        let start = line_start(prefix, prefix.len());
+        (prefix.matches('\n').count(), text::width(&prefix[start..]))
+    }
+
+    /// Filter text for FilePicker::search, including any directory slash.
+    pub fn picker_query(&self) -> Option<&str> {
+        let prefix = &self.text()[..self.cursor_byte()];
+        let token = prefix.rsplit(char::is_whitespace).next()?;
+        if text::first_len(token) != 1 { return None; }
+        token.strip_prefix('@')
+    }
+
+    fn recall(&mut self, older: bool) {
+        if older {
+            if self.index == 0 { return; }
+            if self.index == self.history.len() {
+                self.saved = Some(std::mem::take(&mut self.draft));
+            }
+            self.index -= 1;
+        } else {
+            if self.index == self.history.len() { return; }
+            self.index += 1;
+        }
+        if self.index == self.history.len() {
+            self.draft = self.saved.take().unwrap();
+        } else {
+            let text = self.history[self.index].clone();
+            self.draft = Draft { cursor: text.len(), text, ..Draft::default() };
+        }
+        self.goal = None;
+    }
+
+    fn vertical(&mut self, up: bool) {
+        let at = self.cursor_byte();
+        let line = line_start(self.text(), at);
+        let end = line_end(self.text(), at);
+        let (start, limit) = if up && line > 0 {
+            (line_start(self.text(), line - 1), line - 1)
+        } else if !up && end < self.text().len() {
+            (end + 1, line_end(self.text(), end + 1))
+        } else {
+            self.recall(up);
+            return;
+        };
+        let goal = self.goal.unwrap_or_else(|| text::width(&self.text()[line..at]));
+        self.goal = Some(goal);
+        self.draft.cursor = start + text::offset(&self.text()[start..limit], goal);
+    }
+
+    /// Only explicit submit, follow-up, stop and empty-buffer quit leave the editor.
+    pub fn apply(&mut self, action: Action) -> Option<Event> {
+        use Action::*;
+        if !matches!(action, Up | Down | Function(_) | Stop) {
+            self.goal = None;
+        }
+        let at = self.cursor_byte();
+        let d = &mut self.draft;
+        match action {
+            Function(_) => {}
+            Stop => return Some(Event::Stop),
+            Quit if d.text.is_empty() => return Some(Event::Quit),
+            Up | Down => self.vertical(action == Up),
+            Char(c) => d.edit(at, at, c.to_string()),
+            Paste(s) => d.edit(at, at, s),
+            Newline => d.edit(at, at, "\n".to_string()),
+            Left => d.cursor = d.previous(),
+            Right => d.cursor = d.next(),
+            Home => d.cursor = line_start(&d.text, at),
+            End => d.cursor = line_end(&d.text, at),
+            WordLeft => d.cursor = d.word_left(),
+            WordRight => d.cursor = d.word_right(),
+            Backspace => d.edit(d.previous(), at, String::new()),
+            Delete | Quit => d.edit(at, d.next(), String::new()),
+            KillWord => d.edit(d.word_left(), at, String::new()),
+            KillEnd => d.edit(at, line_end(&d.text, at), String::new()),
+            KillStart => {
+                let start = match self.picker_query() {
+                    Some(query) if !query.is_empty() => at - query.len(),
+                    _ => line_start(self.text(), at),
+                };
+                self.draft.edit(start, at, String::new());
+            }
+            Undo => {
+                if let Some(change) = d.undo.pop() {
+                    let inverse = d.replace(change);
+                    d.redo.push(inverse);
+                }
+            }
+            Redo => {
+                if let Some(change) = d.redo.pop() {
+                    let inverse = d.replace(change);
+                    d.undo.push(inverse);
+                }
+            }
+            HistoryPrev | HistoryNext => self.recall(action == HistoryPrev),
+            Enter | FollowUp => {
+                let text = std::mem::take(d).text;
+                if !text.is_empty() { self.history.push(text.clone()); }
+                self.index = self.history.len();
+                self.saved = None;
+                return Some(if action == Enter { Event::Submit(text) } else { Event::FollowUp(text) });
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;

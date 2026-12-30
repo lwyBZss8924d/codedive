@@ -1,0 +1,256 @@
+#![dialect(Rust)]
+
+//! Unicode 17 extended grapheme boundaries and a conservative terminal
+//! policy. Width here is a layout decision and can differ across terminals.
+
+mod properties;
+
+use properties::flags;
+
+const CR: u16 = 1;
+const LF: u16 = 2;
+const CONTROL: u16 = 3;
+const EXTEND: u16 = 4;
+const JOIN: u16 = 5;
+const REGIONAL: u16 = 6;
+const PREPEND: u16 = 7;
+const SPACING: u16 = 8;
+const L: u16 = 9;
+const V: u16 = 10;
+const T: u16 = 11;
+const LV: u16 = 12;
+const LVT: u16 = 13;
+const PICTURE: u16 = 1 << 6;
+const WIDE: u16 = 1 << 7;
+const EMOJI_DEFAULT: u16 = 1 << 8;
+const NONPRINTING: u16 = 1 << 9;
+const IGNORABLE: u16 = 1 << 10;
+const MARK: u16 = 1 << 11;
+const MODIFIER: u16 = 1 << 12;
+const EMOJI: u16 = 1 << 13;
+const RESERVED: u16 = 1 << 14;
+
+struct Boundary {
+    last: u16,
+    indic: u16,
+    picture: bool,
+    join: bool,
+    odd_region: bool,
+}
+
+impl Boundary {
+    fn new() -> Self {
+        Self { last: 0, indic: 0, picture: false, join: false, odd_region: false }
+    }
+
+    // UAX #29, extended rules GB3 through GB13 in order.
+    fn includes(&self, value: u16) -> bool {
+        let previous = self.last;
+        let next = value & 15;
+        if previous == CR && next == LF { return true; }
+        if matches!(previous, CR | LF | CONTROL) || matches!(next, CR | LF | CONTROL) { return false; }
+        if previous == L && matches!(next, L | V | LV | LVT) { return true; }
+        if matches!(previous, LV | V) && matches!(next, V | T) { return true; }
+        if matches!(previous, LVT | T) && next == T { return true; }
+        if matches!(next, EXTEND | JOIN | SPACING) || previous == PREPEND { return true; }
+        if self.indic == 2 && (value >> 4) & 3 == 1 { return true; }
+        if self.join && value & PICTURE != 0 { return true; }
+        self.odd_region && next == REGIONAL
+    }
+
+    fn push(&mut self, value: u16) {
+        let next = value & 15;
+        self.indic = match (value >> 4) & 3 {
+            1 => 1,
+            2 => self.indic,
+            3 if self.indic != 0 => 2,
+            _ => 0,
+        };
+        self.join = self.picture && next == JOIN;
+        self.picture = value & PICTURE != 0 || (self.picture && next == EXTEND);
+        self.odd_region = next == REGIONAL && !self.odd_region;
+        self.last = next;
+    }
+}
+
+struct Cluster {
+    bytes: usize,
+    columns: usize,
+    printable: bool,
+}
+
+fn first(text: &str) -> Cluster {
+    let raw = text.as_bytes();
+    if !raw.is_empty() && (32..=126).contains(&raw[0]) &&
+        (raw.len() == 1 || raw[1].is_ascii()) {
+        return Cluster { bytes: 1, columns: 1, printable: true };
+    }
+    let mut boundary = Boundary::new();
+    let mut bytes = 0;
+    let mut wide = false;
+    let mut printable = true;
+    let mut emoji_base = false;
+    let mut count = 0;
+    for (offset, c) in text.char_indices() {
+        let f = flags(c);
+        if offset != 0 && !boundary.includes(f) { break; }
+        let kind = f & 15;
+        let selector = matches!(c, '\u{fe0e}' | '\u{fe0f}') && emoji_base;
+        let join = kind == JOIN && boundary.picture;
+        if boundary.join && f & PICTURE == 0 { printable = false; }
+        if f & (NONPRINTING | IGNORABLE | RESERVED) != 0 && !selector && !join { printable = false; }
+        if offset == 0 && (f & (MARK | MODIFIER) != 0 || matches!(kind, EXTEND | SPACING | JOIN)) {
+            printable = false;
+        }
+        if f & MODIFIER != 0 && !emoji_base { printable = false; }
+        if matches!(kind, CR | LF | CONTROL) { printable = false; }
+        if f & (WIDE | EMOJI_DEFAULT) != 0 || (selector && c == '\u{fe0f}') ||
+            kind == REGIONAL || (c == '\u{20e3}' && emoji_base) { wide = true; }
+        if f & EMOJI != 0 { emoji_base = true; }
+        boundary.push(f);
+        count += 1;
+        bytes = offset + c.len_utf8();
+    }
+    // Reject invisible formatting, isolated marks, trailing joiners and
+    // unbounded combining runs. Keep exact text outside the renderer.
+    printable = printable && !boundary.join && count <= 32;
+    Cluster { bytes, columns: if printable && wide { 2 } else { 1 }, printable }
+}
+
+/// Byte length of the first whole grapheme, including unprintable ones.
+pub fn first_len(text: &str) -> usize { first(text).bytes }
+
+pub fn printable(mut text: &str) -> bool {
+    if text.is_ascii() { return text.bytes().all(|b| (32..=126).contains(&b)); }
+    while !text.is_empty() {
+        let cluster = first(text);
+        if !cluster.printable { return false; }
+        text = &text[cluster.bytes..];
+    }
+    true
+}
+
+pub fn pop(text: &mut String) {
+    if text.is_ascii() { text.pop(); return; }
+    let mut start = 0;
+    while start < text.len() {
+        let next = start + first_len(&text[start..]);
+        if next == text.len() { break; }
+        start = next;
+    }
+    text.truncate(start);
+}
+
+/// Return the longest suffix that fits without splitting a cluster.
+pub fn suffix(text: &str, columns: usize) -> (&str, usize) {
+    if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+        let start = text.len().saturating_sub(columns);
+        return (&text[start..], text.len() - start);
+    }
+    let mut start = 0;
+    let mut end = 0;
+    let mut used = 0;
+    while end < text.len() {
+        let current = first(&text[end..]);
+        end += current.bytes;
+        used += current.columns;
+        while used > columns {
+            let removed = first(&text[start..]);
+            start += removed.bytes;
+            used -= removed.columns;
+        }
+    }
+    (&text[start..], used)
+}
+
+pub(crate) fn cells(text: &str, columns: usize) -> Vec<u8> {
+    if text.is_ascii() {
+        let visible = &text[..columns.min(text.len())];
+        if visible.bytes().all(|b| (32..=126).contains(&b)) {
+            return visible.trim_end_matches(' ').as_bytes().to_vec();
+        }
+    }
+    let mut out = Vec::with_capacity(columns.min(text.len()));
+    let mut used = 0;
+    let mut remaining = text;
+    while !remaining.is_empty() && used < columns {
+        let current = first(remaining);
+        if used + current.columns > columns { break; }
+        if current.printable { out.extend_from_slice(&remaining.as_bytes()[..current.bytes]); }
+        else { out.push(b'?'); }
+        remaining = &remaining[current.bytes..];
+        used += current.columns;
+    }
+    while out.last() == Some(&b' ') { out.pop(); }
+    out
+}
+
+/// Append the last wrapped rows in reading order. A newline in an answer
+/// is a layout boundary, never a raw control sent to the terminal.
+pub fn append_tail(lines: &mut Vec<String>, text: &str, columns: usize, rows: usize) {
+    if rows == 0 || columns == 0 || text.is_empty() { return; }
+    if text.is_ascii() && !text.contains('\n') {
+        let total = 1 + (text.len() - 1) / columns;
+        let mut start = total.saturating_sub(rows) * columns;
+        while start < text.len() {
+            let end = start.saturating_add(columns).min(text.len());
+            lines.push(text[start..end].to_string());
+            start = end;
+        }
+        return;
+    }
+    let mut start = 0;
+    let mut end = 0;
+    let mut used = 0;
+    let mut spans = Vec::new();
+    while end < text.len() {
+        let current = first(&text[end..]);
+        let next = end + current.bytes;
+        if matches!(&text[end..next], "\n" | "\r\n") {
+            spans.push((start, end));
+            start = next;
+            used = 0;
+        } else {
+            if used != 0 && used + current.columns > columns {
+                spans.push((start, end));
+                start = end;
+                used = 0;
+            }
+            used += current.columns;
+        }
+        end = next;
+    }
+    if start < end { spans.push((start, end)); }
+    for &(begin, limit) in &spans[spans.len().saturating_sub(rows)..] {
+        lines.push(text[begin..limit].to_string());
+    }
+}
+
+/// Cell width of a single logical line under the renderer's policy.
+pub fn width(mut line: &str) -> usize {
+    if line.is_ascii() { return line.len(); }
+    let mut n = 0;
+    while !line.is_empty() {
+        let cluster = first(line);
+        n += cluster.columns;
+        line = &line[cluster.bytes..];
+    }
+    n
+}
+
+/// Byte boundary at or immediately before a display column.
+pub(crate) fn offset(line: &str, column: usize) -> usize {
+    if line.is_ascii() { return line.len().min(column); }
+    let mut used = 0;
+    let mut index = 0;
+    while index < line.len() {
+        let cluster = first(&line[index..]);
+        used += cluster.columns;
+        if used > column { break; }
+        index += cluster.bytes;
+    }
+    index
+}
+
+#[cfg(test)]
+mod tests;

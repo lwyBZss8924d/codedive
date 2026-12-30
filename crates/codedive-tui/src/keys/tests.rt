@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+use super::{Action, Decoder};
+use crate::editor::Editor;
+use Action::*;
+
+fn partitioned(chunks: &[&[u8]]) -> Vec<Action> {
+    let mut decoder = Decoder::new();
+    let mut result = Vec::new();
+    for chunk in chunks {
+        result.extend(decoder.feed(chunk));
+    }
+    result.extend(decoder.flush());
+    result
+}
+
+fn check_splits(input: &[u8], expected: &[Action]) {
+    for i in 0..=input.len() {
+        let (left, right) = input.split_at(i);
+        assert_eq!(partitioned(&[left, right]).as_slice(), expected, "split at {}", i);
+    }
+    for size in [1, 2, 3, 7, 16] {
+        let chunks: Vec<&[u8]> = input.chunks(size).collect();
+        assert_eq!(partitioned(&chunks).as_slice(), expected, "chunks of {}", size);
+    }
+}
+
+#[test]
+fn recorded_terminal_input_is_partition_invariant() {
+    // Includes the four parity-kit keys in their original byte encodings.
+    let input = concat!(
+        "ä中😃e\u{301}\r\x1b[13;3u\x1b[27u\x1b[100;5u",
+        "\x1bOP\x1bOQ\x1bOR\x1bOS\x1bx\x1b[D\x1b[C\x1b[A\x1b[B\x1b[H\x1b[F",
+        "\x1b[200~one\r\n二\rä\n\x1b[13u\x1b[20~😃\x1b[201~!\x1b"
+    );
+    check_splits(input.as_bytes(), &[
+        Char('ä'), Char('中'), Char('😃'), Char('e'), Char('\u{301}'), Enter, FollowUp, Stop, Quit,
+        Function(1), Function(2), Function(3), Function(4), Stop, Char('x'),
+        Left, Right, Up, Down, Home, End, Paste("one\n二\nä\n\x1b[13u\x1b[20~😃".to_string()),
+        Char('!'), Stop,
+    ]);
+}
+
+#[test]
+fn enter_follow_up_newline_stop_and_quit() {
+    check_splits(b"\r\n\x1b[13u\x1b[13;1u\x1b[13;3u\x1b\r\x1b\n\x1b[13;2u\x1b[106;5u\x1b[27u\x04\x1b[100;5u",
+        &[Enter, Enter, Enter, Enter, FollowUp, FollowUp, FollowUp, Newline, Newline, Stop, Quit, Quit]);
+}
+
+#[test]
+fn legacy_and_kitty_editing_keys_agree() {
+    let actions = [Left, Right, Up, Down, Home, End, WordLeft, WordRight, Backspace, Delete,
+        KillStart, KillEnd, KillWord, Undo, Redo, HistoryPrev, HistoryNext];
+    check_splits(b"\x1bOD\x1bOC\x1bOA\x1bOB\x01\x05\x1bb\x1bf\x7f\x1b[3~\x15\x0b\x17\x1a\x19\x10\x0e", &actions);
+    check_splits(concat!(
+        "\x1b[57350u\x1b[57351u\x1b[57352u\x1b[57353u\x1b[97;5u\x1b[101;5u",
+        "\x1b[98;3u\x1b[102;3u\x1b[127u\x1b[57349u\x1b[117;5u\x1b[107;5u",
+        "\x1b[119;5u\x1b[122;5u\x1b[121;5u\x1b[112;5u\x1b[110;5u"
+    ).as_bytes(), &actions);
+    check_splits(b"\x08\x1f\x1b[1;3D\x1b[1;5C\x1b[1~\x1b[4~\x1bOH\x1bOF\x1b[95;5u",
+        &[Backspace, Undo, WordLeft, WordRight, Home, End, Home, End, Undo]);
+}
+
+#[test]
+fn function_keys_insert_nothing_in_any_encoding() {
+    let keys = concat!(
+        "\x1bOP\x1bOQ\x1bOR\x1bOS\x1b[11~\x1b[12~\x1b[13~\x1b[14~",
+        "\x1b[15~\x1b[17~\x1b[18~\x1b[19~\x1b[20~\x1b[21~\x1b[23~\x1b[24~",
+        "\x1b[1;2P\x1b[57367u\x1b[57375u"
+    ).as_bytes();
+    let expected: Vec<Action> = [1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 4, 12]
+        .into_iter().map(Function).collect();
+    check_splits(keys, &expected);
+    let mut editor = Editor::new();
+    for action in Decoder::new().feed(keys) { assert!(editor.apply(action).is_none()); }
+    assert_eq!(editor.text(), "");
+}
+
+#[test]
+fn escape_timeout_is_distinct_from_an_ordinary_chunk_boundary() {
+    let mut d = Decoder::new();
+    assert!(d.feed(b"\x1b").is_empty());
+    assert!(d.awaiting_escape());
+    assert_eq!(d.flush(), vec![Stop]);
+    assert!(!d.awaiting_escape());
+    assert_eq!(d.feed(b"b\r"), vec![Char('b'), Enter]);
+    assert_eq!(d.feed("\x1bä\x1b\x1b[C".as_bytes()), vec![Stop, Char('ä'), Stop, Right]);
+    assert_eq!(d.feed(b"\x1b"), vec![]);
+    assert_eq!(d.feed(b"\x04"), vec![Stop, Quit]);
+    assert!(d.flush().is_empty());
+}
+
+#[test]
+fn keyboard_replies_releases_and_partial_pastes_do_not_type() {
+    check_splits(b"\x1b[?7u\x1b[?62;c\x1b[97:65;2u\x1b[97;1:2u\x1b[97;1:3u\x1b[20013u\x1b[128515u",
+        &[Char('A'), Char('a'), Char('中'), Char('😃')]);
+    check_splits(b"\x1b[27;3;13~\x1b[13;1:3u\x1b[3;2~", &[FollowUp, Delete]);
+    let mut d = Decoder::new();
+    assert!(d.feed(b"\x1b[200~abc\r\n\x04\x1b[20").is_empty());
+    assert!(d.flush().is_empty());
+    assert_eq!(d.feed(b"1~\x1b[200~\x1b[201~"), vec![Paste("abc\n\x04".to_string()), Paste(String::new())]);
+}
+
+#[test]
+fn broken_input_recovers_without_consuming_the_next_key() {
+    check_splits(b"\xf0\x9f\x1b[A\xff!\xc2", &[Char('\u{fffd}'), Up, Char('\u{fffd}'), Char('!'), Char('\u{fffd}')]);
+    check_splits(b"\x1b[200~x\x80y\x1b[201~", &[Paste("x\u{fffd}y".to_string())]);
+    check_splits(format!("\x1b[{}u!\x1b[1114112u", "1".repeat(100)).as_bytes(), &[Char('!')]);
+}

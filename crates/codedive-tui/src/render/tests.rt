@@ -1,0 +1,243 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn frame<'a>(lines: &'a [&'a str], cursor: (u16, u16)) -> Frame<'a> {
+    Frame { columns: 8, rows: 3, lines, cursor }
+}
+
+#[test]
+fn redraws_only_changed_rows_and_ignores_identical_frames() -> io::Result<()> {
+    let mut renderer = Renderer::new(true);
+    let mut output = Vec::new();
+    assert_eq!(renderer.present(&mut output, frame(&["ready", "pending"], (2, 3)))?, 2);
+    assert_eq!(output.as_slice(), b"\x1b[?2026h\x1b[0m\x1b[2J\x1b[1;1Hready\x1b[2;1Hpending\x1b[3;4H\x1b[?2026l");
+    output.clear();
+    assert_eq!(renderer.present(&mut output, frame(&["ready", "done"], (2, 3)))?, 1);
+    assert_eq!(output.as_slice(), b"\x1b[?2026h\x1b[2;1H\x1b[2Kdone\x1b[3;4H\x1b[?2026l");
+    output.clear();
+    assert_eq!(renderer.present(&mut output, frame(&["ready", "done "], (2, 3)))?, 0);
+    assert!(output.is_empty());
+    Ok(())
+}
+
+#[test]
+fn removes_a_stale_row_and_updates_the_cursor_without_repainting() -> io::Result<()> {
+    let mut renderer = Renderer::new(false);
+    let mut output = Vec::new();
+    renderer.present(&mut output, frame(&["ready", "done"], (2, 3)))?;
+    output.clear();
+    assert_eq!(renderer.present(&mut output, frame(&["ready"], (2, 3)))?, 1);
+    assert_eq!(output.as_slice(), b"\x1b[2;1H\x1b[2K\x1b[3;4H");
+    output.clear();
+    assert_eq!(renderer.present(&mut output, frame(&["ready"], (1, 0)))?, 0);
+    assert_eq!(output.as_slice(), b"\x1b[2;1H");
+    Ok(())
+}
+
+#[test]
+fn clips_untrusted_cells_and_extra_rows() -> io::Result<()> {
+    let mut renderer = Renderer::new(false);
+    let mut output = Vec::new();
+    let clipped = Frame {
+        columns: 7,
+        rows: 1,
+        lines: &["a\x1b\x7f\r\né\u{009b}z", "extra"],
+        cursor: (0, 6),
+    };
+    assert_eq!(renderer.present(&mut output, clipped)?, 1);
+    // CRLF is one grapheme. The accented letter remains intact, while
+    // all raw controls in the untrusted line are replaced.
+    assert_eq!(output.as_slice(), "\x1b[0m\x1b[2J\x1b[1;1Ha???é?z\x1b[1;7H".as_bytes());
+    Ok(())
+}
+
+#[test]
+fn resize_and_invalidation_clear_the_whole_viewport() -> io::Result<()> {
+    let mut renderer = Renderer::new(false);
+    let mut output = Vec::new();
+    renderer.present(&mut output, frame(&["uptime", "extra", "old row"], (2, 3)))?;
+    output.clear();
+    let resized = Frame { columns: 3, rows: 2, lines: &["uptime"], cursor: (1, 2) };
+    assert_eq!(renderer.present(&mut output, resized)?, 1);
+    assert_eq!(output.as_slice(), b"\x1b[0m\x1b[2J\x1b[1;1Hupt\x1b[2;3H");
+    output.clear();
+    renderer.invalidate();
+    assert_eq!(renderer.present(&mut output, frame(&[], (0, 0)))?, 0);
+    assert_eq!(output.as_slice(), b"\x1b[0m\x1b[2J\x1b[1;1H");
+    Ok(())
+}
+
+#[test]
+fn changing_only_one_viewport_dimension_repaints() -> io::Result<()> {
+    let mut renderer = Renderer::new(false);
+    let mut output = Vec::new();
+    renderer.present(&mut output, frame(&["uptime", "old"], (2, 2)))?;
+    output.clear();
+    let narrower = Frame { columns: 3, rows: 3, lines: &["uptime", "old"], cursor: (2, 2) };
+    assert_eq!(renderer.present(&mut output, narrower)?, 2);
+    assert_eq!(output.as_slice(), b"\x1b[0m\x1b[2J\x1b[1;1Hupt\x1b[2;1Hold\x1b[3;3H");
+    output.clear();
+    let taller = Frame { columns: 3, rows: 5, lines: &["uptime", "old", "", "", "new"], cursor: (4, 2) };
+    assert_eq!(renderer.present(&mut output, taller)?, 3);
+    assert_eq!(output.as_slice(), b"\x1b[0m\x1b[2J\x1b[1;1Hupt\x1b[2;1Hold\x1b[5;1Hnew\x1b[5;3H");
+    Ok(())
+}
+
+#[test]
+fn rejected_viewport_preserves_the_current_screen() -> io::Result<()> {
+    let mut renderer = Renderer::new(false);
+    let mut output = Vec::new();
+    renderer.present(&mut output, frame(&["ready"], (2, 3)))?;
+    output.clear();
+    for (columns, rows, cursor) in [(0, 1, (0, 0)), (1, 0, (0, 0)), (2, 2, (1, 2)), (1025, 1024, (0, 0))] {
+        let invalid = Frame { columns, rows, lines: &[], cursor };
+        assert_eq!(renderer.present(&mut output, invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(renderer.present(&mut output, frame(&["ready"], (2, 3)))?, 0);
+    assert!(output.is_empty());
+    Ok(())
+}
+
+struct FailingOutput {
+    bytes: Vec<u8>,
+    remaining: usize,
+    fail_flush: bool,
+}
+
+impl Write for FailingOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "test stopped writing"));
+        }
+        let written = bytes.len().min(self.remaining);
+        self.bytes.extend_from_slice(&bytes[..written]);
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.fail_flush {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "test failed flush"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn partial_write_and_flush_failure_require_the_next_frame_to_repaint() -> io::Result<()> {
+    for fail_flush in [false, true] {
+        let mut renderer = Renderer::new(true);
+        let mut output = Vec::new();
+        renderer.present(&mut output, frame(&["ready"], (2, 3)))?;
+        output.clear();
+        let remaining = if fail_flush { 1000 } else { SYNC_BEGIN.len() + 2 };
+        let mut writer = FailingOutput { bytes: Vec::new(), remaining, fail_flush };
+        let error = renderer.present(&mut writer, frame(&["ready", "new"], (2, 3))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        if fail_flush {
+            assert!(writer.bytes.ends_with(b"\x18\x1b[?2026l"));
+        } else {
+            assert_eq!(writer.bytes.as_slice(), b"\x1b[?2026h\x1b[");
+        }
+        assert_eq!(renderer.present(&mut output, frame(&["ready", "new"], (2, 3)))?, 2);
+        assert_eq!(
+            output.as_slice(),
+            b"\x18\x1b[?2026l\x1b[?2026h\x1b[0m\x1b[2J\x1b[1;1Hready\x1b[2;1Hnew\x1b[3;4H\x1b[?2026l",
+        );
+        output.clear();
+        assert_eq!(renderer.present(&mut output, frame(&["ready", "new"], (2, 3)))?, 0);
+        assert!(output.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn hard_errors_without_synchronization_still_cancel_and_repaint() -> io::Result<()> {
+    let mut renderer = Renderer::new(false);
+    let mut output = Vec::new();
+    renderer.present(&mut output, frame(&["ready"], (2, 3)))?;
+    let mut failing = FailingOutput { bytes: Vec::new(), remaining: 1024, fail_flush: true };
+    let error = renderer.present(&mut failing, frame(&["ready", "new"], (2, 3))).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(failing.bytes.as_slice(), b"\x1b[2;1H\x1b[2Knew\x1b[3;4H\x18");
+    output.clear();
+    assert_eq!(renderer.present(&mut output, frame(&["ready", "new"], (2, 3)))?, 2);
+    assert_eq!(output.as_slice(), b"\x18\x1b[0m\x1b[2J\x1b[1;1Hready\x1b[2;1Hnew\x1b[3;4H");
+    Ok(())
+}
+
+struct TransientBackpressure {
+    bytes: Vec<u8>,
+    writes: usize,
+    flushes: usize,
+}
+
+impl Write for TransientBackpressure {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        if self.writes == 2 {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "test writer stalled"));
+        }
+        if self.writes == 3 {
+            return Err(io::Error::new(ErrorKind::Interrupted, "test writer interrupted"));
+        }
+        let written = bytes.len().min(4);
+        self.bytes.extend_from_slice(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        if self.flushes == 1 { return Err(io::Error::new(ErrorKind::WouldBlock, "test flush stalled")); }
+        Ok(())
+    }
+}
+
+#[test]
+fn transient_backpressure_finishes_the_frame_without_resending_its_prefix() -> io::Result<()> {
+    let mut renderer = Renderer::new(true);
+    let mut output = Vec::new();
+    renderer.present(&mut output, frame(&["ready"], (2, 3)))?;
+    let mut blocked = TransientBackpressure { bytes: Vec::new(), writes: 0, flushes: 0 };
+    assert_eq!(renderer.present(&mut blocked, frame(&["ready", "done"], (2, 3)))?, 1);
+    assert_eq!(blocked.bytes.as_slice(), b"\x1b[?2026h\x1b[2;1H\x1b[2Kdone\x1b[3;4H\x1b[?2026l");
+    assert_eq!(blocked.flushes, 2);
+    output.clear();
+    assert_eq!(renderer.present(&mut output, frame(&["ready", "done"], (2, 3)))?, 0);
+    assert!(output.is_empty());
+    Ok(())
+}
+
+struct AlwaysBlockedAfterPrefix(Vec<u8>);
+
+impl Write for AlwaysBlockedAfterPrefix {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.0.is_empty() { return Err(io::Error::new(ErrorKind::WouldBlock, "test stuck writer")); }
+        let count = bytes.len().min(4);
+        self.0.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn expired_backpressure_budget_keeps_hard_error_recovery() -> io::Result<()> {
+    let mut renderer = Renderer::new(true);
+    let mut output = Vec::new();
+    renderer.present(&mut output, frame(&["ready"], (2, 3)))?;
+    let mut blocked = AlwaysBlockedAfterPrefix(Vec::new());
+    let error = renderer.present(&mut blocked, frame(&["ready", "done"], (2, 3))).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(blocked.0.as_slice(), b"\x1b[?2");
+    output.clear();
+    assert_eq!(renderer.present(&mut output, frame(&["ready", "done"], (2, 3)))?, 2);
+    assert_eq!(
+        output.as_slice(),
+        b"\x18\x1b[?2026l\x1b[?2026h\x1b[0m\x1b[2J\x1b[1;1Hready\x1b[2;1Hdone\x1b[3;4H\x1b[?2026l",
+    );
+    Ok(())
+}
