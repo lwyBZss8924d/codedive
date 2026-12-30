@@ -1,0 +1,444 @@
+#![dialect(Rust)]
+
+use super::{API, Decoder, Error, PATH, document, history, name, object, text_block};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::Message;
+
+/// A resolved models.json entry. The transport owns base URL resolution and secrets.
+#[derive(Debug)]
+pub struct Model {
+    pub provider: String,
+    pub id: String,
+    pub max_tokens: u64,
+    pub reasoning: bool,
+    pub images: bool,
+    pub eager_input: bool,
+    pub long_cache: bool,
+    pub requires_signature: bool,
+}
+
+fn flag(value: Value<'_>, key: &'static str, default: bool) -> Result<bool, Error> {
+    match value.get(key) {
+        None => Ok(default),
+        Some(v) => v.boolean().ok_or(Error::Invalid(key)),
+    }
+}
+
+impl Model {
+    pub fn new(provider: &str, id: &str) -> Self {
+        Self {
+            provider: provider.to_string(),
+            id: id.to_string(),
+            max_tokens: 16_384,
+            reasoning: true,
+            images: true,
+            eager_input: true,
+            long_cache: true,
+            requires_signature: provider == "anthropic" || id.to_ascii_lowercase().contains("claude"),
+        }
+    }
+
+    /// A model-specific API takes precedence over the provider default.
+    pub fn select(config: Value<'_>, provider: &str, id: &str) -> Result<Self, Error> {
+        let entry = object(config, "providers")?.get(provider).ok_or(Error::Invalid("provider"))?;
+        let model = entry
+            .get("models")
+            .ok_or(Error::Invalid("models"))?
+            .items()
+            .find(|m| m.get("id").and_then(|v| v.text()).as_deref() == Some(id))
+            .ok_or(Error::Invalid("model"))?;
+        let api = model.get("api").or_else(|| entry.get("api")).and_then(|v| v.text());
+        if api.as_deref() != Some(API) {
+            return Err(Error::UnsupportedApi);
+        }
+        let mut resolved = Model::new(provider, id);
+        resolved.reasoning = flag(model, "reasoning", false)?;
+        resolved.images = false;
+        if let Some(limit) = model.get("maxTokens") {
+            resolved.max_tokens = limit.unsigned().filter(|n| *n > 0).ok_or(Error::Invalid("maxTokens"))?;
+        }
+        if let Some(input) = model.get("input") {
+            if input.kind() != Kind::Array {
+                return Err(Error::Invalid("input"));
+            }
+            resolved.images = input.items().any(|v| v.text().as_deref() == Some("image"));
+        }
+        for source in [entry, model] {
+            if source.get("compat").is_some() {
+                let compat = object(source, "compat")?;
+                resolved.eager_input = flag(compat, "supportsEagerToolInputStreaming", resolved.eager_input)?;
+                resolved.long_cache = flag(compat, "supportsLongCacheRetention", resolved.long_cache)?;
+                resolved.requires_signature =
+                    flag(compat, "requiresThinkingSignature", resolved.requires_signature)?;
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn always_on(&self) -> bool {
+        [
+            "fable-5",
+            "mythos-5",
+            "mythos-preview",
+            "opus-5-5",
+            "opus-5.5",
+            "opus-5-6",
+            "opus-5.6",
+            "sonnet-5-6",
+            "sonnet-5.6",
+        ]
+        .iter()
+        .any(|tag| self.id.contains(*tag))
+    }
+
+    fn adaptive(&self) -> bool {
+        self.always_on()
+            || [
+                "opus-4-6",
+                "opus-4.6",
+                "opus-4-7",
+                "opus-4.7",
+                "opus-4-8",
+                "opus-4.8",
+                "opus-5",
+                "sonnet-4-6",
+                "sonnet-4.6",
+                "sonnet-5",
+                "haiku-5",
+            ]
+            .iter()
+            .any(|tag| self.id.contains(*tag))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cache {
+    Off,
+    Short,
+    Long,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Thinking {
+    Unset,
+    Disabled,
+    Enabled,
+}
+
+#[derive(Clone, Copy)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+#[derive(Clone, Copy)]
+pub enum ToolChoice<'a> {
+    Auto,
+    Any,
+    None,
+    Tool(&'a str),
+}
+
+pub struct Options<'a> {
+    /// A JSON string or a list of structured text blocks.
+    pub system: Option<Value<'a>>,
+    /// Array of common tool definitions (name, description, parameters).
+    pub tools: Option<Value<'a>>,
+    pub tool_choice: Option<ToolChoice<'a>>,
+    pub max_tokens: Option<u64>,
+    pub stream: bool,
+    pub temperature: Option<f64>,
+    pub thinking: Thinking,
+    pub budget_tokens: u64,
+    pub effort: Option<Effort>,
+    pub omit_thinking: bool,
+    pub interleaved: bool,
+    pub cache: Cache,
+    pub user_id: Option<&'a str>,
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self {
+            system: None,
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            stream: true,
+            temperature: None,
+            thinking: Thinking::Unset,
+            budget_tokens: 1024,
+            effort: None,
+            omit_thinking: false,
+            interleaved: true,
+            cache: Cache::Short,
+            user_id: None,
+        }
+    }
+}
+
+// No Debug on requests: headers contain the supplied credential.
+pub struct Request<'a> {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub headers: Vec<(String, String)>,
+    pub body: Document,
+    model: &'a Model,
+}
+
+impl<'a> Request<'a> {
+    pub fn decoder(&self, timestamp: u64) -> Decoder<'a> {
+        Decoder::new(self.model, timestamp)
+    }
+}
+
+fn headers(model: &Model, key: &str, tools: bool, interleaved: bool) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    let mut add = |k: &str, v: &str| fields.push((k.to_string(), v.to_string()));
+    add("anthropic-version", "2023-06-01");
+    add("content-type", "application/json");
+    add("accept", "application/json");
+    add("anthropic-dangerous-direct-browser-access", "true");
+    let mut beta = Vec::new();
+    let gateway = model.provider == "cloudflare-ai-gateway";
+    let copilot = model.provider == "github-copilot";
+    if tools && !model.eager_input {
+        beta.push("fine-grained-tool-streaming-2025-05-14");
+    }
+    if interleaved && !model.adaptive() {
+        beta.push("interleaved-thinking-2025-05-14");
+    }
+    if !beta.is_empty() {
+        add("anthropic-beta", &beta.join(","));
+    }
+    if gateway || copilot {
+        let bearer = format!("Bearer {}", key);
+        if gateway {
+            add("cf-aig-authorization", &bearer);
+        }
+        add("Authorization", &bearer);
+    } else {
+        add("x-api-key", key);
+    }
+    fields
+}
+
+pub(super) fn mark(blocks: &mut [String], cache: Cache) {
+    if cache == Cache::Off {
+        return;
+    }
+    if let Some(last) = blocks.last_mut() {
+        last.pop();
+        last.push_str(r#","cache_control":{"type":"ephemeral""#);
+        if cache == Cache::Long {
+            last.push_str(r#","ttl":"1h""#);
+        }
+        last.push_str("}}");
+    }
+}
+
+fn system(prompt: Option<Value<'_>>, cache: Cache) -> Result<Vec<String>, Error> {
+    let mut provided = Vec::new();
+    let Some(value) = prompt else {
+        return Ok(provided);
+    };
+    match value.kind() {
+        Kind::String => {
+            let text = value.text().ok_or(Error::Invalid("system"))?;
+            if !text.trim().is_empty() {
+                provided.push(text_block(&text));
+            }
+        }
+        Kind::Array => {
+            for block in value.items() {
+                if name(block, "type")? != "text" {
+                    return Err(Error::Invalid("system block"));
+                }
+                name(block, "text")?;
+                // Keep structured fields, but the request's cache policy owns the breakpoints.
+                let mut fields = Vec::new();
+                for (key, child) in block.members() {
+                    if key != "cache_control" {
+                        fields.push(format!("{}:{}", quote(&key), child.raw()));
+                    }
+                }
+                provided.push(format!("{{{}}}", fields.join(",")));
+            }
+        }
+        _ => return Err(Error::Invalid("system")),
+    }
+    mark(&mut provided, cache);
+    Ok(provided)
+}
+
+fn definitions(tools: Option<Value<'_>>, eager: bool, cache: Cache) -> Result<Vec<String>, Error> {
+    let mut blocks = Vec::new();
+    let Some(tools) = tools else {
+        return Ok(blocks);
+    };
+    if tools.kind() != Kind::Array {
+        return Err(Error::Invalid("tools"));
+    }
+    for tool in tools.items() {
+        let label = name(tool, "name")?;
+        let description = match tool.get("description") {
+            Some(v) => v.text().ok_or(Error::Invalid("description"))?,
+            None => String::new(),
+        };
+        let schema = if tool.get("parameters").is_some() {
+            object(tool, "parameters")?
+        } else {
+            object(tool, "input_schema")?
+        };
+        if let Some(kind) = schema.get("type") {
+            if kind.text().as_deref() != Some("object") {
+                return Err(Error::Invalid("tool schema type"));
+            }
+        }
+        let properties = match schema.get("properties") {
+            Some(v) if v.kind() == Kind::Object => v.raw(),
+            Some(_) => return Err(Error::Invalid("properties")),
+            None => "{}",
+        };
+        let required = match schema.get("required") {
+            Some(v) if v.kind() == Kind::Array && v.items().all(|key| key.kind() == Kind::String) => v.raw(),
+            Some(_) => return Err(Error::Invalid("required")),
+            None => "[]",
+        };
+        let input = if tool.get("parameters").is_none() && schema.get("type").is_some() {
+            schema.raw().to_string()
+        } else {
+            format!(r#"{{"type":"object","properties":{},"required":{}}}"#, properties, required)
+        };
+        let eager_field = if eager { r#","eager_input_streaming":true"# } else { "" };
+        blocks.push(format!(
+            r#"{{"name":{},"description":{}{},"input_schema":{}}}"#,
+            quote(&label),
+            quote(&description),
+            eager_field,
+            input
+        ));
+    }
+    mark(&mut blocks, cache);
+    Ok(blocks)
+}
+
+fn sampling(body: &mut String, model: &Model, opts: &Options<'_>, limit: u64) -> Result<(), Error> {
+    if opts.thinking != Thinking::Enabled && !model.always_on() {
+        if let Some(t) = opts.temperature {
+            if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+                return Err(Error::Invalid("temperature"));
+            }
+            body.push_str(&format!(r#","temperature":{}"#, t));
+        }
+    }
+    if !model.reasoning {
+        return Ok(());
+    }
+    match opts.thinking {
+        Thinking::Unset => {}
+        Thinking::Disabled => {
+            if !model.always_on() {
+                let off = if model.id.contains("sonnet-5-5") || model.id.contains("sonnet-5.5") {
+                    "between_tools"
+                } else {
+                    "disabled"
+                };
+                body.push_str(&format!(r#","thinking":{{"type":"{}"}}"#, off));
+            }
+        }
+        Thinking::Enabled => {
+            let display = if opts.omit_thinking { "omitted" } else { "summarized" };
+            if model.adaptive() {
+                body.push_str(&format!(r#","thinking":{{"type":"adaptive","display":"{}"}}"#, display));
+                if let Some(effort) = opts.effort {
+                    let level = match effort {
+                        Effort::Low => "low",
+                        Effort::Medium => "medium",
+                        Effort::High => "high",
+                        Effort::Xhigh => "xhigh",
+                        Effort::Max => "max",
+                    };
+                    body.push_str(&format!(r#","output_config":{{"effort":"{}"}}"#, level));
+                }
+            } else {
+                if opts.budget_tokens < 1024 || opts.budget_tokens >= limit {
+                    return Err(Error::Invalid("budget_tokens"));
+                }
+                body.push_str(&format!(
+                    r#","thinking":{{"type":"enabled","budget_tokens":{},"display":"{}"}}"#,
+                    opts.budget_tokens, display
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn request<'a>(
+    model: &'a Model,
+    history: &[Message<'_>],
+    opts: &Options<'a>,
+    key: &str,
+) -> Result<Request<'a>, Error> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Invalid("credential"));
+    }
+    if model.id.trim().is_empty() || model.provider.trim().is_empty() {
+        return Err(Error::Invalid("model"));
+    }
+    // The provider allows the token of a personal plan only in its own applications.
+    if key.contains("sk-ant-oat") {
+        return Err(Error::Invalid("credential: use an API key, not the token of a personal plan"));
+    }
+    let cache = if opts.cache == Cache::Long && !model.long_cache { Cache::Short } else { opts.cache };
+    let system = system(opts.system, cache)?;
+    let tools = definitions(opts.tools, model.eager_input, cache)?;
+    let messages = history::convert(history, model, cache)?;
+    let limit = opts.max_tokens.unwrap_or((model.max_tokens / 3).max(1));
+    if limit == 0 {
+        return Err(Error::Invalid("max_tokens"));
+    }
+    let mut body = format!(
+        r#"{{"model":{},"messages":[{}],"max_tokens":{},"stream":{}"#,
+        quote(&model.id),
+        messages,
+        limit,
+        opts.stream
+    );
+    if !system.is_empty() {
+        body.push_str(&format!(r#","system":[{}]"#, system.join(",")));
+    }
+    if !tools.is_empty() {
+        body.push_str(&format!(r#","tools":[{}]"#, tools.join(",")));
+    }
+    if let Some(choice) = opts.tool_choice {
+        body.push_str(r#","tool_choice":"#);
+        match choice {
+            ToolChoice::Auto => body.push_str(r#"{"type":"auto"}"#),
+            ToolChoice::Any => body.push_str(r#"{"type":"any"}"#),
+            ToolChoice::None => body.push_str(r#"{"type":"none"}"#),
+            ToolChoice::Tool(label) => {
+                if label.trim().is_empty() {
+                    return Err(Error::Invalid("tool_choice"));
+                }
+                body.push_str(&format!(r#"{{"type":"tool","name":{}}}"#, quote(label)));
+            }
+        }
+    }
+    if let Some(user) = opts.user_id {
+        body.push_str(&format!(r#","metadata":{{"user_id":{}}}"#, quote(user)));
+    }
+    sampling(&mut body, model, opts, limit)?;
+    body.push('}');
+    Ok(Request {
+        method: "POST",
+        path: PATH,
+        body: document(body.as_bytes())?,
+        headers: headers(model, key, !tools.is_empty(), opts.interleaved),
+        model,
+    })
+}

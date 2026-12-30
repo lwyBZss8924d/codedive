@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+use super::{Error, document};
+use codedive_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    Overloaded,
+    RateLimit,
+    Server,
+    Timeout,
+    Conflict,
+    Auth,
+    Permission,
+    InvalidRequest,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub retry_after_ms: Option<u64>,
+    /// The provider's own words for the user. They are not cleaned. Remove the key before you show or store them.
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self.kind,
+            FailureKind::Overloaded
+                | FailureKind::RateLimit
+                | FailureKind::Server
+                | FailureKind::Timeout
+                | FailureKind::Conflict
+        )
+    }
+}
+
+pub(super) fn provider_error(event: Value<'_>) -> Error {
+    let kind = match detail(event, "type").as_str() {
+        "overloaded_error" => FailureKind::Overloaded,
+        "rate_limit_error" => FailureKind::RateLimit,
+        "api_error" | "server_error" | "service_unavailable_error" => FailureKind::Server,
+        "timeout_error" => FailureKind::Timeout,
+        "authentication_error" => FailureKind::Auth,
+        "permission_error" => FailureKind::Permission,
+        "invalid_request_error" | "not_found_error" => FailureKind::InvalidRequest,
+        _ => FailureKind::Other,
+    };
+    Error::Provider(Failure { kind, retry_after_ms: None, detail: detail(event, "message") })
+}
+
+fn detail(event: Value<'_>, key: &str) -> String {
+    event.get("error").and_then(|e| e.get(key)).and_then(|v| v.text()).unwrap_or_default()
+}
+
+/// Classify a non-success HTTP response. Only the caller schedules retries.
+pub fn http_failure(status: u16, headers: &[(&str, &str)], body: &[u8], now_ms: u64) -> Failure {
+    let kind = match status {
+        529 => FailureKind::Overloaded,
+        429 => FailureKind::RateLimit,
+        408 => FailureKind::Timeout,
+        409 => FailureKind::Conflict,
+        500..=599 => FailureKind::Server,
+        401 => FailureKind::Auth,
+        403 => FailureKind::Permission,
+        400 | 404 | 413 | 422 => FailureKind::InvalidRequest,
+        _ => FailureKind::Other,
+    };
+    let mut words = document(body).map(|doc| detail(doc.root(), "message")).unwrap_or_default();
+    if words.is_empty() {
+        // Not the documented form, for example a page from a proxy.
+        words = String::from_utf8_lossy(body).chars().take(500).collect();
+    }
+    Failure { kind, retry_after_ms: retry_after_ms(headers, now_ms), detail: words }
+}
+
+// Round up partial milliseconds without a floating-point round trip.
+fn delay(raw: &str, places: usize) -> Option<u64> {
+    let raw = raw.trim();
+    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
+    if !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value = whole.parse::<u64>().ok()?;
+    let mut digits = fraction.bytes();
+    for _ in 0..places {
+        let next = digits.next().unwrap_or(b'0') - b'0';
+        value = value.checked_mul(10)?.checked_add(u64::from(next))?;
+    }
+    value.checked_add(u64::from(digits.any(|b| b != b'0')))
+}
+
+pub fn retry_after_ms(headers: &[(&str, &str)], now_ms: u64) -> Option<u64> {
+    let mut seconds = None;
+    for &(key, value) in headers {
+        if key.eq_ignore_ascii_case("retry-after-ms") {
+            if let Some(ms) = delay(value, 0) {
+                return Some(ms);
+            }
+        } else if key.eq_ignore_ascii_case("retry-after") {
+            seconds = Some(value);
+        }
+    }
+    let raw = seconds?;
+    if let Some(ms) = delay(raw, 3) {
+        return Some(ms);
+    }
+    Some(http_date_ms(raw)?.saturating_sub(now_ms))
+}
+
+// IMF-fixdate in UTC. The caller supplies the observation time to keep replay deterministic.
+fn http_date_ms(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_whitespace();
+    if !parts.next()?.ends_with(',') {
+        return None;
+    }
+    let day = parts.next()?.parse::<u64>().ok()?;
+    let month = parts.next()?;
+    let year = parts.next()?.parse::<u64>().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let mut time = parts.next()?.split(':');
+    let h = time.next()?.parse::<u64>().ok()?;
+    let m = time.next()?.parse::<u64>().ok()?;
+    let s = time.next()?.parse::<u64>().ok()?;
+    if time.next().is_some() || h > 23 || m > 59 || s > 59 || parts.next()? != "GMT" || parts.next().is_some()
+    {
+        return None;
+    }
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let index = names.iter().position(|name| name.eq_ignore_ascii_case(month))?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let lengths: [u64; 12] = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > lengths[index] {
+        return None;
+    }
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let mut days = (year - 1970) * 365 + leaps(year - 1) - leaps(1969) + day - 1;
+    for &length in &lengths[..index] {
+        days += length;
+    }
+    Some((((days * 24 + h) * 60 + m) * 60 + s) * 1000)
+}

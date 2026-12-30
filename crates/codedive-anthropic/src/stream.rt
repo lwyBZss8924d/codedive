@@ -1,0 +1,320 @@
+#![dialect(Rust)]
+
+//! Decode a single SSE response. Chunk boundaries have no UTF-8 or event semantics.
+
+use super::{
+    Decoder, Error, document, object,
+    response::{Block, MessageState},
+    retry::provider_error,
+    string,
+};
+use codedive_json::{Kind, Value};
+use codedive_message::SessionRow;
+
+const EVENTS: [&str; 7] = [
+    "message_start",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+    "message_delta",
+    "message_stop",
+    "error",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delta {
+    Start,
+    Text(usize, String),
+    Thinking(usize, String),
+    Signature(usize, String),
+    Redacted(usize, String),
+    ToolStart { index: usize, id: String, name: String },
+    InputJson(usize, String),
+    BlockStop(usize),
+    Stop(String),
+    Done,
+}
+
+pub struct Stream<'a> {
+    decoder: Decoder<'a>,
+    line: Vec<u8>,
+    cr: bool,
+    event: Option<String>,
+    data: String,
+    message: Option<MessageState>,
+    active: Option<Block>,
+    // The provider's number of the active block. Skipped blocks use up numbers too.
+    at: Option<u64>,
+    high: Option<(&'static str, u16)>,
+    reason: Option<String>,
+    completed: Option<SessionRow>,
+    failure: Option<Error>,
+}
+
+impl<'a> Stream<'a> {
+    pub(super) fn new(decoder: Decoder<'a>) -> Self {
+        Self {
+            decoder,
+            line: Vec::new(),
+            cr: false,
+            event: None,
+            data: String::new(),
+            message: None,
+            active: None,
+            at: None,
+            high: None,
+            reason: None,
+            completed: None,
+            failure: None,
+        }
+    }
+
+    /// On failure, all subsequent reads and finish return the same error.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, Error> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let mut out = Vec::new();
+        for &byte in bytes {
+            let skip = self.cr && byte == b'\n';
+            self.cr = byte == b'\r';
+            if skip {
+                continue;
+            }
+            if self.cr || byte == b'\n' {
+                if let Err(error) = self.end_line(&mut out) {
+                    self.failure = Some(error.clone());
+                    return Err(error);
+                }
+                self.line.clear();
+            } else {
+                self.line.push(byte);
+            }
+        }
+        Ok(out)
+    }
+
+    fn end_line(&mut self, out: &mut Vec<Delta>) -> Result<(), Error> {
+        if self.line.is_empty() {
+            return self.dispatch(out);
+        }
+        let line = std::str::from_utf8(&self.line).map_err(|_| Error::Invalid("SSE UTF-8"))?;
+        let (field, raw) = line.split_once(':').unwrap_or((line, ""));
+        let value = raw.strip_prefix(' ').unwrap_or(raw);
+        match field {
+            "event" => self.event = Some(value.to_string()),
+            "data" => {
+                self.data.push_str(value);
+                self.data.push('\n');
+            }
+            // The SSE format ignores unknown fields. A comment has an empty field name.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, out: &mut Vec<Delta>) -> Result<(), Error> {
+        let event = self.event.take();
+        // Nothing after message_stop changes the answer. Some gateways add a line `data: [DONE]`.
+        if self.completed.is_some() {
+            self.data.clear();
+            return Ok(());
+        }
+        if self.data.is_empty() {
+            return Ok(());
+        }
+        let doc = document(self.data.as_bytes())?;
+        self.data.clear();
+        let v = doc.root();
+        let kind = string(v, "type")?;
+        if let Some(tag) = event {
+            if tag != kind {
+                return Err(Error::Invalid("SSE event type mismatch"));
+            }
+        }
+        // This leaves out ping and every event type that is newer than this client.
+        if !EVENTS.contains(&kind.as_str()) {
+            return Ok(());
+        }
+        if kind == "error" {
+            return Err(provider_error(v));
+        }
+        if kind == "message_start" {
+            if self.message.is_some() {
+                return Err(Error::Invalid("duplicate message_start"));
+            }
+            self.message = Some(MessageState::begin(object(v, "message")?, true)?);
+            out.push(Delta::Start);
+            return Ok(());
+        }
+
+        if kind == "message_stop" {
+            if self.active.is_some() {
+                return Err(Error::Invalid("unfinished block"));
+            }
+            let reason = self.reason.as_deref().ok_or(Error::Invalid("early message_stop"))?;
+            let state = self.message.take().ok_or(Error::Invalid("missing message_start"))?;
+            // Never publish Done before validating the stop reason, usage and final row.
+            self.completed = Some(state.finish(self.decoder, reason)?);
+            out.push(Delta::Done);
+            return Ok(());
+        }
+        let message = self.message.as_mut().ok_or(Error::Invalid("missing message_start"))?;
+        let index = message.blocks.len();
+        let at = v.get("index").and_then(|n| n.unsigned());
+        if kind.starts_with("content_block_") {
+            let same = kind == "content_block_start" || at == self.at;
+            if self.reason.is_some() || at.is_none() || !same {
+                return Err(Error::Invalid("block index or order"));
+            }
+        }
+        match kind.as_str() {
+            "content_block_start" => {
+                if self.active.is_some() {
+                    return Err(Error::Invalid("overlapping blocks"));
+                }
+                let block = self.decoder.block(object(v, "content_block")?, true)?;
+                match &block {
+                    Block::Text(text) => out.push(Delta::Text(index, text.clone())),
+                    Block::Thinking(text, sig) => {
+                        out.push(Delta::Thinking(index, text.clone()));
+                        if !sig.is_empty() {
+                            out.push(Delta::Signature(index, sig.clone()));
+                        }
+                    }
+                    Block::Redacted(data) => out.push(Delta::Redacted(index, data.clone())),
+                    Block::Tool { id, label, initial, .. } => {
+                        out.push(Delta::ToolStart { index, id: id.clone(), name: label.clone() });
+                        if !initial.is_empty() {
+                            out.push(Delta::InputJson(index, initial.clone()));
+                        }
+                    }
+                    Block::Skipped => {}
+                }
+                self.active = Some(block);
+                self.at = at;
+            }
+            "content_block_delta" => {
+                let block = self.active.as_mut().ok_or(Error::Invalid("delta without block"))?;
+                out.extend(append(block, index, object(v, "delta")?, &mut self.high)?);
+            }
+            "content_block_stop" => {
+                if self.high.is_some() {
+                    return Err(Error::Invalid("unfinished UTF-16 pair"));
+                }
+                let block = self.active.take().ok_or(Error::Invalid("stop without block"))?;
+                let skipped = matches!(block, Block::Skipped);
+                message.add(block)?;
+                if !skipped {
+                    out.push(Delta::BlockStop(index));
+                }
+            }
+            "message_delta" => {
+                if self.active.is_some() {
+                    return Err(Error::Invalid("unfinished block"));
+                }
+                let delta = object(v, "delta")?;
+                if let Some(reason) = delta.get("stop_reason") {
+                    if reason.kind() != Kind::Null {
+                        if self.reason.is_some() {
+                            return Err(Error::Invalid("duplicate stop_reason"));
+                        }
+                        let raw = reason.text().ok_or(Error::Invalid("stop_reason"))?;
+                        out.push(Delta::Stop(raw.clone()));
+                        self.reason = Some(raw);
+                    }
+                }
+                if let Ok(usage) = object(v, "usage") {
+                    message.update(usage)?;
+                }
+            }
+            _ => return Err(Error::Invalid("SSE event")),
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<SessionRow, Error> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        let mut out = Vec::new();
+        if !self.line.is_empty() {
+            self.end_line(&mut out)?;
+        }
+        self.dispatch(&mut out)?;
+        self.completed.ok_or(Error::Truncated)
+    }
+}
+
+// A provider can encode one scalar as two UTF-16 escapes in successive JSON strings.
+// Hold only the trailing high unit. An escaped backslash in tool JSON is literal.
+fn fragment(
+    v: Value<'_>,
+    key: &'static str,
+    pending: &mut Option<(&'static str, u16)>,
+) -> Result<String, Error> {
+    let token = v.get(key).ok_or(Error::Invalid(key))?;
+    let mut part = token.text().ok_or(Error::Invalid(key))?;
+    if part.is_empty() {
+        return Ok(part);
+    }
+    let raw = &token.raw()[1..token.raw().len() - 1];
+    if let Some((previous, high)) = pending.take() {
+        let low = raw
+            .strip_prefix("\\u")
+            .and_then(|s| s.get(..4))
+            .and_then(|s| u16::from_str_radix(s, 16).ok())
+            .filter(|unit| previous == key && (0xdc00..=0xdfff).contains(unit))
+            .ok_or(Error::Invalid("broken UTF-16 pair"))?;
+        let scalar = char::decode_utf16([high, low])
+            .next()
+            .and_then(Result::ok)
+            .ok_or(Error::Invalid("broken UTF-16 pair"))?;
+        part.replace_range(..'\u{fffd}'.len_utf8(), &scalar.to_string());
+    }
+    if let Some((prefix, digits)) = raw.rsplit_once("\\u") {
+        if digits.len() == 4 && prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0 {
+            if let Ok(high @ 0xd800..=0xdbff) = u16::from_str_radix(digits, 16) {
+                part.pop();
+                *pending = Some((key, high));
+            }
+        }
+    }
+    Ok(part)
+}
+
+fn append(
+    block: &mut Block,
+    index: usize,
+    value: Value<'_>,
+    high: &mut Option<(&'static str, u16)>,
+) -> Result<Option<Delta>, Error> {
+    match (block, string(value, "type")?.as_str()) {
+        (Block::Text(text), "text_delta") => {
+            let part = fragment(value, "text", high)?;
+            text.push_str(&part);
+            Ok(Some(Delta::Text(index, part)))
+        }
+        (Block::Thinking(text, _), "thinking_delta") => {
+            let part = fragment(value, "thinking", high)?;
+            text.push_str(&part);
+            Ok(Some(Delta::Thinking(index, part)))
+        }
+        (Block::Thinking(_, sig), "signature_delta") => {
+            let part = fragment(value, "signature", high)?;
+            sig.push_str(&part);
+            Ok(Some(Delta::Signature(index, part)))
+        }
+        (Block::Tool { partial, .. }, "input_json_delta") => {
+            let part = fragment(value, "partial_json", high)?;
+            partial.push_str(&part);
+            Ok(Some(Delta::InputJson(index, part)))
+        }
+        (Block::Text(_) | Block::Thinking(..) | Block::Redacted(_) | Block::Tool { .. },
+            "text_delta" | "thinking_delta" | "signature_delta" | "input_json_delta") => {
+            Err(Error::Invalid("delta does not match block"))
+        }
+        // A skipped block, or a new kind of delta such as citations_delta.
+        _ => Ok(None),
+    }
+}
