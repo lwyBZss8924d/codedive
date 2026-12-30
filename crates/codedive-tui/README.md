@@ -22,9 +22,14 @@ ends a key. An unfinished bracketed paste stays pending across timeouts.
 | Home, End, Ctrl+A, Ctrl+E | Go to the current line's start or end |
 | Up, Down | Keep the target cell column, then browse history at the outer lines |
 | Ctrl+P, Ctrl+N | Browse history directly and recover the draft on return |
-| Alt+B, Alt+F, Ctrl+W | Move by whitespace-delimited words or delete the preceding word |
-| Ctrl+U, Ctrl+K | Delete to line start or end. Ctrl+U clears a nonempty @ filter first |
-| Ctrl+Z, Ctrl+_, Ctrl+Y | Undo or redo edits |
+| Alt+B, Alt+F | Move by words or runs of punctuation |
+| Ctrl+W, Alt+Backspace | Kill the previous word |
+| Alt+D, Alt+Delete | Kill the next word |
+| Ctrl+U, Ctrl+K | Kill to line start or end. Ctrl+U clears a nonempty @ filter first |
+| Ctrl+Y, Alt+Y | Yank the latest kill, then rotate through earlier kills |
+| Ctrl+-, Ctrl+_, Super+Z | Undo |
+| Ctrl+Shift+Z, Super+Shift+Z | Redo |
+| Ctrl+Z | Request application suspend |
 | F1–F12 | Leave the draft unchanged |
 
 Legacy terminals encode Ctrl+J and LF identically. Use the explicit Kitty key
@@ -33,7 +38,11 @@ unexpired Escape. Invalid UTF-8 becomes the replacement character. A paste
 between CSI 200~ and CSI 201~ is one undoable edit. CRLF and CR become LF.
 Control bytes in the paste stay data and never trigger an editor event.
 
-`apply` returns an optional `Event` for submit, follow-up, stop or quit.
+Consecutive kills accumulate in reading order, including line breaks.
+Alt+Y replaces only the previous yank and works immediately after Ctrl+Y
+or Alt+Y. Undo keeps the ring. Typing groups edits at whitespace boundaries.
+
+`apply` returns an optional `Event` for submit, follow-up, stop, suspend or quit.
 `text()` borrows the UTF-8 draft, `cursor_byte()` gives the byte offset and
 `position()` gives the zero-based logical row and display column before
 wrapping. Supply `picker_query()` to `FilePicker::search` for the @ menu.
@@ -52,7 +61,8 @@ characters, direction overrides and orphaned combining marks are drawn as `?`.
 The stored text never changes. Terminal fonts and shaping can vary.
 
 Visible clusters keep their joiners and variation selectors. Emoji and flags
-use two cells. For other clusters, count the first visible character and
+use two cells. A trailing ZWJ temporarily restores the base character's width
+until the next pictograph arrives. For other clusters, count the first visible character and
 add one cell for each following Thai or Lao AM vowel or halfwidth sound mark.
 The renderer decomposes U+0E33 into U+0E4D U+0E32 and U+0EB3 into U+0ECD
 U+0EB2. Visible private-use and unassigned characters use one cell even in

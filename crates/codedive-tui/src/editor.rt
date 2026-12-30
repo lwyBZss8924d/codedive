@@ -11,6 +11,7 @@ pub enum Event {
     Submit(String),
     FollowUp(String),
     Stop,
+    Suspend,
     Quit,
 }
 
@@ -37,6 +38,16 @@ fn line_start(text: &str, at: usize) -> usize {
 
 fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |i| at + i)
+}
+
+fn space(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
+// Skip whitespace, then traverse a run of either punctuation or ordinary text.
+fn word_class(grapheme: &str) -> Option<bool> {
+    if grapheme.chars().any(space) { return None; }
+    Some(grapheme.chars().any(|c| "(){}[]<>.,;:'\"!?+-=*/\\|&%^$#@~\u{60}".contains(c)))
 }
 
 // Deleting a separator or adding a joiner can fuse the adjacent clusters.
@@ -92,33 +103,42 @@ impl Draft {
     }
 
     fn word_left(&self) -> usize {
-        let mut start = 0;
-        let mut p = 0;
-        let mut space = true;
+        let mut p = line_start(&self.text, self.cursor);
+        if p == self.cursor { return p.saturating_sub(1); }
+        let mut start = p;
+        let mut previous = None;
         while p < self.cursor {
             let rest = &self.text[p..];
-            let blank = rest.chars().next().unwrap().is_whitespace();
-            if space && !blank { start = p; }
-            space = blank;
-            p += text::first_len(rest);
+            let len = text::first_len(rest);
+            let class = word_class(&rest[..len]);
+            if class.is_some() && class != previous { start = p; }
+            previous = class;
+            p += len;
         }
         start
     }
 
     fn word_right(&self) -> usize {
         let mut p = self.cursor;
-        let mut word = false;
-        while p < self.text.len() {
+        let end = line_end(&self.text, p);
+        if p == end { return self.next(); }
+        let mut previous = None;
+        while p < end {
             let rest = &self.text[p..];
-            if rest.chars().next().unwrap().is_whitespace() {
-                if word { break; }
-            } else {
-                word = true;
-            }
-            p += text::first_len(rest);
+            let len = text::first_len(rest);
+            let class = word_class(&rest[..len]);
+            if previous.is_some() && previous != class { break; }
+            previous = class;
+            p += len;
         }
         p
     }
+}
+
+enum Last {
+    Typing,
+    Kill,
+    Yank(usize, usize),
 }
 
 #[derive(Default)]
@@ -128,6 +148,8 @@ pub struct Editor {
     history: Vec<String>,
     index: usize,
     saved: Option<Draft>,
+    kills: Vec<String>,
+    last: Option<Last>,
 }
 
 impl Editor {
@@ -189,20 +211,66 @@ impl Editor {
         self.draft.cursor = start + text::offset(&self.text()[start..limit], goal);
     }
 
-    /// Only explicit submit, follow-up, stop and empty-buffer quit leave the editor.
+    fn kill(&mut self, action: Action, last: Option<Last>) {
+        let d = &self.draft;
+        let at = d.cursor;
+        let other = match action {
+            Action::KillWord => d.word_left(),
+            Action::KillWordForward => d.word_right(),
+            Action::KillEnd => {
+                let end = line_end(&d.text, at);
+                if at == end { d.next() } else { end }
+            }
+            _ => {
+                let start = line_start(&d.text, at);
+                match self.picker_query() {
+                    Some(query) if !query.is_empty() => at - query.len(),
+                    _ if at == start => at.saturating_sub(1),
+                    _ => start,
+                }
+            }
+        };
+        if at == other { self.last = last; return; }
+        let (start, end) = (at.min(other), at.max(other));
+        let killed = &d.text[start..end];
+        if matches!(last, Some(Last::Kill)) {
+            let entry = self.kills.last_mut().unwrap();
+            if other < at { entry.insert_str(0, killed); } else { entry.push_str(killed); }
+        } else {
+            self.kills.push(killed.to_string());
+        }
+        self.draft.edit(start, end, String::new());
+        self.last = Some(Last::Kill);
+    }
+
+    /// Submit, follow-up and session controls are handled by the caller.
     pub fn apply(&mut self, action: Action) -> Option<Event> {
         use Action::*;
         if !matches!(action, Up | Down | Function(_) | Stop) {
             self.goal = None;
         }
         let at = self.cursor_byte();
+        let last = self.last.take();
         let d = &mut self.draft;
         match action {
-            Function(_) => {}
+            Function(_) => self.last = last,
             Stop => return Some(Event::Stop),
+            Suspend => return Some(Event::Suspend),
             Quit if d.text.is_empty() => return Some(Event::Quit),
             Up | Down => self.vertical(action == Up),
-            Char(c) => d.edit(at, at, c.to_string()),
+            Char(c) => {
+                d.edit(at, at, c.to_string());
+                if !space(c) && matches!(last, Some(Last::Typing)) {
+                    // A grapheme join may have snapped the cursor past existing text.
+                    if let [.., previous, current] = d.undo.as_mut_slice() {
+                        if previous.end == at {
+                            previous.end = current.end;
+                            d.undo.pop();
+                        }
+                    }
+                }
+                self.last = Some(Last::Typing);
+            }
             Paste(s) => d.edit(at, at, s),
             Newline => d.edit(at, at, "\n".to_string()),
             Left => d.cursor = d.previous(),
@@ -213,14 +281,18 @@ impl Editor {
             WordRight => d.cursor = d.word_right(),
             Backspace => d.edit(d.previous(), at, String::new()),
             Delete | Quit => d.edit(at, d.next(), String::new()),
-            KillWord => d.edit(d.word_left(), at, String::new()),
-            KillEnd => d.edit(at, line_end(&d.text, at), String::new()),
-            KillStart => {
-                let start = match self.picker_query() {
-                    Some(query) if !query.is_empty() => at - query.len(),
-                    _ => line_start(self.text(), at),
-                };
-                self.draft.edit(start, at, String::new());
+            KillWord | KillWordForward | KillEnd | KillStart => self.kill(action, last),
+            Yank | YankPop => {
+                let (start, end) = if action == YankPop {
+                    let Some(Last::Yank(start, end)) = last else { return None; };
+                    if self.kills.len() <= 1 { return None; }
+                    self.kills.rotate_right(1);
+                    (start, end)
+                } else { (at, at) };
+                if let Some(text) = self.kills.last() {
+                    d.edit(start, end, text.clone());
+                    self.last = Some(Last::Yank(start, start + text.len()));
+                }
             }
             Undo => {
                 if let Some(change) = d.undo.pop() {
