@@ -214,8 +214,10 @@ function checkJournal(id: string, events: Frame[]) {
   const results = messages.filter(message => message.role === "toolResult").map(message =>
     [message.toolCallId, message.toolName, text(message.content), message.isError]);
   assert.deepEqual(results, events.map(event => [event.id, event.name, event.text, event.isError]));
-  const failures = messages.filter(message => message.role === "assistant" && message.stopReason === "error");
-  assert.equal(failures.length, 1, "only the cancelled turn should end with a durable error");
+  const failures = messages.filter(message => message.role === "assistant" && ["error", "aborted"].includes(message.stopReason));
+  assert.equal(failures.length, 1, "only the cancelled turn should end with a durable interruption");
+  assert.equal(failures[0].stopReason, "aborted");
+  assert.equal(failures[0].errorMessage, "cancelled");
 }
 
 function launch(port: number) {

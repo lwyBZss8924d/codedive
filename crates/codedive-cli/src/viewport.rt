@@ -3,6 +3,34 @@
 use codedive_tui::{render::{Frame, Renderer}, text};
 use std::io;
 
+pub use codedive_session::Lane;
+
+pub struct Queued { pub turn: u64, pub text: String }
+
+#[derive(Default)]
+pub struct Queue {
+    pub steering: Vec<Queued>,
+    pub follow_up: Vec<Queued>,
+    pub parked: bool,
+}
+
+impl Queue {
+    pub fn len(&self) -> usize { self.steering.len() + self.follow_up.len() }
+
+    pub fn at(&self, index: usize) -> Option<(Lane, usize, &Queued)> {
+        if index < self.steering.len() {
+            Some((Lane::Steering, index, &self.steering[index]))
+        } else {
+            let index = index - self.steering.len();
+            Some((Lane::FollowUp, index, self.follow_up.get(index)?))
+        }
+    }
+
+    pub fn position(&self, turn: u64) -> Option<usize> {
+        self.steering.iter().chain(self.follow_up.iter()).position(|row| row.turn == turn)
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     pub ready: bool,
@@ -15,6 +43,9 @@ pub struct View {
     pub preview: String,
     pub window: Option<u64>,
     pub tokens: Option<u64>,
+    pub queue: Queue,
+    pub queued: u64,
+    pub queue_edit: Option<u64>,
 }
 
 fn draft_rows(prefix: &str, draft: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
@@ -78,6 +109,21 @@ fn notice_rows(mut input: &str, width: usize, limit: usize) -> Vec<String> {
 }
 
 impl View {
+    fn queue_rows(&self, width: usize, limit: usize) -> Vec<String> {
+        let shown = limit.min(self.queue.len());
+        let top = self.queue_edit.and_then(|turn| self.queue.position(turn))
+            .map_or(0, |index| (index + 1).saturating_sub(shown));
+        let mut rows = Vec::new();
+        for flat in top..top + shown {
+            let Some((lane, index, entry)) = self.queue.at(flat) else { break; };
+            let selected = if self.queue_edit == Some(entry.turn) { "> " } else { "" };
+            let label = match lane { Lane::Steering => "Steering", Lane::FollowUp => "Follow-up" };
+            let line = format!("{}{} {}: {}", selected, label, index + 1, entry.text);
+            rows.extend(notice_rows(&line, width, 1));
+        }
+        rows
+    }
+
     pub fn draw(&mut self, render: &mut Renderer, out: &mut Vec<u8>, size: (u16, u16),
                 draft: &str, cursor: usize) -> io::Result<()> {
         let (rows, columns) = size;
@@ -86,7 +132,8 @@ impl View {
             render.present(out, Frame { rows, columns, lines: &["window too small"], cursor: (0, 0) })?;
             return Ok(());
         }
-        let prefix = if self.detached { "offline> " } else if self.ready { "ready> " } else { "opening> " };
+        let prefix = if self.queue_edit.is_some() { "edit> " } else if self.detached { "offline> " }
+            else if self.ready { "ready> " } else { "opening> " };
         let (inputs, (row, col)) = draft_rows(prefix, draft, cursor, width);
         let mut lines = Vec::new();
         let mut status = String::from("Codedive");
@@ -98,18 +145,24 @@ impl View {
             };
         } else if let Some(window) = self.window { status.push_str(&format!("  context {}", window)); }
         lines.extend(notice_rows(&status, width, 1));
-        let end = if row < height - 4 { 0 } else { row + 1 - (height - 4) };
-        let shown = inputs.len().saturating_sub(end).min(height - 4);
+        let queue = self.queue_rows(width, (height - 5).min(6));
+        let available = height - queue.len();
+        let end = if row < available - 4 { 0 } else { row + 1 - (available - 4) };
+        let shown = inputs.len().saturating_sub(end).min(available - 4);
         let detail = if self.notice.is_empty() { &self.preview } else { &self.notice };
-        let messages = notice_rows(detail, width, (height - shown - 2).min(4));
-        let room = height - shown - messages.len() - 2;
+        let messages = notice_rows(detail, width, (available - shown - 2).min(4));
+        let room = available - shown - messages.len() - 2;
         let (visible, above, below) = self.scroll.visible(width, room);
         lines.extend_from_slice(visible);
-        lines.resize(height - shown - messages.len() - 1, String::new());
+        lines.resize(available - shown - messages.len() - 1, String::new());
+        lines.extend(queue);
         lines.extend(messages);
         let label = if self.detached { "disconnected" } else if !self.ready { "opening session" }
             else if self.running { "running" } else if self.prompt.is_empty() { "0 (0%)" } else { "idle" };
         let mut bar = label.to_string();
+        if self.queued != 0 || self.queue.parked {
+            bar.push_str(&format!("  queued {}{}", self.queued, if self.queue.parked { " parked" } else { "" }));
+        }
         if above > 0 || below > 0 {
             let detail = format!("  {} above  {} below", above, below);
             if bar.len() + detail.len() <= width { bar.push_str(&detail); }
@@ -150,5 +203,23 @@ mod tests {
         assert_eq!(draft_rows("> ", "12中", 2, 5), (vec!["> 12".into(), "中".into()], (1, 0)));
         assert_eq!(draft_rows("> ", "abc", 3, 5).1, (1, 0));
         assert_eq!(draft_rows("> ", "a\nb", 2, 5).1, (1, 0));
+    }
+
+    #[test]
+    fn queue_rows_reveal_selection_without_merging_it_into_the_draft() -> io::Result<()> {
+        let mut view = View::default();
+        view.ready = true;
+        view.queue.steering.push(Queued { turn: 3, text: "first".to_string() });
+        view.queue.follow_up.push(Queued { turn: 4, text: "next".to_string() });
+        view.queued = 2;
+        view.queue_edit = Some(4);
+        assert_eq!(view.queue_rows(40, 1), ["> Follow-up 1: next"]);
+        let mut screen = Vec::new();
+        view.draw(&mut Renderer::new(false), &mut screen, (10, 40), "next?", 5)?;
+        let screen = std::str::from_utf8(&screen).unwrap();
+        for marker in ["Steering 1: first", "> Follow-up 1: next", "queued 2", "edit> next?"] {
+            assert!(screen.contains(marker), "{}", marker);
+        }
+        Ok(())
     }
 }

@@ -33,13 +33,20 @@ After a response with usage data, the top line shows the latest token count and,
 
 | Key | Effect |
 | --- | --- |
-| Enter | Submit the current draft. An empty draft sends nothing. |
+| Enter | Submit a draft. During an answer, steer the next turn. |
+| Alt+Enter | Queue a follow-up behind steering. |
+| Alt+Up or Alt+Down | Browse waiting prompts without losing your draft. |
+| Ctrl+Alt+Up or Ctrl+Alt+Down | Move the selected prompt one place within its queue. |
 | Shift+Enter or explicit Kitty Ctrl+J | Insert a line break in terminals that send distinct key codes. |
-| Escape | Cancel the current answer. |
+| Escape | Leave a queue edit, or stop the current answer and run waiting prompts. |
 | Ctrl+C | Cancel an active answer, keep unsent text or exit an idle chat with an empty draft. |
 | Ctrl+Z and then `fg` | Suspend the foreground job and restore its screen. Use Ctrl+_ for undo. |
 | Ctrl+D on an empty draft | Leave the chat running in the background. |
 | Page Up or Page Down | Move through loaded rows. Return to the bottom to follow new output. |
+
+While editing a queued prompt, Enter saves it as steering and Alt+Enter saves it as a follow-up. Submit a blank edit to remove the prompt. An empty draft outside queue editing sends nothing. If another screen changes or delivers your selection, a rejected edit stays available until you dismiss it.
+
+Set `steeringMode` or `followUpMode` in `settings.json` to `all` or `one-at-a-time`. By default, steering sends all waiting steering prompts as separate messages in one request. A follow-up waits for its own answer. Steering can redirect the next request after a group of tools completes. It leaves an active request alone until then. Esc closes the active stream, preserves the visible partial answer for the next turn and interrupts a command being awaited. A previously detached job can keep running.
 
 When a manager already exists, its launch settings stay in effect. The terminal checks explicit provider, model, base URL, thinking, system prompt and offline constraints before sending any input. If the manager or worker conflicts with your selection, the draft stays offline. Use a separate private state directory and socket for a different configuration. You can also stop the old manager after checking its active sessions.
 
@@ -141,10 +148,12 @@ The first output line gives the session ID, process ID and local Unix socket. In
 {"type":"prompt","text":"Give me an example of a pure function."}
 ```
 
-* `accepted` identifies a turn whose prompt was saved. `queued` identifies a waiting prompt saved in the private state directory. Reopening the same session with the original provider, model and tool settings runs waiting prompts in order. Print mode refuses to overtake them. An interrupted prompt that already started is never sent again automatically. Each submission gets a distinct number, even when two clients send the same text. At most 32 turns wait behind the current turn. Check for `error` or a later `refused` event.
-* `start` begins a new answer. Append the text in each `delta`. Keep `thinking` text and `tool` previews separate from the answer. A `toolResult` carries the call ID, name, text and error flag after the result is saved. A `done` event includes the save status, any error, the truncation flag and the token count if known. A failed answer remains in the local log but stays out of future requests. Its user prompt remains part of the conversation.
+* `accepted` identifies a turn whose prompt was saved. `queued` identifies a waiting prompt saved in the private state directory. Reopening the same session with the original provider, model and tool settings runs unparked prompts in queue order. Print mode refuses to overtake them. An interrupted prompt that already started is never sent again automatically. Each submission gets a distinct number, even when two clients send the same text. At most 32 turns wait behind the current turn. Check for an `error` reply or a storage `warning`.
+* `start` begins a new answer. Append the text in each `delta`. Keep `thinking` text and `tool` previews separate from the answer. A `toolResult` carries the call ID, name, text and error flag after the result is saved. A `done` event includes the save status, any error, the truncation flag and the token count if known. A provider failure keeps the user prompt in future requests and leaves the failed answer in the log. A user interruption records `stopReason` as `aborted` and keeps visible text in context. Partial tool calls cannot run.
 * A `snapshot` replaces your view through its `seq`. It carries the current prompt and answer, queue size and the latest saved completion number (`completedSeq`). Apply subsequent events in sequence. Slow readers can receive a fresh snapshot. Disconnecting leaves the turn running. Reconnect to the same socket while the process is live.
-* Send `{"type":"cancel","turn":1}` to cancel a pending turn by number. Send `{"type":"shutdown"}` when the session is idle to close it.
+* A prompt can select `"streamingBehavior":"steer"` or `"streamingBehavior":"followUp"`. The socket defaults to follow-up. A grouped `start` has the first turn number plus a `group` of additional numbers. One answer serves the group. Its other `done` events carry `batchTurn` and refer to the same usage.
+* Send `{"type":"get_queue"}` to inspect `steering`, `followUp` and `parked` in the reply's `data`. The same object appears as `queue` in snapshots and sequenced `queue_update` events. To edit a particular waiting prompt use `{"type":"mutate_queued_message","lane":"steering","index":0,"turn":2,"expectedText":"old","mutation":{"type":"replace","text":"new","lane":"followUp"}}`. Check for `data.status` of `applied` or `rejected`. Other mutations are `{"type":"delete"}` and `{"type":"move","direction":-1}`. Indexes start at zero. Use direction 1 to move down.
+* Send `{"type":"cancel","turn":1}` to cancel one turn. `{"type":"abort"}` also parks waiting prompts across restarts. Use `{"type":"resume_queue"}` to run them. `{"type":"abort_and_send_queued"}` stops the active turn and sends the current steering group together once. Send `{"type":"shutdown"}` when the session is idle to close it.
 * A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. A prompt already started can remain interrupted. Reopen the same session to process saved waiting prompts.
 
 The socket serves at most 64 clients and accepts UTF-8 JSON lines up to 128 KiB including the line feed. A partial line expires after 10 seconds from its first byte. Set `--message-timeout-ms` to 1 through 60000 to change that deadline. Keep the directory private. Other processes running as the same user can access this chat.
@@ -221,6 +230,9 @@ bun tests/cell/tool-policy.ts "$bin"
 bun tests/cell/replay.ts "$bin"
 bun tests/cell/live-tools.ts "$bin" --extended
 bun crates/codedive-cli/probe/waiting.ts "$bin"
+bun crates/codedive-cli/probe/steer.ts "$bin"
+bun crates/codedive-cli/probe/steer-screen.ts "$bin"
+bun crates/codedive-cli/probe/stop-shell.ts "$bin"
 bun crates/codedive-cli/probe/shell.ts "$bin" --extended
 bun crates/codedive-cli/probe/shell-owner.ts "$bin"
 ```

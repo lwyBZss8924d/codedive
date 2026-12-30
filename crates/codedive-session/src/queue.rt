@@ -1,22 +1,50 @@
-//! One small file per waiting prompt. Publishing it precedes the queued
-//! reply. Its private random ticket becomes the user row ID on promotion.
-//! A crash between transcript sync and unlink cannot duplicate a request.
+//! Each acknowledged prompt owns one durable ticket. Text and lane change
+//! together by rename. Explicit swaps checkpoint the order of ticket slots,
+//! never the prompts themselves. A move to another lane gets a fresh slot.
 
-use crate::{Session, Transcript, broken, checksum, nonce, private_dir, regular};
-use codedive_json::{Document, quote};
-use std::collections::VecDeque;
+use crate::{Session, Transcript, broken, checksum, nonce, private_dir, regular, rows};
+use codedive_json::{Document, Kind, quote};
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Lane { Steering, FollowUp }
+
+impl Lane {
+    pub fn name(self) -> &'static str {
+        match self { Self::Steering => "steering", Self::FollowUp => "followUp" }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value { "steering" => Some(Self::Steering), "followUp" => Some(Self::FollowUp), _ => None }
+    }
+}
 
 pub struct Waiting {
     pub turn: u64,
     pub text: String,
+    pub lane: Lane,
+    slot: u64,
     pub(super) ticket: String,
 }
 
+impl Waiting {
+    fn key(&self) -> String { format!("{}:{}", self.ticket, self.slot) }
+    pub fn serial(&self) -> u64 { self.turn.max(self.slot) }
+}
+
 fn invalid() -> io::Error { io::Error::other("invalid private prompt queue") }
+
+fn read(path: &Path) -> io::Result<Document> {
+    let file = regular(path)?;
+    let meta = file.metadata()?;
+    if meta.mode() & 0o077 != 0 || meta.len() > 1024 * 1024 { return Err(invalid()); }
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut bytes)?;
+    Document::parse_bytes(&bytes).map_err(|_| invalid())
+}
 
 impl Session {
     fn folder(&self) -> io::Result<PathBuf> {
@@ -25,98 +53,164 @@ impl Session {
         Ok(root.join(format!("waiting-{}", checksum(name))))
     }
 
-    fn remove(&self, record: &Waiting) -> io::Result<()> {
+    fn remove(&self, name: &str) -> io::Result<()> {
         let folder = self.folder()?;
         self.lease.check()?;
-        match fs::remove_file(folder.join(&record.ticket)) {
+        match fs::remove_file(folder.join(name)) {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         }
         File::open(folder)?.sync_all()
     }
 
-    fn load(&self, route: &str) -> io::Result<VecDeque<Waiting>> {
+    fn load(&self, route: &str) -> io::Result<(VecDeque<Waiting>, bool)> {
         let folder = self.folder()?;
         let mut queue = Vec::new();
-        if !folder.try_exists()? { return Ok(VecDeque::new()); }
+        if !folder.try_exists()? { return Ok((VecDeque::new(), false)); }
         private_dir(&folder)?;
         let identity = self.file.metadata()?;
+        let mut order = Vec::new();
+        let mut parked = false;
+        let mut turns = BTreeSet::new();
+        let mut slots = BTreeSet::new();
         for entry in fs::read_dir(&folder)? {
             let path = entry?.path();
             let ticket = path.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?.to_string();
-            if ticket.len() != 32 || !ticket.bytes().all(|c| c.is_ascii_hexdigit()) { return Err(invalid()); }
-            let file = regular(&path)?;
-            if file.metadata()?.mode() & 0o077 != 0 { return Err(invalid()); }
-            let mut bytes = Vec::new();
-            file.take(1024 * 1024).read_to_end(&mut bytes)?;
-            let doc = Document::parse_bytes(&bytes).map_err(|_| invalid())?;
+            let doc = read(&path)?;
             let root = doc.root();
+            if ticket == "layout" {
+                parked = root.get("parked").and_then(|v| v.boolean()).ok_or_else(invalid)?;
+                let keys = root.get("order").filter(|v| v.kind() == Kind::Array).ok_or_else(invalid)?;
+                for key in keys.items() {
+                    if order.len() >= 32 { return Err(invalid()); }
+                    order.push(key.text().ok_or_else(invalid)?);
+                }
+                continue;
+            }
+            if ticket.len() != 32 || !ticket.bytes().all(|c| c.is_ascii_hexdigit()) { return Err(invalid()); }
             let number = |name| root.get(name).and_then(|v| v.unsigned()).ok_or_else(invalid);
             let turn = number("turn")?;
             let text = root.get("text").and_then(|v| v.text()).ok_or_else(invalid)?;
-            if turn == 0 || turn == u64::MAX || text.trim().is_empty() ||
+            // Earlier tickets had just a FIFO turn number.
+            let lane = match root.get("lane") {
+                None => Lane::FollowUp,
+                Some(value) => value.text().as_deref().and_then(Lane::parse).ok_or_else(invalid)?,
+            };
+            let slot = if root.get("slot").is_some() { number("slot")? } else { turn };
+            if turn == 0 || slot < turn || slot == u64::MAX || text.trim().is_empty() ||
                 identity.dev() != number("device")? || identity.ino() != number("inode")? ||
                 root.get("ticket").and_then(|v| v.text()).as_deref() != Some(&ticket) { return Err(invalid()); }
-            let waiting = Waiting { turn, text, ticket };
-            if self.history.users.contains(&waiting.ticket) {
-                self.remove(&waiting)?;
+            if self.history.users.contains(&ticket) {
+                self.remove(&ticket)?;
                 continue;
             }
             if root.get("route").and_then(|v| v.text()).as_deref() != Some(route) {
                 return Err(io::Error::other("waiting prompts require the original provider, model and settings"));
             }
-            queue.push(waiting);
-            if queue.len() > 32 { return Err(invalid()); }
+            if !turns.insert(turn) || !slots.insert(slot) || queue.len() >= 32 { return Err(invalid()); }
+            queue.push(Waiting { turn, text, ticket, lane, slot });
         }
-        queue.sort_by_key(|p| p.turn);
-        if queue.windows(2).any(|pair| pair[0].turn == pair[1].turn) { return Err(invalid()); }
-        Ok(queue.into())
+        if queue.is_empty() {
+            self.remove("layout")?;
+            return Ok((VecDeque::new(), false));
+        }
+        queue.sort_by_key(|p| {
+            let key = p.key();
+            (p.lane == Lane::FollowUp, order.iter().position(|k| *k == key).unwrap_or(order.len()), p.slot)
+        });
+        Ok((queue.into(), parked))
+    }
+
+    fn publish(&self, name: &str, body: &str, replace: bool) -> io::Result<()> {
+        let folder = self.folder()?;
+        private_dir(&folder)?;
+        let stage = self.lease.scratch("codedive-waiting.new")?;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage)?;
+        let target = folder.join(name);
+        let result = (|| {
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            let directory = File::open(&folder)?;
+            self.lease.check()?;
+            if !replace && target.try_exists()? { return Err(invalid()); }
+            fs::rename(&stage, &target)?;
+            if let Err(e) = directory.sync_all() {
+                if !replace {
+                    fs::remove_file(&target)?;
+                    directory.sync_all()?;
+                }
+                return Err(e);
+            }
+            Ok(())
+        })();
+        if result.is_err() { let _ = fs::remove_file(stage); }
+        result
+    }
+
+    fn save_ticket(&self, route: &str, item: Waiting, replace: bool) -> io::Result<Waiting> {
+        let meta = self.file.metadata()?;
+        let body = format!(concat!("{{\"turn\":{},\"ticket\":{},\"route\":{},",
+            "\"device\":{},\"inode\":{},\"lane\":\"{}\",\"slot\":{},\"text\":{}}}\n"),
+            item.turn, quote(&item.ticket), quote(route), meta.dev(), meta.ino(),
+            item.lane.name(), item.slot, quote(&item.text));
+        self.publish(&item.ticket, &body, replace)?;
+        Ok(item)
     }
 }
 
 impl Transcript {
     fn durable(&self) -> io::Result<&Session> { self.saved.as_ref().ok_or_else(invalid) }
 
-    pub fn waiting(&self, route: &str) -> io::Result<VecDeque<Waiting>> {
+    pub fn restore_queue(&self, route: &str) -> io::Result<(VecDeque<Waiting>, bool)> {
         self.durable()?.load(route)
     }
 
-    pub fn enqueue(&self, route: &str, turn: u64, text: String) -> io::Result<Waiting> {
+    pub fn layout(&self, queue: &VecDeque<Waiting>, parked: bool) -> io::Result<()> {
         let log = self.durable()?;
-        let ticket = nonce()?;
-        let folder = log.folder()?;
-        private_dir(&folder)?;
-        let meta = log.file.metadata()?;
-        let body = format!(concat!("{{\"turn\":{},\"ticket\":{},\"route\":{},",
-                                   "\"device\":{},\"inode\":{},\"text\":{}}}\n"),
-                           turn, quote(&ticket), quote(route), meta.dev(), meta.ino(), quote(&text));
-        let stage = log.lease.scratch("codedive-waiting.new")?;
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage)?;
-        let target = folder.join(&ticket);
-        let result = (|| {
-            file.write_all(body.as_bytes())?;
-            file.sync_all()?;
-            let directory = File::open(&folder)?;
-            log.lease.check()?;
-            if target.try_exists()? { return Err(invalid()); }
-            fs::rename(&stage, &target)?;
-            if let Err(e) = directory.sync_all() {
-                fs::remove_file(&target)?;
-                directory.sync_all()?;
-                return Err(e);
-            }
-            Ok(Waiting { turn, text, ticket })
-        })();
-        if result.is_err() { let _ = fs::remove_file(stage); }
-        result
+        if queue.is_empty() { return log.remove("layout"); }
+        let ids = queue.iter().map(|item| quote(&item.key())).collect::<Vec<_>>();
+        log.publish("layout", &format!("{{\"parked\":{},\"order\":[{}]}}\n", parked, ids.join(",")), true)
     }
 
-    pub fn forget(&self, waiting: &Waiting) -> io::Result<()> { self.durable()?.remove(waiting) }
+    pub fn queue_prompt(&self, route: &str, turn: u64, text: String, lane: Lane) -> io::Result<Waiting> {
+        self.durable()?.save_ticket(route, Waiting { turn, text, lane, slot: turn, ticket: nonce()? }, false)
+    }
 
-    pub fn promote(&mut self, waiting: &Waiting) -> io::Result<()> {
+    pub fn revise(&self, route: &str, item: &Waiting, text: String, lane: Lane, next: u64) -> io::Result<Waiting> {
+        let slot = if lane == item.lane { item.slot } else { next };
+        if slot < item.slot || slot == u64::MAX || text.trim().is_empty() { return Err(invalid()); }
+        self.durable()?.save_ticket(route, Waiting {
+            turn: item.turn, ticket: item.ticket.clone(), text, lane, slot,
+        }, true)
+    }
+
+    pub fn forget(&self, waiting: &Waiting) -> io::Result<()> { self.durable()?.remove(&waiting.ticket) }
+
+    /// Write a whole lane prefix with one sync. Each user row has its own
+    /// ticket and parent, so even a torn batch cannot replay a complete row.
+    pub fn promote_group(&mut self, group: &[Waiting]) -> io::Result<()> {
         let log = self.saved.as_mut().ok_or_else(invalid)?;
-        if log.history.users.contains(&waiting.ticket) { return Err(invalid()); }
-        log.admit_ticket(&quote(&waiting.text), Some(&waiting.ticket))
+        let mut ids = BTreeSet::new();
+        let mut parent = log.history.parent.as_deref();
+        let mut data = String::new();
+        for item in group {
+            if log.history.users.contains(&item.ticket) || !ids.insert(item.ticket.as_str()) { return Err(invalid()); }
+            let entry = rows::user_ticket(parent, &quote(&item.text), Some(&item.ticket))?;
+            data.push_str(&entry.data);
+            parent = Some(&item.ticket);
+        }
+        let id = group.last().ok_or_else(invalid)?.ticket.clone();
+        log.commit_users(crate::log::Pending { id, data })
+    }
+
+    pub fn waiting(&self, route: &str) -> io::Result<VecDeque<Waiting>> { Ok(self.restore_queue(route)?.0) }
+
+    pub fn enqueue(&self, route: &str, turn: u64, text: String) -> io::Result<Waiting> {
+        self.queue_prompt(route, turn, text, Lane::FollowUp)
+    }
+
+    pub fn promote(&mut self, item: &Waiting) -> io::Result<()> {
+        self.promote_group(std::slice::from_ref(item))
     }
 }

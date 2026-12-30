@@ -1,0 +1,205 @@
+//! One ordered queue, two delivery lanes. Selection never consumes a
+//! prompt until its journal ticket has committed.
+
+use crate::config;
+use codedive_json::{Kind, Value, quote};
+use codedive_session::{Lane, Waiting};
+use std::collections::VecDeque;
+use std::io;
+
+fn bad() -> io::Error { io::Error::other("invalid session command") }
+
+pub struct Modes {
+    steering: bool,
+    follow: bool,
+}
+
+fn all(mode: &str) -> io::Result<bool> {
+    match mode {
+        "all" => Ok(true),
+        "one-at-a-time" => Ok(false),
+        _ => Err(io::Error::other("expected all or one-at-a-time")),
+    }
+}
+
+impl Modes {
+    pub fn read(settings: Value<'_>) -> io::Result<Self> {
+        let mode = |name, default| match config::single(settings, name)? {
+            None => Ok(default),
+            Some(value) => match value.text().as_deref() {
+                Some("oneAtATime") => Ok(false),
+                Some(v) => all(v),
+                None => Err(bad()),
+            },
+        };
+        Ok(Self { steering: mode("steeringMode", true)?, follow: mode("followUpMode", false)? })
+    }
+
+    pub fn set(&mut self, lane: Lane, together: bool) {
+        match lane { Lane::Steering => self.steering = together, Lane::FollowUp => self.follow = together }
+    }
+
+    pub fn count(&self, queue: &VecDeque<Waiting>, send: Option<u64>) -> usize {
+        let Some(head) = queue.front() else { return 0; };
+        match head.lane {
+            Lane::Steering if self.steering => queue.iter().take_while(|p| p.lane == Lane::Steering).count(),
+            Lane::Steering => queue.iter().take_while(|p| p.lane == Lane::Steering &&
+                send.is_some_and(|n| p.serial() < n)).count().max(1),
+            Lane::FollowUp if self.follow => queue.len(),
+            _ => 1,
+        }
+    }
+}
+
+pub fn preview(queue: &VecDeque<Waiting>, parked: bool) -> String {
+    let items = |lane| {
+        queue.iter().filter(|p| p.lane == lane)
+            .map(|p| format!("{{\"turn\":{},\"text\":{}}}", p.turn, quote(&p.text)))
+            .collect::<Vec<_>>().join(",")
+    };
+    format!("{{\"steering\":[{}],\"followUp\":[{}],\"parked\":{}}}",
+        items(Lane::Steering), items(Lane::FollowUp), parked)
+}
+
+pub enum Change { Replace(String, Lane), Delete, Move(bool) }
+
+pub struct Edit {
+    lane: Lane,
+    index: usize,
+    turn: Option<u64>,
+    expected: String,
+    pub change: Change,
+}
+
+impl Edit {
+    pub fn locate(&self, queue: &VecDeque<Waiting>) -> Option<usize> {
+        let (at, item) = queue.iter().enumerate().filter(|(_, p)| p.lane == self.lane).nth(self.index)?;
+        (item.text == self.expected && self.turn.is_none_or(|id| item.turn == id)).then_some(at)
+    }
+}
+
+pub enum Stop { Cancel(u64), Abort, Send }
+
+pub enum Command {
+    Prompt { text: String, lane: Lane, require_busy: bool, queue: bool },
+    Stop(Stop, Option<u64>),
+    GetQueue, Edit(Edit), Resume, Mode(Lane, bool),
+    Model(String), Shutdown,
+}
+
+// Never let a repeated field select a different command, lane or target.
+fn fields(object: Value<'_>, names: &[&str]) -> io::Result<()> {
+    if object.kind() != Kind::Object { return Err(bad()); }
+    let mut seen = 0usize;
+    for (key, _) in object.members() {
+        let index = names.iter().position(|name| *name == key)
+            .ok_or_else(|| io::Error::other("unknown command field"))?;
+        let bit = 1usize << index;
+        if seen & bit != 0 { return Err(io::Error::other("duplicate command field")); }
+        seen |= bit;
+    }
+    Ok(())
+}
+
+fn text(object: Value<'_>, key: &str) -> io::Result<String> {
+    object.get(key).and_then(Value::text).ok_or_else(bad)
+}
+
+fn edit(req: Value<'_>, turn: Option<u64>) -> io::Result<Edit> {
+    fields(req, &["type", "lane", "index", "expectedText", "turn", "mutation"])?;
+    let lane = Lane::parse(&text(req, "lane")?).ok_or_else(bad)?;
+    let index = req.get("index").and_then(Value::unsigned)
+        .and_then(|n| usize::try_from(n).ok()).ok_or_else(bad)?;
+    let op = req.get("mutation").ok_or_else(bad)?;
+    let change = match text(op, "type")?.as_str() {
+        "delete" => { fields(op, &["type"])?; Change::Delete }
+        "replace" => {
+            fields(op, &["type", "text", "lane"])?;
+            let target = if op.get("lane").is_some() { Lane::parse(&text(op, "lane")?).ok_or_else(bad)? } else { lane };
+            let value = text(op, "text")?;
+            if value.trim().is_empty() { return Err(bad()); }
+            Change::Replace(value, target)
+        }
+        "move" => {
+            fields(op, &["type", "direction"])?;
+            match op.get("direction").map(|v| v.raw()) {
+                Some("-1") => Change::Move(false),
+                Some("1") => Change::Move(true),
+                _ => return Err(bad()),
+            }
+        }
+        _ => return Err(bad()),
+    };
+    Ok(Edit { lane, index, turn, expected: text(req, "expectedText")?, change })
+}
+
+pub fn parse(req: Value<'_>) -> io::Result<Command> {
+    let name = text(req, "type")?;
+    let turn = req.get("turn").map(|v| v.unsigned().ok_or_else(bad)).transpose()?;
+    let flag = |key| req.get(key).map(|v| v.boolean().ok_or_else(bad)).transpose();
+    let command = match name.as_str() {
+        "prompt" | "steer" | "follow_up" => {
+            fields(req, &["type", "text", "message", "streamingBehavior", "requireBusy", "queueIfBusy"])?;
+            if req.get("text").is_some() && req.get("message").is_some() { return Err(bad()); }
+            let value = req.get("text").or_else(|| req.get("message")).and_then(Value::text)
+                .filter(|s| !s.trim().is_empty()).ok_or_else(|| io::Error::other("empty prompt"))?;
+            let lane = match (name.as_str(), req.get("streamingBehavior")) {
+                ("steer", None) => Lane::Steering,
+                (_, None) => Lane::FollowUp,
+                ("prompt", Some(v)) => match v.text().as_deref() {
+                    Some("steer") => Lane::Steering,
+                    Some("followUp") => Lane::FollowUp,
+                    _ => return Err(bad()),
+                },
+                _ => return Err(bad()),
+            };
+            Command::Prompt { text: value, lane, require_busy: flag("requireBusy")?.unwrap_or(false),
+                              queue: flag("queueIfBusy")?.unwrap_or(true) }
+        }
+        "cancel" | "abort" | "abort_and_send_queued" => {
+            fields(req, &["type", "turn"])?;
+            let mode = match name.as_str() {
+                "cancel" => Stop::Cancel(turn.ok_or_else(|| io::Error::other("cancel requires a turn number"))?),
+                "abort" => Stop::Abort,
+                _ => Stop::Send,
+            };
+            Command::Stop(mode, turn)
+        }
+        "mutate_queued_message" => Command::Edit(edit(req, turn)?),
+        "set_steering_mode" | "set_follow_up_mode" => {
+            fields(req, &["type", "mode"])?;
+            let lane = if name == "set_steering_mode" { Lane::Steering } else { Lane::FollowUp };
+            Command::Mode(lane, all(&text(req, "mode")?)?)
+        }
+        "model" => { fields(req, &["type", "model"])?; Command::Model(text(req, "model")?) }
+        other => {
+            fields(req, &["type"])?;
+            match other {
+                "get_queue" => Command::GetQueue,
+                "resume_queue" => Command::Resume,
+                "shutdown" => Command::Shutdown,
+                _ => return Err(io::Error::other("unknown session command")),
+            }
+        }
+    };
+    Ok(command)
+}
+
+#[test]
+fn reject_conflicting_queue_targets_and_invalid_modes() {
+    use codedive_json::Document;
+    for raw in [
+        r#"{"type":"prompt","text":"one","message":"two"}"#,
+        r#"{"type":"prompt","text":"one","streamingBehavior":"steering"}"#,
+        r#"{"type":"prompt","text":"one","queueIfBusy":7}"#,
+        r#"{"type":"cancel","turn":1,"turn":2}"#,
+        r#"{"type":"abort","turn":-1}"#,
+        r#"{"type":"mutate_queued_message","lane":"steering","index":0,"expectedText":"x","mutation":{"type":"delete","type":"replace"}}"#,
+        r#"{"type":"set_steering_mode","mode":"oneAtATime"}"#,
+    ] {
+        assert!(parse(Document::parse(raw).unwrap().root()).is_err(), "{}", raw);
+    }
+    let doc = Document::parse(r#"{"steeringMode":"oneAtATime","followUpMode":"all"}"#).unwrap();
+    let modes = Modes::read(doc.root()).unwrap();
+    assert!(!modes.steering && modes.follow);
+}

@@ -1,8 +1,8 @@
 //! The launcher supervises the tty and observes the manager. The foreground
 //! screen connects directly to its session, so manager loss cannot end a turn.
 
-use crate::{catalog, config, door, registry, viewport::View};
-use codedive_json::{Document, Value, quote};
+use crate::{catalog, config, door, registry, viewport::{Lane, Queue, Queued, View}};
+use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::{guard, service, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
 use std::collections::VecDeque;
@@ -170,17 +170,58 @@ impl Link {
     }
 }
 
+fn queue_field(value: Value<'_>, lane: Lane) -> io::Result<Vec<Queued>> {
+    let rows = value.get(lane.name()).filter(|row| row.kind() == Kind::Array).ok_or_else(bad)?;
+    rows.items().map(|row| {
+        let turn = row.get("turn").and_then(Value::unsigned).filter(|id| *id != 0).ok_or_else(bad)?;
+        Ok(Queued { turn, text: string(row, "text").ok_or_else(bad)? })
+    }).collect()
+}
+
+fn decode_queue(value: Value<'_>) -> io::Result<Queue> {
+    Ok(Queue {
+        steering: queue_field(value, Lane::Steering)?,
+        follow_up: queue_field(value, Lane::FollowUp)?,
+        parked: value.get("parked").and_then(Value::boolean).ok_or_else(bad)?,
+    })
+}
+
+struct QueueEdit {
+    lane: Lane,
+    index: usize,
+    turn: u64,
+    expected: String,
+    draft: Editor,
+}
+
+impl QueueEdit {
+    fn mutation(&self, change: &str) -> String {
+        format!(concat!("{{\"type\":\"mutate_queued_message\",\"turn\":{},\"lane\":\"{}\",",
+                        "\"index\":{},\"expectedText\":{},\"mutation\":{}}}"),
+                self.turn, self.lane.name(), self.index, quote(&self.expected), change)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply { Prompt, Mutation, Abort(u64) }
+
+struct Pending { reply: Reply, body: String }
+
 struct Ui {
     root: PathBuf,
     report: bool,
     route: Option<Document>,
     view: View,
     draft: Editor,
-    pending: bool,
+    edit: Option<QueueEdit>,
+    pending: Option<Pending>,
+    replies: VecDeque<Reply>,
     deadline: Option<Instant>,
     keys: VecDeque<Action>,
+    sequence: Option<u64>,
     turn: u64,
-    stop: bool,
+    stop: Option<u64>,
+    abort_requested: Option<u64>,
     quit: bool,
     dirty: bool,
 }
@@ -188,18 +229,20 @@ struct Ui {
 impl Ui {
     fn new(root: PathBuf, report: bool) -> Self {
         Self {
-            root, report, route: None, view: View::default(), draft: Editor::new(), pending: false, deadline: None,
-            keys: VecDeque::new(), turn: 0, stop: false, quit: false, dirty: true,
+            root, report, route: None, view: View::default(), draft: Editor::new(), edit: None, pending: None,
+            replies: VecDeque::new(), deadline: None, keys: VecDeque::new(), sequence: None,
+            turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
     }
 
     fn refused(&mut self, why: String) {
         self.view.notice = format!("refused: {}", why);
-        self.deadline = None;
-        self.pending = false;
         // Do not run any later line of an unmarked paste against a
         // rejected prompt. Keep the first draft available for editing.
-        self.keys.clear();
+        if self.pending.as_ref().is_some_and(|pending| pending.reply == Reply::Prompt) {
+            self.keys.clear();
+        }
+        self.clear_pending();
         self.dirty = true;
     }
 
@@ -207,16 +250,54 @@ impl Ui {
         self.view.notice = reason;
         self.view.running = false;
         self.view.detached = true;
-        self.deadline = None;
-        self.pending = false;
-        self.keys.clear();
+        self.clear_pending();
+        self.replies.clear();
+        self.stop = None;
+        self.abort_requested = None;
+        // Keep typeahead editable. Never run a buffered submission after
+        // losing the connection and its outstanding receipts.
+        self.keys.retain(|key| !matches!(key, Action::Enter | Action::FollowUp |
+            Action::QueuePrev | Action::QueueNext | Action::QueueMove(_) |
+            Action::Stop | Action::Interrupt | Action::Quit));
         self.dirty = true;
     }
 
+    fn clear_pending(&mut self) {
+        self.deadline = None;
+        self.pending = None;
+    }
+
+    fn set_queue(&mut self, event: Value<'_>) -> io::Result<()> {
+        self.view.queue = match event.get("queue") {
+            Some(value) => decode_queue(value)?,
+            None => Queue::default(),
+        };
+        self.view.queued = event.get("queued").and_then(Value::unsigned).unwrap_or(self.view.queue.len() as u64);
+        Ok(())
+    }
+
+    fn take_reply(&mut self, reply: Reply) -> bool {
+        if self.replies.front().copied() != Some(reply) { return false; }
+        self.replies.pop_front();
+        true
+    }
+
     fn event(&mut self, event: Value<'_>) -> io::Result<()> {
-        self.dirty = true;
+        let kind = string(event, "type");
+        let sequence = event.get("seq").and_then(Value::unsigned);
+        if event.get("seq").is_some() && sequence.is_none() { return Err(bad()); }
+        if kind.as_deref() == Some("queue_update") && (sequence.is_none() || event.get("queue").is_none()) {
+            return Err(bad());
+        }
+        if let Some(seq) = sequence {
+            if self.sequence.is_some_and(|last| seq < last || (seq == last && kind.as_deref() != Some("snapshot"))) {
+                return Ok(());
+            }
+            self.sequence = Some(seq);
+        }
         let turn = event.get("turn").and_then(Value::unsigned).unwrap_or(0);
-        match string(event, "type").as_deref() {
+        self.dirty = true;
+        match kind.as_deref() {
             Some("snapshot") => {
                 if let Some(required) = &self.route {
                     if required.root().len() != 0 {
@@ -241,6 +322,7 @@ impl Ui {
                 self.view.ready = true;
                 self.view.running = string(event, "state").as_deref() != Some("idle");
                 self.turn = turn;
+                self.set_queue(event)?;
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
                 self.view.scroll.begin(&self.view.prompt, true);
                 self.view.tokens = event.get("tokens").and_then(Value::unsigned);
@@ -254,21 +336,37 @@ impl Ui {
                     self.view.notice = warning;
                 } else if let Some(error) = string(event, "lastError") {
                     self.view.notice = format!("incomplete: {}", error);
+                    self.view.scroll.append("notice", "[incomplete]\n");
                 }
             }
-            Some("accepted" | "queued") if self.pending => {
-                self.pending = false;
-                self.deadline = None;
+            Some("queue_update") => self.set_queue(event)?,
+            Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Prompt) => {
+                self.clear_pending();
                 self.draft.acknowledge();
                 self.view.notice.clear();
+            }
+            Some("mutation") if sequence.is_none() && self.take_reply(Reply::Mutation) => {
+                let status = event.get("data").and_then(|data| string(data, "status"));
+                self.clear_pending();
+                match status.as_deref() {
+                    Some("applied") => { self.close_edit(); self.view.notice.clear(); }
+                    Some("rejected") => self.view.notice = String::from("queue edit rejected"),
+                    _ => return Err(bad()),
+                }
+            }
+            Some("cancelling") if sequence.is_none() => {
+                if let Some(Reply::Abort(expected)) = self.replies.front().copied() {
+                    if turn == 0 || turn == expected { self.replies.pop_front(); }
+                }
             }
             Some("start") => {
                 self.view.preview.clear();
                 self.turn = turn;
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
                 self.view.scroll.begin(&self.view.prompt, false);
-                self.view.notice.clear();
+                if self.edit.is_none() && self.pending.is_none() { self.view.notice.clear(); }
                 self.view.running = true;
+                self.abort_requested = None;
             }
             Some("delta") => {
                 if let Some(piece) = string(event, "text") { self.view.scroll.append("answer", &piece); }
@@ -299,17 +397,28 @@ impl Ui {
                 let label = if error { "Tool error" } else { "Result" };
                 self.view.scroll.append("result", &format!("{} · {}\n", label, message));
             }
-            Some("done") => {
+            Some("done") if turn == self.turn => {
                 self.view.preview.clear();
                 self.view.running = false;
                 self.view.tokens = event.get("tokens").and_then(Value::unsigned);
                 if let Some(error) = string(event, "error") {
                     self.view.notice = format!("incomplete: {}", error);
+                    self.view.scroll.append("notice", "[incomplete]\n");
                 } else if event.get("truncated").and_then(Value::boolean) == Some(true) {
                     self.view.notice = String::from("cut at token limit");
                 }
             }
-            Some("error") => self.refused(string(event, "message").unwrap_or_else(|| String::from("session error"))),
+            Some("error") => {
+                let reason = string(event, "message").unwrap_or_else(|| String::from("session error"));
+                match if sequence.is_none() { self.replies.pop_front() } else { None } {
+                    Some(Reply::Prompt | Reply::Mutation) => self.refused(reason),
+                    Some(Reply::Abort(turn)) => {
+                        if self.abort_requested == Some(turn) { self.abort_requested = None; }
+                        self.view.notice = format!("refused: {}", reason);
+                    }
+                    None => self.view.notice = format!("refused: {}", reason),
+                }
+            }
             Some("refused" | "warning") => {
                 self.view.notice = string(event, "message").unwrap_or_default();
             }
@@ -324,45 +433,121 @@ impl Ui {
         self.apply();
     }
 
+    fn close_edit(&mut self) {
+        self.edit = None;
+        self.view.queue_edit = None;
+    }
+
+    fn browse(&mut self, up: bool) {
+        let count = self.view.queue.len();
+        if count == 0 { return; }
+        let old = self.edit.as_ref().and_then(|edit| self.view.queue.position(edit.turn));
+        let index = match (old, up) {
+            (Some(at), true) => at.saturating_sub(1),
+            (Some(at), false) => (at + 1).min(count - 1),
+            (None, true) => count - 1,
+            (None, false) => 0,
+        };
+        if old == Some(index) { return; }
+        if self.edit.as_ref().is_some_and(|edit| edit.draft.text() != edit.expected.as_str()) {
+            self.view.notice = String::from("apply the queue edit or press Esc");
+            return;
+        }
+        if let Some((lane, index, row)) = self.view.queue.at(index) {
+            self.edit = Some(QueueEdit { lane, index, turn: row.turn, expected: row.text.clone(),
+                draft: Editor::with_text(row.text.clone()) });
+            self.view.queue_edit = Some(row.turn);
+            self.view.notice.clear();
+        }
+    }
+
+    fn prepare(&mut self, reply: Reply, body: String) {
+        if self.view.detached {
+            self.keys.clear();
+            if self.view.notice.is_empty() {
+                self.refused(String::from("session is offline, reconnect to check its state"));
+            }
+            return;
+        }
+        self.pending = Some(Pending { reply, body });
+        if self.pending.as_ref().is_some_and(|pending| pending.body.len() >= 128 * 1024) {
+            self.refused(String::from("request exceeds 128 KiB"));
+        } else {
+            self.view.notice = String::from("sending");
+        }
+    }
+
+    fn submit(&mut self, lane: Lane) {
+        if let Some(edit) = &self.edit {
+            let text = edit.draft.text();
+            let change = if text.trim().is_empty() { String::from(r#"{"type":"delete"}"#) } else {
+                format!("{{\"type\":\"replace\",\"text\":{},\"lane\":\"{}\"}}", quote(text), lane.name())
+            };
+            self.prepare(Reply::Mutation, edit.mutation(&change));
+        } else if !self.draft.text().trim().is_empty() {
+            let mode = match lane { Lane::Steering => "steer", Lane::FollowUp => "followUp" };
+            let body = format!("{{\"type\":\"prompt\",\"text\":{},\"streamingBehavior\":\"{}\"}}",
+                               quote(self.draft.text()), mode);
+            self.prepare(Reply::Prompt, body);
+        }
+    }
+
+    fn move_queue(&mut self, direction: i32) {
+        let Some(edit) = &self.edit else { return; };
+        if edit.draft.text() != edit.expected.as_str() {
+            self.view.notice = String::from("apply the queue edit or press Esc");
+            return;
+        }
+        let change = format!("{{\"type\":\"move\",\"direction\":{}}}", direction);
+        self.prepare(Reply::Mutation, edit.mutation(&change));
+    }
+
+    fn abort(&mut self) {
+        if self.view.running && self.turn != 0 && self.abort_requested != Some(self.turn) {
+            self.stop = Some(self.turn);
+            self.abort_requested = Some(self.turn);
+        }
+    }
+
+    fn next_key(&mut self) -> Option<Action> {
+        if self.pending.is_none() { return self.keys.pop_front(); }
+        let index = self.keys.iter().position(|key| matches!(key, Action::Stop | Action::Interrupt))?;
+        self.keys.remove(index)
+    }
+
     fn apply(&mut self) {
-        while !self.pending {
-            let Some(key) = self.keys.pop_front() else { break; };
+        while let Some(key) = self.next_key() {
             self.dirty = true;
             match key {
-                Action::Quit if self.draft.text().is_empty() => { self.quit = true; return; }
-                Action::Stop => self.stop = self.view.running,
+                Action::Quit if self.edit.is_none() && self.draft.text().is_empty() => { self.quit = true; return; }
+                Action::Stop if self.edit.is_some() => { self.close_edit(); self.view.notice.clear(); }
+                Action::Stop => self.abort(),
+                Action::Interrupt if self.view.running => self.abort(),
+                Action::Interrupt if self.pending.is_none() && self.edit.is_none()
+                    && self.draft.text().is_empty() => { self.quit = true; return; }
+                Action::Interrupt => {}
+                Action::QueuePrev => self.browse(true),
+                Action::QueueNext => self.browse(false),
+                Action::QueueMove(direction) => self.move_queue(direction),
                 Action::PageUp => self.view.scroll.page(true),
                 Action::PageDown => self.view.scroll.page(false),
-                Action::Enter | Action::FollowUp => {
-                    if self.draft.text().trim().is_empty() { continue; }
-                    if self.view.detached {
-                        // The manager can refuse before the queued Enter is
-                        // read. Keep the actual cause and the editable draft.
-                        self.keys.clear();
-                        if self.view.notice.is_empty() {
-                            self.refused(String::from("session is offline, reconnect to check its state"));
-                        }
-                    } else {
-                        self.pending = true;
-                        self.view.notice = String::from("sending");
-                    }
-                }
-                _ => { self.draft.apply(key); }
+                Action::Enter => self.submit(Lane::Steering),
+                Action::FollowUp => self.submit(Lane::FollowUp),
+                _ => if let Some(edit) = self.edit.as_mut() { edit.draft.apply(key); }
+                     else { self.draft.apply(key); },
             }
         }
     }
 
     fn send(&mut self, link: &mut Link) -> io::Result<()> {
-        if self.stop {
-            self.stop = false;
-            link.send(&format!("{{\"type\":\"cancel\",\"turn\":{}}}", self.turn))?;
+        if let Some(turn) = self.stop.take() {
+            link.send(&format!("{{\"type\":\"abort_and_send_queued\",\"turn\":{}}}", turn))?;
+            self.replies.push_back(Reply::Abort(turn));
         }
-        if self.view.ready && self.pending && self.deadline.is_none() {
-            let prompt = self.draft.text();
-            let text = format!("{{\"type\":\"prompt\",\"text\":{}}}", quote(prompt));
-            if text.len() >= 128 * 1024 { self.refused(String::from("prompt exceeds 128 KiB")); }
-            else {
-                link.send(&text)?;
+        if self.view.ready && self.deadline.is_none() {
+            if let Some(pending) = &self.pending {
+                link.send(&pending.body)?;
+                self.replies.push_back(pending.reply);
                 self.deadline = Some(Instant::now() + INPUT_ACK);
             }
         }
@@ -413,9 +598,7 @@ impl Tty {
                 self.bytes.clear();
                 self.offset = 0;
                 ui.dirty = true;
-            } else if ui.view.running {
-                ui.stop = true;
-            } else if ui.draft.text().is_empty() { ui.quit = true; }
+            } else { ui.actions(vec![Action::Interrupt]); }
         }
         ui.actions(self.decoder.feed(&bytes[start..count]));
         self.escape = self.decoder.awaiting_escape().then(|| Instant::now() + Duration::from_millis(45));
@@ -446,7 +629,8 @@ impl Tty {
             ui.dirty = true;
         }
         if !ui.dirty || !self.bytes.is_empty() || self.next > Instant::now() { return Ok(()); }
-        ui.view.draw(&mut self.render, &mut self.bytes, size, ui.draft.text(), ui.draft.cursor_byte())?;
+        let draft = ui.edit.as_ref().map_or(&ui.draft, |edit| &edit.draft);
+        ui.view.draw(&mut self.render, &mut self.bytes, size, draft.text(), draft.cursor_byte())?;
         self.next = Instant::now() + FRAME;
         ui.dirty = false;
         self.flush()
@@ -522,5 +706,135 @@ pub fn screen(args: &[String]) -> io::Result<()> {
             tty.escape = None;
             ui.actions(tty.decoder.flush());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Action::*;
+
+    fn event(ui: &mut Ui, json: &str) {
+        ui.event(Document::parse(json).unwrap().root()).unwrap();
+    }
+
+    fn running() -> Ui {
+        let mut ui = Ui::new(PathBuf::new(), false);
+        ui.view.ready = true;
+        event(&mut ui, concat!(
+            r#"{"type":"snapshot","seq":5,"turn":9,"state":"running","queued":3,"prompt":"held","queue":{"#,
+            r#""steering":[{"turn":10,"text":"first"},{"turn":11,"text":"second"}],"#,
+            r#""followUp":[{"turn":12,"text":"after"}],"parked":false}}"#,
+        ));
+        ui
+    }
+
+    fn sent(ui: &mut Ui) -> Document {
+        let pending = ui.pending.as_ref().unwrap();
+        ui.replies.push_back(pending.reply);
+        Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn prompt_modes_and_abort_acks_preserve_later_typing() {
+        let mut ui = running();
+        ui.actions(vec![Paste("first prompt".to_string()), Enter]);
+        let request = sent(&mut ui);
+        assert_eq!(string(request.root(), "streamingBehavior").as_deref(), Some("steer"));
+        assert_eq!(string(request.root(), "text").as_deref(), Some("first prompt"));
+        ui.actions(vec![Paste("typed ahead".to_string()), Interrupt]);
+        assert_eq!(ui.stop.take(), Some(9));
+        assert_eq!(ui.draft.text(), "first prompt");
+        ui.replies.push_back(Reply::Abort(9));
+        event(&mut ui, r#"{"type":"queued","turn":13}"#);
+        event(&mut ui, r#"{"type":"cancelling","turn":9}"#);
+        ui.apply();
+        assert_eq!(ui.draft.text(), "typed ahead");
+        ui.actions(vec![FollowUp]);
+        let request = sent(&mut ui);
+        assert_eq!(string(request.root(), "streamingBehavior").as_deref(), Some("followUp"));
+        assert_eq!(string(request.root(), "text").as_deref(), Some("typed ahead"));
+    }
+
+    #[test]
+    fn stale_edit_keeps_input_and_esc_restores_the_original_cursor() {
+        let mut ui = running();
+        ui.actions(vec![Paste("saved draft".to_string()), Left, QueuePrev, Char('!'), Enter]);
+        let request = sent(&mut ui);
+        let frame = request.root();
+        assert_eq!(frame.get("turn").and_then(Value::unsigned), Some(12));
+        assert_eq!(frame.get("index").and_then(Value::unsigned), Some(0));
+        assert_eq!(string(frame, "lane").as_deref(), Some("followUp"));
+        assert_eq!(string(frame, "expectedText").as_deref(), Some("after"));
+        let change = frame.get("mutation").unwrap();
+        assert_eq!(string(change, "type").as_deref(), Some("replace"));
+        assert_eq!(string(change, "lane").as_deref(), Some("steering"));
+        assert_eq!(string(change, "text").as_deref(), Some("after!"));
+        ui.actions(vec![Paste(" later".to_string())]);
+        event(&mut ui, r#"{"type":"queue_update","seq":7,"turn":12,"queue":{"steering":[],"followUp":[],"parked":true}}"#);
+        event(&mut ui, r#"{"type":"queue_update","seq":6,"turn":12,"queue":{"steering":[],"followUp":[{"turn":12,"text":"stale"}],"parked":false}}"#);
+        event(&mut ui, r#"{"type":"mutation","data":{"status":"rejected"}}"#);
+        ui.apply();
+        assert_eq!(ui.edit.as_ref().unwrap().draft.text(), "after! later");
+        assert_eq!(ui.view.queued, 0);
+        assert!(ui.view.queue.parked);
+        assert_eq!(ui.turn, 9);
+        ui.actions(vec![Stop]);
+        assert!(ui.edit.is_none());
+        assert_eq!(ui.draft.text(), "saved draft");
+        assert_eq!(ui.draft.cursor_byte(), "saved draf".len());
+        assert!(ui.stop.is_none());
+        ui.actions(vec![Stop]);
+        assert_eq!(ui.stop, Some(9));
+    }
+
+    #[test]
+    fn move_and_blank_delete_use_the_captured_lane_position() {
+        let mut ui = running();
+        ui.actions(vec![Paste("draft".to_string()), QueueNext, QueueMove(1)]);
+        let request = sent(&mut ui);
+        let frame = request.root();
+        assert_eq!(frame.get("turn").and_then(Value::unsigned), Some(10));
+        assert_eq!(frame.get("mutation").unwrap().raw(), r#"{"type":"move","direction":1}"#);
+        ui.actions(vec![Char('!')]);
+        event(&mut ui, r#"{"type":"mutation","data":{"status":"applied"}}"#);
+        ui.apply();
+        assert!(ui.edit.is_none());
+        assert_eq!(ui.draft.text(), "draft!");
+
+        ui.actions(vec![QueuePrev, KillStart, FollowUp]);
+        let request = sent(&mut ui);
+        let frame = request.root();
+        assert_eq!(frame.get("turn").and_then(Value::unsigned), Some(12));
+        assert_eq!(string(frame, "expectedText").as_deref(), Some("after"));
+        assert_eq!(frame.get("mutation").unwrap().raw(), r#"{"type":"delete"}"#);
+    }
+
+    #[test]
+    fn cancelled_answer_stays_in_the_transcript_after_the_next_start() {
+        let mut ui = running();
+        event(&mut ui, r#"{"type":"delta","seq":6,"turn":9,"text":"partial answer"}"#);
+        event(&mut ui, r#"{"type":"done","seq":7,"turn":9,"error":"aborted"}"#);
+        event(&mut ui, r#"{"type":"start","seq":8,"turn":10,"prompt":"next instruction"}"#);
+        let (rows, _, _) = ui.view.scroll.visible(80, 24);
+        assert!(rows.iter().any(|text| text == "partial answer"));
+        assert!(rows.iter().any(|text| text == "[incomplete]"));
+        assert!(rows.iter().any(|text| text.contains("next instruction")));
+    }
+
+    #[test]
+    fn abort_refusal_does_not_discard_a_later_pending_prompt() {
+        let mut ui = running();
+        ui.actions(vec![Stop, Paste("pending draft".to_string()), Enter]);
+        assert_eq!(ui.stop.take(), Some(9));
+        ui.replies.push_back(Reply::Abort(9));
+        sent(&mut ui);
+        ui.actions(vec![Paste("later draft".to_string())]);
+        event(&mut ui, r#"{"type":"error","message":"turn already ended"}"#);
+        assert!(ui.pending.is_some());
+        assert_eq!(ui.draft.text(), "pending draft");
+        event(&mut ui, r#"{"type":"accepted","turn":13}"#);
+        ui.apply();
+        assert_eq!(ui.draft.text(), "later draft");
     }
 }
