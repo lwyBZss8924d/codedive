@@ -43,6 +43,17 @@ unsafe extern "C" {
     fn SSL_CTX_set_alpn_select_cb(ctx: Handle, select: Select, arg: Handle);
     fn SSL_get_servername(ssl: Handle, kind: c_int) -> *const c_char;
     fn SSL_accept(ssl: Handle) -> c_int;
+    fn pthread_self() -> c_ulong;
+    fn pthread_kill(thread: c_ulong, signal: c_int) -> c_int;
+}
+
+// Target the polling thread, even in a multithreaded test harness.
+fn resize_during_wait(client: c_ulong) {
+    const SIGWINCH: c_int = 28;
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(unsafe { pthread_kill(client, SIGWINCH) }, 0);
+    }
 }
 
 struct Identity {
@@ -79,7 +90,8 @@ impl Identity {
             let signer = issuer.unwrap_or(&identity);
             assert_eq!(X509_set_issuer_name(cert, X509_get_subject_name(signer.cert)), 1);
             identity.extension(87, if issuer.is_some() { "critical,CA:FALSE" } else { "critical,CA:TRUE" });
-            if !san.is_empty() { identity.extension(85, &format!("DNS:{}", san)); }
+            let kind = if san.parse::<IpAddr>().is_ok() { "IP" } else { "DNS" };
+            if !san.is_empty() { identity.extension(85, &format!("{}:{}", kind, san)); }
             assert!(X509_sign(cert, signer.key, EVP_sha256()) > 0);
             identity
         }
@@ -161,7 +173,8 @@ fn listener() -> TcpListener {
     TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0)).unwrap()
 }
 
-fn serve(listener: TcpListener, ctx: Context, version: c_long, alpn: Alpn) -> Vec<u8> {
+fn serve(listener: TcpListener, ctx: Context, version: c_long, alpn: Alpn, named: bool,
+    respond: impl FnOnce(&mut Stream)) -> Vec<u8> {
     let (socket, _) = listener.accept().unwrap();
     socket.set_read_timeout(Some(LIMIT)).unwrap();
     socket.set_write_timeout(Some(LIMIT)).unwrap();
@@ -178,8 +191,8 @@ fn serve(listener: TcpListener, ctx: Context, version: c_long, alpn: Alpn) -> Ve
         peer.verified = true;
         assert_eq!(SSL_version(ssl) as c_long, version);
         let name = SSL_get_servername(ssl, 0);
-        assert!(!name.is_null());
-        assert_eq!(std::ffi::CStr::from_ptr(name).to_bytes(), HOST.as_bytes());
+        assert_eq!(!name.is_null(), named);
+        if named { assert_eq!(std::ffi::CStr::from_ptr(name).to_bytes(), HOST.as_bytes()); }
         let mut selected = ptr::null();
         let mut n = 0;
         SSL_get0_alpn_selected(ssl, &mut selected, &mut n);
@@ -196,7 +209,7 @@ fn serve(listener: TcpListener, ctx: Context, version: c_long, alpn: Alpn) -> Ve
         if n == 0 { break; }
         received.extend_from_slice(&buf[..n]);
         if received.ends_with(b"\r\n\r\n{}") {
-            peer.write_all(REPLY).unwrap();
+            respond(&mut peer);
             break;
         }
     }
@@ -208,14 +221,17 @@ fn exchange(leaf: &Identity, ctx: Option<&Context>, version: c_long, alpn: Alpn,
     let listener = listener();
     let route = listener.local_addr().unwrap();
     let server = leaf.server(alpn);
-    let thread = thread::spawn(move || serve(listener, server, version, alpn));
     let origin = Origin::new(name).unwrap();
+    let named = !origin.is_address();
+    let thread = thread::spawn(move || serve(listener, server, version, alpn, named,
+        |peer| peer.write_all(REPLY).unwrap()));
     let result = match ctx {
         Some(context) => context.connect(route, &origin, LIMIT),
         None => SystemConnector::new(route).connect_https(&origin, LIMIT),
     };
     let outcome = match result {
         Ok(mut tls) => {
+            assert!(tls.socket.nodelay().unwrap());
             codedive_http::post(&mut tls, name, "/v1/responses", Some("synthetic"), b"{}").unwrap();
             let reply = codedive_http::response::read(&mut tls).unwrap();
             assert_eq!(reply.status, 200);
@@ -228,7 +244,7 @@ fn exchange(leaf: &Identity, ctx: Option<&Context>, version: c_long, alpn: Alpn,
         Err(err) => Err(err),
     };
     let received = thread.join().unwrap();
-    println!("TLS {:x} ALPN {:?} {:?}, {} HTTP bytes", version, alpn, outcome, received.len());
+    println!("TLS {:x} ALPN {:?} {} {:?}, {} HTTP bytes", version, alpn, name, outcome, received.len());
     assert_eq!(outcome, expected);
     if expected.is_err() {
         assert!(received.is_empty());
@@ -236,6 +252,39 @@ fn exchange(leaf: &Identity, ctx: Option<&Context>, version: c_long, alpn: Alpn,
         assert!(received.starts_with(b"POST /v1/responses HTTP/1.1\r\n"));
         assert!(received.windows(33).any(|s| s == b"Authorization: Bearer synthetic\r\n"));
     }
+}
+
+fn long_stream(leaf: &Identity, trusted: &Context) {
+    let listener = listener();
+    let route = listener.local_addr().unwrap();
+    let server = leaf.server(Alpn::None);
+    let client = unsafe { pthread_self() };
+    let thread = thread::spawn(move || serve(listener, server, TLS13, Alpn::None, false, |peer| {
+        peer.write_all(b"HTTP/1.1 200 OK\r\nUpgrade: h2\r\nContent-Type: text/event-stream\r\n\
+            Transfer-Encoding: chunked\r\n\r\n").unwrap();
+        resize_during_wait(client);
+        peer.write_all("9\r\ndata: a\n\n\r\n".repeat(70_000).as_bytes()).unwrap();
+        let last = format!("event: response.completed\ndata: {}\n\n", "z".repeat(1_500_000));
+        write!(peer, "{:x}\r\n{}\r\n0\r\n\r\n", last.len(), last).unwrap();
+    }));
+    let mut tls = trusted.connect(route, &Origin::new("::1").unwrap(), LIMIT).unwrap();
+    codedive_http::post(&mut tls, "::1", "/v1/responses", None, b"{}").unwrap();
+    let response = codedive_http::response::read(&mut tls).unwrap();
+    assert_eq!(response.header("upgrade").unwrap(), b"h2");
+    let mut events = 0;
+    response.events(|event| {
+        if events < 70_000 {
+            assert_eq!(event.data, "a");
+        } else {
+            assert_eq!(event.kind, "response.completed");
+            assert_eq!(event.data, "z".repeat(1_500_000));
+        }
+        events += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(events, 70_001);
+    let request = thread.join().unwrap();
+    assert!(request.starts_with(b"POST /v1/responses HTTP/1.1\r\nHost: [::1]\r\n"));
 }
 
 struct Directory(PathBuf);
@@ -301,6 +350,21 @@ fn row53_private_authority_and_process_cache() {
         let invalid = Identity::issue(Some(&ca), HOST, san, -60, 3600);
         exchange(&invalid, Some(&trusted), TLS13, Alpn::Http, HOST, Err(WrongService));
     }
+    let numbered = Identity::issue(Some(&ca), WRONG, "127.0.0.1", -60, 3600);
+    exchange(&numbered, Some(&trusted), TLS13, Alpn::Http, "127.0.0.1", Ok(()));
+    exchange(&numbered, Some(&plain), TLS13, Alpn::Http, "127.0.0.1", Err(UntrustedCertificate));
+    exchange(&numbered, None, TLS12, Alpn::None, "127.0.0.1",
+        if enabled { Ok(()) } else { Err(UntrustedCertificate) });
+    exchange(&numbered, Some(&trusted), TLS13, Alpn::Http, "127.0.0.2", Err(WrongService));
+    exchange(&numbered, Some(&trusted), TLS13, Alpn::Http, HOST, Err(WrongService));
+    exchange(&leaf, Some(&trusted), TLS13, Alpn::Http, "127.0.0.1", Err(WrongService));
+    let cn_only = Identity::issue(Some(&ca), "127.0.0.1", "", -60, 3600);
+    exchange(&cn_only, Some(&trusted), TLS13, Alpn::Http, "127.0.0.1", Err(WrongService));
+    let v6 = Identity::issue(Some(&ca), WRONG, "::1", -60, 3600);
+    exchange(&v6, Some(&trusted), TLS12, Alpn::None, "0:0:0:0:0:0:0:1", Ok(()));
+    exchange(&v6, Some(&trusted), TLS13, Alpn::Http, "::2", Err(WrongService));
+    exchange(&v6, Some(&plain), TLS13, Alpn::Http, "::2", Err(WrongService));
+    long_stream(&v6, &trusted);
     let mut pem = ca.pem();
     pem.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nbroken\n-----END CERTIFICATE-----\n");
     fs::write(&extra, pem).unwrap();
@@ -325,6 +389,13 @@ fn silent_peer_and_exhausted_budget() {
     let origin = Origin::new(HOST).unwrap();
     let ctx = Context::with_extra_ca(None).unwrap();
     assert!(matches!(ctx.connect(route, &origin, Duration::ZERO), Err(ConnectError::InvalidBudget)));
+    let client = unsafe { pthread_self() };
+    let signals = thread::spawn(move || resize_during_wait(client));
+    let start = Instant::now();
     let result = ctx.connect(route, &origin, Duration::from_millis(100));
+    let elapsed = start.elapsed();
+    signals.join().unwrap();
     assert!(matches!(result, Err(ConnectError::Timeout)));
+    assert!(elapsed >= Duration::from_millis(100));
+    println!("Silent handshake timed out in {} ms", elapsed.as_millis());
 }

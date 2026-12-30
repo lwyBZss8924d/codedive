@@ -38,6 +38,12 @@ unsafe extern "C" {
     fn X509_VERIFY_PARAM_get0_host(param: Handle, index: c_int) -> *const c_char;
     fn X509_STORE_CTX_set_error(store: Handle, error: c_int);
     fn X509_check_host(cert: Handle, name: *const c_char, len: usize, flags: c_uint, matched: *mut *mut c_char) -> c_int;
+    fn X509_VERIFY_PARAM_get1_ip_asc(param: Handle) -> *mut c_char;
+    fn X509_VERIFY_PARAM_set1_ip_asc(param: Handle, address: *const c_char) -> c_int;
+    fn X509_check_ip_asc(cert: Handle, address: *const c_char, flags: c_uint) -> c_int;
+    fn CRYPTO_free(data: Handle, file: *const c_char, line: c_int);
+    fn SSL_get0_param(ssl: Handle) -> Handle;
+    fn BIO_sock_should_retry(result: c_int) -> c_int;
     fn SSL_new(ctx: Handle) -> Handle;
     fn SSL_free(ssl: Handle);
     fn SSL_ctrl(ssl: Handle, op: c_int, arg: c_long, value: Handle) -> c_long;
@@ -82,13 +88,14 @@ const ALWAYS_CHECK_SUBJECT: c_uint = 1;
 const NO_PARTIAL_WILDCARDS: c_uint = 4;
 const NEVER_CHECK_SUBJECT: c_uint = 0x20;
 const HOSTNAME_MISMATCH: c_int = 62;
+const IP_ADDRESS_MISMATCH: c_int = 64;
 const HTTP11: &[u8] = b"\x08http/1.1";
 const WANT_READ: c_int = 2;
 const WANT_WRITE: c_int = 3;
 const ZERO_RETURN: c_int = 6;
 
 // OpenSSL can report issuer failure before checking the leaf identity.
-// Require a DNS SAN even when a matching subject CN is present. Never
+// Require a DNS or IP SAN even when a matching subject CN is present. Never
 // override a failed chain check with success.
 unsafe extern "C" fn verify(ok: c_int, store: Handle) -> c_int {
     unsafe {
@@ -96,9 +103,16 @@ unsafe extern "C" fn verify(ok: c_int, store: Handle) -> c_int {
         let param = X509_STORE_CTX_get0_param(store);
         if leaf.is_null() || param.is_null() { return 0; }
         let host = X509_VERIFY_PARAM_get0_host(param, 0);
-        if host.is_null() || X509_check_host(leaf, host, 0,
-            NEVER_CHECK_SUBJECT | NO_PARTIAL_WILDCARDS, ptr::null_mut()) != 1 {
-            X509_STORE_CTX_set_error(store, HOSTNAME_MISMATCH);
+        let matches = if host.is_null() {
+            let address = X509_VERIFY_PARAM_get1_ip_asc(param);
+            let matches = !address.is_null() && X509_check_ip_asc(leaf, address, 0) == 1;
+            CRYPTO_free(address as Handle, ptr::null(), 0);
+            matches
+        } else {
+            X509_check_host(leaf, host, 0, NEVER_CHECK_SUBJECT | NO_PARTIAL_WILDCARDS, ptr::null_mut()) == 1
+        };
+        if !matches {
+            X509_STORE_CTX_set_error(store, if host.is_null() { IP_ADDRESS_MISMATCH } else { HOSTNAME_MISMATCH });
             return 0;
         }
     }
@@ -193,16 +207,23 @@ impl Context {
             if e.kind() == io::ErrorKind::TimedOut { ConnectError::Timeout } else { ConnectError::Transport }
         })?;
         socket.set_nonblocking(true).map_err(|_| ConnectError::Transport)?;
+        // Avoid delaying the request until the peer acknowledges the handshake.
+        socket.set_nodelay(true).map_err(|_| ConnectError::Transport)?;
         // SSL_new retains a reference to the context.
         let ssl = unsafe { SSL_new(self.0) };
         if ssl.is_null() { return Err(ConnectError::Protocol); }
         let mut stream = Stream { ssl, socket, started, limit, verified: false, eof: false };
         unsafe {
             SSL_set_hostflags(ssl, ALWAYS_CHECK_SUBJECT | NO_PARTIAL_WILDCARDS);
-            if SSL_ctrl(ssl, MIN_VERSION, min, ptr::null_mut()) != 1 ||
+            let identity_set = if origin.is_address() {
+                let param = SSL_get0_param(ssl);
+                !param.is_null() && X509_VERIFY_PARAM_set1_ip_asc(param, name.as_ptr()) == 1
+            } else {
+                SSL_ctrl(ssl, SNI, 0, name.as_ptr() as Handle) == 1 && SSL_set1_host(ssl, name.as_ptr()) == 1
+            };
+            if !identity_set ||
+                SSL_ctrl(ssl, MIN_VERSION, min, ptr::null_mut()) != 1 ||
                 SSL_ctrl(ssl, MAX_VERSION, TLS13, ptr::null_mut()) != 1 ||
-                SSL_ctrl(ssl, SNI, 0, name.as_ptr() as Handle) != 1 ||
-                SSL_set1_host(ssl, name.as_ptr()) != 1 ||
                 SSL_set_alpn_protos(ssl, HTTP11.as_ptr(), HTTP11.len() as c_uint) != 0 ||
                 SSL_set_fd(ssl, stream.socket.as_raw_fd()) != 1 {
                 return Err(ConnectError::Protocol);
@@ -213,8 +234,8 @@ impl Context {
     }
 }
 
-/// The route is supplied by the caller's resolver. Only Origin supplies
-/// the DNS name used for SNI and verification.
+/// The caller supplies the route. Only Origin determines the expected
+/// certificate identity and whether to send DNS SNI.
 pub struct SystemConnector { route: SocketAddr }
 
 impl SystemConnector {
@@ -284,7 +305,8 @@ impl Stream {
             let millis = left.as_millis().min(60000) as c_int;
             let n = poll_one(&mut entry, millis.max(1));
             if n > 0 { return Ok(()); }
-            if n < 0 { return Err(ConnectError::Transport); }
+            // Retry interrupted polls against the original deadline.
+            if n < 0 && unsafe { BIO_sock_should_retry(n) } == 0 { return Err(ConnectError::Transport); }
         }
     }
 
@@ -301,7 +323,7 @@ impl Stream {
                 let verdict = unsafe { SSL_get_verify_result(self.ssl) };
                 return Err(match verdict {
                     0 => ConnectError::Protocol,
-                    n if n == HOSTNAME_MISMATCH as c_long => ConnectError::WrongService,
+                    n if n == HOSTNAME_MISMATCH as c_long || n == IP_ADDRESS_MISMATCH as c_long => ConnectError::WrongService,
                     _ => ConnectError::UntrustedCertificate,
                 });
             }

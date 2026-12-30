@@ -1,16 +1,23 @@
 # HTTPS transport
 
-Pass the configured ASCII DNS name to `Origin::new` and resolve its socket address separately.
+Pass the configured ASCII DNS name or bare IP address to `Origin::new`.
+Resolve the socket address separately. Omit ports, IPv6 brackets and zone IDs
+from the certificate identity.
 `SystemConnector::new(address).connect(&origin, limit)` and the `Connector::connect_https`
 trait method accept TLS 1.2 and 1.3. Use `connect_tls13` for a 1.3-only policy.
 The connector offers HTTP/1.1, accepts peers that omit ALPN and rejects other selections.
 The returned `Stream` implements `Read` and `Write`. See [HTTP streaming](../codedive-http/README.md).
 
-The DNS name supplies both SNI and the expected certificate identity. We require peer
-verification, a valid chain and a DNS SAN match before returning the stream. OpenSSL gets
+All peers must present a valid chain and a matching subject alternative name (SAN).
+For DNS origins the configured name supplies both SNI and the DNS identity. OpenSSL gets
 `SSL_set1_host` with `NO_PARTIAL_WILDCARDS | ALWAYS_CHECK_SUBJECT`. The verification callback
 also [checks the leaf](https://docs.openssl.org/3.0/man3/X509_check_host/) with subject fallback
-disabled. A matching common name cannot rescue a wrong or missing SAN. A mismatch reports
+disabled. A matching common name cannot rescue a wrong or missing SAN.
+For IPv4 and IPv6 literals we set
+[`X509_VERIFY_PARAM_set1_ip_asc`](https://docs.openssl.org/3.0/man3/X509_VERIFY_PARAM_set_flags/)
+on the connection's verification parameters and check the IP SAN. We omit
+[SNI for IP literals](https://www.rfc-editor.org/rfc/rfc6066.html#section-3).
+A mismatch reports
 `WrongService` even with an unknown issuer. Other certificate validation failures report
 `UntrustedCertificate`. There is no early request data, plaintext retry or automatic redirect.
 
@@ -24,8 +31,10 @@ system roots and certificates already added in place. Restart to reload trust.
 
 The same elapsed-time budget covers context acquisition, TCP connect, handshake and all
 stream I/O. Root loading is synchronous. The connector checks the remaining budget before
-dialing. Nonblocking operations wait on the direction OpenSSL requests and retain the
-original slice across retries. After a timeout or fatal I/O failure, discard the stream.
+dialing. TCP_NODELAY keeps a small request from waiting for a handshake acknowledgement.
+Nonblocking operations retain the original slice across retries. A signal interrupting
+`poll` restarts the wait with the remaining time. Discard the stream after a timeout
+or fatal I/O failure.
 
 ## Hosted boundary and tests
 
@@ -42,6 +51,12 @@ The polling adapter uses the native descriptor count width for Linux and macOS.
 public CA certificates to a fresh directory and checks a loopback peer's HTTP bytes.
 It covers both TLS versions with and without ALPN and measures 50 warm context lookups
 with SSL allocation and release. The missing-file and malformed PEM warnings are expected.
+
+The tests use `pthread_kill` to send four window resize signals 20 ms apart
+to the waiting thread during a silent handshake and a long SSE reply. To
+exercise EINTR on Linux, install a native SIGWINCH handler without SA_RESTART
+in the test harness. The default disposition ignores SIGWINCH. The handler
+must stay outside Rattle because its runtime forbids callbacks from a signal handler.
 
 For the process cache check, run the TLS test suite first with default trust and
 then in a new process. The test writes the two PEM files before the first cached
