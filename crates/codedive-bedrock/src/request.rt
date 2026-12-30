@@ -1,0 +1,280 @@
+#![dialect(Rust)]
+
+use super::{API, Auth, Decoder, Error, auth, document, hash, history, object, optional, string, supports, token};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::Message;
+
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub api: String,
+    pub region: String,
+    pub base_url: String,
+    pub reasoning: bool,
+    pub max_tokens: Option<u32>,
+    pub images: bool,
+}
+
+impl Model {
+    pub fn new(id: &str, region: &str) -> Self {
+        Self { id: id.to_string(), name: String::new(), provider: API.to_string(), api: API.to_string(),
+            region: region.to_string(), base_url: String::new(), reasoning: false, max_tokens: None, images: true }
+    }
+
+    pub fn select(config: Value<'_>, provider: &str, id: &str) -> Result<Self, Error> {
+        let entry = object(config, "providers")?.get(provider).ok_or(Error::Invalid("provider"))?;
+        let item = entry.get("models").ok_or(Error::Invalid("models"))?.items()
+            .find(|v| v.get("id").and_then(|x| x.text()).as_deref() == Some(id))
+            .ok_or(Error::Invalid("model"))?;
+        let api = optional(item, "api")?.or(optional(entry, "api")?).ok_or(Error::Invalid("api"))?;
+        if !supports(&api) { return Err(Error::Invalid("api")); }
+        let base = optional(item, "baseUrl")?.or(optional(entry, "baseUrl")?).unwrap_or_default();
+        let host = base.strip_prefix("https://").unwrap_or("").split('/').next().unwrap_or("");
+        let inferred = host.strip_prefix("bedrock-runtime.").or_else(|| host.strip_prefix("bedrock-runtime-fips."))
+            .and_then(|v| v.split_once(".amazonaws.com")).map(|(r,_)| r).unwrap_or("us-east-1");
+        let region = optional(item, "region")?.or(optional(entry, "region")?).unwrap_or_else(|| inferred.to_string());
+        let mut model = Self::new(id, &region);
+        model.api = api;
+        model.provider = provider.to_string();
+        model.base_url = base;
+        model.name = optional(item, "name")?.unwrap_or_default();
+        if let Some(v) = item.get("reasoning") { model.reasoning = v.boolean().ok_or(Error::Invalid("reasoning"))?; }
+        if let Some(v) = super::present(item, "maxTokens") {
+            let max = v.unsigned().and_then(|n| u32::try_from(n).ok()).ok_or(Error::Invalid("maxTokens"))?;
+            model.max_tokens = Some(max);
+        }
+        if let Some(v) = item.get("input") { model.images = v.items().any(|x| x.text().as_deref() == Some("image")); }
+        Ok(model)
+    }
+
+    pub(super) fn claude(&self) -> bool {
+        let id = self.id.to_ascii_lowercase();
+        id.contains("anthropic.claude") || id.contains("anthropic/claude") || self.name.to_ascii_lowercase().contains("claude")
+    }
+
+    pub(super) fn label(&self) -> String {
+        format!("{} {}", self.id, self.name).to_ascii_lowercase().replace([' ','.','_',':','/'], "-")
+    }
+
+    fn target(&self, stream: bool, query: &[(&str,&str)]) -> Result<(String,String), Error> {
+        if !supports(&self.api) || self.provider.trim().is_empty() || self.id.trim().is_empty() ||
+            matches!(self.id.as_str(), "." | "..") { return Err(Error::Invalid("model")); }
+        if self.region.is_empty() || !self.region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return Err(Error::Invalid("region"));
+        }
+        let (host, prefix) = if self.base_url.is_empty() {
+            let suffix = if self.region.starts_with("cn-") { ".cn" } else { "" };
+            (format!("bedrock-runtime.{}.amazonaws.com{}", self.region, suffix), "")
+        } else {
+            let rest = self.base_url.strip_prefix("https://").ok_or(Error::Invalid("baseUrl"))?.trim_end_matches('/');
+            let n = rest.find('/').unwrap_or(rest.len());
+            let (authority, path) = rest.split_at(n);
+            let mut addr = authority.split(':');
+            let domain = addr.next().unwrap_or("");
+            if domain.split('.').any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) ||
+                addr.next().is_some_and(|port| port.parse::<u16>().unwrap_or(0) == 0) || addr.next().is_some() ||
+                path.contains("//") || path.split('/').any(|s| matches!(s, "." | "..")) || auth::encode(path, true) != path {
+                return Err(Error::Invalid("baseUrl"));
+            }
+            (authority.to_ascii_lowercase(), path)
+        };
+        let op = if stream { "converse-stream" } else { "converse" };
+        let mut path = format!("{}/model/{}/{}", prefix, auth::encode(&self.id, false), op);
+        if !query.is_empty() { path.push('?'); path.push_str(&auth::query(query)); }
+        Ok((host, path))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cache { Off, Short, Long }
+
+#[derive(Clone, Copy)]
+pub enum ToolChoice<'a> { Auto, Any, None, Tool(&'a str) }
+
+#[derive(Clone, Copy)]
+pub struct Thinking<'a> {
+    pub effort: &'a str,
+    pub budget_tokens: Option<u32>,
+    pub display: Option<&'a str>,
+}
+
+pub struct Options<'a> {
+    pub stream: bool,
+    pub system: Option<&'a str>,
+    pub cache: Cache,
+    pub force_cache: bool,
+    pub tools: Option<Value<'a>>,
+    pub tool_choice: Option<ToolChoice<'a>>,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub thinking: Option<Thinking<'a>>,
+    pub metadata: Option<Value<'a>>,
+    pub query: &'a [(&'a str, &'a str)],
+}
+
+impl Default for Options<'_> {
+    fn default() -> Self {
+        Self { stream: true, system: None, cache: Cache::Short, force_cache: false, tools: None,
+            tool_choice: None, max_tokens: None, temperature: None, thinking: None, metadata: None, query: &[] }
+    }
+}
+
+pub struct Request<'a> {
+    pub method: &'static str,
+    pub host: String,
+    pub path: String,
+    pub headers: Vec<(String,String)>,
+    pub body: Document,
+    model: &'a Model,
+    auth: Auth<'a>,
+}
+
+impl<'a> Request<'a> {
+    pub fn decoder(&self, timestamp_ms: u64) -> Decoder<'a> {
+        Decoder::new(self.model, timestamp_ms).with_auth(self.auth)
+    }
+}
+
+fn cache_point(model: &str, options: &Options<'_>) -> Option<&'static str> {
+    let supported = if model.contains("claude") {
+        model.contains("-4-") || model.contains("claude-3-7-sonnet") || model.contains("claude-3-5-haiku")
+            || ["opus","sonnet","haiku","fable","mythos"].iter().any(|family| {
+                model.split_once(&format!("claude-{}-", family)).and_then(|(_,s)|
+                    s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()).is_some_and(|n| n >= 5)
+            })
+    } else { std::env::var("AWS_BEDROCK_FORCE_CACHE").as_deref() == Ok("1") };
+    if !options.force_cache && !supported { return None; }
+    match options.cache {
+        Cache::Off => None,
+        Cache::Short => Some(r#"{"cachePoint":{"type":"default"}}"#),
+        Cache::Long => Some(r#"{"cachePoint":{"type":"default","ttl":"1h"}}"#),
+    }
+}
+
+fn tools(opts: &Options<'_>) -> Result<Option<String>, Error> {
+    if matches!(opts.tool_choice, Some(ToolChoice::None)) { return Ok(None); }
+    let mut specs = Vec::new();
+    let mut names = Vec::new();
+    if let Some(list) = opts.tools {
+        if list.kind() != Kind::Array { return Err(Error::Invalid("tools")); }
+        for tool in list.items() {
+            let name = string(tool, "name")?;
+            if !token(&name) || names.contains(&name) { return Err(Error::Invalid("tool name")); }
+            let desc = optional(tool, "description")?.unwrap_or_default();
+            let schema = object(tool, "parameters")?;
+            let mut spec = format!(r#"{{"name":{},"inputSchema":{{"json":{}}}"#, quote(&name), schema.raw());
+            if !desc.is_empty() { spec.push_str(&format!(r#","description":{}"#, quote(&desc))); }
+            spec.push('}');
+            specs.push(format!(r#"{{"toolSpec":{}}}"#, spec));
+            names.push(name);
+        }
+    }
+    let mut fields = vec![format!(r#""tools":[{}]"#, specs.join(","))];
+    let choice = match opts.tool_choice {
+        Some(ToolChoice::Tool(name)) if names.iter().any(|s| s == name) =>
+            Some(format!(r#"{{"tool":{{"name":{}}}}}"#, quote(name))),
+        Some(ToolChoice::Any) if !names.is_empty() => Some(r#"{"any":{}}"#.to_string()),
+        Some(ToolChoice::Auto) => Some(r#"{"auto":{}}"#.to_string()),
+        None => None,
+        _ => return Err(Error::Invalid("tool choice")),
+    };
+    if specs.is_empty() { return Ok(None); }
+    if let Some(value) = choice { fields.push(format!(r#""toolChoice":{}"#, value)); }
+    Ok(Some(format!(r#""toolConfig":{{{}}}"#, fields.join(","))))
+}
+
+fn inference(fields: &mut Vec<String>, model: &Model, opts: &Options<'_>, label: &str) -> Result<(), Error> {
+    let any = |names: &[&str]| names.iter().any(|s| label.contains(s));
+    let always = any(&["fable-5", "mythos-5", "mythos-preview", "opus-5-5"]);
+    let adaptive = always || any(&["opus-4-6","opus-4-7","opus-4-8","opus-5","sonnet-4-6","sonnet-5","haiku-5"]);
+    let mut maximum = opts.max_tokens.or(model.max_tokens);
+    let thinking = opts.thinking.filter(|_| model.reasoning && model.claude());
+    let mut budget = 0;
+    if let Some(t) = thinking.filter(|t| !adaptive && t.effort != "off") {
+        let nominal = match t.effort {
+            "minimal" => 1024, "low" => 2048, "medium" => 8192, _ => 16384,
+        };
+        budget = t.budget_tokens.unwrap_or(nominal).max(1024);
+        let max = maximum.unwrap_or(0).saturating_add(budget).min(model.max_tokens.unwrap_or(u32::MAX));
+        if max <= 1024 { return Err(Error::Invalid("thinking budget")); }
+        if max <= budget { budget = max.saturating_sub(1024).max(1024); }
+        maximum = Some(max);
+    }
+    let mut config = Vec::new();
+    if let Some(n) = maximum {
+        if n == 0 { return Err(Error::Invalid("maxTokens")); }
+        config.push(format!(r#""maxTokens":{}"#, n));
+    }
+    let active = always || thinking.is_some_and(|t| t.effort != "off");
+    if let Some(t) = opts.temperature.filter(|_| !active) {
+        if !(0.0..=1.0).contains(&t) { return Err(Error::Invalid("temperature")); }
+        config.push(format!(r#""temperature":{}"#, t));
+    }
+    if !config.is_empty() { fields.push(format!(r#""inferenceConfig":{{{}}}"#, config.join(","))); }
+    let Some(thinking) = thinking else { return Ok(()); };
+    let effort = match thinking.effort {
+        "off" => {
+            if label.contains("haiku-5") {
+                fields.push(r#""additionalModelRequestFields":{"thinking":{"type":"disabled"}}"#.to_string());
+            }
+            return Ok(());
+        }
+        "minimal" | "low" => "low",
+        "medium" | "high" | "xhigh" | "max" => thinking.effort,
+        _ => return Err(Error::Invalid("effort")),
+    };
+    let display = if model.region.starts_with("us-gov-") || model.id.starts_with("arn:aws-us-gov:") ||
+        model.id.starts_with("us-gov.") { String::new() }
+    else {
+        let value = thinking.display.unwrap_or("summarized");
+        if !matches!(value, "summarized" | "omitted") { return Err(Error::Invalid("display")); }
+        format!(r#","display":{}"#, quote(value))
+    };
+    let extra = if adaptive {
+        format!(r#"{{"thinking":{{"type":"adaptive"{}}},"output_config":{{"effort":{}}}}}"#, display, quote(effort))
+    } else {
+        format!(r#"{{"thinking":{{"type":"enabled","budget_tokens":{}{}}},"anthropic_beta":["interleaved-thinking-2025-05-14"]}}"#, budget, display)
+    };
+    fields.push(format!(r#""additionalModelRequestFields":{}"#, extra));
+    Ok(())
+}
+
+pub fn request<'a>(model: &'a Model, messages: &[Message<'_>], opts: &Options<'_>, auth: Auth<'a>) -> Result<Request<'a>, Error> {
+    let (host, path) = model.target(opts.stream, opts.query)?;
+    let label = model.label();
+    let point = cache_point(&label, opts);
+    let turns = history::convert(model, messages, point)?;
+    let mut fields = vec![format!(r#""messages":[{}]"#, turns)];
+    if let Some(prompt) = opts.system.filter(|s| !s.trim().is_empty()) {
+        let mut system = vec![format!(r#"{{"text":{}}}"#, quote(prompt))];
+        if let Some(p) = point { system.push(p.to_string()); }
+        fields.push(format!(r#""system":[{}]"#, system.join(",")));
+    }
+    if let Some(config) = tools(opts)? { fields.push(config); }
+    inference(&mut fields, model, opts, &label)?;
+    let accept = if opts.stream { "application/vnd.amazon.eventstream" } else { "application/json" };
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string()),
+        ("host".to_string(), host.clone()), ("accept".to_string(), accept.to_string())];
+    if let Some(meta) = opts.metadata {
+        super::shape(meta, &[])?;
+        let mut pairs = Vec::new();
+        for (key, value) in meta.members() {
+            let value = value.text().ok_or(Error::Invalid("requestMetadata"))?;
+            pairs.push(format!("{}:{}", quote(&key), quote(&value)));
+        }
+        let data = format!("{{{}}}", pairs.join(","));
+        if !data.bytes().all(|b| (32..=126).contains(&b)) { return Err(Error::Invalid("metadata header")); }
+        fields.push(format!(r#""requestMetadata":{}"#, data));
+        headers.push(("x-amzn-bedrock-request-metadata".to_string(), data));
+    }
+    let body = document(format!("{{{}}}", fields.join(",")).as_bytes())?;
+    let mut digest = String::new();
+    if matches!(auth, Auth::SigV4 { .. }) {
+        digest = hash::hex(&hash::sha256(body.raw().as_bytes()));
+        headers.push(("x-amz-content-sha256".to_string(), digest.clone()));
+    }
+    auth.authorize("POST", &path, &model.region, "bedrock", &mut headers, &digest)?;
+    headers.push(("user-agent".to_string(), "codedive/0.1.0".to_string()));
+    Ok(Request { method: "POST", host, path, headers, body, model, auth })
+}

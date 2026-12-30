@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+use super::{Error, hash::{hex, hmac, sha256}};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+    Bearer(&'a str),
+    SigV4 {
+        access_key: &'a str,
+        secret_key: &'a str,
+        session_token: Option<&'a str>,
+        amz_date: &'a str,
+    },
+}
+
+pub(super) fn encode(value: &str, path: bool) -> String {
+    let mut wire = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (path && b == b'/') {
+            wire.push(b as char);
+        } else {
+            write!(wire, "%{:02X}", b).unwrap();
+        }
+    }
+    wire
+}
+
+pub(super) fn query(pairs: &[(&str, &str)]) -> String {
+    let mut encoded: Vec<_> = pairs.iter().map(|(k,v)| (encode(k, false), encode(v, false))).collect();
+    encoded.sort();
+    encoded.iter().map(|(k,v)| format!("{}={}", k, v)).collect::<Vec<_>>().join("&")
+}
+
+fn visible(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (33..=126).contains(&b))
+}
+
+fn date_ok(s: &str) -> bool {
+    s.len() == 16 && s.bytes().enumerate().all(|(i,b)| match i {
+        8 => b == b'T',
+        15 => b == b'Z',
+        _ => b.is_ascii_digit(),
+    })
+}
+
+impl Auth<'_> {
+    pub(super) fn redact(self, message: &str) -> String {
+        let mut text = message.to_string();
+        let values = match self {
+            Self::Bearer(key) => [key, "", ""],
+            Self::SigV4 { access_key, secret_key, session_token, .. } => [access_key, secret_key, session_token.unwrap_or("")],
+        };
+        for value in values {
+            if !value.is_empty() {
+                text = text.replace(value, "[redacted]").replace(&encode(value, false), "[redacted]");
+            }
+        }
+        text
+    }
+
+    // The target is already escaped for the wire. Scope the signature to those exact bytes.
+    pub(super) fn authorize(self, method: &str, target: &str, region: &str, service: &str,
+        headers: &mut Vec<(String, String)>, payload_hash: &str) -> Result<(), Error> {
+        let (access, secret, date, session) = match self {
+            Self::Bearer(key) => {
+                if !visible(key) { return Err(Error::Invalid("bearer")); }
+                headers.push(("authorization".to_string(), format!("Bearer {}", key)));
+                return Ok(());
+            }
+            Self::SigV4 { access_key, secret_key, session_token, amz_date } =>
+                (access_key, secret_key, amz_date, session_token),
+        };
+        if !visible(access) || access.contains(['/', ',']) || !visible(secret) ||
+            !date_ok(date) || session.is_some_and(|s| !visible(s)) {
+            return Err(Error::Invalid("signing credentials"));
+        }
+        headers.push(("x-amz-date".to_string(), date.to_string()));
+        if let Some(token) = session {
+            headers.push(("x-amz-security-token".to_string(), token.to_string()));
+        }
+        let mut sorted: BTreeMap<String,String> = BTreeMap::new();
+        for (name, value) in headers.iter() {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') ||
+                value.bytes().any(|b| b != b'\t' && !(32..=126).contains(&b)) {
+                return Err(Error::Header);
+            }
+            let normalized = value.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+            let lower = name.to_ascii_lowercase();
+            if let Some(old) = sorted.get_mut(&lower) {
+                old.push(',');
+                old.push_str(&normalized);
+            } else {
+                sorted.insert(lower, normalized);
+            }
+        }
+        let names = sorted.keys().cloned().collect::<Vec<_>>().join(";");
+        let mut fields = String::new();
+        for (key, value) in sorted { writeln!(fields, "{}:{}", key, value).unwrap(); }
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        // Bedrock escapes the model label once on the wire and the path again for SigV4.
+        let canonical = format!("{}\n{}\n{}\n{}\n{}\n{}", method, encode(path, true), query, fields, names, payload_hash);
+        let day = &date[..8];
+        let scope = format!("{}/{}/{}/aws4_request", day, region, service);
+        let to_sign = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", date, scope, hex(&sha256(canonical.as_bytes())));
+        let mut key = hmac(format!("AWS4{}", secret).as_bytes(), day.as_bytes());
+        for label in [region, service, "aws4_request"] { key = hmac(&key, label.as_bytes()); }
+        let signature = hex(&hmac(&key, to_sign.as_bytes()));
+        let auth = format!("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access, scope, names, signature);
+        headers.push(("authorization".to_string(), auth));
+        Ok(())
+    }
+}

@@ -1,0 +1,214 @@
+#![dialect(Rust)]
+
+use super::{Decoder, Error, Reply, Usage, base64, document, eventstream::{Frame, Frames},
+    object, optional, present, response::{Block, Tool, Turn}, string};
+use codedive_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delta {
+    Start,
+    Text(u64, String),
+    Thinking(u64, String),
+    ToolStart { index: u64, id: String, name: String },
+    InputJson(u64, String),
+    BlockStop(u64),
+    MessageStop,
+    Usage(Usage),
+    Error,
+}
+
+pub struct Stream<'a> {
+    decoder: Decoder<'a>,
+    frames: Frames,
+    state: State,
+}
+
+impl<'a> Stream<'a> {
+    pub(super) fn new(decoder: Decoder<'a>) -> Self {
+        Self { decoder, frames: Frames::new(), state: State::default() }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Delta>, Error> {
+        let mut out = Vec::new();
+        self.push_into(bytes, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn push_into(&mut self, bytes: &[u8], out: &mut Vec<Delta>) -> Result<(), Error> {
+        self.frames.feed(bytes, |frame| self.state.dispatch(self.decoder, frame, out))
+    }
+
+    /// Continue through metadata and verify the final frame even after messageStop.
+    pub fn finish(self) -> Result<Reply, Error> {
+        self.frames.finish()?;
+        self.state.turn.reply(self.decoder)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    turn: Turn,
+    started: bool,
+    slots: BTreeMap<u64, usize>,
+}
+
+fn known(name: &str) -> bool {
+    matches!(name, "messageStart" | "contentBlockStart" | "contentBlockDelta" |
+        "contentBlockStop" | "messageStop" | "metadata")
+}
+
+impl State {
+    fn dispatch(&mut self, decoder: Decoder<'_>, frame: Frame, out: &mut Vec<Delta>) -> Result<(), Error> {
+        let fields = frame.fields()?;
+        let header = |key| fields.iter().find(|(k,_)| *k == key).map(|(_,v)| *v);
+        let message = header(":message-type");
+        let event = header(":event-type");
+        let exception = header(":exception-type");
+        let code = header(":error-code");
+        if self.turn.failure.is_some() { return Err(Error::Invalid("frame after error")); }
+        if exception.is_some() || code.is_some() || matches!(message, Some("exception" | "error")) ||
+            event.is_some_and(|s| s.ends_with("Exception")) {
+            let kind = exception.or(code).or(event).unwrap_or("BedrockError");
+            let body = document(&frame.payload).ok();
+            let detail = body.as_ref().and_then(|d| ["message","Message","originalMessage"].iter()
+                .find_map(|key| d.root().get(key).and_then(|s| s.text())));
+            let msg = detail.as_deref().or(header(":error-message")).unwrap_or("no detail");
+            self.turn.failure = Some(decoder.failure(kind, msg, None));
+            out.push(Delta::Error);
+            return Ok(());
+        }
+        if message.is_some_and(|s| s != "event") || event.is_some_and(|s| !known(s)) { return Ok(()); }
+        let doc = document(&frame.payload)?;
+        let root = doc.root();
+        super::shape(root, &[])?;
+        if let Some(name) = event {
+            // The AWS wire carries a bare struct. Some adapters already wrapped the union.
+            if let Some(wrapped) = root.get(name) {
+                super::shape(wrapped, &[])?;
+                return self.event(name, wrapped, out);
+            }
+            return self.event(name, root, out);
+        }
+        for (name, value) in root.members() {
+            if known(&name) {
+                super::shape(value, &[])?;
+                self.event(&name, value, out)?;
+            }
+            else if name.ends_with("Exception") {
+                let detail = optional(value, "message")?.unwrap_or_default();
+                self.turn.failure = Some(decoder.failure(&name, &detail, None));
+                out.push(Delta::Error);
+            }
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, name: &str, body: Value<'_>, out: &mut Vec<Delta>) -> Result<(), Error> {
+        if name == "metadata" {
+            if let Some(usage) = Usage::read(body)? {
+                if self.turn.usage.is_some_and(|prior| prior != usage) { return Err(Error::Invalid("conflicting usage")); }
+                self.turn.usage = Some(usage);
+                out.push(Delta::Usage(usage));
+            }
+            return Ok(());
+        }
+        if self.turn.reason.is_some() { return Err(Error::Invalid("event after messageStop")); }
+        if name == "messageStart" {
+            if self.started || !self.turn.blocks.is_empty() || string(body, "role")? != "assistant" {
+                return Err(Error::Invalid("messageStart"));
+            }
+            self.started = true;
+            out.push(Delta::Start);
+            return Ok(());
+        }
+        if name == "messageStop" {
+            self.turn.reason = Some(string(body, "stopReason")?);
+            out.push(Delta::MessageStop);
+            return Ok(());
+        }
+        let index = match body.get("contentBlockIndex") {
+            Some(i) => i.unsigned().ok_or(Error::Invalid("contentBlockIndex"))?,
+            None => 0,
+        };
+        if name == "contentBlockStop" {
+            if let Some(slot) = self.slots.remove(&index) {
+                let blocks = &mut self.turn.blocks[slot];
+                if let Some(Block::Tool(t)) = blocks.last_mut() { t.closed = true; }
+                out.push(Delta::BlockStop(index));
+            }
+            return Ok(());
+        }
+        let start = name == "contentBlockStart";
+        let key = if start { "start" } else { "delta" };
+        let Some(data) = present(body, key) else { return Ok(()); };
+        super::shape(data, &["text","toolUse","reasoningContent"])?;
+        let slot = match self.slots.get(&index) {
+            Some(&slot) if !start => slot,
+            _ => {
+                let slot = self.turn.blocks.len();
+                self.turn.blocks.push(Vec::new());
+                self.slots.insert(index, slot);
+                slot
+            }
+        };
+        let blocks = &mut self.turn.blocks[slot];
+        if let Some(tool) = present(data, "toolUse") {
+            if start {
+                let call = Tool::new(tool)?;
+                out.push(Delta::ToolStart { index, id: call.id.clone(), name: call.name.clone() });
+                blocks.push(Block::Tool(call));
+            } else {
+                let Some(Block::Tool(call)) = blocks.last_mut() else { return Err(Error::Invalid("tool delta")); };
+                super::shape(tool, &[])?;
+                let fragment = string(tool, "input")?;
+                call.input.push_str(&fragment);
+                out.push(Delta::InputJson(index, fragment));
+            }
+        } else if let Some(text) = optional(data, "text")? {
+            if blocks.is_empty() { blocks.push(Block::Text(String::new())); }
+            let Some(Block::Text(s)) = blocks.last_mut() else { return Err(Error::Invalid("text delta")); };
+            s.push_str(&text);
+            out.push(Delta::Text(index, text));
+        } else if present(data, "reasoningContent").is_some() {
+            Self::reasoning(index, blocks, object(data, "reasoningContent")?, out)?;
+        }
+        Ok(())
+    }
+
+    fn reasoning(index: u64, blocks: &mut Vec<Block>, value: Value<'_>, out: &mut Vec<Delta>) -> Result<(), Error> {
+        super::shape(value, &[])?;
+        let text = optional(value, "text")?;
+        let sig = optional(value, "signature")?;
+        let redacted = optional(value, "redactedContent")?;
+        if text.is_none() && sig.is_none() && redacted.is_none() { return Ok(()); }
+        if redacted.is_some() && (text.is_some() || sig.is_some()) { return Err(Error::Invalid("mixed reasoning")); }
+
+        // One wire index can contain multiple independently signed thinking blocks.
+        let rotate = match blocks.last() {
+            Some(Block::Thinking(_,signature)) => redacted.is_some() || (text.is_some() && !signature.is_empty()),
+            Some(Block::Redacted(_)) => redacted.is_none(),
+            Some(_) => return Err(Error::Invalid("reasoning delta")),
+            None => false,
+        };
+        if rotate { out.push(Delta::BlockStop(index)); }
+        if rotate || blocks.is_empty() {
+            blocks.push(if redacted.is_some() { Block::Redacted(Vec::new()) }
+                else { Block::Thinking(String::new(),String::new()) });
+        }
+        match blocks.last_mut() {
+            Some(Block::Thinking(thinking, signature)) => {
+                if let Some(s) = text {
+                    thinking.push_str(&s);
+                    out.push(Delta::Thinking(index,s));
+                }
+                if let Some(s) = sig { signature.push_str(&s); }
+            }
+            Some(Block::Redacted(bytes)) => {
+                if let Some(s) = redacted { bytes.extend(base64::decode(&s)?); }
+            }
+            _ => return Err(Error::Invalid("reasoning block")),
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,393 @@
+#![dialect(Rust)]
+
+use super::*;
+use eventstream::{Frame, Frames, crc32};
+use hash::{hex, hmac, sha256};
+
+const DATE: &str = "20150830T123600Z";
+
+fn signed() -> Auth<'static> {
+    Auth::SigV4 { access_key: "sample", secret_key: "short", session_token: Some("test-token"), amz_date: DATE }
+}
+
+fn model() -> Model { Model::new("anthropic.claude-3-5-haiku-20241022-v1:0", "us-east-1") }
+
+fn header<'a>(req: &'a Request<'_>, name: &str) -> Option<&'a str> {
+    req.headers.iter().find(|(key,_)| key.eq_ignore_ascii_case(name)).map(|p| p.1.as_str())
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    s.as_bytes().chunks_exact(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap()).collect()
+}
+
+#[test]
+fn sha_empty_and_block_padding_cases() {
+    assert_eq!(hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let data = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(hex(&sha256(data)), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    assert_eq!(hex(&sha256(&vec![b'a'; 1_000_000])), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+#[test]
+fn rfc4231_short_and_long_keys() {
+    assert_eq!(hex(&hmac(&[0x0b;20], b"Hi There")), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    let msg = b"Test Using Larger Than Block-Size Key - Hash Key First";
+    assert_eq!(hex(&hmac(&[0xaa;131], msg)), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+}
+
+// AWS aws-c-auth signing suite v4, header-signature.txt. Published example bytes only.
+fn aws(method: &str, pairs: &[(&str,&str)], extra: &[(&str,&str)], session: Option<&str>) -> String {
+    let example = ["wJalrXUtnFEMI/", "K7MDENG+bPxRfi", "CYEXAMPLEKEY"].concat();
+    let auth = Auth::SigV4 { access_key: "AKIDEXAMPLE", secret_key: &example, amz_date: DATE, session_token: session };
+    let mut headers = vec![("Host".to_string(),"example.amazonaws.com".to_string())];
+    for (k,v) in extra { headers.push((k.to_string(),v.to_string())); }
+    let target = format!("/?{}", auth::query(pairs));
+    auth.authorize(method, &target, "us-east-1", "service", &mut headers, &hex(&sha256(b""))).unwrap();
+    headers.pop().unwrap().1
+}
+
+#[test]
+fn aws_published_get_vanilla() {
+    assert_eq!(aws("GET", &[], &[], None), concat!(
+        "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, ",
+        "SignedHeaders=host;x-amz-date, Signature=",
+        "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"));
+}
+
+#[test]
+fn aws_published_get_vanilla_query_order_encoded() {
+    let pairs = [("Param-3","Value3"), ("Param","Value2"), ("ሴ","Value1")];
+    assert_eq!(auth::query(&pairs), "%E1%88%B4=Value1&Param=Value2&Param-3=Value3");
+    assert!(aws("GET", &pairs, &[], None).ends_with("371d3713e185cc334048618a97f809c9ffe339c62934c032af5a0e595648fcac"));
+}
+
+#[test]
+fn aws_published_post_vanilla_query() {
+    assert!(aws("POST", &[("Param1","value1")], &[], None)
+        .ends_with("28038455d6de14eafc1f9222cf5aa6f1a96197d7deb8263271d420d138af7f11"));
+}
+
+#[test]
+fn aws_published_header_trim_and_sort() {
+    let extra = [("My-Header2", "  \"a   b   c\" "), ("My-Header1","\tvalue1\t")];
+    assert!(aws("GET", &[], &extra, None).ends_with("acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"));
+}
+
+#[test]
+fn aws_published_session_token() {
+    // AWS uses the get-vanilla signature rotated by 24 hex digits.
+    let signed = aws("GET", &[], &[], None);
+    let digest = signed.rsplit('=').next().unwrap();
+    let session = format!("{}{}", &digest[24..], &digest[..24]);
+    assert!(aws("GET", &[], &[], Some(&session)).ends_with("07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8"));
+}
+
+#[test]
+fn bedrock_signing_matches_sdk_with_colon_and_session_token() {
+    let m = model();
+    let req = request(&m, &[], &Options::default(), signed()).unwrap();
+    assert_eq!(req.method, "POST");
+    assert_eq!(req.host, "bedrock-runtime.us-east-1.amazonaws.com");
+    assert_eq!(req.path, "/model/anthropic.claude-3-5-haiku-20241022-v1%3A0/converse-stream");
+    assert_eq!(req.body.raw(), r#"{"messages":[]}"#);
+    assert_eq!(header(&req,"x-amz-date"), Some(DATE));
+    assert_eq!(header(&req,"x-amz-security-token"), Some("test-token"));
+    assert_eq!(header(&req,"x-amz-content-sha256"), Some("5e4ce7b36ba37b78a5d5f9fd08e6b7b54ba6879d651aa46ec9e1d6fa24ebe30a"));
+    let auth = header(&req,"authorization").unwrap();
+    assert!(auth.contains("20150830/us-east-1/bedrock/aws4_request"));
+    assert!(auth.contains("SignedHeaders=accept;content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token,"));
+    assert!(auth.ends_with("d88767227a3d3f9439bd7f3033e241b4bf8785cbd62f89eb66626f813de76ff1"));
+}
+
+#[test]
+fn bedrock_foundation_model_arn_is_one_label_in_the_signed_request() {
+    let mut m = model();
+    m.id = format!("arn:aws:bedrock:us-east-1::foundation-model/{}", m.id);
+    let req = request(&m, &[], &Options::default(), signed()).unwrap();
+    assert_eq!(req.path, "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A%3Afoundation-model%2Fanthropic.claude-3-5-haiku-20241022-v1%3A0/converse-stream");
+    assert!(header(&req,"authorization").unwrap().ends_with("ad0ecfd7aa2e7e1964e5850c1f2d350cc6094057ef31f2d86777e087831662e8"));
+}
+
+#[test]
+fn sorted_query_and_metadata_mirror_are_signed() {
+    let m = model();
+    let meta = document(br#"{"team":"test"}"#).unwrap();
+    let req = request(&m, &[], &Options { metadata:Some(meta.root()),
+        query:&[("z",""),("x","2"),("x"," /+%"),("x","1")], ..Options::default() }, signed()).unwrap();
+    assert!(req.path.ends_with("?x=%20%2F%2B%25&x=1&x=2&z="));
+    let value = req.body.root().get("requestMetadata").unwrap().raw();
+    assert_eq!(header(&req,"x-amzn-bedrock-request-metadata"), Some(value));
+    assert!(header(&req,"authorization").unwrap().contains(";x-amzn-bedrock-request-metadata,"));
+    assert_eq!(header(&req,"x-amz-content-sha256"), Some(hex(&sha256(req.body.raw().as_bytes())).as_str()));
+}
+
+#[test]
+fn permanent_credentials_omit_session_header() {
+    let m = model();
+    let auth = Auth::SigV4 { access_key:"sample", secret_key:"short", session_token:None, amz_date:DATE };
+    let req = request(&m, &[], &Options::default(), auth).unwrap();
+    assert_eq!(header(&req,"x-amz-security-token"), None);
+    assert!(!header(&req,"authorization").unwrap().contains("security-token"));
+}
+
+#[test]
+fn bearer_converse_has_no_aws_signing_fields() {
+    let mut m = model();
+    m.base_url = "https://proxy.invalid:8443/gateway/".to_string();
+    let req = request(&m, &[], &Options {stream:false, ..Options::default()}, Auth::Bearer("sample")).unwrap();
+    assert_eq!(req.host, "proxy.invalid:8443");
+    assert!(req.path.starts_with("/gateway/model/"));
+    assert!(req.path.ends_with("/converse"));
+    assert_eq!(header(&req,"authorization"), Some("Bearer sample"));
+    assert_eq!(header(&req,"accept"), Some("application/json"));
+    assert_eq!(header(&req,"user-agent"), Some("codedive/0.1.0"));
+    assert!(!req.headers.iter().any(|(k,_)| k.starts_with("x-amz-")));
+    assert!(!req.body.raw().contains("sample"));
+}
+
+#[test]
+fn refuses_header_injection_and_does_not_echo_bad_credentials() {
+    let mut m = model();
+    for auth in [Auth::Bearer(""),Auth::Bearer("marker\r\ninjected"),
+        Auth::SigV4{access_key:"marker",secret_key:"value",session_token:Some("bad\n"),amz_date:DATE},
+        Auth::SigV4{access_key:"marker",secret_key:"value",session_token:None,amz_date:"2024"}] {
+        let err = request(&m, &[], &Options::default(), auth).err().unwrap();
+        assert!(!format!("{} {:?}", err, err).contains("marker"));
+    }
+    for url in ["http://bad.invalid", "https://bad.invalid/../model", "https://bad.invalid?q",
+        "https://bad.invalid\r\nx:y", "https://name@bad.invalid", "https://a.invalid:0"] {
+        m.base_url = url.to_string();
+        assert!(request(&m,&[],&Options::default(),signed()).is_err());
+    }
+}
+
+#[test]
+fn crc_and_base64_vectors() {
+    assert_eq!(crc32(b"123456789"), 0xcbf43926);
+    for (s, bytes) in [("", b"".as_slice()), ("Zg==", b"f"), ("Zm8=", b"fo"), ("Zm9v", b"foo"),
+        ("AQIDBP8A", b"\x01\x02\x03\x04\xff\x00")] {
+        assert_eq!(base64::encode(bytes), s);
+        assert_eq!(base64::decode(s).unwrap(), bytes);
+    }
+    for bad in ["Zg", "Z===", "A==A", "Zk==", "AA==AAAA", "====", "AAA!", "AA/="] {
+        assert!(base64::decode(bad).is_err());
+    }
+}
+
+#[test]
+fn checks_both_crcs_on_independently_recorded_frames() {
+    for (at, expected) in [(3,Error::PreludeCrc),(8,Error::PreludeCrc),(31,Error::MessageCrc),
+        (98,Error::MessageCrc),(117,Error::MessageCrc)] {
+        let mut bytes = fixtures::WIRE[..118].to_vec();
+        bytes[at] ^= 1;
+        let mut frames = Frames::new();
+        let end = if at < 12 { 12 } else { 118 };
+        assert_eq!(frames.push(&bytes[..end]).err(), Some(expected));
+        assert_eq!(frames.push(fixtures::WIRE).err(), Some(expected));
+        assert_eq!(frames.finish(), Err(expected));
+    }
+}
+
+fn prelude(size: u32, headers: u32) -> Vec<u8> {
+    let mut data = size.to_be_bytes().to_vec();
+    data.extend_from_slice(&headers.to_be_bytes());
+    data.extend_from_slice(&crc32(&data).to_be_bytes());
+    data
+}
+
+#[test]
+fn impossible_lengths_refused_before_body() {
+    for (size, headers) in [(0,0), (15,0), (42,27), (16,u32::MAX), (u32::MAX,0), (200000,140000),
+        (16+24*1024*1024+1,0)] {
+        assert_eq!(Frames::new().push(&prelude(size,headers)).err(), Some(Error::FrameLength));
+    }
+}
+
+#[test]
+fn truncated_prelude_or_body_at_every_byte() {
+    for end in 1..118 {
+        let mut frames = Frames::new();
+        assert!(frames.push(&fixtures::WIRE[..end]).unwrap().is_empty());
+        assert_eq!(frames.finish(), Err(Error::Truncated));
+    }
+}
+
+fn raw(fields: &[u8]) -> Vec<u8> {
+    let mut data = prelude(16 + fields.len() as u32, fields.len() as u32);
+    data.extend_from_slice(fields);
+    data.extend_from_slice(&crc32(&data).to_be_bytes());
+    data
+}
+
+#[test]
+fn typed_header_lengths_and_unknown_extension_fields() {
+    let bytes = raw(&unhex("0161000162010163020101640300020165040000000301660500000000000000040167060001ff0168070001780169080000000000000005016a0900000000000000000000000000000000"));
+    let frame = Frames::new().push(&bytes).unwrap().pop().unwrap();
+    assert_eq!(frame.fields().unwrap(), [("h","x")]);
+    assert_eq!(frame.encode().unwrap(), bytes);
+}
+
+#[test]
+fn bad_header_lengths_types_duplicates_and_utf8_fail() {
+    for fields in [b"\x00\x00".as_slice(), b"\x01x\xff", b"\x01x\x07\x00\x02a",
+        b"\x01x\x04\x00", b"\x01x\x01\x01x\x00", b"\x01\xff\x00", b"\x01x\x07\x00\x01\xff",
+        b"\x0b:event-type\x00"] {
+        assert_eq!(Frames::new().push(&raw(fields)).err(), Some(Error::Header));
+    }
+    assert!(Frame::new(&[("x","a"),("x","b")], b"").is_err());
+}
+
+#[test]
+fn independently_encoded_frames_reassemble_byte_for_byte() {
+    let mut frames = Frames::new();
+    let mut received = Vec::new();
+    for b in fixtures::WIRE { received.extend(frames.push(&[*b]).unwrap()); }
+    frames.finish().unwrap();
+    assert_eq!(received.len(), 17);
+    let mut wire = Vec::new();
+    for frame in received { wire.extend(frame.encode().unwrap()); }
+    assert_eq!(wire, fixtures::WIRE);
+}
+
+fn bearer_body(m: &Model, options: &Options<'_>) -> Document {
+    request(m,&[],options,Auth::Bearer("fixture")).unwrap().body
+}
+
+#[test]
+fn both_api_labels_select_from_models_and_survive_replay() {
+    for api in [API, PRIME_API] {
+        let config = r#"{"providers":{"custom":{"api":"unused","baseUrl":"https://bedrock-runtime.eu-west-1.amazonaws.com","models":[{"id":"nova","api":"API","reasoning":false,"input":["text"]}]}}}"#.replace("API",api);
+        let doc = document(config.as_bytes()).unwrap();
+        let target = Model::select(doc.root(),"custom","nova").unwrap();
+        assert_eq!(target.region,"eu-west-1");
+        assert!(!target.reasoning && !target.images);
+        let r = Decoder::new(&target,17).decode(fixtures::JSON.as_bytes()).unwrap();
+        assert_eq!(r.row.message().unwrap().api().as_deref(),Some(api));
+        assert_eq!(r.row.message().unwrap().provider().as_deref(),Some("custom"));
+    }
+    assert!(!supports("openai-completions"));
+}
+
+#[test]
+fn model_path_never_changes_query_or_scope() {
+    let m = Model::new("a/b:?雪#%", "cn-north-1");
+    let req = request(&m,&[],&Options::default(),signed()).unwrap();
+    assert_eq!(req.path,"/model/a%2Fb%3A%3F%E9%9B%AA%23%25/converse-stream");
+    assert_eq!(req.host,"bedrock-runtime.cn-north-1.amazonaws.com.cn");
+    assert!(header(&req,"authorization").unwrap().contains("/cn-north-1/bedrock/"));
+    for value in ["", "a/b", "a:b", "x\r\nhost", "a.b"] {
+        assert!(request(&Model::new("m",value),&[],&Options::default(),signed()).is_err());
+    }
+}
+
+#[test]
+fn definitions_and_tool_choice() {
+    let list = document(br#"[{"name":"execute","description":"do work","parameters":{"type":"object","properties":{"code":{"type":"string"}}}}]"#).unwrap();
+    for (choice,field) in [(ToolChoice::Auto,"auto"),(ToolChoice::Any,"any"),(ToolChoice::Tool("execute"),"tool")] {
+        let d = bearer_body(&model(), &Options {tools:Some(list.root()),tool_choice:Some(choice),..Options::default()});
+        let config = object(d.root(),"toolConfig").unwrap();
+        assert!(object(config,"toolChoice").unwrap().get(field).is_some());
+        let spec = object(config.get("tools").unwrap().at(0).unwrap(),"toolSpec").unwrap();
+        assert_eq!(string(spec,"name").unwrap(),"execute");
+        assert_eq!(string(spec,"description").unwrap(),"do work");
+        assert_eq!(object(spec,"inputSchema").unwrap().get("json").unwrap().raw(),
+            list.root().at(0).unwrap().get("parameters").unwrap().raw());
+    }
+    let mut opts = Options {tools:Some(list.root()),tool_choice:Some(ToolChoice::None),..Options::default()};
+    assert!(bearer_body(&model(),&opts).root().get("toolConfig").is_none());
+    opts.tool_choice = Some(ToolChoice::Tool("missing"));
+    assert!(request(&model(),&[],&opts,signed()).is_err());
+}
+
+#[test]
+fn adaptive_and_budgeted_thinking_and_inference_parameters() {
+    let mut opts = Options {max_tokens:Some(4000),temperature:Some(0.25), thinking:Some(Thinking {
+        effort:"high",budget_tokens:Some(2048),display:Some("omitted")}),..Options::default()};
+    let mut budgeted = model();
+    budgeted.reasoning = true;
+    let standard = bearer_body(&budgeted,&opts);
+    let inference = object(standard.root(),"inferenceConfig").unwrap();
+    assert_eq!(inference.get("maxTokens").unwrap().unsigned(),Some(6048));
+    assert!(inference.get("temperature").is_none());
+    let extra = object(standard.root(),"additionalModelRequestFields").unwrap();
+    assert_eq!(object(extra,"thinking").unwrap().get("budget_tokens").unwrap().unsigned(),Some(2048));
+    assert!(extra.raw().contains("interleaved-thinking-2025-05-14"));
+    let adaptive = bearer_body(&Model { reasoning:true, ..Model::new("anthropic.claude-opus-4-6","us-west-2") },&opts);
+    assert_eq!(object(adaptive.root(),"inferenceConfig").unwrap().get("maxTokens").unwrap().unsigned(),Some(4000));
+    let extra = object(adaptive.root(),"additionalModelRequestFields").unwrap();
+    let think = object(extra,"thinking").unwrap();
+    assert_eq!(string(think,"type").unwrap(),"adaptive");
+    assert_eq!(string(think,"display").unwrap(),"omitted");
+    assert_eq!(string(object(extra,"output_config").unwrap(),"effort").unwrap(),"high");
+    assert!(think.get("budget_tokens").is_none());
+    opts.max_tokens = Some(u32::MAX);
+    assert!(bearer_body(&budgeted,&opts).raw().contains(r#""maxTokens":4294967295"#));
+    budgeted.max_tokens = Some(1024);
+    assert!(request(&budgeted,&[],&opts,signed()).is_err());
+}
+
+#[test]
+fn thinking_exceptions_government_haiku_and_always_on_models() {
+    let mut opts = Options {temperature:Some(0.3),thinking:Some(Thinking {
+        effort:"low",budget_tokens:None,display:None}),..Options::default()};
+    let m = Model { reasoning:true, ..Model::new("us-gov.anthropic.claude-opus-5-5","us-gov-west-1") };
+    let body = bearer_body(&m,&opts);
+    assert!(!body.raw().contains("display"));
+    assert!(!body.raw().contains("temperature"));
+    assert!(body.raw().contains("adaptive"));
+    assert!(!bearer_body(&Model::new("amazon.nova","us-east-1"),&opts).raw().contains("thinking"));
+    opts.thinking.as_mut().unwrap().effort = "off";
+    let haiku = Model { reasoning:true, ..Model::new("anthropic.claude-haiku-5","us-east-1") };
+    assert!(bearer_body(&haiku,&opts).raw().contains("disabled"));
+    assert!(!bearer_body(&model(),&opts).raw().contains("thinking"));
+}
+
+#[test]
+fn refuses_invalid_sampling_metadata_and_tool_schema() {
+    let bad = document(br#"[{"name":"run","parameters":42}]"#).unwrap();
+    for opts in [Options {temperature:Some(f64::NAN),..Options::default()},
+        Options {temperature:Some(-0.5),..Options::default()},
+        Options {max_tokens:Some(0),..Options::default()},
+        Options {tools:Some(bad.root()),..Options::default()},
+        Options {metadata:Some(bad.root()),..Options::default()}] {
+        assert!(request(&model(),&[],&opts,signed()).is_err());
+    }
+}
+
+#[test]
+fn default_reasoning_is_off_and_thinking_fits_model_ceiling() {
+    assert!(!model().reasoning);
+    let config = document(br#"{"providers":{"p":{"api":"bedrock-converse-stream","models":[{"id":"anthropic.claude-3"},{"id":"anthropic.claude-3-limited","reasoning":true,"maxTokens":1500}]}}}"#).unwrap();
+    assert!(!Model::select(config.root(),"p","anthropic.claude-3").unwrap().reasoning);
+    let m = Model::select(config.root(),"p","anthropic.claude-3-limited").unwrap();
+    let opts = Options { max_tokens:Some(4096), thinking:Some(Thinking { effort:"medium",budget_tokens:None,display:None }),..Options::default() };
+    let body = bearer_body(&m,&opts);
+    assert!(body.raw().contains(r#""maxTokens":1500"#));
+    assert!(body.raw().contains(r#""budget_tokens":1024"#));
+}
+
+#[test]
+fn numbered_claude_cache_generations() {
+    let opts = Options {system:Some("system"),..Options::default()};
+    for id in ["anthropic.claude-4-sonnet","anthropic.claude-opus-10-0","anthropic.claude-haiku-5v2"] {
+        assert!(bearer_body(&Model::new(id,"us-east-1"),&opts).raw().contains("cachePoint"));
+    }
+}
+
+#[test]
+fn sampling_overrides_only_when_thinking_inactive() {
+    for id in ["anthropic.claude-sonnet-4","anthropic.claude-sonnet-4-6"] {
+        let m = Model { reasoning:true, ..Model::new(id,"us-east-1") };
+        let mut opts = Options {max_tokens:Some(4000),temperature:Some(0.25),
+            thinking:Some(Thinking {effort:"low",budget_tokens:None,display:None}),..Options::default()};
+        let body = bearer_body(&m,&opts);
+        assert!(body.raw().contains("\"thinking\""));
+        for field in ["temperature","topP","topK","top_k"] {
+            assert!(!body.raw().contains(field), "{field} for {id}");
+        }
+        opts.thinking.as_mut().unwrap().effort = "off";
+        let off = bearer_body(&m,&opts);
+        assert_eq!(object(off.root(),"inferenceConfig").unwrap().get("temperature").unwrap().raw(),"0.25");
+    }
+}

@@ -1,0 +1,292 @@
+#![dialect(Rust)]
+
+use super::{Auth, Error, Model, Stream, base64, document, object, optional, present, string, token};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::SessionRow;
+use std::collections::BTreeSet;
+
+pub const INVALID_JSON: &str = "INVALID_JSON";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop { Stop, ToolUse, MaxTokens, ContentFilter, Error }
+
+impl Stop {
+    fn parse(reason: &str) -> Self {
+        match reason {
+            "end_turn" | "stop_sequence" => Self::Stop,
+            "tool_use" => Self::ToolUse,
+            "max_tokens" | "model_context_window_exceeded" => Self::MaxTokens,
+            "guardrail_intervened" | "content_filtered" => Self::ContentFilter,
+            _ => Self::Error,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::ToolUse => "toolUse",
+            Self::MaxTokens => "length",
+            Self::ContentFilter | Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+}
+
+impl Usage {
+    pub(super) fn read(v: Value<'_>) -> Result<Option<Self>, Error> {
+        let Some(usage) = present(v, "usage") else { return Ok(None); };
+        super::shape(usage, &[])?;
+        let count = |key| match present(usage, key) {
+            None => Ok(0),
+            Some(n) => n.unsigned().ok_or(Error::Invalid("token count")),
+        };
+        let input = count("inputTokens")?;
+        let output = count("outputTokens")?;
+        let cache_read = count("cacheReadInputTokens")?;
+        let cache_write = count("cacheWriteInputTokens")?;
+        let total = match count("totalTokens")? {
+            0 => input.saturating_add(output),
+            n => n,
+        };
+        Ok(Some(Self { input, output, cache_read, cache_write, total }))
+    }
+
+    fn common(self) -> String {
+        format!(r#"{{"input":{},"output":{},"cacheRead":{},"cacheWrite":{},"totalTokens":{},"cost":{{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}}}"#,
+            self.input, self.output, self.cache_read, self.cache_write, self.total)
+    }
+}
+
+pub struct Failure {
+    pub code: String,
+    pub detail: String,
+    pub status: Option<u16>,
+}
+
+impl Failure {
+    pub fn retryable(&self) -> bool {
+        let code = self.code.to_ascii_lowercase();
+        match code.as_str() {
+            "validationexception" | "accessdeniedexception" | "servicequotaexceededexception" |
+            "resourcenotfoundexception" | "unrecognizedclientexception" => false,
+            "throttlingexception" | "modelstreamerrorexception" | "modeltimeoutexception" |
+            "modelnotreadyexception" | "internalserverexception" | "serviceunavailableexception" => true,
+            _ => matches!(self.status, Some(408 | 429 | 500..=599)),
+        }
+    }
+}
+
+pub struct Reply {
+    pub row: SessionRow,
+    pub stop: Stop,
+    pub usage: Option<Usage>,
+    pub failure: Option<Failure>,
+    executable: bool,
+}
+
+impl Reply {
+    pub fn can_execute_tools(&self) -> bool { self.executable }
+}
+
+#[derive(Clone, Copy)]
+pub struct Decoder<'a> {
+    model: &'a Model,
+    timestamp: u64,
+    auth: Option<Auth<'a>>,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(model: &'a Model, timestamp_ms: u64) -> Self {
+        Self { model, timestamp: timestamp_ms, auth: None }
+    }
+
+    pub fn with_auth(mut self, auth: Auth<'a>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    pub fn stream(self) -> Stream<'a> { Stream::new(self) }
+
+    fn redact(self, text: &str) -> String {
+        let clean = match self.auth {
+            Some(a) => a.redact(text),
+            None => text.to_string(),
+        };
+        // Omit echoed headers, including signatures computed by the transport.
+        let lower = clean.to_ascii_lowercase();
+        let cut = ["authorization:", "bearer ", "aws4-hmac-sha256 ", "x-amz-security-token:",
+            "x-amz-credential=", "signature="].iter().filter_map(|key| lower.find(key)).min();
+        match cut {
+            Some(i) => format!("{}[redacted]", &clean[..i]),
+            None => clean,
+        }
+    }
+
+    pub(super) fn failure(self, code: &str, detail: &str, status: Option<u16>) -> Failure {
+        let code = code.rsplit('#').next().unwrap_or("").split(':').next().unwrap_or("");
+        Failure { code: self.redact(code), detail: self.redact(detail), status }
+    }
+
+    pub fn http_failure(self, status: u16, headers: &[(&str,&str)], bytes: &[u8]) -> Failure {
+        let parsed = document(bytes).ok();
+        let field = |key| parsed.as_ref().and_then(|d| d.root().get(key)).and_then(|x| x.text());
+        let code = headers.iter().find(|(k,_)| k.eq_ignore_ascii_case("x-amzn-errortype"))
+            .map(|p| p.1.to_string()).or_else(|| field("__type")).or_else(|| field("code"))
+            .unwrap_or_else(|| "BedrockError".to_string());
+        let message = field("message").or_else(|| field("Message")).unwrap_or_else(|| {
+            if parsed.is_none() { std::str::from_utf8(bytes).unwrap_or("").to_string() } else { String::new() }
+        });
+        self.failure(&code, &message, (status != 0).then_some(status))
+    }
+
+    pub fn decode(self, bytes: &[u8]) -> Result<Reply, Error> {
+        let doc = document(bytes)?;
+        let root = doc.root();
+        super::shape(root, &[])?;
+        let mut turn = Turn::default();
+        turn.usage = Usage::read(root)?;
+        if root.get("output").is_none() && (root.get("message").is_some() || root.get("__type").is_some()) {
+            turn.failure = Some(self.http_failure(0, &[], bytes));
+        } else {
+            let message = object(object(root,"output")?, "message")?;
+            super::shape(message, &[])?;
+            if string(message, "role")? != "assistant" { return Err(Error::Invalid("role")); }
+            let content = message.get("content").filter(|v| v.kind() == Kind::Array).ok_or(Error::Invalid("content"))?;
+            for v in content.items() {
+                super::shape(v, &["text","toolUse","reasoningContent"])?;
+                let block = if let Some(text) = optional(v, "text")? {
+                    Block::Text(text)
+                } else if let Some(tool) = present(v,"toolUse") {
+                    let mut call = Tool::new(tool)?;
+                    if let Some(input) = tool.get("input") {
+                        call.input = input.raw().to_string();
+                    }
+                    call.closed = true;
+                    Block::Tool(call)
+                } else if let Some(reason) = present(v,"reasoningContent") {
+                    super::shape(reason, &["redactedContent","reasoningText"])?;
+                    if let Some(encoded) = optional(reason, "redactedContent")? {
+                        Block::Redacted(base64::decode(&encoded)?)
+                    } else if let Some(r) = present(reason,"reasoningText") {
+                        super::shape(r, &[])?;
+                        Block::Thinking(optional(r,"text")?.unwrap_or_default(), optional(r,"signature")?.unwrap_or_default())
+                    } else { continue; }
+                } else { continue; };
+                turn.blocks.push(vec![block]);
+            }
+            turn.reason = Some(string(root, "stopReason")?);
+        }
+        turn.reply(self)
+    }
+}
+
+pub(super) struct Tool {
+    pub id: String,
+    pub name: String,
+    pub input: String,
+    pub closed: bool,
+}
+
+impl Tool {
+    pub fn new(v: Value<'_>) -> Result<Self, Error> {
+        super::shape(v, &[])?;
+        let id = string(v, "toolUseId")?;
+        let name = string(v, "name")?;
+        if !token(&id) || name.trim().is_empty() { return Err(Error::Invalid("tool identity")); }
+        Ok(Self { id, name, input: String::new(), closed: false })
+    }
+
+    fn arguments(&self, stop: Stop) -> (String, bool) {
+        // Even a syntactically complete prefix can be a truncated program.
+        if self.closed && stop == Stop::ToolUse {
+            if self.input.is_empty() { return ("{}".to_string(), true); }
+            if let Ok(doc) = Document::parse(&self.input) {
+                let value = doc.root();
+                if value.kind() == Kind::Object && value.get(INVALID_JSON).is_none() && unambiguous(value) {
+                    return (value.raw().replace(['\n','\r'], " "), true);
+                }
+            }
+        }
+        (format!(r#"{{"INVALID_JSON":{}}}"#, quote(&self.input)), false)
+    }
+}
+
+// Reject ambiguous argument objects, including equivalent escaped member names.
+fn unambiguous(value: Value<'_>) -> bool {
+    let mut todo = vec![value];
+    while let Some(v) = todo.pop() {
+        let mut keys = BTreeSet::new();
+        for (key, child) in v.members() {
+            if !keys.insert(key) { return false; }
+            todo.push(child);
+        }
+        todo.extend(v.items());
+    }
+    true
+}
+
+pub(super) enum Block {
+    Text(String),
+    Thinking(String, String),
+    Redacted(Vec<u8>),
+    Tool(Tool),
+}
+
+#[derive(Default)]
+pub(super) struct Turn {
+    pub blocks: Vec<Vec<Block>>,
+    pub reason: Option<String>,
+    pub usage: Option<Usage>,
+    pub failure: Option<Failure>,
+}
+
+impl Turn {
+    pub fn reply(self, decoder: Decoder<'_>) -> Result<Reply, Error> {
+        let reason = if self.failure.is_some() { "error" } else { self.reason.as_deref().ok_or(Error::Truncated)? };
+        let stop = Stop::parse(reason);
+        let mut parts = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut valid = true;
+        for blocks in self.blocks {
+            for block in blocks {
+                parts.push(match block {
+                    Block::Text(s) => format!(r#"{{"type":"text","text":{}}}"#, quote(&s)),
+                    Block::Thinking(s,sig) => {
+                        let field = if sig.is_empty() { String::new() }
+                            else { format!(r#","thinkingSignature":{}"#, quote(&sig)) };
+                        format!(r#"{{"type":"thinking","thinking":{}{}}}"#, quote(&s), field)
+                    }
+                    Block::Redacted(data) => format!(r#"{{"type":"thinking","thinking":"","thinkingSignature":{},"redacted":true}}"#,
+                        quote(&base64::encode(&data))),
+                    Block::Tool(call) => {
+                        if !ids.insert(call.id.clone()) { return Err(Error::Invalid("duplicate toolUseId")); }
+                        let (args, complete) = call.arguments(stop);
+                        valid &= complete;
+                        format!(r#"{{"type":"toolCall","id":{},"name":{},"arguments":{}}}"#, quote(&call.id), quote(&call.name), args)
+                    }
+                });
+            }
+        }
+        let model = decoder.model;
+        let mut row = format!(r#"{{"type":"message","message":{{"role":"assistant","provider":{},"api":{},"model":{},"timestamp":{},"content":[{}],"stopReason":{},"stopReasonRaw":{},"usageKnown":{},"costKnown":false"#,
+            quote(&model.provider), quote(&model.api), quote(&model.id), decoder.timestamp, parts.join(","),
+            quote(stop.name()), quote(&decoder.redact(reason)), self.usage.is_some());
+        if let Some(usage) = self.usage { row.push_str(&format!(r#","usage":{}"#, usage.common())); }
+        if let Some(failure) = &self.failure {
+            let detail = format!("{}: {}", failure.code, failure.detail);
+            row.push_str(&format!(r#","errorMessage":{}"#, quote(&detail)));
+        }
+        row.push_str("}}");
+        let row = SessionRow::parse(&row).map_err(|_| Error::Invalid("assistant row"))?;
+        Ok(Reply { row, stop, usage: self.usage, failure: self.failure,
+            executable: stop == Stop::ToolUse && valid && !ids.is_empty() })
+    }
+}
