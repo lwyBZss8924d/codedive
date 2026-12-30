@@ -386,3 +386,30 @@ test("one millisecond above the exact primary threshold qualifies", () => {
     expect(report.point.ratios.onVsPrime).toBeGreaterThan(1.30);
     expect(report.bootstrap.primaryBelowTargetDraws).toBe(0);
 });
+
+test("failed HTTP calls, timeout estimates and cache writes retain exact ledger totals", () => {
+    const input = example();
+    const row = input.observations[0]!;
+    const call = row.relay.calls[0]!;
+    const failed = { ...call, callId: "http-error", failed: true, httpStatus: 429, inputTokens: 0, costMicros: 0 };
+    row.relay.calls = [{ ...call, cachedInputTokens: 30, cacheWriteTokens: 70 }, failed];
+    expect(scoreEvaluation(input).arms.prime.relaySummary.failedCalls).toBe(1);
+    for (const bad of [
+        { ...failed, inputTokens: 1 }, { ...failed, httpStatus: 200 }, { ...failed, failed: "true" },
+        { ...call, cacheWriteTokens: 101 }, { ...call, cacheWriteTokens: -1 },
+        { ...call, cachedInputTokens: 70, cacheWriteTokens: 31 }, { ...call, estimated: true, inputTokens: 90, outputTokens: 10 },
+    ]) {
+        row.relay.calls = [bad as typeof call];
+        expect(() => scoreEvaluation(input)).toThrow();
+    }
+    row.outcome = "timeout";
+    row.timeMs = LIMITS.timeMs + 25;
+    row.relay.calls = [{ ...call, estimated: true, inputTokens: 90, outputTokens: 10 }, failed];
+    row.relay.refusedCallsAfterCutoff = 2;
+    const report = scoreEvaluation(input);
+    expect(report.guards.budgetCompliant).toBe(true);
+    expect(report.arms.prime).toMatchObject({ totalTokens: "400", totalCostMicros: "100",
+        relaySummary: { failedCalls: 1, estimatedCalls: 1, refusedCallsAfterCutoff: 2 } });
+    row.relay.refusedCallsAfterCutoff = -1;
+    expect(() => scoreEvaluation(input)).toThrow(/refusedCallsAfterCutoff/);
+});
