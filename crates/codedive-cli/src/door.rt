@@ -11,11 +11,12 @@ use codedive_json::{Document, quote};
 use codedive_sys::service::{self, Service, Starting};
 use codedive_sys::terminal;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufReader, ErrorKind, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const STARTUP: Duration = Duration::from_secs(8);
@@ -182,7 +183,7 @@ pub fn request(path: &Path, root: &Path, operation: &str, id: Option<&str>) -> i
 // The foreground UI keeps this attachment open to detect loss of
 // management separately from loss of its live session.
 pub fn exchange(path: &Path, root: &Path, operation: &str, id: Option<&str>,
-                defaults: &[String]) -> io::Result<(String, UnixStream)> {
+                defaults: &[String]) -> io::Result<(String, BufReader<UnixStream>)> {
     let cwd = string(&std::env::current_dir()?)?;
     let mut socket = connect(path, root, defaults)?;
     let pid = service::peer_pid(&socket)?;
@@ -203,7 +204,8 @@ pub fn exchange(path: &Path, root: &Path, operation: &str, id: Option<&str>,
     // A lost reply after open must be reconciled by listing live sessions.
     // Never repeat a mutation on a new connection.
     writeln!(socket, "{{\"op\":{},\"cwd\":{}{}}}", quote(operation), quote(&cwd), extra)?;
-    let text = registry::read_record(&socket, 128 * 1024)?;
+    let mut socket = BufReader::new(socket);
+    let text = registry::next_record(&mut socket, 128 * 1024)?;
     let reply = Document::parse(&text).map_err(|_| io::Error::other("invalid door response"))?;
     let record = reply.root();
     if record.get("type").and_then(|v| v.text()).as_deref() == Some("error") {
@@ -216,15 +218,166 @@ pub fn exchange(path: &Path, root: &Path, operation: &str, id: Option<&str>,
     Ok((text, socket))
 }
 
+// Keep only the launch inputs needed to reopen this file. The manager
+// reconstructs the profile environment for each attempt. It never retains
+// provider requests, credentials from the client, or any command to replay.
+struct Origin {
+    cwd: PathBuf,
+    paths: Option<String>,
+}
+
+enum Phase {
+    Live(Service),
+    Pause(Instant),
+    Opening(Launch, Instant),
+}
+
+struct Worker {
+    origin: Origin,
+    saved: codedive_session::Saved,
+    key: String,
+    socket: String,
+    pid: i32,
+    // One allocation per supervision lifetime, shared only with clients
+    // that joined this worker. PID and session ID may both be reused.
+    observers: Arc<()>,
+    phase: Phase,
+    since: Instant,
+    attempts: usize,
+}
+
+const RETRIES_MS: [u64; 5] = [250, 1000, 2000, 4000, 8000];
+
+impl Worker {
+    fn bind(root: &Path, origin: Origin, record: &str, service: Service) -> io::Result<Self> {
+        let doc = Document::parse(record).map_err(|_| usage())?;
+        let fields = doc.root();
+        let id = fields.get("activeSessionId").and_then(|v| v.text()).ok_or_else(usage)?;
+        let socket = fields.get("socket").and_then(|v| v.text()).ok_or_else(usage)?;
+        let name = Path::new(&socket).file_name().and_then(|v| v.to_str()).ok_or_else(usage)?;
+        let saved = codedive_session::Saved::attached(root, &id, name)?;
+        let key = saved.recovery_key()?;
+        Ok(Self { origin, saved, key, socket, pid: service.pid(), observers: Arc::new(()), phase: Phase::Live(service),
+                  since: Instant::now(), attempts: 0 })
+    }
+
+    fn start(&self, root: &Path, defaults: &[String]) -> io::Result<Launch> {
+        let mut args = vec![String::from("worker"), String::from("--reopen-bind"), self.key.clone()];
+        args.extend_from_slice(defaults);
+        args.push(String::from("--resume"));
+        args.push(string(&self.saved.path)?);
+        let paths = self.origin.paths.as_deref().map(Document::parse).transpose().map_err(|_| usage())?;
+        Launch::new(&args, root, &self.origin.cwd, defaults, paths.as_ref().map(|p| p.root()))
+    }
+
+    fn interest(&self, wait: &mut Duration) -> i32 {
+        match &self.phase {
+            Phase::Live(child) => {
+                if child.fd() < 0 { *wait = (*wait).min(Duration::from_millis(250)); }
+                child.fd()
+            }
+            Phase::Pause(when) => {
+                *wait = (*wait).min(when.saturating_duration_since(Instant::now()));
+                -1
+            }
+            Phase::Opening(launch, end) => {
+                *wait = (*wait).min(end.saturating_duration_since(Instant::now()));
+                launch.process.fd()
+            }
+        }
+    }
+
+    fn notify(&self, clients: &mut [Client], record: String) {
+        let frame = line(record);
+        for client in clients {
+            if client.following.as_ref().is_some_and(|key| Arc::ptr_eq(key, &self.observers)) {
+                client.until = Instant::now() + STARTUP;
+                let _ = client.peer.reply(frame.clone());
+            }
+        }
+    }
+
+    fn failed(&mut self, clients: &mut [Client], why: &str) -> bool {
+        let delay = RETRIES_MS.get(self.attempts);
+        let message = match delay {
+            Some(ms) => format!("{} (restart {} of 5 in {} ms)", why, self.attempts + 1, ms),
+            None => format!("{} (restart limit reached)", why),
+        };
+        self.notify(clients, format!("{{\"recovering\":{}}}", quote(&message)));
+        let Some(&ms) = delay else { return false; };
+        self.phase = Phase::Pause(Instant::now() + Duration::from_millis(ms));
+        true
+    }
+
+    // Called before every poll. Only a confirmed abnormal exit permits a
+    // restart. Losing a connection or a reply never starts a second writer.
+    fn advance(&mut self, root: &Path, defaults: &[String], clients: &mut [Client]) -> bool {
+        let now = Instant::now();
+        match &mut self.phase {
+            Phase::Live(child) => match child.status() {
+                Ok(None) => true,
+                Ok(Some(0)) | Err(_) => false,
+                Ok(Some(_)) => {
+                    if self.since.elapsed() >= Duration::from_secs(30) { self.attempts = 0; }
+                    self.failed(clients, "session process exited")
+                }
+            },
+            Phase::Pause(when) => {
+                if now < *when { return true; }
+                // A failed chdir, fork or startup consumes just this attempt.
+                self.attempts += 1;
+                match self.start(root, defaults) {
+                    Ok(launch) => {
+                        self.phase = Phase::Opening(launch, now + STARTUP);
+                        true
+                    }
+                    Err(e) => self.failed(clients, &e.to_string()),
+                }
+            }
+            Phase::Opening(launch, end) => {
+                let ready = match launch.ready() {
+                    Ok(None) if now < *end => return true,
+                    Ok(None) => {
+                        // The worker could still take its lease. Leave this
+                        // uncertain startup for list and manual reconciliation.
+                        self.notify(clients, String::from("{\"recovering\":\"startup timed out, check list\"}"));
+                        return false;
+                    }
+                    Err(e) => return self.failed(clients, &e.to_string()),
+                    Ok(Some(ready)) => ready,
+                };
+                let Phase::Opening(start, _) = std::mem::replace(&mut self.phase, Phase::Pause(now))
+                    else { return false; };
+                let child = match start.process.finish() {
+                    Ok(child) => child,
+                    Err(e) => return self.failed(clients, &e.to_string()),
+                };
+                let Ok(doc) = Document::parse(&ready) else { return false; };
+                let fields = doc.root();
+                if fields.get("activeSessionId").and_then(|v| v.text()).as_deref() != Some(&self.saved.id) ||
+                    fields.get("socket").and_then(|v| v.text()).is_none_or(|address|
+                        Path::new(&address).file_name() != Path::new(&self.socket).file_name()) {
+                    return false;
+                }
+                self.notify(clients, ready);
+                self.pid = child.pid();
+                self.phase = Phase::Live(child);
+                self.since = now;
+                true
+            }
+        }
+    }
+}
+
 struct Door {
     root: PathBuf,
     defaults: Vec<String>,
-    workers: Vec<Service>,
+    workers: Vec<Worker>,
     closing: bool,
     starting: usize,
 }
 
-enum Response { Text(String), Pending(Launch) }
+enum Response { Text(String), Pending(Launch, Origin) }
 
 impl Door {
     fn reply(&mut self, input: &[u8]) -> io::Result<Response> {
@@ -261,6 +414,9 @@ impl Door {
                             return Err(io::Error::other("session ID or file is already active under another identity"));
                         }
                     }
+                    if self.workers.iter().any(|w| (w.saved.id == saved.id || w.saved.path == saved.path) && !matches!(w.phase, Phase::Live(_))) {
+                        return Err(io::Error::other("session is restarting"));
+                    }
                     reservation = Some(registry::starting(&self.root, &saved.id)?);
                     args.splice(1..1, [String::from("--opening-id"), saved.id.clone()]);
                     args.push(String::from("--resume"));
@@ -269,18 +425,31 @@ impl Door {
                 let mut child = Launch::new(&args, &self.root, Path::new(&cwd), &self.defaults,
                                             request.get("shellPaths"))?;
                 child._reservation = reservation;
-                Ok(Response::Pending(child))
+                let origin = Origin { cwd: PathBuf::from(cwd),
+                    paths: request.get("shellPaths").map(|p| p.raw().to_string()) };
+                Ok(Response::Pending(child, origin))
             }
             Some("stop") => {
                 let id = id.ok_or_else(usage)?;
+                if let Some(index) = self.workers.iter().position(|w| w.saved.id == id) {
+                    match &self.workers[index].phase {
+                        Phase::Pause(_) => {
+                            self.workers.remove(index);
+                            return Ok(Response::Text(format!("{{\"stopped\":{}}}", quote(&id))));
+                        }
+                        Phase::Opening(_, _) => return Err(io::Error::other("session startup in progress")),
+                        Phase::Live(_) => {}
+                    }
+                }
                 let mut owners = registry::rooms(&self.root)?.into_iter().filter(|r| r.id == id);
                 let room = owners.next().ok_or_else(|| io::Error::other("no live session with this ID"))?;
                 if owners.next().is_some() { return Err(io::Error::other("several live sessions share this ID")); }
                 room.stop()?;
+                self.workers.retain(|w| w.pid != room.pid);
                 Ok(Response::Text(format!("{{\"stopped\":{}}}", quote(&id))))
             }
             Some("shutdown") => {
-                if self.starting != 0 {
+                if self.starting != 0 || self.workers.iter().any(|w| matches!(w.phase, Phase::Opening(_, _))) {
                     return Err(io::Error::other("session startup in progress, retry shutdown after it finishes"));
                 }
                 let sessions = registry::for_shutdown(&self.root)?;
@@ -299,7 +468,8 @@ struct Client {
     peer: Peer,
     attached: bool,
     issuer: Option<OwnedFd>,
-    start: Option<Launch>,
+    start: Option<(Launch, Origin)>,
+    following: Option<Arc<()>>,
     sending: bool,
     until: Instant,
 }
@@ -309,15 +479,16 @@ impl Client {
 
     fn interest(&self) -> (i32, bool, bool) {
         if self.watching() { return (self.peer.fd(), true, false); }
-        if let Some(launch) = &self.start { return (launch.process.fd(), true, false); }
+        if let Some((launch, _)) = &self.start { return (launch.process.fd(), true, false); }
         (self.peer.fd(), !self.sending, self.sending)
     }
 
     fn progress(&mut self, door: &mut Door) -> io::Result<Option<String>> {
-        if let Some(start) = &mut self.start {
+        if let Some((start, _)) = &mut self.start {
             let Some(ready) = start.ready()? else { return Ok(None); };
-            let launch = self.start.take().ok_or_else(usage)?;
-            door.workers.push(launch.process.finish()?);
+            let (launch, origin) = self.start.take().ok_or_else(usage)?;
+            let service = launch.process.finish()?;
+            door.workers.push(Worker::bind(&door.root, origin, &ready, service)?);
             return Ok(Some(ready));
         }
         let lines = self.peer.pull(Instant::now())?;
@@ -327,7 +498,7 @@ impl Client {
                 .and_then(|op| op.text())).as_deref(), Some("attach" | "join"));
             match door.reply(command)? {
                 Response::Text(text) => return Ok(Some(text)),
-                Response::Pending(start) => self.start = Some(start),
+                Response::Pending(start, origin) => self.start = Some((start, origin)),
             }
         } else if self.peer.read_closed() { return Err(io::Error::other("missing door request")); }
         Ok(None)
@@ -343,7 +514,17 @@ impl Client {
                 else { self.progress(door) };
             let data = match response {
                 Ok(None) => return Ok(true),
-                Ok(Some(value)) => line(value),
+                Ok(Some(value)) => {
+                    if self.attached {
+                        self.following = Document::parse(&value).ok().and_then(|d| {
+                            let pid = d.root().get("pid")?.unsigned()?;
+                            let id = d.root().get("activeSessionId")?.text()?;
+                            door.workers.iter().find(|w| w.pid as u64 == pid && w.saved.id == id)
+                                .map(|w| w.observers.clone())
+                        });
+                    }
+                    line(value)
+                }
                 Err(e) => failure(&e.to_string()),
             };
             self.start = None;
@@ -367,7 +548,10 @@ fn finish_init(door: &mut Door, issuer: Option<OwnedFd>) {
         std::thread::sleep(Duration::from_millis(100));
     }
     while Instant::now() < end {
-        door.workers.retain_mut(|worker| matches!(worker.reaped(), Ok(false)));
+        door.workers.retain_mut(|worker| match &mut worker.phase {
+            Phase::Live(child) => matches!(child.reaped(), Ok(false)),
+            _ => false,
+        });
         if door.workers.is_empty() { break; }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -377,7 +561,7 @@ fn listen(door: &mut Door, endpoint: &Endpoint) -> io::Result<()> {
     let mut clients: Vec<Client> = Vec::new();
     loop {
         // Never block the door on a waitpid, even during a slow exit.
-        door.workers.retain_mut(|worker| matches!(worker.reaped(), Ok(false)));
+        door.workers.retain_mut(|worker| worker.advance(&door.root, &door.defaults, &mut clients));
         let mut wait = Duration::from_secs(86400);
         let mut tasks = vec![(endpoint.listener.as_raw_fd(), true, false)];
         let now = Instant::now();
@@ -386,15 +570,15 @@ fn listen(door: &mut Door, endpoint: &Endpoint) -> io::Result<()> {
             if !client.watching() { wait = wait.min(client.until.saturating_duration_since(now)); }
         }
         for worker in &door.workers {
-            if worker.fd() != -1 { tasks.push((worker.fd(), true, false)); }
-            else { wait = wait.min(Duration::from_millis(250)); }
+            let fd = worker.interest(&mut wait);
+            if fd != -1 { tasks.push((fd, true, false)); }
         }
         let ready = terminal::multiplex(&tasks, wait)?;
         let mut index = 0;
         let mut issuer = None;
         clients.retain_mut(|client| {
             index += 1;
-            if door.closing { return false; }
+            if door.closing { return client.watching(); }
             let was_starting = client.start.is_some();
             let keep = client.poll(door, ready[index].0 || ready[index].1).unwrap_or(false);
             if door.closing { issuer = client.issuer.take(); }
@@ -404,6 +588,14 @@ fn listen(door: &mut Door, endpoint: &Endpoint) -> io::Result<()> {
             keep
         });
         if door.closing {
+            // Tell watchers to stand down before closing the listener. On
+            // abrupt loss they instead see EOF with no shutdown record.
+            for client in &mut clients {
+                if client.watching() {
+                    let _ = client.peer.reply(line(String::from("{\"shutdown\":true}")));
+                    let _ = client.peer.flush();
+                }
+            }
             finish_init(door, issuer);
             return Ok(());
         }
@@ -423,7 +615,7 @@ fn listen(door: &mut Door, endpoint: &Endpoint) -> io::Result<()> {
                     let _ = peer.flush();
                     continue;
                 }
-                clients.push(Client { peer, issuer, attached: false, start: None, sending: false,
+                clients.push(Client { peer, issuer, attached: false, start: None, following: None, sending: false,
                                       until: Instant::now() + STARTUP });
             }
         }

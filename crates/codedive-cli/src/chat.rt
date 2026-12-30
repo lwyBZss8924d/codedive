@@ -73,13 +73,19 @@ pub struct Chat {
     feed: Option<Feed>,
     saving: Option<Reply>,
     retry: Option<Instant>,
+    interrupted: Option<(String, String)>,
     warning: Option<String>,
     pub closing: bool,
 }
 
 impl Chat {
-    pub fn new(settings: Settings, log: Session) -> io::Result<Self> {
-        Self::open(settings, Some(log))
+    pub fn new(settings: Settings, log: Session, recovering: bool) -> io::Result<Self> {
+        let mut chat = Self::open(settings, Some(log))?;
+        if recovering {
+            chat.interrupted = chat.log.interrupt(&chat.settings.provider, &chat.settings.model)?;
+            chat.before_turn = chat.log.position();
+        }
+        Ok(chat)
     }
 
     pub fn open(settings: Settings, log: Option<Session>) -> io::Result<Self> {
@@ -109,7 +115,7 @@ impl Chat {
             route, queue, next, parked, queue_dirty: false, send: None, group: Vec::new(),
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
-            completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None,
+            completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None, interrupted: None,
             warning: None, closing: false,
         })
     }
@@ -135,6 +141,7 @@ impl Chat {
     pub fn snapshot(&self) -> Line {
         let state = if self.saving.is_some() { "saving" }
             else if self.feed.is_some() || self.batch.is_some() { "running" } else { "idle" };
+        let interrupted = self.interrupted.as_ref().map_or_else(|| String::from("null"), |(id, _)| quote(id));
         let cell = self.cells.current().map_or_else(|| String::from("null"), quote);
         let warning = self.warning.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
         let error = self.last_error.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
@@ -142,12 +149,12 @@ impl Chat {
             "\"beforeTurn\":{},\"completedSeq\":{},\"lastError\":{},\"activeCell\":{},\"route\":{},",
             "\"state\":\"{}\",\"turn\":{},\"queued\":{},\"queue\":{},\"model\":{},\"provider\":{},",
             "\"thinking\":{},\"tools\":{},\"tokens\":{},\"truncated\":{},",
-            "\"prompt\":{},\"text\":{},\"warning\":{}}}"),
+            "\"prompt\":{},\"text\":{},\"warning\":{},\"interrupted\":{}}}"),
             self.sequence, quote(&self.id), std::process::id(), self.before_turn, self.completed, error, cell, self.settings.worker_route(), state,
             self.current, self.queue.len(), self.preview(),
             quote(&self.settings.model), quote(&self.settings.provider),
             quote(&self.thinking), quote(&self.tools), self.token_count(), self.truncated,
-            quote(&self.prompt), quote(&self.text), warning))
+            quote(&self.prompt), quote(&self.text), warning, interrupted))
     }
 
     fn token_count(&self) -> String {
@@ -189,6 +196,15 @@ impl Chat {
                     return Err(io::Error::other("session is busy"));
                 }
                 self.admit(text, lane)
+            }
+            Command::Retry(id) => {
+                let text = self.interrupted.as_ref().filter(|(row, _)| row == &id)
+                    .ok_or_else(|| io::Error::other("no matching interrupted prompt"))?.1.clone();
+                if self.parked { return Err(io::Error::other("resume the waiting queue before retrying")); }
+                let reply = self.admit(text, Lane::FollowUp)?;
+                self.interrupted = None;
+                self.emit("retried", self.current, "");
+                Ok(reply)
             }
             Command::Stop(mode, target) => self.cancel(mode, target),
             Command::GetQueue => Ok(line(format!("{{\"type\":\"queue\",\"data\":{}}}", self.preview()))),

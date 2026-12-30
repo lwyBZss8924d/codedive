@@ -110,7 +110,15 @@ impl Session {
     /// A caller either requests an existing ID/path, continues the most
     /// recently written chat in this directory, or creates a new one.
     pub fn open(agent: &Path, resume: Option<&str>, continuing: bool) -> io::Result<Self> {
-        if !agent.is_absolute() || (continuing && resume.is_some()) { return Err(broken()); }
+        Self::open_checked(agent, resume, continuing, None)
+    }
+
+    /// Recovery can never create a log, pick the latest one or repair a
+    /// replacement. Check the file we actually leased before changing it.
+    pub fn open_checked(agent: &Path, resume: Option<&str>, continuing: bool,
+                        expected: Option<&str>) -> io::Result<Self> {
+        if !agent.is_absolute() || (continuing && resume.is_some()) ||
+            (expected.is_some() && resume.is_none()) { return Err(broken()); }
         private_dir(agent)?;
         let root = fs::canonicalize(agent)?;
         let folder = root.join("sessions");
@@ -121,6 +129,7 @@ impl Session {
         let existing = if resume.is_some() || continuing {
             Saved::find(&root, resume, &project_dir)?
         } else { None };
+        if expected.is_some() && existing.is_none() { return Err(broken()); }
         let (path, id) = if let Some(item) = &existing {
             (item.path.clone(), item.id.clone())
         } else {
@@ -134,7 +143,12 @@ impl Session {
         }
         let file = OpenOptions::new().read(true).write(true).custom_flags(0o400000 | 0o4000).open(&path)?;
         if !file.metadata()?.is_file() { return Err(broken()); }
-        if let Some(saved) = existing { saved.confirm(&file)?; }
+        if let Some(saved) = existing {
+            saved.confirm(&file)?;
+            if let Some(key) = expected {
+                if saved.recovery_key()? != key { return Err(io::Error::other("session or project changed")); }
+            }
+        }
         let end = log::repair(&file, &lease)?;
         // The model needs the whole chat. A shorter tail serves only a screen.
         let (offset, data) = log::tail(&file, end, usize::MAX)?;
@@ -269,6 +283,22 @@ impl Transcript {
 
     pub fn context(&self) -> &str {
         match &self.saved { Some(log) => log.context(), None => self.memory.context.as_str() }
+    }
+
+    /// Called once on a manager-confirmed worker replacement. The error
+    /// row closes the interrupted turn before any waiting ticket advances.
+    /// Never infer that a tool whose reply was lost had no external effect.
+    pub fn interrupt(&mut self, provider: &str, model: &str) -> io::Result<Option<(String, String)>> {
+        let log = self.saved.as_mut().ok_or_else(broken)?;
+        if !log.history.unanswered { return Ok(None); }
+        let pending = log.history.retryable.take();
+        let text = if pending.is_some() { "[interrupted]" }
+            else { "[interrupted, check prior work before sending another request]" };
+        log.push_answer(&Assistant {
+            provider, model, text, thinking: "", usage: None, truncated: false,
+            error: Some("session process exited before the final answer was saved"),
+        })?;
+        Ok(pending)
     }
 
     pub fn position(&self) -> u64 { self.saved.as_ref().map_or(0, |log| log.end) }
