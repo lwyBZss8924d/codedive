@@ -8,7 +8,7 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 rustc "+$toolchain" --version
-for unit in json message cli; do
+for unit in json message session cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -27,6 +27,12 @@ for unit in json message cli; do
     if [[ $unit != json ]]; then
         args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib")
     fi
+    if [[ $unit == session ]]; then
+        args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
+    fi
+    if [[ $unit == cli ]]; then
+        args+=(--extern "codedive_session=$scratch/libcodedive_session.rlib" -L "dependency=$scratch")
+    fi
     if [[ $unit == cli ]]; then
         rustc "+$toolchain" "${args[@]}" -o "$scratch/print-control"
     else
@@ -37,3 +43,9 @@ for unit in json message cli; do
 done
 bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
+if [[ $(uname -s) == Linux ]]; then
+    bun crates/codedive-cli/probe/session.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/lease.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/recovery.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/durability.ts "$scratch/print-control"
+fi

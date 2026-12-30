@@ -44,7 +44,8 @@ async function firstLine(stream: ReadableStream<Uint8Array>) {
 }
 
 async function invoke(args: string[], input?: string, earlyClose = false, timeout?: number) {
-  const child = Bun.spawn([binary, ...args], {
+  const command = args.includes("-p") ? ["--no-session", ...args] : args;
+  const child = Bun.spawn([binary, ...command], {
     cwd: project, env: { ...env, FIXTURE_CREDENTIAL: marker },
     stdin: input === undefined ? "ignore" : new Blob([input]),
     stdout: "pipe", stderr: "pipe",

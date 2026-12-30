@@ -53,7 +53,7 @@ async function run(send: Response, words = ["-p", "probe"], piped = "") {
   const before = contacts;
   const address = server.address();
   assert(address && typeof address !== "string");
-  const child = Bun.spawn([binary, "--offline", "--base-url", "http://127.0.0.1:" + address.port + "/v1/",
+  const child = Bun.spawn([binary, "--no-session", "--offline", "--base-url", "http://127.0.0.1:" + address.port + "/v1/",
     "--model", "unit", ...words], {
     cwd: root, env, stdin: piped ? Buffer.from(piped) : "ignore", stdout: "pipe", stderr: "pipe", timeout: 36000,
   });

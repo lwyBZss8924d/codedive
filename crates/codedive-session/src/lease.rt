@@ -1,0 +1,369 @@
+//! Session ownership shared with Prime's Linux runtime.
+
+use codedive_json::{quote, Document, Kind, Value};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+const STALE_GUARD: Duration = Duration::from_secs(5);
+const OPEN_WAIT: Duration = Duration::from_millis(5_500);
+const CLOSE_WAIT: Duration = Duration::from_millis(1_200);
+const OWNER_LIMIT: u64 = 32_768;
+
+fn damaged() -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, "invalid published session lease")
+}
+
+fn occupied(pid: u32) -> io::Error {
+    io::Error::new(ErrorKind::WouldBlock, format!("session is already active (pid {})", pid))
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+fn stat_fields(stat: &str, pid: u32) -> io::Result<(bool, u64)> {
+    let invalid = || io::Error::new(ErrorKind::InvalidData, "cannot verify Linux process identity");
+    let (id, _) = stat.split_once(" (").ok_or_else(invalid)?;
+    if id.parse::<u32>().ok() != Some(pid) {
+        return Err(invalid());
+    }
+    let (_, tail) = stat.rsplit_once(')').ok_or_else(invalid)?;
+    let mut fields = tail.split_ascii_whitespace();
+    let state = fields.next().ok_or_else(invalid)?;
+    let ticks = fields.nth(18).and_then(|value| value.parse::<u64>().ok()).ok_or_else(invalid)?;
+    Ok((state == "Z", ticks))
+}
+
+fn own_start() -> io::Result<u64> {
+    Ok(stat_fields(&fs::read_to_string("/proc/self/stat")?, std::process::id())?.1)
+}
+
+// A private lease table is shared by same-user writers in the same PID
+// namespace. I/O errors and unobservable identities cannot prove staleness.
+fn live(pid: u32, expected: Option<u64>) -> io::Result<bool> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    let path = PathBuf::from(format!("/proc/{}", pid));
+    let stat = match fs::read_to_string(path.join("stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            own_start()?;
+            return match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+                _ => Err(io::Error::other("cannot verify session owner liveness")),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    let (zombie, start) = stat_fields(&stat, pid)?;
+    Ok(!zombie && expected.is_none_or(|ticks| ticks == start))
+}
+
+struct Owner {
+    pid: u32,
+    token: String,
+    start: Option<u64>,
+}
+
+fn optional_text(value: Value<'_>, key: &str) -> io::Result<Option<String>> {
+    match value.get(key) {
+        None => Ok(None),
+        Some(field) if field.kind() == Kind::Null => Ok(None),
+        Some(field) => field.text().map(Some).ok_or_else(damaged),
+    }
+}
+
+fn parse_owner(source: &str, session: &str) -> io::Result<Owner> {
+    let document = Document::parse(source).map_err(|_| damaged())?;
+    let value = document.root();
+    let mut seen = 0u8;
+    for (key, _) in value.members() {
+        let bit = match key.as_str() {
+            "version" => 1, "token" => 2, "pid" => 4, "sessionPath" => 8,
+            "createdAt" => 16, "processStartId" => 32, "activeSessionId" => 64,
+            _ => continue,
+        };
+        if seen & bit != 0 {
+            return Err(damaged());
+        }
+        seen |= bit;
+    }
+    if value.get("version").and_then(Value::unsigned) != Some(1)
+        || value.get("sessionPath").and_then(Value::text).as_deref() != Some(session)
+        || value.get("createdAt").and_then(Value::text).is_none()
+    {
+        return Err(damaged());
+    }
+    let pid = value.get("pid").and_then(Value::unsigned)
+        .and_then(|pid| u32::try_from(pid).ok()).ok_or_else(damaged)?;
+    let token = value.get("token").and_then(Value::text).filter(|text| !text.is_empty()).ok_or_else(damaged)?;
+    let start = optional_text(value, "processStartId")?.as_deref()
+        .and_then(|id| id.strip_prefix("proc:")).and_then(|ticks| ticks.parse::<u64>().ok());
+    optional_text(value, "activeSessionId")?;
+    Ok(Owner { pid, token, start })
+}
+
+fn read_owner(directory: &Path, session: &str) -> io::Result<Option<Owner>> {
+    match fs::symlink_metadata(directory) {
+        Ok(info) if info.is_dir() => {}
+        Ok(_) => return Err(damaged()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let path = directory.join("owner.json");
+    match fs::symlink_metadata(&path) {
+        Ok(info) if info.is_file() && info.len() <= OWNER_LIMIT => {}
+        Ok(_) => return Err(damaged()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut source = String::new();
+    File::open(path)?.take(OWNER_LIMIT + 1).read_to_string(&mut source)?;
+    if source.len() as u64 > OWNER_LIMIT {
+        return Err(damaged());
+    }
+    parse_owner(&source, session).map(Some)
+}
+
+fn identity(info: &Metadata) -> (u64, u64) {
+    (info.dev(), info.ino())
+}
+
+fn same_dir(path: &Path, expected: (u64, u64)) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|info| info.is_dir() && identity(&info) == expected)
+}
+
+struct Guard {
+    path: PathBuf,
+    identity: (u64, u64),
+    entered: Instant,
+}
+
+impl Guard {
+    fn acquire(directory: &Path, session: &str, budget: Duration) -> io::Result<Self> {
+        let path = directory.with_extension("lock.guard");
+        let started = Instant::now();
+        loop {
+            let entered = Instant::now();
+            match private_dir(&path) {
+                Ok(()) => {
+                    let identity = identity(&fs::symlink_metadata(&path)?);
+                    return Ok(Self { path, identity, entered });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            if started.elapsed() >= budget {
+                return Err(io::Error::new(ErrorKind::WouldBlock, "could not coordinate session lease"));
+            }
+            if let Ok(info) = fs::symlink_metadata(&path) {
+                let old = info.modified().ok().and_then(|time| SystemTime::now().duration_since(time).ok());
+                if info.is_dir() && old.is_some_and(|age| age > STALE_GUARD) {
+                    let reclaimable = match read_owner(directory, session) {
+                        Ok(None) => true,
+                        Ok(Some(owner)) => matches!(live(owner.pid, owner.start), Ok(false)),
+                        Err(_) => false,
+                    };
+                    if reclaimable && same_dir(&path, identity(&info)) && fs::remove_dir(&path).is_ok() {
+                        continue;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.entered.elapsed() >= STALE_GUARD || !same_dir(&self.path, self.identity) {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "session lease guard changed"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if same_dir(&self.path, self.identity) {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
+struct Artifact(PathBuf);
+
+impl Drop for Artifact {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.0).is_ok_and(|info| info.is_dir()) {
+            for name in ["codedive-header.new", "codedive-answer.partial"] {
+                let file = self.0.join(name);
+                if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+                    let _ = fs::remove_file(file);
+                }
+            }
+            let owner = self.0.join("owner.json");
+            if fs::symlink_metadata(&owner).is_ok_and(|info| info.is_file()) {
+                let _ = fs::remove_file(owner);
+            }
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+}
+
+fn artifact_path(directory: &Path, kind: &str, pid: u32, start: u64, token: &str) -> PathBuf {
+    directory.with_extension(format!("lock.{}-{}-codedive-{}-{}", kind, pid, start, token))
+}
+
+fn clean_abandoned(root: &Path, key: &str) {
+    let Ok(entries) = fs::read_dir(root) else { return; };
+    let prefix = format!("{}.lock.", key);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else { continue; };
+        let Some(owner) = suffix.strip_prefix("candidate-").or_else(|| suffix.strip_prefix("stale-")) else {
+            continue;
+        };
+        let Some((pid, tag)) = owner.split_once("-codedive-") else { continue; };
+        let Some((start, token)) = tag.split_once('-') else { continue; };
+        let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>()) else { continue; };
+        if pid != 0 && token.len() == 32
+            && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && matches!(live(pid, Some(start)), Ok(false))
+        {
+            drop(Artifact(entry.path()));
+        }
+    }
+}
+
+pub(crate) struct Lease {
+    directory: PathBuf,
+    session: String,
+    token: String,
+    pid: u32,
+    start: u64,
+}
+
+impl Lease {
+    pub(crate) fn acquire(agent: &Path, session: &Path) -> io::Result<Self> {
+        let root = agent.join("session-leases");
+        let session = session.to_string_lossy().into_owned();
+        let key = crate::digest::checksum(&session);
+        let directory = root.join(format!("{}.lock", key));
+        let pid = std::process::id();
+        let start = own_start()?;
+
+        // Skip staging on definite contention. The guarded check is the
+        // ownership decision even when this optimistic read sees no holder.
+        if let Some(owner) = read_owner(&directory, &session)? {
+            if live(owner.pid, owner.start)? {
+                return Err(occupied(owner.pid));
+            }
+        }
+        let token = crate::nonce()?;
+        let candidate = artifact_path(&directory, "candidate", pid, start, &token);
+        private_dir(&candidate)?;
+        let candidate = Artifact(candidate);
+        let record = format!(
+            "{{\"version\":1,\"token\":{},\"pid\":{},\"processStartId\":\"proc:{}\",\"sessionPath\":{},\"createdAt\":{}}}\n",
+            quote(&token), pid, start, quote(&session), quote(&crate::stamp()?),
+        );
+        {
+            let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
+                .open(candidate.0.join("owner.json"))?;
+            file.write_all(record.as_bytes())?;
+            file.sync_all()?;
+        }
+        sync_dir(&candidate.0)?;
+
+        let retired = artifact_path(&directory, "stale", pid, start, &crate::nonce()?);
+        let guard = Guard::acquire(&directory, &session, OPEN_WAIT)?;
+        let mut old = None;
+        if let Some(owner) = read_owner(&directory, &session)? {
+            if live(owner.pid, owner.start)? {
+                return Err(occupied(owner.pid));
+            }
+            guard.check()?;
+            fs::rename(&directory, &retired)?;
+            old = Some(Artifact(retired));
+        }
+        guard.check()?;
+        // Rename onto an absent or empty directory. A nonempty destination
+        // still excludes a second publication if the guard was lost.
+        fs::rename(&candidate.0, &directory)?;
+        let lease = Self { directory, session, token, pid, start };
+        drop(guard);
+        drop(old);
+        sync_dir(&root)?;
+        lease.check()?;
+        clean_abandoned(&root, &key);
+        Ok(lease)
+    }
+
+    fn matches(&self, owner: &Owner) -> bool {
+        owner.token == self.token && owner.pid == self.pid && owner.start == Some(self.start)
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if std::process::id() == self.pid
+            && read_owner(&self.directory, &self.session)?.is_some_and(|owner| self.matches(&owner))
+        {
+            return Ok(());
+        }
+        Err(io::Error::new(ErrorKind::WouldBlock, "session lease ownership changed"))
+    }
+
+    pub(super) fn scratch(&self, name: &str) -> io::Result<PathBuf> {
+        self.check()?;
+        Ok(self.directory.join(name))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if std::process::id() != self.pid {
+            return;
+        }
+        let Ok(guard) = Guard::acquire(&self.directory, &self.session, CLOSE_WAIT) else { return; };
+        if self.check().is_err() || guard.check().is_err() {
+            return;
+        }
+        let retired = artifact_path(&self.directory, "stale", self.pid, self.start, &self.token);
+        if fs::rename(&self.directory, &retired).is_ok() {
+            drop(guard);
+            drop(Artifact(retired));
+            if let Some(root) = self.directory.parent() {
+                let _ = sync_dir(root);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_uses_the_last_paren_and_field_twenty_two() {
+        let stat = format!("23 (a ) name) Z {}456 789\n", "0 ".repeat(18));
+        assert_eq!(stat_fields(&stat, 23).unwrap(), (true, 456));
+        assert!(stat_fields(&stat, 24).is_err());
+    }
+
+    #[test]
+    fn owner_uses_prime_fields_and_rejects_an_ambiguous_pid() {
+        let source = r#"{"version":1,"token":"foreign","pid":42,"sessionPath":"/demo","createdAt":"time"}"#;
+        let owner = parse_owner(source, "/demo").unwrap();
+        assert_eq!(owner.pid, 42);
+        assert_eq!(owner.start, None);
+        assert!(parse_owner(source, "/other").is_err());
+        let duplicate = source.replace("\"pid\":42", "\"pid\":0,\"pid\":42");
+        assert!(parse_owner(&duplicate, "/demo").is_err());
+    }
+}

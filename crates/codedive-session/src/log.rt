@@ -1,0 +1,106 @@
+//! An LF commits one JSONL row. A writer retains its exact bytes across
+//! failed writes and fsync calls so retry never appends the same row twice.
+
+use crate::{broken, Lease};
+use codedive_message::SessionRow;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::FileExt;
+
+const BLOCK: usize = 16384;
+const ROW_LIMIT: u64 = 256 * 1024 * 1024;
+
+fn sync(file: &File) -> io::Result<()> {
+    loop {
+        match file.sync_all() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+pub(super) fn header(file: &File) -> io::Result<String> {
+    let mut row = String::new();
+    BufReader::new(file).take(1024 * 1024).read_line(&mut row)?;
+    if !row.ends_with('\n') { return Err(broken()); }
+    row.pop();
+    Ok(row)
+}
+
+// Find the last count complete rows. Only a block and the requested
+// suffix need to be resident, regardless of the total session length.
+fn suffix(file: &File, end: u64, count: usize) -> io::Result<u64> {
+    let mut left = count;
+    let mut pos = end;
+    let mut block = [0u8; BLOCK];
+    while pos > 0 {
+        let n = pos.min(BLOCK as u64) as usize;
+        pos -= n as u64;
+        file.read_exact_at(&mut block[..n], pos)?;
+        for i in (0..n).rev() {
+            if block[i] != b'\n' { continue; }
+            if left == 0 { return Ok(pos + i as u64 + 1); }
+            left -= 1;
+        }
+    }
+    Ok(0)
+}
+
+pub(super) fn repair(file: &File, lease: &Lease) -> io::Result<u64> {
+    let end = file.metadata()?.len();
+    let start = suffix(file, end, 0)?;
+    if start == 0 { return Err(broken()); }
+    if end == start { return Ok(end); }
+    // A complete object can lack only its terminator after interruption.
+    // Preserve that object, including a complete row followed by zeroes.
+    let mut keep = start;
+    if end - start <= ROW_LIMIT {
+        let mut bytes = vec![0; (end - start) as usize];
+        file.read_exact_at(&mut bytes, start)?;
+        while bytes.last() == Some(&0) { bytes.pop(); }
+        if SessionRow::parse_bytes(&bytes).is_ok() { keep += bytes.len() as u64; }
+    } else {
+        // An interrupted allocation can leave a long hole. Never silently
+        // discard an oversized nonzero record on an unfamiliar file.
+        return Err(broken());
+    }
+    lease.check()?;
+    file.set_len(keep)?;
+    if keep > start {
+        file.write_all_at(b"\n", keep)?;
+        keep += 1;
+    }
+    sync(file)?;
+    Ok(keep)
+}
+
+pub(super) fn tail(file: &File, end: u64, count: usize) -> io::Result<(u64, Vec<u8>)> {
+    let start = suffix(file, end, count)?;
+    if end - start > ROW_LIMIT { return Err(io::Error::other("selected history is too large")); }
+    let mut bytes = vec![0; (end - start) as usize];
+    file.read_exact_at(&mut bytes, start)?;
+    Ok((start, bytes))
+}
+
+pub(super) struct Pending {
+    pub id: String,
+    pub data: String,
+}
+
+impl Pending {
+    pub fn commit(&self, file: &File, end: u64, lease: &Lease) -> io::Result<u64> {
+        lease.check()?;
+        let len = file.metadata()?.len();
+        let data = self.data.as_bytes();
+        if len < end || len - end > data.len() as u64 { return Err(broken()); }
+        let written = (len - end) as usize;
+        if written > 0 {
+            let mut prefix = vec![0; written];
+            file.read_exact_at(&mut prefix, end)?;
+            if prefix != data[..written] { return Err(broken()); }
+        }
+        if written < data.len() { file.write_all_at(&data[written..], len)?; }
+        sync(file)?;
+        Ok(end + data.len() as u64)
+    }
+}

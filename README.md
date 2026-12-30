@@ -15,7 +15,7 @@ printf '%s\n' 'a = 6 * 7' | codedive --offline \
   --base-url http://127.0.0.1:8080/v1 --model example-model
 ```
 
-`--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. This build uses unencrypted HTTP. Keep credentials and private material off untrusted networks. The command sends the selected input to the server. It does not execute tool calls, retry a failed turn or write a session.
+`--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. This build uses unencrypted HTTP. Keep credentials and private material off untrusted networks. The command sends the selected input to the server. It does not execute tool calls or retry a failed turn.
 
 ### Choose a provider
 
@@ -54,6 +54,22 @@ codedive --offline --provider local --thinking high \
 * Input order is piped text, file contents and prompt words. Type `@@name` for a literal `@name`. Piped text cannot select a file. Regular files with PNG, JPEG, GIF or WebP signatures become image blocks. Other files are decoded as UTF-8 with replacement for invalid sequences.
 * A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. A token-limited answer includes a warning. A failed turn or thinking without an answer exits nonzero. Use the exit status when piping the result to another command.
 
+## Continue a conversation
+
+Each print command starts a new conversation unless you choose another mode. To keep the exchange out of session storage, add `--no-session`. After configuring your provider, try two turns in the same project directory.
+
+```sh
+codedive --offline -p 'Summarize the build requirements.' @SPEC.md
+codedive --offline --continue -p 'Which requirement affects the build machine?'
+```
+
+Use `--continue` to open the most recently modified chat for the current project. Without a match it starts a new chat. Use `--resume ID` or `--resume PATH` for a specific transcript in the same sessions directory. Its header must identify the same project path.
+
+* The private directory is `$CODEDIVE_HOME` or `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The filename without `.jsonl` is the ID. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
+* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. Only completed pairs from the most recent 256 rows are sent to the provider. Older rows remain in the file. An unfinished prompt is never sent automatically on restart.
+* Writers coordinate through a Prime-compatible owner record under `session-leases/`. Mutual exclusion requires a shared canonical filename, lease directory and Linux PID namespace, with all writers observing the same protocol. Do not open a live transcript from a separate container or machine.
+* The writer syncs completed records and repairs a torn final line on reopen. A broken link or a damaged middle row produces a warning. Inspect the original file before relying on incomplete history. A full disk can leave the answer available only on standard output. Save that output and check the transcript before making another request.
+
 ## Build and test
 
 Use Linux x86-64 with AVX2, GCC, Git and Bazelisk installed as `bazel`. Prepare the [pinned Rattle checkout](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) following its bootstrap instructions. Set `RATTLE_ROOT` to the repository root containing the `rattle/` directory. The repository helper checks this revision against [MODULE.bazel](MODULE.bazel).
@@ -73,6 +89,10 @@ Bun 1.3.14 runs the external, loopback-only integration tests. They use syntheti
 ```sh
 bun crates/codedive-cli/probe/print.ts "$bin"
 bun crates/codedive-cli/probe/print-wire.ts "$bin"
+bun crates/codedive-cli/probe/session.ts "$bin"
+bun crates/codedive-cli/probe/lease.ts "$bin" --extended
+bun crates/codedive-cli/probe/recovery.ts "$bin" --extended
+bun crates/codedive-cli/probe/durability.ts "$bin"
 ```
 
 To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.
