@@ -2,6 +2,7 @@
 //! owns the log and the clients. A bounded queue transfers typed deltas
 //! and a socket signals each entry and the terminal result.
 
+use crate::actions::Calls;
 use crate::config::Settings;
 use crate::transport;
 use std::io::{self, Read, Write};
@@ -18,6 +19,7 @@ pub struct Reply {
     pub thinking: String,
     pub usage: Option<String>,
     pub tools: String,
+    pub calls: Calls,
     pub error: Option<String>,
     pub truncated: bool,
 }
@@ -75,11 +77,12 @@ impl Preview {
     }
 }
 
-fn run(request: &str, cfg: &Settings, output: &UnixStream, queue: &SyncSender<Update>, control: &Shared) -> Reply {
+fn run(request: &str, cfg: &Settings, batch: usize, first: bool, output: &UnixStream, queue: &SyncSender<Update>,
+       control: &Shared) -> Reply {
     let mut visible = Preview::default();
     let mut reasoning = Preview::default();
     let key = cfg.secret();
-    let result = transport::stream(cfg, request, 1, |socket| control.connect(socket), |text, thinking| {
+    let result = transport::stream(cfg, request, batch, |socket| control.connect(socket), |text, thinking| {
         if control.cancelled.load(Ordering::SeqCst) { return Err(io::Error::other("cancelled")); }
         reasoning.push(output, queue, Update::Thinking, thinking, key, false)?;
         visible.push(output, queue, Update::Text, text, key, false)
@@ -88,10 +91,17 @@ fn run(request: &str, cfg: &Settings, output: &UnixStream, queue: &SyncSender<Up
     match result {
         Err(e) => Reply::failed(&transport::redact(&e.to_string(), key)),
         Ok(answer) => {
-            let error = if !answer.tools.is_empty() {
-                Some(String::from("tool not executed"))
-            } else if answer.text.is_empty() {
-                Some(String::from("no visible answer"))
+            let calls = match Calls::read(&answer, key, request) {
+                Ok(plan) => plan,
+                Err(e) => return Reply::failed(&e.to_string()),
+            };
+            let error = if calls.list.is_empty() && answer.error.is_some() {
+                answer.error.as_ref().map(|s| transport::redact(s, key))
+            } else if answer.text.is_empty() && calls.list.is_empty() && (first || answer.stop == "length") {
+                // After tool calls, an answer without text is a normal end.
+                Some(String::from(if answer.stop == "length" { "the model reached its token limit before any answer" }
+                    else if !answer.thinking.is_empty() { "the model returned thinking but no answer" }
+                    else { "no visible answer" }))
             } else { None };
             let text = transport::redact(&answer.text, key);
             let thinking = transport::redact(&answer.thinking, key);
@@ -99,12 +109,12 @@ fn run(request: &str, cfg: &Settings, output: &UnixStream, queue: &SyncSender<Up
                visible.push(output, queue, Update::Text, &text, key, true).is_err() {
                 return Reply::failed("session stopped receiving output");
             }
-            // Calls are displayed as inert data. Execution belongs to the
-            // turn loop and requires a complete, validated argument object.
+            // Preview is inert. The journal owner validates calls and records
+            // the group before starting work.
             let tools = answer.tools.iter().map(|call| {
                 transport::redact(&format!("{} {}", call.name, call.arguments), key)
             }).collect::<Vec<_>>().join("\n");
-            Reply { text, thinking, tools, usage: answer.usage, truncated: answer.stop == "length", error }
+            Reply { text, thinking, tools, calls, usage: answer.usage, truncated: answer.stop == "length", error }
         }
     }
 }
@@ -118,7 +128,7 @@ pub struct Feed {
 pub enum Update { Text(String), Thinking(String), End(Reply), Wait }
 
 impl Feed {
-    pub fn start(cfg: Arc<Settings>, request: String) -> io::Result<Self> {
+    pub fn start(cfg: Arc<Settings>, request: String, batch: usize, first: bool) -> io::Result<Self> {
         let (input, output) = UnixStream::pair()?;
         input.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
@@ -127,7 +137,7 @@ impl Feed {
         let control = shared.clone();
         let (sender, messages) = mpsc::sync_channel(16);
         std::thread::Builder::new().spawn(move || {
-            let result = run(&request, &cfg, &output, &sender, &control);
+            let result = run(&request, &cfg, batch, first, &output, &sender, &control);
             let _ = control.result.set(result);
             drop(output);
         })?;

@@ -19,6 +19,7 @@ const ok = chunk(event({ content: "answer" }));
 const sockets = new Set<Socket>();
 type Response = (s: Socket, body: any) => Promise<void> | void;
 let handler: Response | undefined, contacts = 0, failure: unknown;
+let following = false;
 let clock = 0;
 
 const server = createServer(socket => {
@@ -38,8 +39,9 @@ const server = createServer(socket => {
       assert.equal(data.length, offset + 4 + size);
       assert(head.startsWith("POST /v1/chat/completions HTTP/1.1\r\n"));
       assert(!head.toLowerCase().includes("authorization:"), "base URL override inherited a key");
+      assert.deepEqual(head.split("\r\n").filter(h => /^user-agent:/i.test(h)), ["User-Agent: codedive/0.1.0-dev"]);
       const request = JSON.parse(data.subarray(offset + 4).toString());
-      assert.equal(request.messages.at(-1).role, "user");
+      assert.equal(request.messages.at(-1).role, following ? "tool" : "user");
       assert(handler);
       ++contacts;
       await handler(socket, request);
@@ -47,7 +49,8 @@ const server = createServer(socket => {
   });
 });
 
-async function run(send: Response, words = ["-p", "probe"], piped = "") {
+async function run(send: Response, words = ["-p", "probe"], piped = "", posts = 1) {
+  following = false;
   handler = send;
   clock = 0;
   const before = contacts;
@@ -64,7 +67,7 @@ async function run(send: Response, words = ["-p", "probe"], piped = "") {
     const elapsed = clock ? performance.now() - clock : 0;
     if (failure) throw failure;
     assert(!child.signalCode);
-    assert.equal(contacts, before + 1);
+    assert.equal(contacts, before + posts);
     assert(!out.includes(marker) && !err.includes(marker));
     return { code, out, err, elapsed };
   } finally {
@@ -115,11 +118,26 @@ try {
     const result = await run(s => { s.end(bad); });
     assert(result.code !== 0 && !result.out && result.err);
   }
-  const calls = await run(s => {
-    const call = { index: 0, id: "event", function: { name: "nonstandard_tool", arguments: "{}" } };
-    s.end(headers + chunk(event({ tool_calls: [call] })) + done);
-  });
-  assert(calls.code !== 0 && !calls.out && /tool/.test(calls.err));
+  // A call with no implementation returns an inert observation, even if
+  // the gateway forgot its type. The only printable text is the final reply.
+  async function recover(response: string, name: string, id: string) {
+    const reply = await run((s, body) => {
+      if (!following) {
+        following = true;
+        s.end(response);
+        return;
+      }
+      const result = body.messages.at(-1);
+      assert.equal(result.tool_call_id, id);
+      assert.deepEqual(JSON.parse(result.content), {error: "Tool " + name + " not found", raw: "{}"});
+      assert.equal(body.messages.at(-2).tool_calls[0].function.name, name);
+      assert(!body.tools.some((t: any) => t.function.name === name));
+      s.end(headers + ok + done);
+    }, undefined, "", 2);
+    answer(reply);
+  }
+  const call = { index: 0, id: "event", function: { name: "nonstandard_tool", arguments: "{}" } };
+  await recover(headers + chunk(event({ tool_calls: [call] })) + done, call.function.name, call.id);
   const refused: string[] = [];
   const prefix = event({ content: "partial answer" });
   const finish = (finish_reason: unknown) => "data: " + JSON.stringify({
@@ -131,7 +149,7 @@ try {
     const reply = await run(s => { s.end(response); });
     if (reply.code !== 1 || reply.out !== "" || !pattern.test(reply.err)) refused.push(name);
   }
-  for (const reason of ["incomplete", "truncated", "unknown", "max_tokens", "tool_calls"]) {
+  for (const reason of ["incomplete", "truncated", "unknown", "max_tokens"]) {
     const choice = { message: { content: "partial answer" }, finish_reason: reason };
     const failed = prefix + finish(reason);
     const pattern = /incomplete|truncated|provider|tool/i;
@@ -143,16 +161,63 @@ try {
   }
   const mixed = { content: "do not print", tool_calls: [{ id: "call", function: { name: "probe", arguments: "{}" } }] };
   for (const reason of ["stop", "length", "tool_calls"]) {
-    await reject("mixed-" + reason, headers + chunk(event(mixed)) + chunk(finish(reason)) + done, /tool/i);
-    await reject("mixed-json-" + reason, body("application/json",
-      JSON.stringify({ choices: [{ message: mixed, finish_reason: reason }] })), /tool/i);
+    await recover(headers + chunk(event(mixed)) + chunk(finish(reason)) + done, "probe", "call");
+    await recover(body("application/json",
+      JSON.stringify({ choices: [{ message: mixed, finish_reason: reason }] })), "probe", "call");
   }
+  // Complete calls from gateways that omit type, index or id still work.
+  // A repeated ID makes every member of that group inert.
+  let generated: string[] | undefined;
+  for (const reason of ["stop", "tool_calls", "duplicate"]) {
+    const fn = (text: string) => ({ name: "echo", arguments: JSON.stringify({text}) });
+    const pair = [{function: fn("first")}, {function: fn("second")}]
+      .map(call => reason === "duplicate" ? {...call, id: "same"} : call);
+    answer(await run((s, request) => {
+      if (!following) {
+        following = true;
+        s.end(headers + chunk(event({tool_calls: pair})) +
+          chunk(finish(reason === "duplicate" ? "tool_calls" : reason)) + done);
+        return;
+      }
+      const [assistant, left, right] = request.messages.slice(-3);
+      assert.equal(assistant.role, "assistant");
+      assert.equal(assistant.tool_calls.length, 2);
+      assert.notEqual(left.tool_call_id, right.tool_call_id);
+      if (reason !== "duplicate") {
+        const ids = [left.tool_call_id, right.tool_call_id];
+        if (generated) assert.deepEqual(ids, generated, "same input produced unstable call references");
+        else generated = ids;
+      }
+      for (const [i, result] of [left, right].entries()) {
+        const wire = assistant.tool_calls[i];
+        assert(wire.id && wire.id === result.tool_call_id && result.role === "tool");
+        assert.deepEqual(wire.function, pair[i].function);
+        const value = JSON.parse(result.content);
+        if (reason === "duplicate") {
+          assert.match(value.error, /duplicate tool call identity/);
+          assert.equal(value.raw, pair[i].function.arguments);
+        } else assert.deepEqual(value, JSON.parse(pair[i].function.arguments));
+      }
+      s.end(headers + ok + done);
+    }, undefined, "", 2));
+  }
+  for (const delta of [{tool_calls:[{id:"c"}]}, {tool_calls:{name:"probe"}}]) {
+    const finishAs = Array.isArray(delta.tool_calls) ? "stop" : "tool_calls";
+    answer(await run(s => { s.end(headers + ok + chunk(event(delta)) + chunk(finish(finishAs)) + done); }));
+  }
+  const label = finish("tool_calls");
+  for (const wire of [
+    body("application/json", JSON.stringify({choices:[{message:{content:"partial answer"},finish_reason:"tool_calls"}]})),
+    body("text/event-stream", prefix + label + "data: [DONE]\n"),
+    "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + prefix + label,
+    headers + chunk(prefix + label) + done, headers + chunk(prefix + label) + chunk(finish("stop")) + done,
+  ]) answer(await run(s => { s.end(wire); }), "partial answer");
   // Legacy function calls can arrive after a visible prefix. No text
   // commits until every call field in the selected choice has been checked.
   const legacy = { name: "legacy", arguments: "{}" };
   const jsonResponse = (message: object, finish_reason: string | null) =>
     body("application/json", JSON.stringify({ choices: [{ message, finish_reason }] }));
-  for (const reason of ["stop", "length", "end"]) {
+  for (const reason of ["stop", "length", "end", "function_call"]) {
     await reject("legacy-json-" + reason,
       jsonResponse({ content: "partial answer", function_call: legacy }, reason), /tool/i);
   }
@@ -197,7 +262,7 @@ try {
     answer(await run(s => { s.end(body("application/json", raw)); }));
     answer(await run(s => { s.end(headers + chunk("data: " + raw + "\n\n") + done); }));
   }
-  console.log("unexpected successes or outputs", refused.length, "of 59, plus 6 empty or null controls");
+  console.log("unexpected successes or outputs", refused.length, "across malformed and ambiguous responses");
   assert.deepEqual(refused, []);
   const normalEnd = event({ content: "answer" }) + finish("end");
   const normal = [
@@ -240,7 +305,7 @@ try {
     assert(result.elapsed < 1000, "client waited after [DONE]");
     console.log("words", words, "closed", end, "after DONE ms", result.elapsed.toFixed(1));
   }
-  console.log("PASS image, stdin, framing failures, explicit tool refusal and stream completion");
+  console.log("PASS image, stdin, framing failures, inert tool errors, gateway compatibility and stream completion");
 } finally {
   for (const socket of sockets) socket.destroy();
   server.close();

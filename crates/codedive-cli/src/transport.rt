@@ -1,4 +1,4 @@
-//! One POST per turn. Endpoint selection and DNS happen before any
+//! One POST per provider call. Endpoint selection and DNS happen before any
 //! credentials are written. There is no redirect or automatic resend.
 
 use crate::answer::{self, Answer, Events};
@@ -73,15 +73,18 @@ impl Endpoint {
     }
 }
 
-fn request_body(cfg: &Settings, context: &str, content: &str) -> io::Result<String> {
+pub fn request(cfg: &Settings, context: &str, content: Option<&str>, tools: Option<&str>) -> io::Result<String> {
+    let _ = Endpoint::parse(&cfg.base)?;
     let effort = match cfg.thinking.as_deref() {
         Some("off") | None => String::new(),
         Some(value) => format!(",\"reasoning_effort\":{}", quote(value)),
     };
-    let body = format!(concat!("{{\"model\":{},\"stream\":true{},\"messages\":[",
-        "{{\"role\":\"system\",\"content\":{}}},",
-        "{}{{\"role\":\"user\",\"content\":{}}}]}}"),
-        quote(&cfg.model), effort, quote(&cfg.system), context, content);
+    let schema = tools.map(|definitions| format!(",\"tools\":{}", definitions)).unwrap_or_default();
+    let user = content.map(|value| format!("{{\"role\":\"user\",\"content\":{}}}", value)).unwrap_or_default();
+    let history = if content.is_none() { context.strip_suffix(',').unwrap_or(context) } else { context };
+    let body = format!(concat!("{{\"model\":{},\"stream\":true{}{},\"messages\":[",
+        "{{\"role\":\"system\",\"content\":{}}},{}{}]}}"),
+        quote(&cfg.model), effort, schema, quote(&cfg.system), history, user);
     if body.len() > LIMIT { return Err(io::Error::other("request exceeds 64 MiB")); }
     if !cfg.secret().is_empty() && body.contains(cfg.secret()) {
         return Err(io::Error::other("request content includes the configured credential"));
@@ -105,19 +108,6 @@ fn failure(status: u16, retry: Option<&str>, data: &[u8], key: &str) -> io::Erro
     io::Error::other(format!("HTTP {}{} {}", status, suffix, diagnostic(&detail, key)))
 }
 
-pub fn prepare(cfg: &Settings, context: &str, content: &str) -> io::Result<String> {
-    let _ = Endpoint::parse(&cfg.base)?;
-    request_body(cfg, context, content)
-}
-
-pub fn exchange(cfg: &Settings, body: &str, mut progress: impl FnMut(&str)) -> io::Result<Answer> {
-    let mut visible = 0;
-    stream(cfg, body, 16384, |_| Ok(()), |text, _| {
-        if text.len() > visible { progress(text); visible = text.len(); }
-        Ok(())
-    })
-}
-
 pub fn stream(
     cfg: &Settings, body: &str, batch: usize,
     connected: impl FnOnce(&TcpStream) -> io::Result<()>,
@@ -127,8 +117,8 @@ pub fn stream(
     let mut socket = endpoint.connect(cfg.offline)?;
     connected(&socket)?;
     let mut head = format!(concat!("POST {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream, application/json\r\n",
-        "Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n"),
-        endpoint.path, endpoint.authority, body.len());
+        "User-Agent: codedive/{}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n"),
+        endpoint.path, endpoint.authority, crate::VERSION, body.len());
     if !cfg.key.is_empty() {
         head.push_str("Authorization: Bearer ");
         head.push_str(&cfg.key);
@@ -142,7 +132,7 @@ pub fn stream(
     let mut raw = Vec::new();
     let streaming = |h: &http::Headers| h.content_type.split(';').next()
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
-    let headers = http::read(&mut socket, |h, bytes| {
+    let read = http::read(&mut socket, |h, bytes| {
         if h.status == 200 && streaming(h) {
             let done = events.push(bytes)?;
             let visible = events.visible();
@@ -155,17 +145,24 @@ pub fn stream(
         }
         raw.extend_from_slice(bytes);
         Ok(false)
-    })?;
+    });
+    let headers = match read {
+        Ok(headers) => headers,
+        Err(e) => return events.reject(e),
+    };
     if headers.status != 200 {
         return Err(failure(headers.status, headers.retry_after.as_deref(), &raw, cfg.secret()));
     }
     let result = if streaming(&headers) { events.finish()? } else { answer::complete(&raw)? };
+    if !result.tools.is_empty() { return Ok(result); }
     if let Some(error) = &result.error {
         return Err(io::Error::other(format!("provider error: {}", diagnostic(error, cfg.secret()))));
     }
     // Callers may persist the result before printing it. Fail before
     // returning any incomplete answer as a successful message.
-    if result.tools.is_empty() && !matches!(result.stop.as_str(), "stop" | "length") {
+    // A finish label alone cannot request a function. Keep ordinary
+    // text when an older gateway supplies only the label.
+    if !matches!(result.stop.as_str(), "stop" | "length" | "tool_calls" | "function_call") {
         return Err(io::Error::other("incomplete provider response"));
     }
     Ok(result)

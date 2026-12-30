@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import subprocess
@@ -19,6 +20,7 @@ import time
 
 MAX_FRAME = 128 * 1024
 MAX_STATE = 4096
+STORE_GROUP = re.compile(r"fixture_store_group\((0|[1-9][0-9]{0,2})\)")
 ESCAPED = "one\ntwo\tthree C:\\new\n"
 HOST_CALLS = {
     "host_echo()": {"type": "echo", "text": "fixture echo"},
@@ -50,13 +52,24 @@ def publish(path, content):
 
 
 class Peer:
-    def __init__(self, channel, root):
+    def __init__(self, channel, root, live_log=None):
         self.channel = channel
         self.root = root
+        self.live_log = self.state_path(str(live_log)) if live_log is not None else None
+        self.groups = {}
         self.x = None
         self.pending = None
         self.callback_count = 0
         self.descendant = None
+
+    def trace(self, event, **fields):
+        if self.live_log is None:
+            return
+        fd = os.open(self.live_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "ab") as log:
+            if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+                raise ValueError("live-tool trace must be a regular file")
+            log.write(json_bytes({"event": event, **fields}))
 
     def send(self, event, **fields):
         self.channel.sendall(json_bytes({"event": event, **fields}))
@@ -73,7 +86,23 @@ class Peer:
         self.send("stdout", id=request_id, text=text)
 
     def execute(self, request_id, code):
-        if code == "x = 41":
+        group = STORE_GROUP.fullmatch(code)
+        if group is not None:
+            index = int(group[1])
+            self.trace("store", id=request_id, index=index)
+            if index > 130:
+                self.error(request_id, "FixtureCommandError", "fixture group index out of range")
+                return
+            values = {f"fixture_{index:03}_{column}": 4 * index + column for column in range(4)}
+            if self.groups.keys() & values.keys():
+                self.error(request_id, "FixtureDuplicateEffect", "fixture names already stored")
+                return
+            self.groups.update(values)
+            self.send("result", id=request_id, text=json_bytes({"stored": list(values)}).decode().rstrip("\n"))
+        elif code == "fixture_inventory()":
+            self.trace("inventory", id=request_id)
+            self.send("result", id=request_id, text=json_bytes(self.groups).decode().rstrip("\n"))
+        elif code == "x = 41":
             self.x = 41
         elif code == "print(x + 1)":
             if self.x is None:
@@ -104,6 +133,8 @@ class Peer:
             self.send("host_request", id=callback, data=HOST_CALLS[code])
             return
         elif code in ("wait()", "ignore_interrupt()"):
+            if code == "wait()":
+                self.trace("wait", id=request_id)
             self.pending = (request_id, None, code)
             self.output(request_id, "waiting\n")
             return
@@ -168,6 +199,8 @@ class Peer:
             request_id, _, code = self.pending
             if code == "ignore_interrupt()":
                 return
+            if code == "wait()":
+                self.trace("interrupt", id=request_id)
             self.pending = None
             if code == "hold_child()":
                 self.stop_descendant()
@@ -247,7 +280,7 @@ class Peer:
             else:
                 self.error(request_id, "ProtocolError", "execute needs string code")
         elif kind == "list_names":
-            self.done(request_id, names=[] if self.x is None else ["x"])
+            self.done(request_id, names=sorted([*self.groups, *(["x"] if self.x is not None else [])]))
         else:
             try:
                 path = self.state_path(frame.get("path"))
@@ -262,6 +295,7 @@ class Peer:
         return True
 
     def serve(self):
+        self.trace("start")
         self.send("ready", protocol=3)
         with self.channel.makefile("rb") as stream:
             while raw := stream.readline(MAX_FRAME + 1):
@@ -291,10 +325,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-root", type=Path, default=Path.cwd())
     parser.add_argument("--reject-env", action="append", default=[])
+    parser.add_argument("--live-log", type=Path, help="append fixed fixture events inside the private state root")
     args = parser.parse_args()
     with socket.socket(fileno=3) as channel:
         channel.set_inheritable(False)
-        peer = Peer(channel, args.state_root.resolve(strict=True))
+        peer = Peer(channel, args.state_root.resolve(strict=True), args.live_log)
         if any(key in os.environ for key in (*GUARDED_KEYS, *args.reject_env)):
             peer.error(None, "FixtureEnvironmentError", "forbidden environment key is present")
             return 2

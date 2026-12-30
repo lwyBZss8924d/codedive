@@ -1,6 +1,6 @@
 # Run a trusted cell program
 
-A session can keep one user-selected program alive across requests. It runs in the project's directory as the current user. Anyone able to write to the private session socket can ask that program to execute code. Configure a program only if you trust it and all socket users. Use a separate isolated environment for untrusted work. The program controls its own filesystem access, network access and descendants. The host permission list governs callbacks to Codedive.
+A session can keep one user-selected program alive across requests. It runs in the project's directory as the current user. The selected model and anyone able to write to the private session socket can ask that program to execute code. Configure a program only if you trust it and all socket users. Use a separate isolated environment for untrusted work. The program controls its own filesystem access, network access and descendants. The host permission list governs callbacks to Codedive.
 
 ## Configure a session
 
@@ -16,7 +16,7 @@ Cells are off by default. To enable them, use the `settings.json` in your person
 }
 ```
 
-Keep the directory private and the settings file owner-only. The file must belong to your account and must be a single regular file. The session reads the cell settings on the first cell request. Start a new session to change the program or policy. Project files, compatible provider settings and messages cannot select the executable. Each argument is literal. The only environment entries are `PATH=/usr/bin:/bin` and `LANG=C.UTF-8`. Use an executable with its own interpreter path. Keep secrets out of arguments, cell code, outputs and snapshots.
+Keep the directory private and the settings file owner-only. The file must belong to your account and must be a single regular file. The session reads the cell settings at startup. The program starts only for a cell operation. Both `tools.deny` and `cell.deny` restrict host callbacks and the direct functions advertised to the model. Start a new session to change the program or policy. Project files, compatible provider settings and messages cannot select the executable. Each argument is literal. The only environment entries are `PATH=/usr/bin:/bin` and `LANG=C.UTF-8`. Use an executable with its own interpreter path. Keep secrets out of arguments, cell code, outputs and snapshots.
 
 ## Send requests
 

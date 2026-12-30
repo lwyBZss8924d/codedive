@@ -2,12 +2,13 @@
 //! it repeats the text of an earlier turn. Only a completed file sync
 //! produces the durable completion event.
 
+use crate::actions::{Batch, Policy};
 use crate::cell::Cells;
 use crate::config::Settings;
 use crate::transport;
 use crate::turn::{Feed, Reply, Update};
 use codedive_json::{Document, Kind, quote};
-use codedive_session::{Assistant, Session};
+use codedive_session::{Assistant, Session, Waiting};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -39,14 +40,17 @@ fn tokens(raw: Option<&str>) -> Option<u64> {
     count("total_tokens").or_else(|| count("prompt_tokens")?.checked_add(count("completion_tokens")?))
 }
 
-struct Prompt { id: u64, text: String }
-
 pub struct Chat {
     pub id: String,
     settings: Arc<Settings>,
-    log: Session,
+    log: codedive_session::Transcript,
+    foreground: bool,
     pub cells: Cells,
-    queue: VecDeque<Prompt>,
+    policy: Policy,
+    batch: Option<Batch>,
+    rounds: usize,
+    queue: VecDeque<Waiting>,
+    route: String,
     next: u64,
     current: u64,
     prompt: String,
@@ -68,10 +72,34 @@ pub struct Chat {
 
 impl Chat {
     pub fn new(settings: Settings, log: Session) -> io::Result<Self> {
-        let id = log.path().file_stem().and_then(|s| s.to_str())
-                    .ok_or_else(|| io::Error::other("invalid session file name"))?.to_string();
+        Self::open(settings, Some(log))
+    }
+
+    pub fn open(settings: Settings, log: Option<Session>) -> io::Result<Self> {
+        let (id, mut cells) = match &log {
+            Some(saved) => {
+                let name = saved.path().file_stem().and_then(|s| s.to_str())
+                    .ok_or_else(|| io::Error::other("invalid session file name"))?;
+                (name.to_string(), Cells::new(saved.path()))
+            }
+            None => (String::new(), Cells::new(std::path::Path::new(""))),
+        };
+        let policy = Policy::load(&mut cells)?;
+        let route = codedive_session::checksum(&format!("{:?}", (
+            &settings.provider, &settings.base, &settings.model, &settings.system,
+            settings.offline, &settings.thinking, &policy.profile,
+        )));
+        let log = codedive_session::Transcript::new(log);
+        let queue = if log.storage_fd().is_some() { log.waiting(&route)? } else { VecDeque::new() };
+        let next = queue.back().map_or(1, |item| item.turn + 1);
+        let key = settings.secret();
+        if !key.is_empty() && queue.iter().any(|p| p.text.contains(key)) {
+            return Err(io::Error::other("waiting prompt includes the configured credential"));
+        }
         Ok(Self {
-            id, cells: Cells::new(log.path()), settings: Arc::new(settings), log, queue: VecDeque::new(), next: 1,
+            id, cells, policy, batch: None, rounds: 0,
+            settings: Arc::new(settings), log, foreground: false,
+            route, queue, next,
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
             completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None,
@@ -82,18 +110,23 @@ impl Chat {
     pub fn fd(&self) -> i32 { self.feed.as_ref().map_or(-1, Feed::fd) }
     pub fn stop(&mut self) {
         if let Some(feed) = self.feed.take() { feed.cancel(); }
-        self.queue.clear();
+        for waiting in self.queue.drain(..) {
+            if let Err(e) = self.log.forget(&waiting) {
+                let _ = writeln!(io::stderr(), "codedive: pending prompt could not be removed: {}", e);
+            }
+        }
         self.closing = true;
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.retry.or_else(|| self.saving.as_ref().map(|_| Instant::now()))
+        self.retry.or_else(|| (self.saving.is_some() || (self.idle() && !self.queue.is_empty()) ||
+            self.batch.as_ref().is_some_and(|batch| !batch.waiting())).then(Instant::now))
     }
 
-    fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() && !self.cells.busy() }
+    fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() && self.batch.is_none() && !self.cells.busy() }
 
     pub fn snapshot(&self) -> Line {
         let state = if self.saving.is_some() { "saving" }
-            else if self.feed.is_some() { "running" } else { "idle" };
+            else if self.feed.is_some() || self.batch.is_some() { "running" } else { "idle" };
         let cell = self.cells.current().map_or_else(|| String::from("null"), quote);
         let warning = self.warning.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
         let error = self.last_error.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
@@ -132,9 +165,10 @@ impl Chat {
         let req = doc.root();
         if req.kind() != Kind::Object { return Err(io::Error::other("expected JSON command object")); }
         if req.get("type").and_then(|v| v.text()).as_deref() == Some("cell") {
-            if self.closing || self.feed.is_some() || self.saving.is_some() {
+            if self.closing || self.feed.is_some() || self.saving.is_some() || self.batch.is_some() {
                 return Err(io::Error::other("session is busy"));
             }
+            if !self.policy.cell { return Err(io::Error::other("cell tool not enabled or denied by policy")); }
             return self.cells.request(req, self.settings.secret()).map(line);
         }
         let mut seen = 0u8;
@@ -157,7 +191,10 @@ impl Chat {
                     .ok_or_else(|| io::Error::other("cancel requires a turn number"))?;
                 if let Some(source) = self.feed.as_ref().filter(|_| id == self.current) {
                     source.cancel();
-                } else if let Some(index) = self.queue.iter().position(|p| p.id == id) {
+                } else if let Some(batch) = self.batch.as_mut().filter(|_| id == self.current) {
+                    batch.cancel(&mut self.cells)?;
+                } else if let Some(index) = self.queue.iter().position(|p| p.turn == id) {
+                    self.log.forget(&self.queue[index])?;
                     self.queue.remove(index);
                     self.emit("cancelled", id, "");
                 } else {
@@ -189,16 +226,16 @@ impl Chat {
         if let Some(reason) = &self.warning { return Err(io::Error::other(reason.clone())); }
         if self.queue.len() >= QUEUE { return Err(io::Error::other("session prompt queue is full")); }
         let id = self.next;
-        let prompt = Prompt { id, text };
+        if id == u64::MAX { return Err(io::Error::other("turn number exhausted")); }
         let kind = if self.idle() && self.queue.is_empty() {
-            self.launch(&prompt)?;
+            self.begin(id, &text, &quote(&text), None)?;
             "accepted"
         } else {
-            // A queue position is not a durable append. Check the same
-            // request policy before retaining any prompt in memory.
-            codedive_sys::require_space(self.log.storage_fd())?;
-            transport::prepare(&self.settings, self.log.context(), &quote(&prompt.text))?;
-            self.queue.push_back(prompt);
+            // A waiting prompt is durable, but only belongs in the model
+            // context after all prior tool calls and results are settled.
+            if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
+            transport::request(&self.settings, self.log.context(), Some(&quote(&text)), Some(&self.policy.schema))?;
+            self.queue.push_back(self.log.enqueue(&self.route, id, text)?);
             self.emit("waiting", id, "");
             "queued"
         };
@@ -206,31 +243,128 @@ impl Chat {
         Ok(line(format!("{{\"type\":\"{}\",\"turn\":{}}}", kind, id)))
     }
 
-    fn launch(&mut self, prompt: &Prompt) -> io::Result<()> {
-        codedive_sys::require_space(self.log.storage_fd())?;
-        let content = quote(&prompt.text);
-        let body = transport::prepare(&self.settings, self.log.context(), &content)?;
-        self.log.admit(&content)?;
-        self.current = prompt.id;
-        self.prompt = prompt.text.clone();
+    fn begin(&mut self, id: u64, prompt: &str, content: &str, waiting: Option<&Waiting>) -> io::Result<()> {
+        if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
+        let body = transport::request(&self.settings, self.log.context(), Some(content), Some(&self.policy.schema))?;
+        if let Some(record) = waiting {
+            self.log.promote(record)?;
+            // A durable user ID settles this ticket even if cleanup fails.
+            if let Err(e) = self.log.forget(record) {
+                let _ = writeln!(io::stderr(), "codedive: waiting record cleanup deferred: {}", e);
+            }
+        } else { self.log.admit(content)?; }
+        self.current = id;
+        self.rounds = 0;
+        self.prompt = prompt.to_string();
         self.text.clear();
         self.thinking.clear();
         self.tools.clear();
         self.truncated = false;
         self.last_error = None;
-        self.emit("start", prompt.id, &format!(",\"prompt\":{}", content));
-        match Feed::start(self.settings.clone(), body) {
+        self.emit("start", id, &format!(",\"prompt\":{}", content));
+        self.provider(body);
+        Ok(())
+    }
+
+    pub fn print(mut self, content: &str) -> io::Result<crate::answer::Answer> {
+        // The foreground driver and live socket share admission, execution,
+        // durability and recovery. Discard intermediate display events only.
+        if !self.queue.is_empty() {
+            return Err(io::Error::other("resume the live session to finish waiting prompts before printing"));
+        }
+        self.foreground = true;
+        self.begin(1, "", content, None)?;
+        while !self.idle() {
+            let mut interests = vec![(self.fd(), true, false)];
+            self.cells.watch(&mut interests);
+            let mut delay = Duration::from_secs(60);
+            for end in [self.deadline(), self.cells.deadline()].into_iter().flatten() {
+                delay = delay.min(end.saturating_duration_since(Instant::now()));
+            }
+            let ready = codedive_sys::terminal::multiplex(&interests, delay)?;
+            self.tick(ready[0].0)?;
+            self.events.clear();
+            if self.retry.is_some() {
+                return Err(io::Error::other("could not confirm saved answer or tool result"));
+            }
+        }
+        if let Some(reason) = self.last_error { return Err(io::Error::other(reason)); }
+        let stop = if self.truncated { "length" } else { "stop" };
+        Ok(crate::answer::Answer { text: self.text, thinking: self.thinking, stop: stop.into(),
+                                  ..crate::answer::Answer::default() })
+    }
+
+    fn provider(&mut self, body: String) {
+        self.rounds += 1;
+        match Feed::start(self.settings.clone(), body, if self.foreground { 16384 } else { 1 }, self.rounds == 1) {
             Ok(feed) => self.feed = Some(feed),
             Err(e) => self.saving = Some(Reply::failed(&e.to_string())),
         }
+    }
+
+    fn step_tool(&mut self) -> io::Result<()> {
+        let Some(batch) = &mut self.batch else { return Ok(()); };
+        if batch.waiting() { return Ok(()); }
+        if batch.queue.is_empty() {
+            let cancelled = batch.cancelled;
+            self.batch = None;
+            self.text.clear();
+            self.thinking.clear();
+            if cancelled {
+                self.saving = Some(Reply::failed("cancelled"));
+            } else if self.rounds >= self.policy.requests {
+                self.saving = Some(Reply::failed("tool request budget exhausted"));
+            } else {
+                match transport::request(&self.settings, self.log.context(), None, Some(&self.policy.schema)) {
+                    Ok(body) => self.provider(body),
+                    Err(e) => self.saving = Some(Reply::failed(&e.to_string())),
+                }
+            }
+            return Ok(());
+        }
+        if batch.result.is_none() {
+            if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
+            batch.start(&mut self.cells, &self.policy, self.settings.secret());
+        }
+        let Some(outcome) = &batch.result else { return Ok(()); };
+        let call = batch.queue.front().ok_or_else(|| io::Error::other("missing tool result identity"))?;
+        if self.log.needs_flush() {
+            self.log.flush()?;
+        } else {
+            self.log.push_result(&call.id, &call.name, &outcome.text, outcome.error)?;
+        }
+        // Retain the completed effect until the exact pending row is synced.
+        // A retry above can therefore never execute the call twice.
+        let note = format!("{} {}", call.name, outcome.text);
+        let fields = format!(",\"id\":{},\"name\":{},\"text\":{},\"isError\":{}",
+                             quote(&call.id), quote(&call.name), quote(&outcome.text), outcome.error);
+        batch.result = None;
+        batch.queue.pop_front();
+        self.tools.push('\n');
+        self.tools.push_str(&note);
+        self.emit("toolResult", self.current, &fields);
         Ok(())
     }
 
     fn advance(&mut self) {
         while self.idle() {
             let Some(prompt) = self.queue.pop_front() else { break; };
-            if let Err(error) = self.launch(&prompt) {
-                self.emit("refused", prompt.id, &format!(",\"message\":{}", quote(&error.to_string())));
+            if let Err(error) = self.begin(prompt.turn, &prompt.text, &quote(&prompt.text), Some(&prompt)) {
+                // A full or temporarily read-only filesystem is not an
+                // instruction to discard a previously acknowledged prompt.
+                if matches!(error.raw_os_error(), Some(28 | 30 | 122)) {
+                    self.queue.push_front(prompt);
+                    self.warn(&error.to_string());
+                    self.retry = Some(Instant::now() + RETRY);
+                    break;
+                }
+                if let Err(e) = self.log.forget(&prompt) {
+                    self.queue.push_front(prompt);
+                    self.warn(&e.to_string());
+                    self.retry = Some(Instant::now() + RETRY);
+                    break;
+                }
+                self.emit("refused", prompt.turn, &format!(",\"message\":{}", quote(&error.to_string())));
             }
         }
     }
@@ -238,11 +372,14 @@ impl Chat {
     fn persist(&mut self) -> io::Result<()> {
         if self.log.needs_flush() { return self.log.flush(); }
         let Some(reply) = &self.saving else { return Ok(()); };
-        self.log.push_answer(&Assistant {
+        let message = Assistant {
             provider: &self.settings.provider, model: &self.settings.model,
             text: &self.text, thinking: &reply.thinking, usage: reply.usage.as_deref(),
             truncated: reply.truncated, error: reply.error.as_deref(),
-        })
+        };
+        if reply.error.is_none() && !reply.calls.list.is_empty() {
+            self.log.push_calls(&message, &reply.calls.list)
+        } else { self.log.push_answer(&message) }
     }
 
     fn consume(&mut self) -> io::Result<()> {
@@ -265,8 +402,9 @@ impl Chat {
             Update::End(reply) => {
                 self.feed = None;
                 if !reply.tools.is_empty() {
-                    self.tools = reply.tools.clone();
-                    self.emit("tool", self.current, &format!(",\"text\":{}", quote(&self.tools)));
+                    if !self.tools.is_empty() { self.tools.push('\n'); }
+                    self.tools.push_str(&reply.tools);
+                    self.emit("tool", self.current, &format!(",\"text\":{}", quote(&reply.tools)));
                 }
                 self.saving = Some(if reply.error.is_none() && reply.text != self.text {
                     Reply::failed("incomplete provider worker stream")
@@ -279,6 +417,10 @@ impl Chat {
     pub fn tick(&mut self, readable: bool) -> io::Result<()> {
         let active = self.cells.busy();
         for (id, data) in self.cells.tick() {
+            if let Some(batch) = &mut self.batch {
+                batch.event(&id, &data, self.settings.secret());
+                continue;
+            }
             self.emit("cell", 0, &format!(",\"id\":{},\"data\":{}", quote(&id), data));
         }
         if active && !self.cells.busy() { self.advance(); }
@@ -289,6 +431,19 @@ impl Chat {
             }
         }
         if self.retry.is_some_and(|time| time > Instant::now()) { return Ok(()); }
+        if self.idle() && (!self.queue.is_empty() || self.retry.is_some()) {
+            if self.retry.take().is_some() { self.warning = None; }
+            self.advance();
+        }
+        if self.batch.is_some() {
+            if let Err(e) = self.step_tool() {
+                self.warn(&e.to_string());
+                self.retry = Some(Instant::now() + RETRY);
+                return Ok(());
+            }
+            self.warning = None;
+            self.retry = None;
+        }
         while self.saving.is_some() {
             if let Err(e) = self.persist() {
                 self.warn(&e.to_string());
@@ -298,6 +453,13 @@ impl Chat {
             self.warning = None;
             self.retry = None;
             let reply = self.saving.take().ok_or_else(|| io::Error::other("missing completed answer"))?;
+            if reply.error.is_none() && !reply.calls.list.is_empty() {
+                self.tokens = tokens(reply.usage.as_deref());
+                let mut calls = reply.calls;
+                if self.rounds >= self.policy.requests { calls.fault = Some(String::from("tool request budget exhausted")); }
+                self.batch = Some(Batch::new(calls));
+                return Ok(());
+            }
             let error = reply.error.as_ref().map_or_else(|| String::from("null"), |s| quote(s));
             self.tokens = tokens(reply.usage.as_deref());
             self.truncated = reply.truncated;

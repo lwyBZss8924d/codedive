@@ -17,8 +17,13 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   submitted = body.messages.slice(1).map((m: { role: string; content: string }) => m.role + ":" + m.content);
   const prompt = body.messages.at(-1).content;
   if (prompt === "provider error") return new Response("unavailable", { status: 500 });
+  if (body.messages.at(-1).role === "tool") {
+    assert.equal(body.messages.at(-1).tool_call_id, "1");
+    assert.deepEqual(JSON.parse(prompt), { error: "Tool example not found", raw: "{}" });
+    return Response.json({ choices: [{ message: {content: "tool unavailable"}, finish_reason: "stop" }] });
+  }
   if (prompt === "mixed tool") return Response.json({ choices: [{
-    message: { content: "do not reuse", tool_calls: [
+    message: { content: "intermediate", tool_calls: [
       { id: "1", function: { name: "example", arguments: "{}" } },
     ] }, finish_reason: "stop",
   }] });
@@ -72,7 +77,12 @@ try {
   }
   const messages = submitted.length, first = submitted[0];
   const all = JSON.stringify(submitted) === JSON.stringify(history.slice(0, -1));
-  const failures = ["provider error", "stream cut", "filter", "named error", "mixed tool", "legacy call", "hidden tool", "truncated", "contradiction"];
+  const mixed = await run("mixed tool");
+  assert.equal(mixed.code, 0, mixed.err);
+  assert.equal(mixed.out, "tool unavailable\n");
+  history.push("user:mixed tool", "assistant:intermediate",
+    "tool:" + JSON.stringify({error: "Tool example not found", raw: "{}"}), "assistant:tool unavailable");
+  const failures = ["provider error", "stream cut", "filter", "named error", "legacy call", "hidden tool", "truncated", "contradiction"];
   for (const prompt of failures) {
     const result = await run(prompt);
     assert(result.code !== 0 && !result.out);
@@ -87,7 +97,7 @@ try {
   assert(invalid.code !== 0 && !invalid.out);
   const named = invalid.err.includes(agent);
   console.log(JSON.stringify({ turns, messages, first, all, restored, named, requests }));
-  assert.equal(requests, turns + failures.length + 1);
+  assert.equal(requests, turns + failures.length + 3);
   assert(all && restored && named, "lost context or directory diagnostic");
 } finally {
   server.stop(true);

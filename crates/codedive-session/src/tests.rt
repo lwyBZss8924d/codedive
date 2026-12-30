@@ -66,3 +66,113 @@ fn tail_reads_only_the_last_fifty_of_five_thousand() -> io::Result<()> {
     println!("last 50 of 5000 rows, read and project in {} us", elapsed);
     Ok(())
 }
+
+fn call_fixture(id: &str, arguments: &str) -> ToolCall {
+    ToolCall { id: id.to_string(), name: "echo".to_string(), arguments: arguments.to_string() }
+}
+
+#[test]
+fn v3_tool_rows_and_model_projection_keep_literal_arguments() -> io::Result<()> {
+    let calls = [call_fixture("first", "  {\"x\" : 1}  "),
+                 call_fixture("second", "{\n\"x\":2\r\n}"), call_fixture("third", "{\"x\":"),
+                 call_fixture("fourth", "{}")];
+    let turn = Assistant { provider: "fixture", model: "m", text: "answer prefix", thinking: "thought",
+        usage: Some(r#"{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}"#), truncated: false, error: None };
+    let group = rows::calls(None, &turn, &calls)?;
+    assert_eq!(group.data.lines().count(), 1);
+    assert!(group.data.contains("  {\"x\" : 1}  "));
+    let saved = SessionRow::parse(group.data.strip_suffix('\n').unwrap()).unwrap();
+    let message = saved.message().unwrap();
+    assert_eq!(message.stop_reason(), Some(codedive_message::StopReason::ToolUse));
+    assert_eq!(message.usage().unwrap().total_tokens(), Some(13));
+    let Some(codedive_message::Content::Blocks(blocks)) = message.content() else { panic!() };
+    assert_eq!(blocks.at(0).unwrap().thinking().as_deref(), Some("thought"));
+    let malformed = blocks.at(4).unwrap();
+    assert_eq!(malformed.tool_call().unwrap().arguments().unwrap().raw(), "{}");
+    assert_eq!(malformed.value().get("rawArguments").unwrap().text().as_deref(), Some("{\"x\":"));
+    assert!(blocks.at(5).unwrap().value().get("rawArguments").is_none());
+    let history = rows::history(Path::new("fixture.jsonl"), 1, group.data.as_bytes());
+    let doc = codedive_json::Document::parse(&format!("[{}]", history.context.trim_end_matches(','))).unwrap();
+    let assistant = doc.root().at(0).unwrap();
+    assert_eq!(assistant.get("content").unwrap().text().as_deref(), Some("answer prefix"));
+    for (value, expected) in assistant.get("tool_calls").unwrap().items().zip(calls.iter()) {
+        assert_eq!(value.get("id").unwrap().text().as_deref(), Some(expected.id.as_str()));
+        let raw = value.get("function").unwrap().get("arguments").unwrap().text().unwrap();
+        assert_eq!(raw, if expected.id == "third" { "{}" } else { expected.arguments.as_str() });
+    }
+    assert_eq!(doc.root().len(), 5);
+    assert!(history.settled());
+    Ok(())
+}
+
+#[test]
+fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let dir = std::env::temp_dir().join(format!("codedive-tool-history-{}", nonce()?));
+    let checked = (|| {
+        let mut session = Session::open(&dir, None, false)?;
+        let path = session.path().to_path_buf();
+        let path_text = path.to_str().unwrap();
+        session.push_user("\"first prompt\"")?;
+        let calls = [call_fixture("a", "{}"), call_fixture("b", "{bad"), call_fixture("c", "{}")];
+        let turn = Assistant { provider: "p", model: "m", text: "", thinking: "", usage: None,
+            truncated: false, error: None };
+        session.push_calls(&turn, &calls)?;
+        assert!(session.push_user("\"too soon\"").is_err());
+        assert!(session.push_result("a", "wrong", "ignored", false).is_err());
+        session.push_result("a", "echo", "saved-a\n", false)?;
+        assert!(session.push_result("a", "echo", "duplicate", false).is_err());
+        let retry = rows::result(session.history.parent.as_deref(), "b", "echo", "rejected-b", true)?;
+        session.file.write_all_at(&retry.data.as_bytes()[..13], session.end)?;
+        session.pending = Some(retry);
+        session.flush()?;
+        session.flush()?;
+        let durable = fs::read_to_string(&path)?;
+        assert_eq!(durable.matches("rejected-b").count(), 1);
+        assert!(durable.contains(r#""isError":true"#));
+        assert!(!durable.contains("unknown after interruption"));
+        assert!(!session.context().contains("unknown after interruption"));
+        let interrupted = rows::result(session.history.parent.as_deref(), "c", "echo", "partial", false)?;
+        session.file.write_all_at(&interrupted.data.as_bytes()[..13], session.end)?;
+        session.file.sync_all()?;
+        drop(session);
+
+        let mut reopened = Session::open(&dir, Some(path_text), false)?;
+        assert_eq!(fs::read_to_string(&path)?, durable);
+        assert!(reopened.context().contains(r#""tool_call_id":"a","content":"saved-a\n""#));
+        assert!(reopened.context().contains(r#""tool_call_id":"b","content":"rejected-b""#));
+        assert!(reopened.context().contains(r#""tool_call_id":"c","content":"Tool completion is unknown after interruption.""#));
+        assert!(reopened.push_result("c", "echo", "late", false).is_err());
+        reopened.push_user("\"next prompt\"")?;
+        let context = reopened.context().to_string();
+        assert!(context.ends_with(r#"{"role":"user","content":"next prompt"},"#));
+        drop(reopened);
+        let reopened = Session::open(&dir, Some(path_text), false)?;
+        assert_eq!(reopened.context(), context);
+        assert_eq!(context.matches("unknown after interruption").count(), 1);
+        assert!(!fs::read_to_string(&path)?.contains("unknown after interruption"));
+
+        // Simulate death after journal commit and before ticket cleanup.
+        let mut log = Transcript::new(Some(reopened));
+        let first = log.enqueue("model", 7, "same".into())?;
+        let second = log.enqueue("model", 8, "same".into())?;
+        let third = log.enqueue("model", 9, "cancelled".into())?;
+        assert!(log.waiting("different").is_err());
+        log.forget(&third)?;
+        log.promote(&first)?;
+        assert!(log.promote(&first).is_err());
+        drop(log);
+        let mut log = Transcript::new(Some(Session::open(&dir, Some(path_text), false)?));
+        let queue = log.waiting("model")?;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].turn, 8);
+        assert_eq!(queue[0].ticket, second.ticket);
+        log.promote(&queue[0])?;
+        log.forget(&queue[0])?;
+        assert!(log.waiting("model")?.is_empty());
+        assert_eq!(log.context().matches("\"same\"").count(), 2);
+        assert!(!log.context().contains("cancelled"));
+        Ok(())
+    })();
+    checked.and(fs::remove_dir_all(&dir))
+}
