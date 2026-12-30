@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+//! Lossless JSON for session files, configuration and provider messages.
+//! Values point into one document. The flat index stores subtree boundaries
+//! so traversing siblings and dropping a document never descends the tree.
+
+mod parse;
+
+use std::fmt;
+
+pub const MAX_DEPTH: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Null, Bool, Number, String, Array, Object }
+
+/// Position of the first invalid byte, or the end of incomplete input.
+/// A diagnostic must not copy private input into errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error { offset: usize }
+
+impl Error {
+    pub fn offset(self) -> usize { self.offset }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "invalid JSON or limit exceeded at byte {}", self.offset)
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Debug)]
+struct Node {
+    kind: Kind,
+    start: u32,
+    end: u32,
+    next: u32,
+    count: u32,
+}
+
+/// One validated JSON text. Whitespace outside the root is retained.
+/// Byte offsets and token indices are 32-bit. The nesting limit counts
+/// containers including the outermost array or object.
+pub struct Document {
+    source: String,
+    nodes: Vec<Node>,
+}
+
+impl Document {
+    pub fn parse_bytes(source: &[u8]) -> Result<Self, Error> {
+        let text = std::str::from_utf8(source).map_err(|e| Error { offset: e.valid_up_to() })?;
+        Self::parse(text)
+    }
+
+    pub fn parse(source: &str) -> Result<Self, Error> {
+        let nodes = parse::index(source)?;
+        Ok(Self { source: source.to_string(), nodes })
+    }
+
+    pub fn root(&self) -> Value<'_> { Value { doc: self, index: 0 } }
+    pub fn raw(&self) -> &str { &self.source }
+    pub fn write(&self, out: &mut String) { out.push_str(&self.source); }
+}
+
+impl fmt::Debug for Document {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "Document({} bytes, {} tokens)", self.source.len(), self.nodes.len())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Value<'a> {
+    doc: &'a Document,
+    index: usize,
+}
+
+impl<'a> Value<'a> {
+    fn node(self) -> &'a Node { &self.doc.nodes[self.index] }
+    pub fn kind(self) -> Kind { self.node().kind }
+
+    /// Exact token, including quotes or brackets, excluding outer whitespace.
+    pub fn raw(self) -> &'a str {
+        let node = self.node();
+        &self.doc.source[node.start as usize..node.end as usize]
+    }
+
+    /// Decode JSON escapes. Unpaired UTF-16 escapes become U+FFFD here
+    /// and remain unchanged in raw().
+    pub fn text(self) -> Option<String> {
+        if self.kind() != Kind::String { return None; }
+        let raw = self.raw();
+        let inner = &raw[1..raw.len() - 1];
+        if !inner.as_bytes().contains(&b'\\') { return Some(inner.to_string()); }
+        let mut out = String::with_capacity(inner.len());
+        let mut pos = 0;
+        parse::string(raw, &mut pos, Some(&mut out)).ok()?;
+        Some(out)
+    }
+
+    pub fn boolean(self) -> Option<bool> {
+        if self.kind() == Kind::Bool { Some(self.raw() == "true") } else { None }
+    }
+
+    /// Unsigned integer spelling only. No rounding of fractions or exponents.
+    pub fn unsigned(self) -> Option<u64> {
+        if self.kind() != Kind::Number { return None; }
+        self.raw().parse().ok()
+    }
+
+    /// Number of elements or key/value pairs. Scalars have no children.
+    pub fn len(self) -> usize { self.node().count as usize }
+
+    pub fn is_empty(self) -> bool { self.len() == 0 }
+
+    /// The last member wins, as in Prime, Python and JavaScript. Use
+    /// members() when duplicate keys must be rejected or preserved in order.
+    pub fn get(self, key: &str) -> Option<Value<'a>> {
+        let mut iter = self.children(Kind::Object);
+        let mut found = None;
+        while let Some(name) = iter.next() {
+            let value = iter.next()?;
+            let bytes = name.raw().as_bytes();
+            let inner = &bytes[1..bytes.len() - 1];
+            if inner.contains(&b'\\') {
+                if name.text()?.as_str() == key { found = Some(value); }
+            } else if inner == key.as_bytes() { found = Some(value); }
+        }
+        found
+    }
+
+    pub fn at(self, index: usize) -> Option<Value<'a>> {
+        if index >= self.len() { return None; }
+        self.items().nth(index)
+    }
+
+    fn children(self, kind: Kind) -> Items<'a> {
+        let start = self.index + 1;
+        let end = if self.kind() == kind { self.node().next as usize } else { start };
+        Items { doc: self.doc, pos: start, end }
+    }
+
+    pub fn items(self) -> Items<'a> { self.children(Kind::Array) }
+
+    pub fn members(self) -> Members<'a> {
+        Members { children: self.children(Kind::Object) }
+    }
+}
+
+pub struct Items<'a> {
+    doc: &'a Document,
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> Iterator for Items<'a> {
+    type Item = Value<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.end { return None; }
+        let entry = Value { doc: self.doc, index: self.pos };
+        self.pos = entry.node().next as usize;
+        Some(entry)
+    }
+}
+
+pub struct Members<'a> { children: Items<'a> }
+
+impl<'a> Iterator for Members<'a> {
+    type Item = (String, Value<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = self.children.next()?.text()?;
+        Some((key, self.children.next()?))
+    }
+}
+
+/// Append one correctly escaped JSON string, including the quotes.
+pub fn write_string(out: &mut String, text: &str) {
+    const HEX: &[u8] = b"0123456789abcdef";
+    out.push('"');
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte >= 32 && byte != b'"' && byte != b'\\' { continue; }
+        out.push_str(&text[start..index]);
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            _ => {
+                out.push_str("\\u00");
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 15) as usize] as char);
+            }
+        }
+        start = index + 1;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
+}
+
+pub fn quote(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    write_string(&mut quoted, text);
+    quoted
+}
+
+#[cfg(test)]
+mod tests;

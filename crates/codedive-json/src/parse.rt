@@ -1,0 +1,181 @@
+//! Index values in source order. The stack holds one node index per open
+//! container. Finishing a value either admits a sibling or closes its
+//! parent, which then becomes the next finished value.
+
+use super::{Error, Kind, MAX_DEPTH, Node};
+
+fn err(offset: usize) -> Error { Error { offset } }
+
+fn take(bytes: &[u8], pos: &mut usize, byte: u8) -> bool {
+    if bytes.get(*pos) != Some(&byte) { return false; }
+    *pos += 1;
+    true
+}
+
+fn space(bytes: &[u8], pos: &mut usize) {
+    while matches!(bytes.get(*pos), Some(b' ' | b'\n' | b'\r' | b'\t')) { *pos += 1; }
+}
+
+fn word(bytes: &[u8], pos: &mut usize, expected: &[u8]) -> Result<(), Error> {
+    for &byte in expected {
+        if !take(bytes, pos, byte) { return Err(err(*pos)); }
+    }
+    Ok(())
+}
+
+fn digits(bytes: &[u8], pos: &mut usize) -> Result<(), Error> {
+    let start = *pos;
+    while matches!(bytes.get(*pos), Some(b'0'..=b'9')) { *pos += 1; }
+    if *pos == start { return Err(err(start)); }
+    Ok(())
+}
+
+fn number(bytes: &[u8], pos: &mut usize) -> Result<(), Error> {
+    take(bytes, pos, b'-');
+    if !take(bytes, pos, b'0') { digits(bytes, pos)?; }
+    if take(bytes, pos, b'.') { digits(bytes, pos)?; }
+    if take(bytes, pos, b'e') || take(bytes, pos, b'E') {
+        if !take(bytes, pos, b'+') { take(bytes, pos, b'-'); }
+        digits(bytes, pos)?;
+    }
+    Ok(())
+}
+
+fn quad(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
+    let mut n = 0;
+    for _ in 0..4 {
+        let byte = *bytes.get(*pos).ok_or_else(|| err(*pos))?;
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return Err(err(*pos)),
+        };
+        n = n * 16 + u32::from(digit);
+        *pos += 1;
+    }
+    Ok(n)
+}
+
+fn escape(bytes: &[u8], pos: &mut usize) -> Result<char, Error> {
+    let tag = *bytes.get(*pos).ok_or_else(|| err(*pos))?;
+    *pos += 1;
+    match tag {
+        b'"' | b'/' | b'\\' => Ok(tag as char),
+        b'b' => Ok('\u{8}'),
+        b'f' => Ok('\u{c}'),
+        b'n' => Ok('\n'),
+        b'r' => Ok('\r'),
+        b't' => Ok('\t'),
+        b'u' => {
+            let first = quad(bytes, pos)?;
+            // Streaming providers can put the halves of one UTF-16 pair
+            // in distinct JSON texts. Keep the wire spelling and replace
+            // only an unpaired unit in the decoded view. Never swallow a
+            // following character or a second, valid pair.
+            if (0xd800..=0xdbff).contains(&first) && bytes[*pos..].starts_with(b"\\u") {
+                let mut look = *pos + 2;
+                let second = quad(bytes, &mut look)?;
+                if (0xdc00..=0xdfff).contains(&second) {
+                    *pos = look;
+                    let scalar = 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00;
+                    return char::from_u32(scalar).ok_or_else(|| err(look - 4));
+                }
+            }
+            Ok(char::from_u32(first).unwrap_or('\u{fffd}'))
+        }
+        _ => Err(err(*pos - 1)),
+    }
+}
+
+/// The scanner only slices at ASCII boundaries. The caller supplies UTF-8.
+/// Validation and later text decoding share the same escape rules.
+pub(super) fn string(source: &str, pos: &mut usize, mut out: Option<&mut String>) -> Result<(), Error> {
+    let bytes = source.as_bytes();
+    if !take(bytes, pos, b'"') { return Err(err(*pos)); }
+    let mut start = *pos;
+    while let Some(&byte) = bytes.get(*pos) {
+        if byte < 32 { return Err(err(*pos)); }
+        if byte == b'"' || byte == b'\\' {
+            if let Some(text) = &mut out { text.push_str(&source[start..*pos]); }
+            *pos += 1;
+            if byte == b'"' { return Ok(()); }
+            let character = escape(bytes, pos)?;
+            if let Some(text) = &mut out { text.push(character); }
+            start = *pos;
+        } else { *pos += 1; }
+    }
+    Err(err(*pos))
+}
+
+fn add(nodes: &mut Vec<Node>, kind: Kind, start: usize, end: usize) {
+    // Each node consumes at least one byte, so offsets and node counts
+    // both fit the source length checked at the start of index().
+    let next = nodes.len() + 1;
+    nodes.push(Node { kind, start: start as u32, end: end as u32, next: next as u32, count: 0 });
+}
+
+fn key(text: &str, pos: &mut usize, nodes: &mut Vec<Node>) -> Result<(), Error> {
+    let bytes = text.as_bytes();
+    space(bytes, pos);
+    let start = *pos;
+    string(text, pos, None)?;
+    add(nodes, Kind::String, start, *pos);
+    space(bytes, pos);
+    if !take(bytes, pos, b':') { return Err(err(*pos)); }
+    Ok(())
+}
+
+pub(super) fn index(text: &str) -> Result<Vec<Node>, Error> {
+    if text.len() > u32::MAX as usize { return Err(err(u32::MAX as usize)); }
+    let bytes = text.as_bytes();
+    let mut nodes = Vec::new();
+    let mut stack = Vec::new();
+    let mut pos = 0;
+    loop {
+        space(bytes, &mut pos);
+        let start = pos;
+        let byte = *bytes.get(pos).ok_or_else(|| err(pos))?;
+        let kind = match byte {
+            b'n' => { word(bytes, &mut pos, b"null")?; Kind::Null }
+            b'f' => { word(bytes, &mut pos, b"false")?; Kind::Bool }
+            b't' => { word(bytes, &mut pos, b"true")?; Kind::Bool }
+            b'"' => { string(text, &mut pos, None)?; Kind::String }
+            b'0'..=b'9' | b'-' => { number(bytes, &mut pos)?; Kind::Number }
+            b'[' | b'{' => {
+                if stack.len() == MAX_DEPTH { return Err(err(start)); }
+                let object = byte == b'{';
+                let kind = if object { Kind::Object } else { Kind::Array };
+                pos += 1;
+                space(bytes, &mut pos);
+                if !take(bytes, &mut pos, if object { b'}' } else { b']' }) {
+                    stack.push(nodes.len());
+                    add(&mut nodes, kind, start, pos);
+                    if object { key(text, &mut pos, &mut nodes)?; }
+                    continue;
+                }
+                kind
+            }
+            _ => return Err(err(pos)),
+        };
+        add(&mut nodes, kind, start, pos);
+        loop {
+            space(bytes, &mut pos);
+            let Some(&parent) = stack.last() else {
+                if pos != bytes.len() { return Err(err(pos)); }
+                return Ok(nodes);
+            };
+            nodes[parent].count += 1;
+            let object = nodes[parent].kind == Kind::Object;
+            if take(bytes, &mut pos, if object { b'}' } else { b']' }) {
+                nodes[parent].end = pos as u32;
+                nodes[parent].next = nodes.len() as u32;
+                stack.pop();
+            } else {
+                if !take(bytes, &mut pos, b',') { return Err(err(pos)); }
+                if object { key(text, &mut pos, &mut nodes)?; }
+                break;
+            }
+        }
+    }
+}

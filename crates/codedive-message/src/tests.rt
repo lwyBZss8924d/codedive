@@ -1,0 +1,268 @@
+use super::*;
+
+fn row(source: &str) -> SessionRow {
+    let row = SessionRow::parse(source).unwrap();
+    assert_eq!(row.raw(), source);
+    assert_eq!(row.document().raw(), source);
+    let mut output = String::new();
+    row.write(&mut output);
+    assert_eq!(output, source);
+    row
+}
+
+fn blocks(message: Message<'_>) -> Blocks<'_> {
+    match message.content().unwrap() {
+        Content::Blocks(blocks) => blocks,
+        Content::Text(_) => panic!("expected a block array"),
+    }
+}
+
+#[test]
+fn session_header_and_unknown_rows_keep_their_bytes() {
+    let header = row(r#"{"type":"session","version":3,"id":"s","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/fixture","rlmDepth":1}"#);
+    assert_eq!(header.kind().as_deref(), Some("session"));
+    assert_eq!(header.id().as_deref(), Some("s"));
+    assert_eq!(header.timestamp().as_deref(), Some("2026-01-01T00:00:00.000Z"));
+    assert_eq!(header.parent_id(), None);
+    assert!(header.message().is_none());
+
+    let source = concat!(" \t", r#"{"type":"future_kind", "id":"u","parentId":"p","timestamp":"t","x":[9223372036854775808,1e400,-0.0],"x":false,"opaque":{"x":"\uD83C\uDF31"}}"#, " ");
+    let unknown = row(source);
+    assert_eq!(unknown.kind().as_deref(), Some("future_kind"));
+    assert_eq!(unknown.id().as_deref(), Some("u"));
+    assert_eq!(unknown.parent_id().as_deref(), Some("p"));
+    assert_eq!(unknown.timestamp().as_deref(), Some("t"));
+    assert!(unknown.message().is_none());
+    assert_eq!(unknown.value().get("x").unwrap().raw(), "false");
+    let (_, x) = unknown.value().members().find(|(key, _)| key == "x").unwrap();
+    assert_eq!(x.at(0).unwrap().unsigned(), Some(9_223_372_036_854_775_808));
+    assert_eq!(x.at(1).unwrap().raw(), "1e400");
+    assert_eq!(x.at(2).unwrap().raw(), "-0.0");
+    let mut appended = "prior\n".to_string();
+    unknown.write(&mut appended);
+    assert_eq!(appended, format!("prior\n{}", source));
+}
+
+#[test]
+fn plain_and_multimedia_user_content() {
+    let plain = row(r#"{"type":"message","message":{"role":"user","content":"hello \u96ea","timestamp":1700000000000},"id":"u","parentId":null,"timestamp":"2023-11-14T22:13:20.000Z"}"#);
+    let user = plain.message().unwrap();
+    assert_eq!(user.role(), Some(Role::User));
+    assert_eq!(user.timestamp(), Some(1_700_000_000_000));
+    assert_eq!(plain.parent_id(), None);
+    assert!(plain.value().get("parentId").unwrap().kind() == Kind::Null);
+    let Content::Text(text) = user.content().unwrap() else { panic!("expected plain content"); };
+    assert_eq!(text, "hello 雪");
+    assert_eq!(user.text().as_deref(), Some("hello 雪"));
+
+    let mixed = row(concat!(
+        r#"{"type":"message","message":{"role":"user","timestamp":1,"content":["#,
+        r#"{"type":"text","text":"left"},"#,
+        r#"{"type":"image","data":"AA==","mimeType":"image/png"},"#,
+        r#"{"type":"video","data":"AQ==","mimeType":"video/mp4"},"#,
+        r#"{"text":"old untagged block"},"#,
+        r#"{"type":"future_attachment","payload":{"x":1}},"#,
+        r#"{"type":"text","text":"right"}]}}"#,
+    ));
+    let message = mixed.message().unwrap();
+    let blocks = blocks(message);
+    assert_eq!(message.text().as_deref(), Some("left right"));
+    assert_eq!(blocks.len(), 6);
+    assert_eq!(blocks.iter().count(), blocks.len());
+    let image = blocks.at(1).unwrap().image().unwrap();
+    assert_eq!(image.data().as_deref(), Some("AA=="));
+    assert_eq!(image.mime_type().as_deref(), Some("image/png"));
+    let video = blocks.at(2).unwrap().video().unwrap();
+    assert_eq!(video.data().as_deref(), Some("AQ=="));
+    assert_eq!(video.mime_type().as_deref(), Some("video/mp4"));
+    let untagged = blocks.at(3).unwrap();
+    assert_eq!(untagged.kind(), BlockKind::Other);
+    assert_eq!(untagged.type_tag(), None);
+    assert_eq!(untagged.text(), None);
+    assert_eq!(untagged.value().get("text").unwrap().text().as_deref(), Some("old untagged block"));
+    assert_eq!(blocks.at(4).unwrap().type_tag().as_deref(), Some("future_attachment"));
+    assert!(blocks.at(6).is_none());
+}
+
+#[test]
+fn assistant_signatures_tool_call_counters_and_model() {
+    let assistant = row(concat!(
+        r#"{"type":"message","id":"a","parentId":"u","timestamp":"t","message":{"role":"assistant","timestamp":2,"content":["#,
+        r#"{"type":"text","text":"answer","textSignature":"{\"v\":1,\"id\":\"item\"}"},"#,
+        r#"{"type":"thinking","thinking":"trace","thinkingSignature":"sig"}, "#,
+        r#"{"type":"thinking","thinking":"","thinkingSignature":"redacted-data","redacted":true},"#,
+        r#"{"type":"toolCall","id":"c1","name":"echo","arguments":{"number":1e400,"ok":true},"thoughtSignature":"tool-sig"}],"#,
+        r#""provider":"fixture","api":"openai-completions","model":"requested","responseModel":"actual","responseId":"r1","#,
+        r#""stopReason":"toolUse","usage":{"input":7,"output":3,"cacheRead":2,"cacheWrite":5,"totalTokens":17,"#,
+        r#""cost":{"input":0.01,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.01}}}}"#,
+    ));
+    let message = assistant.message().unwrap();
+    assert_eq!(message.role(), Some(Role::Assistant));
+    assert_eq!(message.api().as_deref(), Some("openai-completions"));
+    assert_eq!(message.provider().as_deref(), Some("fixture"));
+    assert_eq!(message.model().as_deref(), Some("requested"));
+    assert_eq!(message.response_model().as_deref(), Some("actual"));
+    assert_eq!(message.response_id().as_deref(), Some("r1"));
+    assert_eq!(message.stop_reason(), Some(StopReason::ToolUse));
+    assert_eq!(message.text().as_deref(), Some("answer"));
+    let usage = message.usage().unwrap();
+    assert_eq!(usage.input(), Some(7));
+    assert_eq!(usage.output(), Some(3));
+    assert_eq!(usage.cache_read(), Some(2));
+    assert_eq!(usage.cache_write(), Some(5));
+    assert_eq!(usage.total_tokens(), Some(17));
+    assert_eq!(usage.cost().unwrap().get("total").unwrap().raw(), "0.01");
+
+    let blocks = blocks(message);
+    let text = blocks.at(0).unwrap();
+    assert_eq!(text.text_signature().as_deref(), Some(r#"{"v":1,"id":"item"}"#));
+    assert_eq!(text.thinking_signature(), None);
+    let thinking = blocks.at(1).unwrap();
+    assert_eq!(thinking.thinking().as_deref(), Some("trace"));
+    assert_eq!(thinking.thinking_signature().as_deref(), Some("sig"));
+    assert_eq!(thinking.redacted(), None);
+    let redacted = blocks.at(2).unwrap();
+    assert_eq!(redacted.thinking().as_deref(), Some(""));
+    assert_eq!(redacted.thinking_signature().as_deref(), Some("redacted-data"));
+    assert_eq!(redacted.redacted(), Some(true));
+    let tool = blocks.at(3).unwrap().tool_call().unwrap();
+    assert_eq!(tool.id().as_deref(), Some("c1"));
+    assert_eq!(tool.name().as_deref(), Some("echo"));
+    assert_eq!(tool.thought_signature().as_deref(), Some("tool-sig"));
+    assert_eq!(tool.arguments().unwrap().get("number").unwrap().raw(), "1e400");
+    assert_eq!(tool.arguments().unwrap().get("ok").unwrap().boolean(), Some(true));
+}
+
+#[test]
+fn tool_results_and_coding_agent_roles() {
+    let output = row(concat!(
+        r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"echo","isError":true,"timestamp":3,"#,
+        r#""details":{"reason":"fixture"},"content":[{"type":"text","text":"out"},{"type":"image","data":"AA==","mimeType":"image/png"}]}}"#,
+    ));
+    let message = output.message().unwrap();
+    assert_eq!(message.role(), Some(Role::ToolResult));
+    assert_eq!(message.text().as_deref(), Some("out"));
+    let result = message.tool_result().unwrap();
+    assert_eq!(result.tool_call_id().as_deref(), Some("c1"));
+    assert_eq!(result.tool_name().as_deref(), Some("echo"));
+    assert_eq!(result.is_error(), Some(true));
+    assert_eq!(result.details().unwrap().get("reason").unwrap().text().as_deref(), Some("fixture"));
+    assert!(result.content().unwrap().at(1).unwrap().image().is_some());
+
+    let roles = [
+        (r#"{"type":"message","message":{"role":"bashExecution","command":"echo hi","output":"hi","exitCode":0,"cancelled":false,"truncated":false,"timestamp":4}}"#, Role::BashExecution),
+        (r#"{"type":"message","message":{"role":"custom","customType":"test","content":"note","display":true,"timestamp":5}}"#, Role::Custom),
+        (r#"{"type":"message","message":{"role":"branchSummary","fromId":"u","summary":"branch","timestamp":6}}"#, Role::BranchSummary),
+        (r#"{"type":"message","message":{"role":"compactionSummary","summary":"summary","tokensBefore":21,"timestamp":7}}"#, Role::CompactionSummary),
+        (r#"{"type":"message","message":{"role":"future_role","unexpected":{"shape":true}}}"#, Role::Other("future_role".to_string())),
+    ];
+    for (source, role) in roles {
+        assert_eq!(row(source).message().unwrap().role(), Some(role));
+    }
+    let custom_entry = row(r#"{"type":"custom_message","customType":"note","content":"note","display":true,"id":"r","parentId":"u","timestamp":"t"}"#);
+    assert_eq!(custom_entry.kind().as_deref(), Some("custom_message"));
+    assert!(custom_entry.message().is_none());
+}
+
+#[test]
+fn incomplete_typed_fields_can_be_read_without_coercion() {
+    let wrong = row(r#"{"type":"message","message":{"role":"assistant","content":"wrong kind","timestamp":"1","model":2,"usage":{"input":-1,"output":3,"totalTokens":1e2},"stopReason":"tool_calls"}}"#);
+    let message = wrong.message().unwrap();
+    assert_eq!(message.timestamp(), None);
+    assert_eq!(message.model(), None);
+    assert!(message.content().is_none());
+    assert_eq!(message.stop_reason(), Some(StopReason::ToolUse));
+    let usage = message.usage().unwrap();
+    assert_eq!(usage.input(), None);
+    assert_eq!(usage.output(), Some(3));
+    assert_eq!(usage.total_tokens(), None);
+    assert!(usage.cost().is_none());
+
+    let partial = row(r#"{"type":"message","message":{"role":"assistant","stopReason":"new-stop","stopReasonRaw":"raw","errorMessage":"fixture","content":[{"type":"toolCall","id":null,"arguments":[1]},{"type":"thinking","thinking":true,"thinkingSignature":9,"redacted":"yes"},{"type":"image","data":null}]}}"#);
+    let message = partial.message().unwrap();
+    assert_eq!(message.stop_reason(), Some(StopReason::Other("new-stop".to_string())));
+    assert_eq!(message.stop_reason_raw().as_deref(), Some("raw"));
+    assert_eq!(message.error_message().as_deref(), Some("fixture"));
+    let blocks = blocks(message);
+    let call = blocks.at(0).unwrap().tool_call().unwrap();
+    assert_eq!(call.id(), None);
+    assert!(call.arguments().is_none());
+    let thinking = blocks.at(1).unwrap();
+    assert_eq!(thinking.thinking(), None);
+    assert_eq!(thinking.thinking_signature(), None);
+    assert_eq!(thinking.redacted(), None);
+    let image = blocks.at(2).unwrap().image().unwrap();
+    assert_eq!(image.data(), None);
+    assert_eq!(image.mime_type(), None);
+    assert!(row(r#"{"type":"message","message":[]}"#).message().is_none());
+}
+
+#[test]
+fn invalid_or_cut_rows_fail_without_echoing_input() {
+    let valid = r#"{"type":"message","message":{"role":"user","content":"fixture text","timestamp":1}}"#;
+    for offset in 0..valid.len() {
+        assert!(SessionRow::parse(&valid[..offset]).is_err(), "accepted cut at {}", offset);
+    }
+    for source in ["null", "[]", r#""quoted""#, "{}{}"] {
+        assert!(SessionRow::parse(source).is_err());
+    }
+    let failure = SessionRow::parse(r#"{"fixture-sensitive-marker":]"#).err().unwrap();
+    assert!(!failure.to_string().contains("fixture-sensitive-marker"));
+    assert_eq!(SessionRow::parse("  []").err().unwrap().offset(), 2);
+    assert_eq!(SessionRow::parse("{\n}").err().unwrap().offset(), 1);
+    assert_eq!(SessionRow::parse_bytes(b"{\"\xff").err().unwrap().offset(), 2);
+    row(valid);
+}
+
+#[test]
+fn split_emoji_in_answer_and_thinking_keeps_both_rows() {
+    for unit in [r#"\ud83d"#, r#"\ude00"#] {
+        let wire = concat!(
+            r#"{"type":"message","message":{"role":"assistant","content":["#,
+            r#"{"type":"text","text":"half"},{"type":"thinking","thinking":"half"}]}}"#
+        ).replace("half", unit);
+        let saved = row(&wire);
+        let content = blocks(saved.message().unwrap());
+        assert_eq!(content.at(0).unwrap().text().as_deref(), Some("�"));
+        assert_eq!(content.at(1).unwrap().thinking().as_deref(), Some("�"));
+    }
+}
+
+#[test]
+fn typed_lookups_match_the_last_decoded_key_and_join_assistant_fragments() {
+    let source = concat!(
+        r#"{"type":"message","message":{"role":"user","r\u006fle":"assistant","content":["#,
+        r#"{"type":"text","text":"sour"},{"type":"thinking","thinking":"private"},"#,
+        r#"{"type":"text","text":"ce"},{"type":"toolCall","name":"format","id":"r","#,
+        r#""arguments":{"code":"A","\u0063ode":"B"}}]}}"#
+    );
+    let saved = row(source);
+    let message = saved.message().unwrap();
+    assert_eq!(message.role(), Some(Role::Assistant));
+    assert_eq!(message.text().as_deref(), Some("source"));
+    let tool = blocks(message).at(3).unwrap().tool_call().unwrap();
+    let args = tool.arguments().unwrap();
+    assert_eq!(args.get("code").unwrap().text().as_deref(), Some("B"));
+    assert_eq!(args.members().count(), 2);
+    assert_eq!(args.raw(), r#"{"code":"A","\u0063ode":"B"}"#);
+}
+
+#[test]
+fn time_five_thousand_message_round_trips() {
+    let source = concat!(
+        r#"{"type":"message","id":"a","parentId":null,"message":{"role":"assistant","#,
+        r#""model":"fixture","content":[{"type":"text","text":"Hello 🌎"}],"stopReason":"stop"}}"#
+    );
+    let start = std::time::Instant::now();
+    let mut out = String::new();
+    for _ in 0..5_000 {
+        let saved = SessionRow::parse(source).unwrap();
+        let message = saved.message().unwrap();
+        assert_eq!(message.role(), Some(Role::Assistant));
+        assert_eq!(message.stop_reason(), Some(StopReason::Stop));
+        out.clear();
+        saved.write(&mut out);
+        assert_eq!(out, source);
+    }
+    println!("5000 synthetic message round trips in {} us", start.elapsed().as_micros());
+}

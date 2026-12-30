@@ -1,0 +1,181 @@
+use super::*;
+
+fn rejected(input: &str) -> Error {
+    match Document::parse(input) {
+        Err(error) => error,
+        Ok(_) => panic!("accepted invalid JSON"),
+    }
+}
+
+#[test]
+fn nesting_has_a_hard_limit() {
+    let opens = "[".repeat(100_000);
+    let _ = rejected(&opens);
+
+    let mut input = "[".repeat(512);
+    input.push('0');
+    input.push_str(&"]".repeat(512));
+    let document = Document::parse(&input).unwrap();
+    let mut value = document.root();
+    for _ in 0..512 {
+        assert!(matches!(value.kind(), Kind::Array));
+        assert_eq!(value.len(), 1);
+        value = value.at(0).unwrap();
+    }
+    assert_eq!(value.unsigned(), Some(0));
+    let too_deep = format!("[{}]", input);
+    let _ = rejected(&too_deep);
+}
+
+#[test]
+fn every_proper_byte_prefix_is_rejected() {
+    let input = r#"{"outer":[{"word":"雪🌱","ok":true}],"tail":{"n":1e400}}"#;
+    assert!(Document::parse(input).is_ok());
+    let mut split_characters = 0;
+    for end in 0..input.len() {
+        assert!(Document::parse_bytes(&input.as_bytes()[..end]).is_err());
+        match std::str::from_utf8(&input.as_bytes()[..end]) {
+            Ok(prefix) => {
+                let _ = rejected(prefix);
+            }
+            Err(_) => {
+                assert!(!input.is_char_boundary(end));
+                split_characters += 1;
+            }
+        }
+    }
+    assert_eq!(split_characters, 5);
+}
+
+#[test]
+fn rejects_bad_grammar_without_echoing_input() {
+    for input in [
+        "", " \t\r\n", "\u{a0}null", "null true", "[]{}", "nul", "True", "NaN",
+        "Infinity", "+1", "01", "-01", "--1", "1.", ".5", "1e", "1e+", "1e--1",
+        "[", "[,1]", "[1,]", "[1 2]", "[}", "{", "{a:1}", r#"{"a":}"#,
+        r#"{"a" 1}"#, r#"{"a":1,}"#, r#"{"a":1 "b":2}"#, r#""\q""#,
+        r#""\u12x4""#, r#""\u123""#, "\"line\nbreak\"", "\"raw\u{1f}\"", "\"unfinished\\",
+    ] {
+        let _ = rejected(input);
+    }
+    let input = r#"{"private_fixture_marker":]}"#;
+    let error = rejected(input);
+    assert!((error.offset() as usize) <= input.len());
+    for message in [format!("{}", error), format!("{:?}", error)] {
+        assert!(!message.is_empty());
+        assert!(!message.contains("private_fixture_marker"));
+    }
+}
+
+#[test]
+fn surrogate_pairs_decode_and_unpaired_units_keep_their_spelling() {
+    let document = Document::parse(r#""\uD800\uDC00\ud83d\ude00\uDBFF\uDFFF""#).unwrap();
+    assert_eq!(document.root().text(), Some("\u{10000}😀\u{10ffff}".to_string()));
+    for (input, decoded) in [
+        (r#""\uD800""#, "�"), (r#""\uDC00""#, "�"), (r#""\uDC00\uD800""#, "��"),
+        (r#""\uD800\u0041""#, "�A"), (r#""\uD800\uD801""#, "��"), (r#""\uD800x""#, "�x"),
+        (r#""\uD800\ud83d\ude00""#, "�😀"),
+    ] {
+        let doc = Document::parse(input).unwrap();
+        assert_eq!(doc.root().text().as_deref(), Some(decoded));
+        assert_eq!(doc.root().raw(), input);
+    }
+    let _ = rejected(r#""\ud83d\u123""#);
+    let _ = rejected(r#""\ud83d\uDE0Z""#);
+}
+
+#[test]
+fn retains_document_bytes_and_ordered_duplicate_keys() {
+    let body = r#"{"\u0061": [1, false], "z": null, "a": 2, "a": 3, "雪": "\u96ea", "unknown": { "n": 1e400 }}"#;
+    let input = format!(" \r\n{}\t ", body);
+    let document = Document::parse(&input).unwrap();
+    assert_eq!(document.raw(), input.as_str());
+    let mut output = String::from("prefix");
+    document.write(&mut output);
+    assert_eq!(output, format!("prefix{}", input));
+
+    let root = document.root();
+    assert!(matches!(root.kind(), Kind::Object));
+    assert_eq!(root.raw(), body);
+    assert_eq!(root.len(), 6);
+    assert_eq!(root.get("a").unwrap().raw(), "3");
+    assert_eq!(root.get("雪").unwrap().text(), Some("雪".to_string()));
+    assert!(root.get("missing").is_none());
+    assert!(root.at(0).is_none());
+    assert!(root.items().next().is_none());
+
+    let mut members = root.members();
+    for (key, raw) in [
+        ("a", "[1, false]"), ("z", "null"), ("a", "2"), ("a", "3"),
+        ("雪", r#""\u96ea""#), ("unknown", r#"{ "n": 1e400 }"#),
+    ] {
+        let (actual_key, actual_value) = members.next().unwrap();
+        assert_eq!(actual_key.as_str(), key);
+        assert_eq!(actual_value.raw(), raw);
+    }
+    assert!(members.next().is_none());
+}
+
+#[test]
+fn array_views_and_scalar_accessors() {
+    let document = Document::parse(r#"[ null, true, false, "a\n雪", "21", 21 ]"#).unwrap();
+    let root = document.root();
+    assert!(matches!(root.kind(), Kind::Array));
+    assert_eq!(root.len(), 6);
+    assert!(root.at(6).is_none());
+    assert!(root.get("0").is_none());
+    assert!(root.members().next().is_none());
+
+    let mut items = root.items();
+    for (i, raw) in ["null", "true", "false", r#""a\n雪""#, r#""21""#, "21"].iter().enumerate() {
+        let value = items.next().unwrap();
+        assert_eq!(value.raw(), *raw);
+        assert_eq!(root.at(i).unwrap().raw(), *raw);
+        assert_eq!(value.len(), 0);
+        assert!(value.at(0).is_none() && value.get("x").is_none());
+        assert!(value.items().next().is_none() && value.members().next().is_none());
+    }
+    assert!(items.next().is_none());
+    assert!(matches!(root.at(0).unwrap().kind(), Kind::Null));
+    assert!(matches!(root.at(1).unwrap().kind(), Kind::Bool));
+    assert_eq!(root.at(0).unwrap().boolean(), None);
+    assert_eq!(root.at(1).unwrap().boolean(), Some(true));
+    assert_eq!(root.at(2).unwrap().boolean(), Some(false));
+    assert!(matches!(root.at(3).unwrap().kind(), Kind::String));
+    assert_eq!(root.at(3).unwrap().text(), Some("a\n雪".to_string()));
+    assert_eq!(root.at(4).unwrap().unsigned(), None);
+    assert_eq!(root.at(5).unwrap().unsigned(), Some(21));
+    assert!(root.at(5).unwrap().boolean().is_none() && root.at(5).unwrap().text().is_none());
+}
+
+#[test]
+fn preserves_number_spelling_and_checks_unsigned_range() {
+    for (wire, unsigned) in [
+        ("0", Some(0u64)), ("-0", None), ("-0.0", None), ("1.00", None),
+        ("1e+02", None), ("1E-02", None), ("1e400", None),
+        ("9223372036854775808", Some(1u64 << 63)),
+        ("18446744073709551615", Some(u64::MAX)), ("18446744073709551616", None),
+    ] {
+        let document = Document::parse(wire).unwrap();
+        let root = document.root();
+        assert!(matches!(root.kind(), Kind::Number));
+        assert_eq!(root.raw(), wire);
+        assert_eq!(root.unsigned(), unsigned);
+    }
+}
+
+#[test]
+fn both_string_writers_round_trip() {
+    let mut controls = String::new();
+    for byte in 0u8..=31 {
+        controls.push(byte as char);
+    }
+    for text in ["", "snow 雪 / 🌱", "\"backslash\\\"", controls.as_str()] {
+        let encoded = quote(text);
+        let document = Document::parse(&encoded).unwrap();
+        assert_eq!(document.root().text(), Some(text.to_string()));
+        let mut output = String::from("prefix");
+        write_string(&mut output, text);
+        assert_eq!(output, format!("prefix{}", encoded));
+    }
+}
