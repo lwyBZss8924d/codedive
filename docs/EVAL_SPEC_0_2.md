@@ -102,6 +102,16 @@ When another call holds capacity, wait within the same attempt and recheck
 both caps on settlement. If no sibling remains and the call cannot fit,
 refuse it with 429. The queue grants no extra time or retries.
 
+All four arms share a 524,288-token, USD 0.50 attempt budget. Before dispatch,
+each call reserves one token per wire byte plus the forwarded output limit
+(clamped to 8,000). At USD 2.50/M input and USD 10/M output, 47,600 bytes
+(about 11,000 actual tokens) plus 8,000 outputs reserve USD 0.199. Only two
+fit concurrently. Others wait for settlement or receive HTTP 429 if they
+still cannot fit. The reported three-subagent baseline took 31.8–37.6 s
+with admission and 16.2–17.7 s unthrottled. Version 0.2 measures end-to-end
+completion under these caps, rewarding smaller child prompts and per-child
+output limits. Version 0.1 measures unthrottled parallel client speed separately.
+
 The custodian must establish an upper bound for the actual model and
 allowed request shapes before admission. Include tokenization overhead.
 Reject server-side conversations, prior response IDs, Responses prompt

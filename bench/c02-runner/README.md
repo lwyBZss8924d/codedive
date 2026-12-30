@@ -206,8 +206,22 @@ The relay binds `127.0.0.1:0`. Clients POST JSON to
 `/attempt/<id>/<scope>/v1/chat/completions` or
 `/attempt/<id>/<scope>/v1/responses`. Plain `/v1` routes accept
 `x-codedive-attempt-id` and `x-codedive-call-scope` (`root` or `child`).
-Only the relay supplies upstream authorization. It requests final chat SSE
-usage. The empty-choices Chat usage chunk is provisional until `[DONE]`.
+Only the relay supplies upstream authorization. Both JSON and SSE replies
+must match the requested endpoint. Chat chunks require a `choices` array
+and permit usage only at the top level. Chat SSE accepts only the default
+event name or `message`. The empty-choices usage chunk is provisional
+until `[DONE]`. Responses SSE requires a `response.*` payload type,
+matching any non-default event name, and usage belongs in `response.usage`.
+Responses JSON carries its terminal status and usage at the top level.
+
+Within a stream, every supplied Responses `response.id` or Chat `id` must
+be a nonempty string and agree with the first ID. Input, cached input,
+cache writes, output, reasoning tokens and rounded cost must each stay
+constant or increase from one usage record to the next. A contradiction
+blocks further dispatch and score output. The audit retains at least the
+reservation and any higher observed input, output or charge. These estimates
+on invalid attempts cannot qualify as clean Rule G interruptions.
+
 The relay processes CR immediately and consumes a following LF as part
 of the same line break, even across chunks. It forwards only complete,
 validated events with LF line endings. Duplicate billing, output after
@@ -223,13 +237,23 @@ All calls share 524,288 billed tokens and 500,000 microdollars. Clamp
 The input reservation uses the larger original or forwarded UTF-8 size
 at one token per byte, capped at the provider's hard input limit. The
 only allowed `inputBytesPerToken` value is 1. The relay returns 400 before
-dispatch for `previous_response_id`, `conversation`, Responses `prompt`
-templates, file and media parts, paid provider tools and priority service.
+dispatch on either endpoint for top-level `previous_response_id`,
+`conversation` or `prompt`, file and media parts, paid provider tools and
+priority service.
 A bill above the reservation invalidates the run.
 
-Reserve input at the highest input rate. Wait for same-attempt siblings
-when their reservations hold capacity. Refuse with 429 when the budget
-still falls short after settlement. Price cache reads and writes separately
+All four arms share a 524,288-token, USD 0.50 attempt budget. Before dispatch,
+each call reserves one token per wire byte plus the forwarded output limit
+(clamped to 8,000). At USD 2.50/M input and USD 10/M output, 47,600 bytes
+(about 11,000 actual tokens) plus 8,000 outputs reserve USD 0.199. Only two
+fit concurrently. Others wait for settlement or receive HTTP 429 if they
+still cannot fit. `observation.relay.capacityRefusals` counts only these local
+budget refusals. The reported three-subagent baseline took 31.8–37.6 s
+with admission and 16.2–17.7 s unthrottled. Version 0.2 measures end-to-end
+completion under these caps, rewarding smaller child prompts and per-child
+output limits. Version 0.1 measures unthrottled parallel client speed separately.
+
+Reserve input at the highest input rate. Price cache reads and writes separately
 as disjoint input subsets. `cacheWriteMicrosPerMillion` defaults to the
 ordinary input rate. Round the sum up once per call using integer arithmetic.
 HTTP 4xx and 5xx replies without generated output release capacity and reach
@@ -238,7 +262,8 @@ the client with their original status and body. The receipt records
 
 Rule G charges the full reservation once if an HTTP 200 event stream
 breaks off before settlement or a matching failed or incomplete Responses
-event has no usage. This includes Chat EOF without `[DONE]`. Incomplete
+event has no usage. This includes Chat EOF without `[DONE]` and an
+unbilled Chat SSE error without choices or contradictory evidence. Incomplete
 frames are discarded. The relay sends no synthetic completion or final
 marker on a broken call. The client may retry within the remaining budget.
 A pass needs an actual billed root call. A completed response without
