@@ -1,0 +1,578 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_message::{Content, Message, Role, SessionRow};
+
+fn model() -> Model {
+    Model::new("anthropic", "claude-test")
+}
+
+fn row(input: &str) -> SessionRow {
+    SessionRow::parse(&format!(r#"{{"type":"message","message":{}}}"#, input)).unwrap()
+}
+
+fn history(rows: &[SessionRow]) -> Vec<Message<'_>> {
+    rows.iter().map(|r| r.message().unwrap()).collect()
+}
+
+fn user(text: &str) -> SessionRow {
+    row(&format!(r#"{{"role":"user","content":{}}}"#, quote(text)))
+}
+
+fn assistant(content: &str) -> SessionRow {
+    row(&format!(
+        r#"{{"role":"assistant","content":[{}],"provider":"anthropic","api":"anthropic-messages","model":"claude-test"}}"#,
+        content
+    ))
+}
+
+#[test]
+fn raw_control_characters_and_stray_backslashes_in_strings_are_repaired() {
+    let envelope = document(b"{\"code\":\"a\tb\nc\\d \\u12 \\\"\\\\\\u0041\"}\n").unwrap();
+    let doc = &envelope.doc;
+    assert!(envelope.recovered() && !document(b"{\"code\":\"a\\tb\"}").unwrap().recovered());
+    assert_eq!(string(doc.root(), "code").unwrap(), "a\tb\nc\\d \\u12 \"\\A");
+    assert!(document(b"{\"code\":\"cut\n").is_err());
+    assert!(document(b"{\"code\":\"a\tb\",}").is_err());
+}
+
+fn wire(rows: &[SessionRow]) -> Document {
+    request(&model(), &history(rows), &Options::default(), "test").unwrap().body
+}
+
+fn turn(doc: &Document, index: usize) -> Value<'_> {
+    doc.root().get("messages").unwrap().at(index).unwrap()
+}
+
+fn blocks(doc: &Document, index: usize) -> Value<'_> {
+    turn(doc, index).get("content").unwrap()
+}
+
+fn header<'a>(request: &'a Request<'_>, field: &str) -> Option<&'a str> {
+    request.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(field)).map(|(_, v)| v.as_str())
+}
+
+fn tools() -> Document {
+    Document::parse(concat!(
+        r#"[{"name":"bash","description":"run \"it\"","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}},"#,
+        r#"{"name":"lookup","description":"find","parameters":{}}]"#,
+    )).unwrap()
+}
+
+#[test]
+fn selector_inherits_provider_and_respects_per_model_api() {
+    let doc = Document::parse(concat!(
+        r#"{"providers":{"test":{"api":"anthropic-messages","compat":{"supportsLongCacheRetention":false},"models":["#,
+        r#"{"id":"foreign","api":"openai-completions"},{"id":"other","api":"anthropic"},"#,
+        r#"{"id":"chosen","input":["text"],"reasoning":true,"maxTokens":9600,"compat":{"requiresThinkingSignature":true}}]},"#,
+        r#""second":{"api":"openai-completions","models":[{"id":"override","api":"anthropic-messages"}]}}}"#,
+    )).unwrap();
+    let pick = |id: &str| Model::select(doc.root(), "test", id);
+    assert_eq!(pick("foreign").unwrap_err(), Error::UnsupportedApi);
+    assert_eq!(pick("other").unwrap_err(), Error::UnsupportedApi);
+    assert!(pick("missing").is_err());
+    let defaulted = Model::select(doc.root(), "second", "override").unwrap();
+    assert!(!defaulted.reasoning && !defaulted.images);
+    assert_eq!(defaulted.max_tokens, 16_384);
+    let doc = request(&defaulted, &[], &Options::default(), "test").unwrap().body;
+    assert_eq!(doc.root().get("max_tokens").unwrap().unsigned(), Some(5461));
+    let chosen = pick("chosen").unwrap();
+    assert!(chosen.reasoning && chosen.requires_signature && !chosen.images && !chosen.long_cache);
+    assert_eq!(chosen.max_tokens, 9600);
+    assert_eq!(chosen.provider, "test");
+}
+
+#[test]
+fn api_key_version_path_and_default_beta_are_exact() {
+    let model = model();
+    let request = request(&model, &history(&[user("hello")]), &Options::default(), "fixture-secret").unwrap();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/v1/messages");
+    assert_eq!(header(&request, "anthropic-version"), Some("2023-06-01"));
+    assert_eq!(header(&request, "content-type"), Some("application/json"));
+    assert_eq!(header(&request, "x-api-key"), Some("fixture-secret"));
+    assert_eq!(header(&request, "Authorization"), None);
+    assert_eq!(header(&request, "anthropic-beta"), Some("interleaved-thinking-2025-05-14"));
+    assert!(!request.body.raw().contains("fixture-secret"));
+    assert_eq!(request.body.root().get("stream").unwrap().boolean(), Some(true));
+}
+
+#[test]
+fn direct_and_gateway_requests_identify_codedive_once() {
+    for provider in ["anthropic", "cloudflare-ai-gateway", "github-copilot"] {
+        let target = Model::new(provider, "claude-test");
+        let req = request(&target, &[], &Options::default(), "fixture").unwrap();
+        let agents: Vec<_> = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("User-Agent"))
+            .map(|(_, v)| v.as_str()).collect();
+        assert_eq!(agents, ["codedive/0.1.0"]);
+    }
+}
+
+#[test]
+fn credentials_are_not_diagnostics_or_extra_headers() {
+    let model = model();
+    for key in ["", "marker\r\nextra: value", "marker\n", "space marker", "marker\0"] {
+        let err = request(&model, &[], &Options::default(), key).err().unwrap();
+        assert_eq!(err, Error::Invalid("credential"));
+        assert!(!err.to_string().contains("marker"));
+    }
+}
+
+#[test]
+fn the_token_of_a_personal_plan_is_refused_without_repeating_it() {
+    let target = model();
+    let err = request(&target, &[], &Options::default(), "fixture-sk-ant-oat").err().unwrap();
+    assert!(err.to_string().contains("use an API key"));
+    assert!(!err.to_string().contains("fixture"));
+}
+
+#[test]
+fn without_eager_input_the_streaming_beta_is_requested() {
+    let mut model = model();
+    model.eager_input = false;
+    let defs = tools();
+    let opts = Options { tools: Some(defs.root()), ..Options::default() };
+    let req = request(&model, &[], &opts, "test").unwrap();
+    assert_eq!(
+        header(&req, "anthropic-beta"),
+        Some("fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14")
+    );
+    assert!(!req.body.raw().contains("eager_input_streaming"));
+}
+
+#[test]
+fn gateway_and_copilot_use_bearer_headers() {
+    for provider in ["github-copilot", "cloudflare-ai-gateway"] {
+        let target = Model::new(provider, "claude-test");
+        let req = request(&target, &[], &Options::default(), "fixture").unwrap();
+        assert!(header(&req, "x-api-key").is_none());
+        assert_eq!(header(&req, "authorization"), Some("Bearer fixture"));
+        assert_eq!(header(&req, "cf-aig-authorization").is_some(), provider == "cloudflare-ai-gateway");
+    }
+}
+
+#[test]
+fn tool_definitions_and_explicit_choices_preserve_schema() {
+    let defs = tools();
+    for (choice, expected) in [
+        (ToolChoice::Auto, "auto"),
+        (ToolChoice::Any, "any"),
+        (ToolChoice::None, "none"),
+        (ToolChoice::Tool("lookup"), "tool"),
+    ] {
+        let opts = Options { tools: Some(defs.root()), tool_choice: Some(choice), ..Options::default() };
+        let target = model();
+        let req = request(&target, &[], &opts, "test").unwrap();
+        let root = req.body.root();
+        let first = root.get("tools").unwrap().at(0).unwrap();
+        assert_eq!(string(first, "description").unwrap(), "run \"it\"");
+        assert_eq!(first.get("eager_input_streaming").unwrap().boolean(), Some(true));
+        assert_eq!(
+            first.get("input_schema").unwrap().raw(),
+            defs.root().at(0).unwrap().get("parameters").unwrap().raw()
+        );
+        let selected = root.get("tool_choice").unwrap();
+        assert_eq!(string(selected, "type").unwrap(), expected);
+        if expected == "tool" {
+            assert_eq!(string(selected, "name").unwrap(), "lookup");
+        }
+    }
+}
+
+#[test]
+fn marks_last_tool_last_system_and_final_user_only() {
+    let prompt = Document::parse(r#"[{"type":"text","text":"first","custom":41},{"type":"text","text":"next","cache_control":{"type":"stale"}}]"#).unwrap();
+    let defs = tools();
+    let rows = [user("hi"), assistant(&text_block("yes")), user("again"), user("tail")];
+    let opts = Options { system: Some(prompt.root()), tools: Some(defs.root()), ..Options::default() };
+    let doc = request(&model(), &history(&rows), &opts, "test").unwrap().body;
+    let system = doc.root().get("system").unwrap();
+    let tools = doc.root().get("tools").unwrap();
+    assert_eq!(system.at(0).unwrap().get("custom").unwrap().unsigned(), Some(41));
+    assert_eq!(doc.raw().matches("cache_control").count(), 3);
+    for anchors in [system, tools, blocks(&doc, 2)] {
+        assert!(anchors.at(0).unwrap().get("cache_control").is_none());
+        assert_eq!(object(anchors.at(1).unwrap(), "cache_control").unwrap().raw(), r#"{"type":"ephemeral"}"#);
+    }
+    assert!(!blocks(&doc, 0).raw().contains("cache_control"));
+}
+
+#[test]
+fn long_short_disabled_and_no_conversation_mark_after_assistant() {
+    let mut model = model();
+    let prompt = Document::parse(r#""instructions""#).unwrap();
+    let mut opts = Options { system: Some(prompt.root()), cache: Cache::Long, ..Options::default() };
+    let rows = [user("one"), assistant(&text_block("last"))];
+    let doc = request(&model, &history(&rows), &opts, "test").unwrap().body;
+    assert_eq!(doc.raw().matches(r#""ttl":"1h""#).count(), 1);
+    assert!(!doc.root().get("messages").unwrap().raw().contains("cache_control"));
+    model.long_cache = false;
+    let short = request(&model, &history(&rows), &opts, "test").unwrap().body;
+    assert!(short.raw().contains("ephemeral"));
+    assert!(!short.raw().contains("ttl"));
+    opts.cache = Cache::Off;
+    let off = request(&model, &history(&rows), &opts, "test").unwrap().body;
+    assert!(!off.raw().contains("cache_control"));
+}
+
+#[test]
+fn budget_enabled_suppresses_temperature_and_honors_stream_flag() {
+    let target = model();
+    let mut opts = Options {
+        temperature: Some(0.5),
+        stream: false,
+        thinking: Thinking::Enabled,
+        budget_tokens: 2048,
+        max_tokens: Some(4096),
+        omit_thinking: true,
+        ..Options::default()
+    };
+    let doc = request(&target, &[], &opts, "test").unwrap().body;
+    assert_eq!(
+        object(doc.root(), "thinking").unwrap().raw(),
+        r#"{"type":"enabled","budget_tokens":2048,"display":"omitted"}"#
+    );
+    assert!(doc.root().get("temperature").is_none());
+    assert_eq!(doc.root().get("max_tokens").unwrap().unsigned(), Some(4096));
+    assert_eq!(doc.root().get("stream").unwrap().boolean(), Some(false));
+    for budget in [0, 1023, 4096, 4097] {
+        opts.budget_tokens = budget;
+        assert!(request(&target, &[], &opts, "test").is_err());
+    }
+}
+
+#[test]
+fn adaptive_models_send_effort_and_omit_interleaving_beta() {
+    for id in ["claude-haiku-5.5", "claude-sonnet-4-6", "claude-opus-4.8", "claude-mythos-preview"] {
+        let target = Model::new("anthropic", id);
+        let opts = Options {
+            thinking: Thinking::Enabled,
+            effort: Some(Effort::Medium),
+            temperature: Some(0.4),
+            ..Options::default()
+        };
+        let req = request(&target, &[], &opts, "test").unwrap();
+        assert_eq!(
+            object(req.body.root(), "thinking").unwrap().raw(),
+            r#"{"type":"adaptive","display":"summarized"}"#
+        );
+        assert_eq!(object(req.body.root(), "output_config").unwrap().raw(), r#"{"effort":"medium"}"#);
+        assert!(req.body.root().get("temperature").is_none());
+        assert!(header(&req, "anthropic-beta").is_none());
+    }
+}
+
+#[test]
+fn temperature_and_thinking_respect_model_family() {
+    for (id, off, sampling) in [
+        ("claude-opus-4-7", Some("disabled"), false),
+        ("claude-sonnet-4-7-latest", Some("disabled"), false),
+        ("claude-opus-4.8", Some("disabled"), false),
+        ("claude-opus-4-20250514", Some("disabled"), true),
+        ("custom-4-7", Some("disabled"), true),
+        ("claude-opus-5-5", None, false), ("claude-opus-5-6", None, false),
+        ("claude-sonnet-5-6", None, false), ("claude-fable-5", None, false),
+        ("claude-sonnet-5.5", Some("between_tools"), false),
+        ("claude-haiku-4-5", Some("disabled"), true),
+        ("claude-sonnet-4-6", Some("disabled"), true),
+    ] {
+        let target = Model::new("anthropic", id);
+        for thinking in [Thinking::Disabled, Thinking::Unset] {
+            let opts = Options { thinking, interleaved: false, temperature: Some(0.5), ..Options::default() };
+            let req = request(&target, &[], &opts, "test").unwrap();
+            let root = req.body.root();
+            let expected = if thinking == Thinking::Disabled { off } else { None };
+            assert_eq!(root.get("thinking").and_then(|v| v.get("type")?.text()).as_deref(), expected);
+            assert_eq!(root.get("temperature").is_some(), sampling);
+            assert!(header(&req, "anthropic-beta").is_none());
+        }
+    }
+}
+
+#[test]
+fn consecutive_users_and_assistants_form_alternating_turns() {
+    let doc = wire(&[
+        user("hello"),
+        user("  "),
+        user("how"),
+        assistant(&text_block("hi")),
+        assistant(&text_block("there")),
+        user("again"),
+    ]);
+    assert_eq!(doc.root().get("messages").unwrap().len(), 3);
+    for (i, role) in ["user", "assistant", "user"].iter().enumerate() {
+        assert_eq!(string(turn(&doc, i), "role").unwrap(), *role);
+    }
+    assert_eq!(blocks(&doc, 0).len(), 2);
+    assert_eq!(blocks(&doc, 1).len(), 2);
+    assert_eq!(string(blocks(&doc, 1).at(1).unwrap(), "text").unwrap(), "there");
+}
+
+#[test]
+fn same_model_unsigned_thinking_is_only_for_non_signing_endpoints() {
+    let rows = [
+        user("task"),
+        assistant(concat!(
+            r#"{"type":"thinking","thinking":"unsigned"},{"type":"thinking","thinking":"","thinkingSignature":"sig"},"#,
+            r#"{"type":"text","text":"answer"}"#,
+        )),
+    ];
+    let signed = wire(&rows);
+    assert!(!signed.raw().contains("unsigned"));
+    assert_eq!(string(blocks(&signed, 1).at(0).unwrap(), "signature").unwrap(), "sig");
+    let mut compatible = model();
+    compatible.requires_signature = false;
+    let doc = request(&compatible, &history(&rows), &Options::default(), "test").unwrap().body;
+    assert_eq!(string(blocks(&doc, 1).at(0).unwrap(), "thinking").unwrap(), "unsigned");
+}
+
+fn call(id: &str, name: &str) -> String {
+    format!(r#"{{"type":"toolCall","id":{},"name":{},"arguments":{{"key":1}}}}"#, quote(id), quote(name))
+}
+
+fn result(id: &str, text: &str) -> SessionRow {
+    row(&format!(r#"{{"role":"toolResult","toolCallId":{},"content":[{}]}}"#, quote(id), text_block(text)))
+}
+
+#[test]
+fn orphan_duplicate_and_unanswered_results_are_repaired_in_the_right_turn() {
+    let calls = format!("{},{}", call("a", "run"), call("b", "run"));
+    let doc = wire(&[
+        user("go"),
+        result("late", "orphan"),
+        assistant(&calls),
+        result("c", "mismatch"),
+        result("a", "first"),
+        result("a", "duplicate"),
+        user("more"),
+        result("b", "late"),
+    ]);
+    assert_eq!(doc.root().get("messages").unwrap().len(), 3);
+    let reply = blocks(&doc, 2);
+    assert_eq!(reply.len(), 3);
+    assert_eq!(string(reply.at(0).unwrap(), "content").unwrap(), "first");
+    let missing = reply.at(1).unwrap();
+    assert_eq!(string(missing, "content").unwrap(), "No result provided");
+    assert_eq!(string(missing, "tool_use_id").unwrap(), "b");
+    assert_eq!(missing.get("is_error").unwrap().boolean(), Some(true));
+    assert_eq!(string(reply.at(2).unwrap(), "text").unwrap(), "more");
+    for fragment in ["orphan", "mismatch", "duplicate", "late"] {
+        assert!(!doc.raw().contains(fragment));
+    }
+}
+
+#[test]
+fn failed_and_unnamed_calls_are_not_replayed() {
+    let doc = wire(&[
+        user("start"),
+        row(r#"{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"partial"}]}"#),
+        row(r#"{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"failed"}]}"#),
+        assistant(&call("z", "")),
+        result("z", "ignored"),
+        user("continue"),
+    ]);
+    assert_eq!(doc.root().get("messages").unwrap().len(), 1);
+    for absent in ["partial", "failed", "ignored", "tool_use"] {
+        assert!(!doc.raw().contains(absent));
+    }
+}
+
+#[test]
+fn foreign_tool_ids_remain_paired_despite_collisions_and_truncation() {
+    let long = "x".repeat(88);
+    let calls = format!("{},{},{}", call("a:b", "run"), call("a💡b", "run"), call(&long, "run"));
+    let tool = row(&format!(r#"{{"role":"assistant","api":"openai-completions","content":[{}]}}"#, calls));
+    let rows = [user("hi"), tool, result("a💡b", "second"), result("a:b", "first"), result(&long, "third")];
+    let doc = wire(&rows);
+    let a = blocks(&doc, 1);
+    let b = blocks(&doc, 2);
+    let first = string(a.at(0).unwrap(), "id").unwrap();
+    let second = string(a.at(1).unwrap(), "id").unwrap();
+    assert_eq!(first, "a_b");
+    assert_ne!(first, second);
+    assert_eq!(second, string(b.at(0).unwrap(), "tool_use_id").unwrap());
+    assert_eq!(first, string(b.at(1).unwrap(), "tool_use_id").unwrap());
+    assert_eq!(string(a.at(2).unwrap(), "id").unwrap(), "x".repeat(64));
+    assert_eq!(string(b.at(2).unwrap(), "tool_use_id").unwrap(), "x".repeat(64));
+    assert_eq!(doc.raw(), wire(&rows).raw());
+}
+
+#[test]
+fn tool_images_and_text_go_out_as_they_are() {
+    let rows = [
+        user("go"),
+        assistant(&call("a", "read")),
+        row(
+            r#"{"role":"toolResult","toolCallId":"a","content":[{"type":"image","data":"AA==","mimeType":"image/png"}]}"#,
+        ),
+        assistant(&call("b", "exec")),
+        row(
+            r#"{"role":"toolResult","toolCallId":"b","content":[{"type":"text","text":"ok"}],"details":{"status":"ok","durationMs":1420}}"#,
+        ),
+    ];
+    let doc = wire(&rows);
+    let images = blocks(&doc, 2).at(0).unwrap().get("content").unwrap();
+    assert_eq!(string(images.at(0).unwrap(), "text").unwrap(), "(see attached image)");
+    assert_eq!(string(object(images.at(1).unwrap(), "source").unwrap(), "data").unwrap(), "AA==");
+    let last = blocks(&doc, 4).at(0).unwrap();
+    assert_eq!(string(last, "content").unwrap(), "ok");
+    assert!(last.get("cache_control").is_some());
+}
+
+#[test]
+fn media_capabilities_keep_the_rest_of_the_message() {
+    let rows = [row(concat!(
+        r#"{"role":"user","content":[{"type":"text","text":"go"},"#,
+        r#"{"type":"image","data":"AQ==","mimeType":"image/jpeg"},{"type":"image","data":"Ag==","mimeType":"image/jpeg"},"#,
+        r#"{"type":"video","data":"AA==","mimeType":"video/mp4"}]}"#,
+    ))];
+    let doc = wire(&rows);
+    let image = blocks(&doc, 0).at(1).unwrap();
+    assert_eq!(string(object(image, "source").unwrap(), "media_type").unwrap(), "image/jpeg");
+    assert!(doc.raw().contains("video omitted"));
+    let mut target = model();
+    target.images = false;
+    let other = request(&target, &history(&rows), &Options::default(), "test").unwrap().body;
+    assert_eq!(other.raw().matches("image omitted").count(), 1);
+    assert!(!other.raw().contains("AQ=="));
+}
+
+#[test]
+fn http_retry_policy_separates_transient_errors_from_permanent_denials() {
+    for code in [408, 409, 429, 500, 502, 503, 529] {
+        let failure = http_failure(code, &[("Retry-After", "5")], b"", 0);
+        assert!(failure.retryable());
+        assert_eq!(failure.retry_after_ms, Some(5000));
+    }
+    assert_eq!(http_failure(529, &[], b"", 0).kind, FailureKind::Overloaded);
+    for code in [400, 401, 402, 403, 404, 413, 422] {
+        assert!(!http_failure(code, &[("Retry-After", "1")], b"", 0).retryable());
+    }
+    for body in [r#"{"type":"error","error":{"type":"invalid_request_error","message":"no credit"}}"#, "no credit"] {
+        assert_eq!(http_failure(400, &[], body.as_bytes(), 0).detail, "no credit");
+    }
+}
+
+#[test]
+fn retry_after_handles_dates_decimals_and_millisecond_precedence() {
+    let headers = [("RETRY-after", "1.25"), ("Retry-after-MS", "250")];
+    assert_eq!(retry_after_ms(&headers, 0), Some(250));
+    assert_eq!(retry_after_ms(&headers[..1], 0), Some(1250));
+    for (delay, ms) in [("1", 1000), ("5", 5000), ("1.001", 1001), ("0.0001", 1)] {
+        let reply = http_failure(429, &[("Retry-After", delay)], b"", 0);
+        assert_eq!(reply.retry_after_ms, Some(ms));
+    }
+    for value in ["-1", "inf", "NaN", "garbage", "Thu, 31 Feb 2024 00:00:00 GMT"] {
+        assert_eq!(retry_after_ms(&[("retry-after", value)], 0), None);
+    }
+    let date = [("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")];
+    assert_eq!(retry_after_ms(&date, 784111776000), Some(1000));
+    assert_eq!(retry_after_ms(&date, 784111780000), Some(0));
+}
+
+#[test]
+fn switching_formats_keeps_history_and_signed_blocks_across_session_round_trip() {
+    let mut rows = vec![user("print('a')")];
+    let first = openai_body(&rows);
+    assert_eq!(first.root().get("messages").unwrap().len(), 1);
+    rows.push(row(concat!(
+        r#"{"role":"assistant","model":"chat","api":"openai-completions","provider":"other","content":["#,
+        r#"{"type":"thinking","thinking":"foreign thought"},{"type":"text","text":"a"}]}"#,
+    )));
+    rows.push(user("continue here"));
+    let target = model();
+    let req = request(&target, &history(&rows), &Options::default(), "test").unwrap();
+    let previous = blocks(&req.body, 1);
+    assert_eq!(req.body.root().get("messages").unwrap().len(), 3);
+    assert_eq!(string(blocks(&req.body, 0).at(0).unwrap(), "text").unwrap(), "print('a')");
+    assert_eq!(string(previous.at(0).unwrap(), "type").unwrap(), "text");
+    assert_eq!(string(previous.at(0).unwrap(), "text").unwrap(), "foreign thought");
+    assert_eq!(string(previous.at(1).unwrap(), "text").unwrap(), "a");
+    assert_eq!(string(blocks(&req.body, 2).at(0).unwrap(), "text").unwrap(), "continue here");
+    let answer = req
+        .decoder(2)
+        .decode(
+            concat!(
+                r#"{"id":"m","model":"claude-test","type":"message","role":"assistant","content":["#,
+                r#"{"type":"thinking","thinking":"thought\n","signature":"fixture-signature"},"#,
+                r#"{"type":"redacted_thinking","data":"opaque-data"},{"type":"text","text":"b"}],"#,
+                r#""stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let saved = answer.raw().to_string();
+    rows.push(SessionRow::parse(&saved).unwrap());
+    rows.push(user("back again"));
+    let back = openai_body(&rows);
+    let turns = back.root().get("messages").unwrap();
+    assert_eq!(turns.len(), 5);
+    for (i, text) in ["print('a')", "a", "continue here", "thought\nb", "back again"].iter().enumerate() {
+        assert_eq!(string(turns.at(i).unwrap(), "content").unwrap(), *text);
+    }
+    assert!(!back.raw().contains("fixture-signature"));
+    assert!(!back.raw().contains("opaque-data"));
+    assert_eq!(rows[3].raw(), saved);
+    assert!(wire(&rows).raw().contains("fixture-signature"));
+}
+
+// Test-only chat-completions projection through the same public message views.
+fn openai_body(rows: &[SessionRow]) -> Document {
+    let mut turns = Vec::new();
+    for m in history(rows) {
+        let role = match m.role() {
+            Some(Role::User) => "user",
+            Some(Role::Assistant) => "assistant",
+            _ => panic!("unexpected role"),
+        };
+        let mut text = String::new();
+        if m.api().as_deref() == Some(API) {
+            let Content::Blocks(parts) = m.content().unwrap() else {
+                panic!("assistant blocks");
+            };
+            for part in parts.iter() {
+                if part.redacted() != Some(true) {
+                    text.push_str(&part.thinking().or_else(|| part.text()).unwrap());
+                }
+            }
+        } else {
+            text = m.text().unwrap();
+        }
+        turns.push(format!(r#"{{"role":"{}","content":{}}}"#, role, quote(&text)));
+    }
+    Document::parse(&format!(r#"{{"model":"chat","messages":[{}]}}"#, turns.join(","))).unwrap()
+}
+
+#[test]
+fn validates_schema_and_retains_explicit_wire_constraints() {
+    let target = model();
+    let build = |schema: &str| {
+        let doc = Document::parse(&format!(r#"[{{"name":"read","input_schema":{}}}]"#, schema)).unwrap();
+        let opts = Options { tools: Some(doc.root()), ..Options::default() };
+        request(&target, &[], &opts, "test").map(|req| req.body)
+    };
+    let raw = r#"{"type":"object","properties":{},"additionalProperties":false}"#;
+    let body = build(raw).unwrap();
+    assert_eq!(body.root().get("tools").unwrap().at(0).unwrap().get("input_schema").unwrap().raw(), raw);
+    for invalid in ["[]", r#"{"type":"array"}"#, r#"{"properties":[]}"#, r#"{"required":[3]}"#] {
+        assert!(build(invalid).is_err());
+    }
+}
+
+#[test]
+fn only_matching_model_can_reuse_private_thinking_fields() {
+    let rows = [
+        user("go"),
+        assistant(concat!(
+            r#"{"type":"thinking","thinking":"readable","thinkingSignature":"signature"},"#,
+            r#"{"type":"thinking","redacted":true,"thinkingSignature":"opaque"},"#,
+            r#"{"type":"text","text":"answer"}"#,
+        )),
+    ];
+    let target = Model::new("anthropic", "other");
+    let body = request(&target, &history(&rows), &Options::default(), "test").unwrap().body;
+    assert_eq!(blocks(&body, 1).len(), 2);
+    assert_eq!(string(blocks(&body, 1).at(0).unwrap(), "text").unwrap(), "readable");
+    assert!(!body.raw().contains("signature"));
+    assert!(!body.raw().contains("opaque"));
+}

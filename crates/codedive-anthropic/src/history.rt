@@ -1,0 +1,263 @@
+#![dialect(Rust)]
+
+use super::{API, Cache, Error, Model, request::mark, text_block};
+use codedive_json::quote;
+use codedive_message::{BlockKind, Blocks, Content, Message, Role, StopReason, ToolResult};
+use std::collections::BTreeSet;
+
+struct Turn {
+    assistant: bool,
+    blocks: Vec<String>,
+}
+
+fn push(turns: &mut Vec<Turn>, assistant: bool, block: String) {
+    if let Some(turn) = turns.last_mut() {
+        if turn.assistant == assistant {
+            turn.blocks.push(block);
+            return;
+        }
+    }
+    turns.push(Turn { assistant, blocks: vec![block] });
+}
+
+fn normalize(id: &str, used: &mut BTreeSet<String>) -> String {
+    let mut stem = String::new();
+    for c in id.chars().take(64) {
+        stem.push(if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' });
+    }
+    if stem.is_empty() {
+        stem.push_str("call");
+    }
+    if used.insert(stem.clone()) {
+        return stem;
+    }
+    // Two original IDs can collapse to the same sanitized prefix.
+    let mut n = 2;
+    loop {
+        let suffix = format!("_{}", n);
+        let end = stem.len().min(64 - suffix.len());
+        let id = format!("{}{}", &stem[..end], suffix);
+        if used.insert(id.clone()) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+enum Part {
+    Text(String),
+    Image(String),
+}
+
+fn parts(content: Blocks<'_>, images: bool, tool: bool) -> Result<Vec<Part>, Error> {
+    let mut result = Vec::new();
+    for block in content.iter() {
+        let omitted = if block.video().is_some() {
+            "video omitted: model does not support video"
+        } else if block.image().is_some() && !images {
+            "image omitted: model does not support images"
+        } else {
+            ""
+        };
+        if !omitted.is_empty() {
+            let note = format!("({}{})", if tool { "tool " } else { "" }, omitted);
+            // Several in a row give one note.
+            if !matches!(result.last(), Some(Part::Text(last)) if *last == note) {
+                result.push(Part::Text(note));
+            }
+            continue;
+        }
+        let part = if let Some(image) = block.image() {
+            let mime = image.mime_type().ok_or(Error::Invalid("mimeType"))?;
+            let data = image.data().ok_or(Error::Invalid("image"))?;
+            Part::Image(format!(
+                r#"{{"type":"image","source":{{"type":"base64","media_type":{},"data":{}}}}}"#,
+                quote(&mime),
+                quote(&data)
+            ))
+        } else if block.kind() == BlockKind::Text {
+            Part::Text(block.text().ok_or(Error::Invalid("text"))?)
+        } else {
+            Part::Text(block.value().raw().to_string())
+        };
+        result.push(part);
+    }
+    Ok(result)
+}
+
+fn tool_content(result: ToolResult<'_>, images: bool) -> Result<String, Error> {
+    let items = parts(result.content().ok_or(Error::Invalid("tool result"))?, images, true)?;
+    let images = items.iter().any(|p| matches!(p, Part::Image(_)));
+    let mut blocks = Vec::new();
+    let mut has_text = false;
+    for item in items {
+        match item {
+            Part::Image(image) => blocks.push(image),
+            Part::Text(text) => {
+                has_text = true;
+                blocks.push(if images { text_block(&text) } else { text });
+            }
+        }
+    }
+    if !images {
+        return Ok(quote(&blocks.join("\n")));
+    }
+    if !has_text {
+        blocks.insert(0, text_block("(see attached image)"));
+    }
+    Ok(format!("[{}]", blocks.join(",")))
+}
+
+fn result_block(id: &str, content: &str, error: bool) -> String {
+    format!(
+        r#"{{"type":"tool_result","tool_use_id":{},"content":{},"is_error":{}}}"#,
+        quote(id),
+        content,
+        error
+    )
+}
+
+fn assistant(
+    turns: &mut Vec<Turn>,
+    message: Message<'_>,
+    model: &Model,
+    pending: &mut Vec<(String, String)>,
+    used: &mut BTreeSet<String>,
+) -> Result<(), Error> {
+    if matches!(message.stop_reason(), Some(StopReason::Aborted | StopReason::Error)) {
+        return Ok(());
+    }
+    let same = message.api().as_deref() == Some(API)
+        && message.provider().as_deref() == Some(model.provider.as_str())
+        && message.model().as_deref() == Some(model.id.as_str());
+    let Some(Content::Blocks(blocks)) = message.content() else {
+        return Err(Error::Invalid("assistant content"));
+    };
+    for block in blocks.iter() {
+        let wire = match block.kind() {
+            BlockKind::Text => {
+                let text = block.text().ok_or(Error::Invalid("text"))?;
+                if text.trim().is_empty() {
+                    continue;
+                }
+                text_block(&text)
+            }
+            BlockKind::Thinking => {
+                let signature = block.thinking_signature().unwrap_or_default();
+                let text = block.thinking().unwrap_or_default();
+                if block.redacted() == Some(true) {
+                    if !same {
+                        continue;
+                    }
+                    if signature.is_empty() {
+                        return Err(Error::Invalid("redacted data"));
+                    }
+                    format!(r#"{{"type":"redacted_thinking","data":{}}}"#, quote(&signature))
+                } else if same && !signature.trim().is_empty() {
+                    format!(
+                        r#"{{"type":"thinking","thinking":{},"signature":{}}}"#,
+                        quote(&text),
+                        quote(&signature)
+                    )
+                } else if text.trim().is_empty() {
+                    continue;
+                } else if !same {
+                    text_block(&text)
+                } else if model.requires_signature {
+                    continue;
+                } else {
+                    format!(r#"{{"type":"thinking","thinking":{}}}"#, quote(&text))
+                }
+            }
+            BlockKind::ToolCall => {
+                let call = block.tool_call().ok_or(Error::Invalid("tool call"))?;
+                let label = call.name().unwrap_or_default();
+                if label.trim().is_empty() {
+                    continue;
+                }
+                let raw = call.id().ok_or(Error::Invalid("tool id"))?;
+                if pending.iter().any(|(id, _)| id == &raw) {
+                    return Err(Error::Invalid("duplicate tool id"));
+                }
+                let id = normalize(&raw, used);
+                let args = call.arguments().ok_or(Error::Invalid("tool arguments"))?;
+                let wire = format!(
+                    r#"{{"type":"tool_use","id":{},"name":{},"input":{}}}"#,
+                    quote(&id),
+                    quote(&label),
+                    args.raw()
+                );
+                pending.push((raw, id));
+                wire
+            }
+            _ => return Err(Error::Invalid("assistant block")),
+        };
+        push(turns, true, wire);
+    }
+    Ok(())
+}
+
+pub(super) fn convert(
+    history: &[Message<'_>],
+    model: &Model,
+    cache: Cache,
+) -> Result<String, Error> {
+    let mut turns = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut used = BTreeSet::new();
+    for &message in history {
+        if let Some(result) = message.tool_result() {
+            let Some(id) = result.tool_call_id() else {
+                continue;
+            };
+            // Match the original ID before applying the wire spelling. Ignore stale and repeated results.
+            if let Some(pos) = pending.iter().position(|(raw, _)| raw == &id) {
+                let (_, wire) = pending.remove(pos);
+                let error = result.is_error().unwrap_or(false);
+                let body = tool_content(result, model.images)?;
+                push(&mut turns, false, result_block(&wire, &body, error));
+            }
+            continue;
+        }
+        missing(&mut turns, &mut pending);
+        match message.role() {
+            Some(Role::Assistant) => assistant(&mut turns, message, model, &mut pending, &mut used)?,
+            Some(Role::User | Role::Custom) => match message.content() {
+                Some(Content::Text(text)) => {
+                    if !text.trim().is_empty() {
+                        push(&mut turns, false, text_block(&text));
+                    }
+                }
+                Some(Content::Blocks(blocks)) => {
+                    for part in parts(blocks, model.images, false)? {
+                        match part {
+                            Part::Text(text) if text.trim().is_empty() => {}
+                            Part::Text(text) => push(&mut turns, false, text_block(&text)),
+                            Part::Image(block) => push(&mut turns, false, block),
+                        }
+                    }
+                }
+                None => return Err(Error::Invalid("user content")),
+            },
+            _ => return Err(Error::Invalid("unconverted session role")),
+        }
+    }
+    missing(&mut turns, &mut pending);
+    if let Some(last) = turns.last_mut() {
+        if !last.assistant {
+            mark(&mut last.blocks, cache);
+        }
+    }
+    let mut result = Vec::new();
+    for turn in turns {
+        let role = if turn.assistant { "assistant" } else { "user" };
+        result.push(format!(r#"{{"role":"{}","content":[{}]}}"#, role, turn.blocks.join(",")));
+    }
+    Ok(result.join(","))
+}
+
+fn missing(turns: &mut Vec<Turn>, pending: &mut Vec<(String, String)>) {
+    for (_, id) in pending.drain(..) {
+        push(turns, false, result_block(&id, r#""No result provided""#, true));
+    }
+}
