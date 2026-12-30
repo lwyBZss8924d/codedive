@@ -34,13 +34,23 @@ immediately searchable before its group fills.
 
 ## Scope and limits
 
-The supplied directory is the walk root. Rules start with its
-`.git/info/exclude`, then each directory's `.gitignore`. Later matches win
-and ignored directories are pruned. Patterns support negation, anchoring,
-directory suffixes, byte wildcards, bracket ranges, escapes and globstars.
-There is no global Git configuration, external gitdir lookup or file watcher.
-Links, nonregular files, control-character names, non-UTF-8 names and
-`.git` are excluded. An unreadable or oversized rule file stops that subtree.
+The walk starts at the supplied directory. The nearest Git directory or
+gitdir pointer sets the ancestor rule boundary. Worktrees use the common
+repository's excludes. The walker reads core.excludesFile in the repository
+and user config, falling back to the XDG Git ignore file. It reads direct
+config entries only, without running Git or processing include directives.
+Later and deeper .gitignore matches override Git excludes. A matching .ignore
+overrides Git rules. Unreadable or oversized rule files count as skipped.
+Non-cyclic symlinks are followed, including links outside the walk root.
+Repository metadata, special files and control-character names stay out.
+
+Unquoted references start and end at whitespace, line boundaries or `=`.
+Quotes close only before whitespace or line end. An explicit unindexed
+directory such as `@target/`, `@../` or `@~/` gets a shallow disk lookup.
+The index retains up to 64 such listings of 2,048 entries or 64 KiB each
+so borrowed rows remain valid. Start a fresh walk to refresh the snapshot.
+Menu suggestions grant no permission to attach a file.
+
 Limits are 256 KiB per rule file, 4 MiB of rule payloads per walk, 128 levels,
 200,000 entries and 16 MiB of path spelling. The index reports retained
 buffer capacity with `storage_bytes()`. It excludes allocator overhead,

@@ -24,7 +24,24 @@ const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
 
 fn git_dir(name: &str) -> bool { name.eq_ignore_ascii_case(".git") }
 
+struct Location {
+    path: PathBuf,
+    parent: Option<Arc<Location>>,
+}
+
+impl Location {
+    fn contains(&self, path: &Path) -> bool {
+        let mut current = Some(self);
+        while let Some(dir) = current {
+            if dir.path == path { return true; }
+            current = dir.parent.as_deref();
+        }
+        false
+    }
+}
+
 struct Directory {
+    location: Arc<Location>,
     prefix: String,
     rules: Arc<Rules>,
 }
@@ -41,7 +58,7 @@ pub struct FileWalkSession {
     active: Option<Active>,
     pending: VecDeque<Directory>,
     index: FileIndex,
-    rule_budget: usize,
+    loader: ignore::Loader,
     path_budget: usize,
     skipped: usize,
     truncated: bool,
@@ -72,15 +89,17 @@ impl FileWalkSession {
     pub fn new(workspace: &Path) -> io::Result<Self> {
         let root = workspace.canonicalize()?;
         let entries = fs::read_dir(&root)?;
-        let mut rule_budget = ignore::RULE_BUDGET;
-        let rules = ignore::root_rules(&root, &mut rule_budget)?;
-        let dir = Directory { prefix: String::new(), rules };
+        let mut loader = ignore::Loader::new();
+        let rules = loader.root_rules(&root);
+        let location = Arc::new(Location { path: root.clone(), parent: None });
+        let dir = Directory { location, prefix: String::new(), rules };
+        let index = FileIndex::new(root.clone());
         Ok(Self { root, active: Some(Active { dir, entries }), pending: VecDeque::new(),
-            index: FileIndex::default(), rule_budget, path_budget: MAX_PATH_BYTES, skipped: 0, truncated: false })
+            index, loader, path_budget: MAX_PATH_BYTES, skipped: 0, truncated: false })
     }
 
     pub fn index(&self) -> &FileIndex { &self.index }
-    pub fn skipped(&self) -> usize { self.skipped }
+    pub fn skipped(&self) -> usize { self.skipped + self.loader.skipped }
     pub fn truncated(&self) -> bool { self.truncated }
     pub fn done(&self) -> bool { self.active.is_none() && self.pending.is_empty() }
 
@@ -91,8 +110,8 @@ impl FileWalkSession {
     fn open(&mut self, mut dir: Directory) -> io::Result<Active> {
         let path = self.root.join(dir.prefix.trim_end_matches('/'));
         // An ancestor can be replaced while the directory is queued.
-        if path.canonicalize()? != path { return Err(io::ErrorKind::InvalidInput.into()); }
-        dir.rules = ignore::nested(&path, dir.prefix.len(), dir.rules, &mut self.rule_budget)?;
+        if path.canonicalize()? != dir.location.path { return Err(io::ErrorKind::InvalidInput.into()); }
+        dir.rules = self.loader.nested(&path, dir.prefix.len(), dir.rules);
         Ok(Active { dir, entries: fs::read_dir(path)? })
     }
 
@@ -121,8 +140,16 @@ impl FileWalkSession {
             let Ok(name) = entry.file_name().into_string() else { self.skipped += 1; continue; };
             if git_dir(&name) || name.chars().any(char::is_control) { continue; }
             let Ok(kind) = entry.file_type() else { self.skipped += 1; continue; };
-            if !kind.is_file() && !kind.is_dir() { continue; }
             let dir = &active.dir;
+            let mut linked = None;
+            let kind = if kind.is_symlink() {
+                let Ok(target) = entry.path().canonicalize() else { self.skipped += 1; continue; };
+                if dir.location.contains(&target) || target.iter().any(|p| p.to_str().is_some_and(git_dir)) { continue; }
+                let Ok(meta) = target.metadata() else { self.skipped += 1; continue; };
+                linked = Some(target);
+                meta.file_type()
+            } else { kind };
+            if !kind.is_file() && !kind.is_dir() { continue; }
             let mut relative = String::with_capacity(dir.prefix.len() + name.len() + 1);
             relative.push_str(&dir.prefix);
             relative.push_str(&name);
@@ -137,7 +164,9 @@ impl FileWalkSession {
             self.path_budget -= relative.len();
             if kind.is_dir() {
                 if relative.bytes().filter(|&b| b == b'/').count() < MAX_DEPTH {
-                    self.pending.push_back(Directory { prefix: relative.clone(), rules: dir.rules.clone() });
+                    let path = linked.unwrap_or_else(|| dir.location.path.join(&name));
+                    let location = Arc::new(Location { path, parent: Some(dir.location.clone()) });
+                    self.pending.push_back(Directory { location, prefix: relative.clone(), rules: dir.rules.clone() });
                 } else { self.truncated = true; }
             }
             self.index.insert(relative);
