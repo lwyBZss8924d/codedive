@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 use std::time::Instant;
 
 pub const PRODUCT: &str = "prime-agent v0.10.10";
+pub const ECHOES_PROMPT_IN_NEW_LINES: bool = true;
 /// On screen once a new chat is attached to its session: the token count of the status line.
 pub const READY: &str = "0 (0%)";
 pub const ENTER: &[u8] = b"\r";
@@ -31,7 +32,6 @@ impl Product {
         Self { root, agent, project, package }
     }
 
-    /// The product's command with a clean environment.
     pub fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(self.package.join("prime-agent"));
         command.args(arguments).current_dir(&self.project).env_clear();
@@ -49,7 +49,6 @@ impl Product {
         Term::spawn(self.command(arguments))
     }
 
-    /// Open a new chat and wait until it is ready for a prompt.
     pub fn new_chat(&self) -> Result<Term, String> {
         let term = self.chat(&[])?;
         term.see(30.0, READY)?;
@@ -72,7 +71,6 @@ impl Product {
 
     pub fn prompt(&self, text: &str) -> String { text.into() }
 
-    /// The live sessions, as the product lists them.
     pub fn list(&self) -> Vec<Value> {
         let Ok(output) = self.run(&["list", "--json"], None) else { return vec![]; };
         let list: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
@@ -104,7 +102,6 @@ impl Drop for Product {
 }
 
 pub fn interrupted(_: &str) -> bool { false }
-/// The line under the input box, with the model and the size of the context.
 pub fn status_row(before: &str, screen: &str) -> Option<usize> {
     before.lines().zip(screen.lines()).position(|(a, b)| [a, b].iter().all(|s| s.trim().starts_with("← manage") && s.trim().ends_with("%)")))
 }

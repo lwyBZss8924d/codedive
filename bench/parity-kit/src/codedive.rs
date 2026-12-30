@@ -8,6 +8,7 @@ use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
 use std::time::Instant;
 
 pub const PRODUCT: &str = "codedive";
+pub const ECHOES_PROMPT_IN_NEW_LINES: bool = false;
 pub const READY: &str = "ready>";
 pub const ENTER: &[u8] = b"\r";
 pub const FOLLOW_UP: &[u8] = b"\x1b[13;3u"; // Alt+Enter, unsupported by the notebook

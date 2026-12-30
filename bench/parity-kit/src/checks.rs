@@ -682,7 +682,7 @@ fn exact_answer(before: &str, screen: &str, prompt: &str, whole: &str) -> bool {
     }
     let (mut old, mut new) = (lines(before, before), lines(before, screen));
     new.retain(|line| match old.iter().position(|known| known == line) { Some(i) => { old.remove(i); false }, None => true });
-    new == [whole] || new == [prompt, whole]
+    new == [whole] || (crate::prime::ECHOES_PROMPT_IN_NEW_LINES && new == [prompt, whole])
 }
 
 fn stream_delays(sent: &[Instant], seen: &[Instant]) -> Result<Vec<i64>, String> {
@@ -879,18 +879,17 @@ mod tests {
     }
 
     #[test]
-    fn the_turn_adds_only_the_prompt_and_the_answer() {
+    fn row4_rejects_extra_lines_inside_the_model_answer() {
         let whole = (0..20).map(|k| format!("w{k:02}")).collect::<Vec<_>>().join(" ");
-        let exact = |text: &str| exact_answer("logo\n>", &format!("logo\n\n{text}\n\n>"), "ask4", &whole);
-        assert!(exact(&whole) && exact(&format!(" ask4\n\n {whole} ")));
         let (baseline, frame) = if PRODUCT == "codedive" {
             ("logo\n\nready>", "logo\nmodel p1 complete\nA\nready>")
         } else { ("logo\n\n\n← manage 0 (0%)", "logo\nask4\nA\n← manage 110 (0%)") };
         let accepts = |answer: &str| exact_answer(baseline, &frame.replace('A', answer), "ask4", &whole);
-        assert!(accepts(&whole) && !accepts(&format!("{whole}\nmodel p1 complete")) && !accepts(&format!("{whole}\n← manage 0 (0%)")));
-        for wrong in ["AWRONG", "A w19", "A\nw19", "A\nWRONG", "A\n\nWRONG", "WRONG\nA", "WRONG\n\nA", "extra A", "A\nA", "A\nask4", "A\n>", "ask4", "",
-            "A\nmodel p complete", "A\nmodel p1 complete", "A\nmodel p2 complete", "A\n← manage WRONG%)"] {
-            assert!(!exact(&wrong.replace('A', &whole)), "{wrong}");
+        assert!(accepts(&whole) && accepts(&format!("  {whole} ")));
+        assert!(exact_answer("logo\n>", &format!("logo\n{whole}\n>"), "ask4", &whole));
+        for wrong in ["ask4\nA", "AWRONG", "A w19", "A\nw19", "A\nWRONG", "A\n\nWRONG", "WRONG\nA", "WRONG\n\nA", "extra A", "A\nA", "A\nask4", "A\n>", "ask4", "",
+            "A\nmodel p complete", "A\nmodel p1 complete", "A\nmodel p2 complete", "A\n← manage 0 (0%)", "A\n← manage WRONG%)"] {
+            assert!(!accepts(&wrong.replace('A', &whole)), "{wrong}");
         }
     }
 
