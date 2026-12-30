@@ -1,0 +1,506 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! A single scheduling owner per private session directory. IDs are stable
+//! indexes. Deleting a row never renumbers its siblings or erases spend.
+
+mod store;
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subagents_policy::{admit, candidate, reap, rollup, slot};
+use store::Store;
+
+pub use store::{published, task_path};
+
+pub const ROOT: usize = 0;
+pub const DEFAULT_DEPTH: u32 = 2;
+const TICK: Duration = Duration::from_millis(5);
+const DRAIN: Duration = Duration::from_secs(10);
+
+fn invalid() -> io::Error { io::Error::other("invalid subagent request or state") }
+
+fn now() -> io::Result<u64> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| invalid())?;
+    u64::try_from(since.as_millis()).map_err(|_| invalid())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Birth {
+    pub pid: u32,
+    pub start_time: u64,
+}
+
+impl Birth {
+    pub fn matches(self, live: Birth) -> bool {
+        reap(self.pid, self.start_time, live.pid, live.start_time, false)
+    }
+}
+
+/// The agent process and its separate group supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Worker {
+    pub process: Birth,
+    pub owner: Birth,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub tokens: u64,
+    pub micros: u64,
+}
+
+impl Usage {
+    fn plus(self, delta: Self) -> io::Result<Self> {
+        let (t, c) = rollup(self.tokens, self.micros, delta.tokens, delta.micros);
+        Ok(Self { tokens: t.try_into().map_err(|_| invalid())?, micros: c.try_into().map_err(|_| invalid())? })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State { Queued, Running, Stopping, Done, Crashed, Cancelled }
+
+impl State {
+    pub fn settled(self) -> bool { matches!(self, Self::Done | Self::Crashed | Self::Cancelled) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub id: usize,
+    pub parent: usize,
+    pub depth: u32,
+    pub name: String,
+    pub state: State,
+    pub worker: Option<Worker>,
+    pub shell: bool,
+    pub persistent: bool,
+    pub deleted: bool,
+    pub started_ms: u64,
+    pub ended_ms: u64,
+    pub own: Usage,
+    pub total: Usage,
+    /// One immutable settlement per child. A crash includes its exit reason.
+    pub notice: String,
+}
+
+impl Session {
+    fn preserved(&self) -> bool {
+        // A queued shell has no birth to preserve. Starting it after a
+        // shutdown would create new work in a cancelled tree.
+        self.persistent && self.worker.is_some() && !self.state.settled()
+    }
+
+    fn root() -> Self {
+        Self { id: ROOT, parent: ROOT, depth: 0, name: "root".into(), state: State::Running,
+            worker: None, shell: false, persistent: false, deleted: false, started_ms: 0, ended_ms: 0,
+            own: Usage::default(), total: Usage::default(), notice: String::new() }
+    }
+}
+
+pub struct Spec {
+    pub parent: usize,
+    pub name: String,
+    pub prompt: String,
+}
+
+impl Spec {
+    pub fn new(parent: usize, name: &str, prompt: &str) -> Self {
+        Self { parent, name: name.to_string(), prompt: prompt.to_string() }
+    }
+
+    /// The tool supplies its own authenticated parent. No JSON field can
+    /// change parentage, grant a shell, or override the depth policy.
+    pub fn parse_many(parent: usize, raw: &str) -> Result<Vec<Self>, String> {
+        let invalid_json = || format!(r#"{{"INVALID_JSON":{}}}"#, codedive_json::quote(raw));
+        let doc = codedive_json::Document::parse(raw).map_err(|_| invalid_json())?;
+        let mut batch = Vec::new();
+        for item in doc.root().items() {
+            let mut name = None;
+            let mut prompt = None;
+            for (key, value) in item.members() {
+                let text = value.text().ok_or_else(invalid_json)?;
+                match key.as_str() {
+                    "name" if name.is_none() => name = Some(text),
+                    "prompt" if prompt.is_none() => prompt = Some(text),
+                    _ => return Err(invalid_json()),
+                }
+            }
+            batch.push(Self { parent, name: name.ok_or_else(invalid_json)?,
+                prompt: prompt.ok_or_else(invalid_json)? });
+        }
+        if batch.is_empty() { return Err(invalid_json()); }
+        Ok(batch)
+    }
+}
+
+pub struct Exit {
+    pub code: i32,
+    pub answer: String,
+    /// Final direct usage. None keeps the last checkpoint on abnormal exit.
+    pub usage: Option<Usage>,
+}
+
+/// Starts must wait for publication before consuming the task. Stop must
+/// address only this exact owner. Poll returns a repeatable receipt after reap.
+pub trait Runtime {
+    fn start(&mut self, root: &Path, id: usize, shell: bool) -> io::Result<Worker>;
+    /// A queued start must yield between readiness checks so collectors
+    /// can honor a shorter deadline. The FIFO has at most one such head.
+    fn try_start(&mut self, root: &Path, id: usize, shell: bool) -> io::Result<Option<Worker>> {
+        self.start(root, id, shell).map(Some)
+    }
+    fn abort_start(&mut self, _root: &Path, _id: usize) -> io::Result<()> { Ok(()) }
+    fn observe(&self, pid: u32) -> io::Result<Option<Birth>>;
+    fn stop(&mut self, root: &Path, worker: Worker) -> io::Result<()>;
+    fn poll(&mut self, root: &Path, worker: Worker, shell: bool) -> io::Result<Option<Exit>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Snapshot, Any, All }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason { Ready, Timeout, Interrupted }
+
+pub struct Collection {
+    pub reason: Reason,
+    pub rows: Vec<Session>,
+}
+
+pub struct Pool<R: Runtime> {
+    store: Store,
+    runtime: R,
+    rows: Vec<Session>,
+    max_depth: u32,
+}
+
+impl<R: Runtime> Drop for Pool<R> {
+    fn drop(&mut self) {
+        // An unfinished FIFO handshake has no durable worker identity yet.
+        // Retire it before another scheduling owner can acquire the lock.
+        if let Some(row) = self.rows.iter().find(|s| s.state == State::Queued) {
+            let _ = self.runtime.abort_start(&self.store.root, row.id);
+        }
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(|c| c.is_control())
+}
+
+fn belongs(rows: &[Session], mut id: usize, ancestor: usize) -> bool {
+    while id > ancestor { id = rows[id].parent; }
+    id == ancestor
+}
+
+// Apply a cumulative receipt on a private snapshot. A retry has zero delta.
+fn charge(rows: &mut [Session], mut id: usize, usage: Usage) -> io::Result<()> {
+    let old = rows[id].own;
+    let delta = Usage { tokens: usage.tokens.checked_sub(old.tokens).ok_or_else(invalid)?,
+        micros: usage.micros.checked_sub(old.micros).ok_or_else(invalid)? };
+    // Check the whole path before changing any subtotal. A bad final
+    // receipt must not prevent other workers from being reaped.
+    let mut cursor = id;
+    loop {
+        rows[cursor].total.plus(delta)?;
+        if cursor == ROOT { break; }
+        cursor = rows[cursor].parent;
+    }
+    rows[id].own = usage;
+    loop {
+        rows[id].total = rows[id].total.plus(delta)?;
+        if id == ROOT { return Ok(()); }
+        id = rows[id].parent;
+    }
+}
+
+fn active(rows: &[Session]) -> usize {
+    rows.iter().skip(1).filter(|s| matches!(s.state, State::Running | State::Stopping)).count()
+}
+
+impl<R: Runtime> Pool<R> {
+    pub fn open(path: &Path, runtime: R) -> io::Result<Self> {
+        let (store, rows, max_depth) = Store::open(path)?;
+        Ok(Self { store, runtime, rows, max_depth })
+    }
+
+    pub fn get(&self, id: usize) -> io::Result<&Session> { self.rows.get(id).ok_or_else(invalid) }
+    pub fn active(&self) -> usize { active(&self.rows) }
+    pub fn max_depth(&self) -> u32 { self.max_depth }
+
+    pub fn set_max_depth(&mut self, limit: u32) -> io::Result<()> {
+        self.store.publish(&self.rows, limit)?;
+        self.max_depth = limit;
+        self.store.sync()
+    }
+
+    fn commit(&mut self, rows: Vec<Session>) -> io::Result<()> {
+        self.store.publish(&rows, self.max_depth)?;
+        self.rows = rows;
+        self.store.sync()
+    }
+
+    pub fn list(&self, parent: usize) -> io::Result<Vec<Session>> {
+        self.get(parent)?;
+        Ok(self.rows.iter().skip(1).filter(|r| r.parent == parent && !r.deleted).cloned().collect())
+    }
+
+    fn free(&self, parent: usize, name: &str, except: usize) -> bool {
+        !self.rows.iter().skip(1).any(|s| !s.deleted && s.parent == parent && s.id != except && s.name == name)
+    }
+
+    pub fn rename(&mut self, id: usize, name: &str) -> io::Result<()> {
+        let row = self.get(id)?;
+        let name = name.trim();
+        if id == ROOT || row.deleted || !valid_name(name) || !self.free(row.parent, name, id) {
+            return Err(invalid());
+        }
+        let mut rows = self.rows.clone();
+        rows[id].name = name.to_string();
+        self.commit(rows)
+    }
+
+    pub fn account(&mut self, id: usize, cumulative: Usage) -> io::Result<()> {
+        if self.get(id)?.state != State::Running { return Err(invalid()); }
+        let mut rows = self.rows.clone();
+        charge(&mut rows, id, cumulative)?;
+        self.commit(rows)
+    }
+
+    pub fn spawn(&mut self, spec: Spec) -> io::Result<usize> {
+        Ok(self.spawn_many(&[spec])?[0])
+    }
+
+    pub fn spawn_many(&mut self, specs: &[Spec]) -> io::Result<Vec<usize>> {
+        self.submit(specs, false, false)
+    }
+
+    /// Only callers authorized to execute shell commands may use this entry.
+    pub fn shell(&mut self, spec: Spec, persistent: bool) -> io::Result<usize> {
+        Ok(self.submit(&[spec], true, persistent)?[0])
+    }
+
+    fn submit(&mut self, specs: &[Spec], shell: bool, persistent: bool) -> io::Result<Vec<usize>> {
+        let mut checks = Vec::new();
+        for (i, spec) in specs.iter().enumerate() {
+            let parent = self.get(spec.parent)?;
+            let name = spec.name.trim();
+            let valid = !parent.deleted && !parent.shell && parent.state == State::Running &&
+                valid_name(name) && !spec.prompt.trim().is_empty() && !spec.prompt.contains('\0');
+            let free = self.free(parent.id, name, ROOT) &&
+                !specs[..i].iter().any(|s| s.parent == spec.parent && s.name.trim() == name);
+            checks.push(candidate(parent.depth, self.max_depth, valid, free));
+        }
+        if !admit(&checks) { return Err(invalid()); }
+
+        let mut rows = self.rows.clone();
+        let mut ids = Vec::new();
+        for s in specs {
+            let id = rows.len();
+            ids.push(id);
+            rows.push(Session { id, parent: s.parent, depth: rows[s.parent].depth + 1,
+                name: s.name.trim().to_string(), state: State::Queued, shell, persistent, ..Session::root() });
+        }
+        self.stage(rows, specs)?;
+        Ok(ids)
+    }
+
+    fn launch(&mut self, row: &mut Session) -> io::Result<()> {
+        let start = now()?;
+        let worker = self.runtime.start(&self.store.root, row.id, row.shell)?;
+        row.worker = Some(worker);
+        row.started_ms = start;
+        row.state = State::Running;
+        Ok(())
+    }
+
+    fn stage(&mut self, mut rows: Vec<Session>, specs: &[Spec]) -> io::Result<()> {
+        let first = self.rows.len();
+        let mut count = self.active();
+        let mut staged = 0;
+        let result = (|| {
+            for (i, spec) in specs.iter().enumerate() {
+                self.store.write_task(first + i, &spec.prompt)?;
+                staged += 1;
+            }
+            // An existing waiter has priority over any new admission.
+            let waiting = self.rows.iter().any(|r| r.state == State::Queued);
+            for row in &mut rows[first..] {
+                if waiting || !slot(count) { break; }
+                self.launch(row)?;
+                count += 1;
+            }
+            self.store.publish(&rows, self.max_depth)
+        })();
+        if let Err(error) = result {
+            // Nothing in this batch was published. Drain even the successful
+            // starts and leave the previous tree and name reservations intact.
+            let deadline = Instant::now() + DRAIN;
+            for row in &rows[first..] {
+                if let Some(w) = row.worker { self.runtime.stop(&self.store.root, w)?; }
+            }
+            for row in &rows[first..] {
+                if let Some(w) = row.worker {
+                    while self.runtime.poll(&self.store.root, w, row.shell)?.is_none() {
+                        if Instant::now() >= deadline { return Err(io::Error::other("failed start still draining")); }
+                        std::thread::sleep(TICK);
+                    }
+                }
+            }
+            for i in 0..staged { self.store.remove_task(first + i)?; }
+            return Err(error);
+        }
+        self.rows = rows;
+        self.store.sync()
+    }
+
+    // Signal all selected workers before waiting on any one of them.
+    fn poll(&mut self) -> io::Result<()> {
+        let mut rows = self.rows.clone();
+        let mut failure = None;
+        for id in 1..rows.len() {
+            if !matches!(rows[id].state, State::Running | State::Stopping) { continue; }
+            let w = rows[id].worker.ok_or_else(invalid)?;
+            let stopping = rows[id].state == State::Stopping;
+            let result = (|| {
+                if stopping {
+                    if let Some(live) = self.runtime.observe(w.process.pid)? {
+                        if reap(w.process.pid, w.process.start_time, live.pid, live.start_time, rows[id].persistent) {
+                            self.runtime.stop(&self.store.root, w)?;
+                        }
+                    }
+                }
+                self.runtime.poll(&self.store.root, w, rows[id].shell)
+            })();
+            let exit = match result {
+                Ok(Some(exit)) => exit,
+                Ok(None) => continue,
+                Err(e) => { failure = Some(e); continue; }
+            };
+            let bad_usage = exit.usage.is_some_and(|u| charge(&mut rows, id, u).is_err());
+            let row = &mut rows[id];
+            row.ended_ms = now()?;
+            if stopping {
+                row.state = State::Cancelled;
+                row.notice = "cancelled".into();
+            } else if exit.code == 0 && !bad_usage {
+                row.state = State::Done;
+                row.notice = exit.answer;
+            } else {
+                row.state = State::Crashed;
+                row.notice = if bad_usage { format!("child {id} returned invalid usage") }
+                    else { format!("child {id} crashed (exit {})", exit.code) };
+                self.mark_stopping(&mut rows, id)?;
+            }
+        }
+        if rows != self.rows { self.commit(rows)?; }
+        if let Some(e) = failure { return Err(e); }
+        Ok(())
+    }
+
+    /// Pump the global FIFO. Reap first, then publish each new slot.
+    pub fn tick(&mut self) -> io::Result<()> {
+        self.poll()?;
+        while self.promote()? {}
+        Ok(())
+    }
+
+    fn promote(&mut self) -> io::Result<bool> {
+        if !slot(self.active()) { return Ok(false); }
+        let Some(id) = self.rows.iter().position(|s| s.state == State::Queued) else { return Ok(false); };
+        let mut rows = self.rows.clone();
+        let row = &mut rows[id];
+        match self.runtime.try_start(&self.store.root, id, row.shell) {
+            Ok(None) => return Ok(false),
+            Ok(Some(worker)) => {
+                row.worker = Some(worker);
+                row.state = State::Running;
+                row.started_ms = now()?;
+            }
+            Err(e) => {
+                row.state = State::Crashed;
+                row.ended_ms = now()?;
+                row.notice = format!("child {id} failed to start: {e}");
+            }
+        }
+        self.commit(rows)?;
+        Ok(true)
+    }
+
+    /// The selected set is fixed at entry. Timeout and interruption preserve
+    /// pending work. Explicit cancel is a separate operation.
+    pub fn collect(&mut self, parent: usize, ids: &[usize], mode: Mode,
+        timeout: Duration, mut interrupt: impl FnMut() -> bool) -> io::Result<Collection> {
+        let start = Instant::now();
+        let ids: Vec<usize> = if ids.is_empty() {
+            self.list(parent)?.iter().map(|r| r.id).collect()
+        } else { ids.to_vec() };
+        for (i, &id) in ids.iter().enumerate() {
+            if id == ROOT || self.get(id)?.parent != parent || ids[..i].contains(&id) { return Err(invalid()); }
+        }
+        loop {
+            self.poll()?;
+            let rows: Vec<Session> = ids.iter().map(|&id| self.rows[id].clone()).collect();
+            let ready = mode == Mode::Snapshot || rows.iter().all(|r| r.state.settled()) ||
+                (mode == Mode::Any && rows.iter().any(|r| r.state.settled()));
+            if ready { return Ok(Collection { reason: Reason::Ready, rows }); }
+            if interrupt() { return Ok(Collection { reason: Reason::Interrupted, rows }); }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() { return Ok(Collection { reason: Reason::Timeout, rows }); }
+            if !self.promote()? {
+                std::thread::sleep(TICK.min(timeout.saturating_sub(start.elapsed())));
+            }
+        }
+    }
+
+    pub fn cancel(&mut self, id: usize) -> io::Result<()> {
+        self.get(id)?;
+        let mut rows = self.rows.clone();
+        self.mark_stopping(&mut rows, id)?;
+        self.commit(rows)?;
+        let start = Instant::now();
+        loop {
+            self.poll()?;
+            if !self.rows.iter().any(|r| belongs(&self.rows, r.id, id) && r.state == State::Stopping) {
+                return Ok(());
+            }
+            if start.elapsed() >= DRAIN { return Err(io::Error::other("subtree still draining")); }
+            std::thread::sleep(TICK);
+        }
+    }
+
+    pub fn delete(&mut self, id: usize) -> io::Result<()> {
+        self.cancel(id)?;
+        let mut rows = self.rows.clone();
+        for row in &mut rows {
+            if belongs(&self.rows, row.id, id) && !row.preserved() { row.deleted = true; }
+        }
+        self.commit(rows)?;
+        for row in self.rows.iter().skip(1) {
+            if row.deleted && belongs(&self.rows, row.id, id) { self.store.remove_task(row.id)?; }
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> io::Result<()> { self.cancel(ROOT) }
+
+    fn mark_stopping(&mut self, rows: &mut [Session], id: usize) -> io::Result<()> {
+        let end = now()?;
+        for i in id..rows.len() {
+            if !belongs(rows, i, id) { continue; }
+            let row = &mut rows[i];
+            if row.preserved() || row.state.settled() { continue; }
+            if i == ROOT || row.state == State::Queued {
+                self.runtime.abort_start(&self.store.root, i)?;
+                row.state = State::Cancelled;
+                row.ended_ms = end;
+                row.notice = "cancelled".into();
+            } else {
+                row.state = State::Stopping;
+            }
+        }
+        Ok(())
+    }
+}

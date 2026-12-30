@@ -1,0 +1,259 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_subagents::{Birth, Mode, Pool, Reason, Session, Spec, State, Usage, ROOT, task_path};
+use codedive_sys::{Child, Program, Stream};
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subagents_linux::{Linux, observe, worker_entry};
+
+const WAIT: Duration = Duration::from_secs(12);
+const TICK: Duration = Duration::from_millis(10);
+
+// Local deterministic worker. Prompts are read as data, never evaluated.
+const WORKER: &str = r#"
+IFS= read -r prompt || :
+case "$prompt" in
+  hold) sleep 45 & echo "$!" > "sleep-$$"; wait ;;
+  crash) kill -KILL "$$" ;;
+  short) printf 'bad'; exit 0 ;;
+esac
+printf '3 11\nanswer %s' "$prompt"
+"#;
+
+fn linux() -> Linux { Linux::new("/bin/sh".into(), vec!["-c".into(), WORKER.into()]) }
+fn job(parent: usize, name: &str) -> Spec { Spec::new(parent, name, "hold") }
+fn process(row: &Session) -> Birth { row.worker.unwrap().process }
+fn alive(p: Birth) -> bool { observe(p.pid).unwrap() == Some(p) }
+
+fn wait_for(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < WAIT, "probe deadline expired");
+        std::thread::sleep(TICK);
+    }
+}
+
+fn sleeper(root: &Path, row: &Session) -> Birth {
+    let marker = root.join(format!("sleep-{}", process(row).pid));
+    wait_for(|| fs::read_to_string(&marker).is_ok_and(|s| !s.trim().is_empty()));
+    let pid = fs::read_to_string(marker).unwrap().trim().parse().unwrap();
+    observe(pid).unwrap().unwrap()
+}
+
+fn exit_races(root: &Path) -> io::Result<()> {
+    let cat = Program {
+        path: "/bin/cat".into(), args: Vec::new(), cwd: std::env::current_dir()?,
+        env: Vec::new(), timeout: WAIT,
+    };
+    for _ in 0..160 {
+        let mut child = Child::start(&cat)?;
+        let pid = child.pid() as u32;
+        assert!(observe(pid)?.is_some());
+        // The monitor reaps independently as soon as cat sees EOF.
+        child.close_input();
+        let start = Instant::now();
+        while observe(pid)?.is_some() { assert!(start.elapsed() < WAIT); }
+        loop {
+            if let codedive_sys::State::Complete(exit) = child.poll(|_, _| Ok(()))? {
+                assert_eq!(exit.code, Some(0));
+                break;
+            }
+            assert!(start.elapsed() < WAIT);
+            std::thread::sleep(TICK);
+        }
+    }
+
+    let mut pool = Pool::open(root, linux())?;
+    for batch in 0..6 {
+        let jobs: Vec<_> = (0..8).map(|i| Spec::new(ROOT, &format!("quick-{batch}-{i}"), "ok")).collect();
+        let ids = pool.spawn_many(&jobs)?;
+        let start = Instant::now();
+        loop {
+            let snapshot = pool.collect(ROOT, &ids, Mode::Snapshot, Duration::ZERO, || false)?;
+            if pool.active() == 0 {
+                assert_eq!(snapshot.rows.len(), 8);
+                assert!(snapshot.rows.iter().all(|r| r.state == State::Done && r.notice == "answer ok"));
+                break;
+            }
+            assert!(start.elapsed() < WAIT);
+        }
+    }
+    assert_eq!(pool.get(ROOT)?.total, Usage { tokens: 144, micros: 528 });
+    println!("160 exits observed and 48 workers settled by snapshot");
+    pool.shutdown()
+}
+
+fn exercise(root: &Path) -> io::Result<()> {
+    let mut broken = Pool::open(root, Linux::new(root.join("missing-worker"), Vec::new()))?;
+    assert!(broken.spawn(job(ROOT, "missing")).is_err());
+    assert!(broken.list(ROOT)?.is_empty());
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+    drop(broken);
+    let mut pool = Pool::open(root, linux())?;
+    let before = fs::read(root.join("tree"))?;
+    assert!(pool.spawn_many(&[job(0, "one"), job(0, " one ")]).is_err());
+    assert!(pool.spawn_many(&[job(0, "one"), Spec::new(0, "two", " ")]).is_err());
+    assert_eq!(fs::read(root.join("tree"))?, before);
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+
+    let mut batch = vec![job(ROOT, "held")];
+    for i in 1..10 { batch.push(Spec::new(ROOT, &format!("worker-{i}"), &i.to_string())); }
+    let start = Instant::now();
+    let ids = pool.spawn_many(&batch)?;
+    let admitted = start.elapsed().as_millis();
+    assert_eq!(ids, (1..=10).collect::<Vec<usize>>());
+    assert_eq!(pool.active(), 8);
+    assert_eq!(pool.get(ids[8])?.state, State::Queued);
+    assert!(pool.spawn(job(0, "worker-9")).is_err());
+    let held = ids[0];
+    let leader = process(pool.get(held)?);
+    let command = sleeper(root, pool.get(held)?);
+    let status = fs::read_to_string(format!("/proc/{}/status", leader.pid))?;
+    let memory = status.lines().find(|s| s.starts_with("VmRSS:")).unwrap();
+    let any = pool.collect(0, &ids, Mode::Any, WAIT, || false)?;
+    assert_eq!(any.reason, Reason::Ready);
+    assert!(any.rows.iter().any(|s| s.state == State::Done));
+    let nine = pool.collect(0, &ids[1..], Mode::All, WAIT, || false)?;
+    assert_eq!(nine.reason, Reason::Ready);
+    for (i, row) in nine.rows.iter().enumerate() {
+        assert_eq!(row.notice, format!("answer {}", i + 1));
+        assert_eq!(row.state, State::Done);
+    }
+    assert_eq!(pool.get(ROOT)?.total, Usage { tokens: 27, micros: 99 });
+    assert_eq!(pool.active(), 1);
+    let timeout = pool.collect(0, &[], Mode::All, Duration::from_millis(30), || false)?;
+    assert_eq!(timeout.reason, Reason::Timeout);
+    assert_eq!(pool.collect(0, &[held], Mode::All, WAIT, || true)?.reason, Reason::Interrupted);
+    assert!(alive(leader));
+    println!("28/29 10 admitted in {admitted} ms, peak 8, nine answers during hold, {memory}");
+
+    let nested = pool.spawn(job(held, "nested"))?;
+    let nested_pid = process(pool.get(nested)?);
+    let nested_command = sleeper(root, pool.get(nested)?);
+    assert!(pool.spawn_many(&[job(0, "legal"), job(nested, "forbidden")]).is_err());
+    assert!(!task_path(root, nested + 1).exists());
+    pool.set_max_depth(3)?;
+    let deep = pool.spawn(Spec::new(nested, "deep", "nested task"))?;
+    let result = pool.collect(nested, &[deep], Mode::All, WAIT, || false)?;
+    assert_eq!(result.rows[0].notice, "answer nested task");
+    pool.account(nested, Usage { tokens: 5, micros: 6 })?;
+    assert_eq!(pool.get(held)?.total, Usage { tokens: 8, micros: 17 });
+    assert_eq!(pool.get(ROOT)?.total, Usage { tokens: 35, micros: 116 });
+    pool.rename(nested, "renamed")?;
+    assert!(pool.rename(held, "worker-1").is_err());
+    assert_eq!(pool.list(held)?[0].name, "renamed");
+    pool.delete(held)?;
+    for p in [leader, command, nested_pid, nested_command] { assert!(!alive(p)); }
+    assert_eq!(pool.list(ROOT)?.len(), 9);
+    assert!(pool.list(held)?.is_empty());
+    assert!(!task_path(root, nested).exists());
+    assert_eq!(pool.get(ROOT)?.total.tokens, 35);
+    let cancelled = pool.spawn(job(ROOT, "cancel"))?;
+    let cancelled_pid = process(pool.get(cancelled)?);
+    let command = sleeper(root, pool.get(cancelled)?);
+    pool.cancel(cancelled)?;
+    assert!(!alive(command) && !alive(cancelled_pid));
+    assert_eq!(pool.get(cancelled)?.state, State::Cancelled);
+    assert!(pool.spawn(job(ROOT, "cancel")).is_err());
+    pool.delete(cancelled)?;
+    println!("30/32 depth boundary, sibling reservations and active subtree deletion passed");
+
+    let tasks = Spec::parse_many(ROOT, r#"[{"name":"held","prompt":"crash"},{"name":"bad result","prompt":"short"}]"#).unwrap();
+    let failed = pool.spawn_many(&tasks)?;
+    let (crash, broken) = (failed[0], failed[1]);
+    let result = pool.collect(0, &[crash, broken], Mode::All, WAIT, || false)?;
+    assert!(result.rows.iter().all(|r| r.state == State::Crashed));
+    let notice = format!("child {crash} crashed (exit -9)");
+    assert_eq!(result.rows[0].notice, notice);
+    drop(pool);
+    let mut pool = Pool::open(root, linux())?;
+    assert_eq!(pool.get(crash)?.notice, notice);
+    let again = pool.collect(ROOT, &[crash], Mode::Snapshot, Duration::ZERO, || false)?;
+    assert_eq!(again.rows[0].notice, notice);
+    assert_eq!(pool.get(ROOT)?.total, Usage { tokens: 35, micros: 116 });
+    assert_eq!(pool.active(), 0);
+    println!("27 SIGKILL notice persisted, parent alive, inclusive 35 tokens and 116 micros");
+    pool.shutdown()
+}
+
+fn launch_door(root: &Path) -> io::Result<()> {
+    let mut pool = Pool::open(root, linux())?;
+    let parent = pool.spawn(job(0, "session"))?;
+    let child = pool.spawn(job(parent, "agent"))?;
+    sleeper(root, pool.get(parent)?);
+    sleeper(root, pool.get(child)?);
+    pool.shell(Spec::new(parent, "ephemeral", "sleep 45"), false)?;
+    pool.shell(Spec::new(parent, "persistent",
+        "echo ready > live; for i in $(seq 1 600); do test ! -e release || exit 0; sleep 0.05; done"), true)?;
+    wait_for(|| root.join("live").exists());
+    fs::write(root.join("ready"), b"ok")?;
+    std::thread::sleep(WAIT + WAIT);
+    pool.shutdown()
+}
+
+fn doorless(root: &Path) -> io::Result<()> {
+    let mut door = Child::start(&Program {
+        path: format!("/proc/{}/exe", std::process::id()).into(),
+        args: vec!["--door".into(), root.to_str().unwrap().to_string()],
+        cwd: std::env::current_dir()?, env: Vec::new(), timeout: WAIT + WAIT,
+    })?;
+    let mut output = Vec::new();
+    let mut stopped = false;
+    let start = Instant::now();
+    loop {
+        let state = door.poll(|stream, data| {
+            if stream == Stream::Err { output.extend_from_slice(data); }
+            Ok(())
+        })?;
+        if let codedive_sys::State::Complete(exit) = state {
+            assert!(stopped && exit.signal.is_some(), "launcher failed: {}", String::from_utf8_lossy(&output));
+            break;
+        }
+        if !stopped && root.join("ready").exists() {
+            door.stop()?;
+            stopped = true;
+        }
+        assert!(start.elapsed() < WAIT);
+        std::thread::sleep(TICK);
+    }
+    let mut pool = Pool::open(root, linux())?;
+    let mut targets = Vec::new();
+    for id in 1..=3 {
+        let row = pool.get(id)?;
+        targets.push(process(row));
+        targets.push(row.worker.unwrap().owner);
+        if id < 3 { targets.push(sleeper(root, row)); }
+    }
+    assert!(targets.iter().all(|&p| alive(p)));
+    let keep = process(pool.get(4)?);
+    assert!(alive(keep));
+    pool.shutdown()?;
+    pool.shutdown()?;
+    assert!(targets.iter().all(|&p| !alive(p)));
+    assert!(alive(keep));
+    assert_eq!(pool.active(), 1);
+    fs::write(root.join("release"), b"ok")?;
+    let done = pool.collect(1, &[4], Mode::All, WAIT, || false)?;
+    assert_eq!(done.rows[0].state, State::Done);
+    assert!(!alive(keep));
+    println!("51 launcher dead, session tree reaped, persistent shell preserved until explicit release");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    if worker_entry()? { return Ok(()); }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 2 && args[0] == "--door" { return launch_door(Path::new(&args[1])); }
+    assert!(args.is_empty());
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("subagents-probe-{}-{nonce}", std::process::id()));
+    fs::create_dir(&root)?;
+    let result = exercise(&root.join("tree"))
+        .and_then(|_| doorless(&root.join("orphan")))
+        .and_then(|_| exit_races(&root.join("races")));
+    fs::remove_dir_all(root)?;
+    result
+}
