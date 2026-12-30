@@ -1,0 +1,235 @@
+//! A single ordered log per tree. Rebuild per-recipient queues from the
+//! immutable envelopes and the roster at each publication sequence number.
+use super::{enqueue, route, valid_status};
+use codedive_json::{Document, Kind, Value, quote};
+use std::collections::BTreeMap;
+use std::io;
+
+pub(crate) fn bad() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid inbox record")
+}
+
+pub(crate) fn denied() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "inbox route refused")
+}
+
+fn name(s: &str) -> bool {
+    !s.is_empty() && s != "all" && s.len() <= 128 &&
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+
+pub(crate) fn status_ok(text: &str) -> bool {
+    valid_status(text.encode_utf16().count() as u64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode { Push, Pull }
+
+impl Mode {
+    pub fn settings(json: &str) -> io::Result<Self> {
+        let doc = Document::parse(json).map_err(|_| bad())?;
+        if doc.root().kind() != Kind::Object { return Err(bad()); }
+        let Some(inbox) = doc.root().get("agentInbox") else { return Ok(Self::Push); };
+        if inbox.kind() != Kind::Object { return Err(bad()); }
+        let Some(mode) = inbox.get("mode") else { return Ok(Self::Push); };
+        match mode.text().as_deref() {
+            Some("push") => Ok(Self::Push),
+            Some("pull") => Ok(Self::Pull),
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// A trusted supervisor registers a session before delivering its first input.
+/// The empty parent is reserved for the root. Empty client disables shell send.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub id: String,
+    pub parent: String,
+    pub mode: Mode,
+    pub client: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sender { Session(String), Client(String) }
+
+impl Sender {
+    fn parts(&self) -> (bool, &str) {
+        match self {
+            Self::Session(s) => (false, s),
+            Self::Client(s) => (true, s),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub id: u64,
+    pub sender: Sender,
+    pub key: String,
+    pub to: String,
+    pub text: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub id: u64,
+    pub fresh: bool,
+}
+
+pub(crate) struct Peer {
+    pub member: Member,
+    since: u64,
+    pub cursor: u64,
+    pub status: String,
+    pub fifo: Vec<u64>,
+}
+
+impl Peer {
+    pub fn pending(&self) -> impl Iterator<Item = u64> + '_ {
+        self.fifo.iter().copied().filter(|id| *id > self.cursor)
+    }
+}
+
+pub(crate) struct State {
+    pub peers: Vec<Peer>,
+    pub messages: Vec<Message>,
+    keys: BTreeMap<(bool, String, String), u64>,
+}
+
+impl State {
+    pub fn empty() -> Self {
+        Self { peers: Vec::new(), messages: Vec::new(), keys: BTreeMap::new() }
+    }
+
+    pub fn index(&self, id: &str) -> io::Result<usize> {
+        self.peers.iter().position(|p| p.member.id == id).ok_or_else(denied)
+    }
+
+    pub fn register(&mut self, member: Member, since: u64) -> io::Result<()> {
+        if self.peers.len() >= 128 || !name(&member.id) || self.index(&member.id).is_ok()
+            || (!member.client.is_empty() && !name(&member.client)) { return Err(bad()); }
+        if self.peers.is_empty() {
+            if !member.parent.is_empty() || since != 0 { return Err(bad()); }
+        } else {
+            self.index(&member.parent)?;
+            if self.peers.last().unwrap().since > since { return Err(bad()); }
+        }
+        self.peers.push(Peer { member, since, cursor: 0, status: String::new(), fifo: Vec::new() });
+        Ok(())
+    }
+
+    fn member_at_send(&self, msg: &Message) -> bool {
+        let (_, from) = msg.sender.parts();
+        self.peers.iter().any(|p| p.member.id == from && p.since < msg.id)
+    }
+
+    fn recipient(msg: &Message, peer: &Peer, member: bool) -> bool {
+        let (cli, from) = msg.sender.parts();
+        let broadcast = msg.to == "all" && !cli;
+        let destination = peer.since < msg.id && (broadcast || peer.member.id == msg.to);
+        let grant = !peer.member.client.is_empty() && peer.member.client == from;
+        route(destination, member, peer.member.id == from, cli, grant)
+    }
+
+    pub fn admitted(&self, msg: &Message, target: usize) -> bool {
+        Self::recipient(msg, &self.peers[target], self.member_at_send(msg))
+    }
+
+    pub fn publish(&mut self, sender: Sender, key: &str, to: &str, text: &str) -> io::Result<Receipt> {
+        let (cli, from) = sender.parts();
+        if !name(from) || key.is_empty() || key.len() > 256 || key.chars().any(|c| c.is_control())
+            || text.trim().is_empty() || text.len() > 65536 { return Err(bad()); }
+        let identity = (cli, from.to_string(), key.to_string());
+        if let Some(&id) = self.keys.get(&identity) {
+            let old = &self.messages[(id - 1) as usize];
+            if old.text != text || old.to != to {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "inbox key reused with different input"));
+            }
+            return Ok(Receipt { id, fresh: false });
+        }
+        if self.messages.len() >= 16384 { return Err(io::Error::other("tree message limit reached")); }
+        let id = self.messages.len() as u64 + 1;
+        let msg = Message { id, sender, key: key.to_string(), to: to.to_string(), text: text.to_string() };
+        let mut routed = false;
+        let member = self.member_at_send(&msg);
+        for peer in &mut self.peers {
+            if Self::recipient(&msg, peer, member) {
+                peer.fifo = enqueue(std::mem::take(&mut peer.fifo), id);
+                routed = true;
+            }
+        }
+        if !routed { return Err(denied()); }
+        self.keys.insert(identity, id);
+        self.messages.push(msg);
+        Ok(Receipt { id, fresh: true })
+    }
+
+    pub fn encode(&self) -> String {
+        let mut out = format!("inbox.v1 {} {}\n", self.peers.len(), self.messages.len());
+        for p in &self.peers {
+            let m = &p.member;
+            out.push_str(&format!("[{},{},{},{},{},{},{}]\n", quote(&m.id), quote(&m.parent),
+                m.mode == Mode::Push, quote(&m.client), p.since, p.cursor, quote(&p.status)));
+        }
+        for m in &self.messages {
+            let (cli, from) = m.sender.parts();
+            out.push_str(&format!("[{},{},{},{},{},{}]\n", m.id, cli, quote(from), quote(&m.key),
+                quote(&m.to), quote(&m.text)));
+        }
+        out
+    }
+
+    pub fn decode(data: &str) -> io::Result<Self> {
+        let mut lines = data.lines();
+        let mut header = lines.next().ok_or_else(bad)?.split_whitespace();
+        if header.next() != Some("inbox.v1") { return Err(bad()); }
+        let peers = header.next().ok_or_else(bad)?.parse::<usize>().map_err(|_| bad())?;
+        let count = header.next().ok_or_else(bad)?.parse::<u64>().map_err(|_| bad())?;
+        if peers == 0 || peers > 128 || count > 16384 { return Err(bad()); }
+        let mut state = Self::empty();
+        for _ in 0..peers {
+            let doc = Document::parse(lines.next().ok_or_else(bad)?).map_err(|_| bad())?;
+            let v = doc.root();
+            let member = Member {
+                id: string(v, 0)?, parent: string(v, 1)?,
+                mode: if flag(v, 2)? { Mode::Push } else { Mode::Pull }, client: string(v, 3)?,
+            };
+            let since = number(v, 4)?;
+            if since > count { return Err(bad()); }
+            state.register(member, since)?;
+            let peer = state.peers.last_mut().unwrap();
+            peer.cursor = number(v, 5)?;
+            peer.status = string(v, 6)?;
+            if !peer.status.is_empty() && (!status_ok(&peer.status) || peer.status.trim() != peer.status) {
+                return Err(bad());
+            }
+        }
+        for id in 1..=count {
+            let doc = Document::parse(lines.next().ok_or_else(bad)?).map_err(|_| bad())?;
+            let v = doc.root();
+            let from = string(v, 2)?;
+            let sender = if flag(v, 1)? { Sender::Client(from) } else { Sender::Session(from) };
+            let receipt = state.publish(sender, &string(v, 3)?, &string(v, 4)?, &string(v, 5)?)?;
+            if !receipt.fresh || receipt.id != id || number(v, 0)? != id { return Err(bad()); }
+        }
+        for p in &state.peers {
+            if p.cursor != 0 && !p.fifo.contains(&p.cursor) { return Err(bad()); }
+        }
+        // Also refuses extra fields, duplicate records and missing final newline.
+        if state.encode() != data { return Err(bad()); }
+        Ok(state)
+    }
+}
+
+fn string(v: Value<'_>, i: usize) -> io::Result<String> {
+    v.at(i).and_then(Value::text).ok_or_else(bad)
+}
+
+fn number(v: Value<'_>, i: usize) -> io::Result<u64> {
+    v.at(i).and_then(Value::unsigned).ok_or_else(bad)
+}
+
+fn flag(v: Value<'_>, i: usize) -> io::Result<bool> {
+    v.at(i).and_then(Value::boolean).ok_or_else(bad)
+}
