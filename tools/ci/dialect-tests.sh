@@ -48,7 +48,12 @@ for unit in json message session tui cli; do
         rustc "+$toolchain" "${args[@]}" --crate-type lib -o "$scratch/lib$name.rlib"
     fi
     rustc "+$toolchain" "${args[@]}" --test -o "$scratch/test-$unit"
-    "$scratch/test-$unit" --nocapture
+    if [[ $unit == session && $(uname -s) == Darwin ]]; then
+        echo 'Linux only: live tool-journal recovery requires the writer birth time from /proc/self/stat'
+        "$scratch/test-$unit" --nocapture --skip tests::tool_appends_retry_and_reopen_preserve_confirmed_results
+    else
+        "$scratch/test-$unit" --nocapture
+    fi
 done
 if [[ $(uname -sm) != "Linux x86_64" ]]; then
     echo "Executable CLI controls require Linux x86-64."
@@ -76,4 +81,8 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/scroll.ts "$scratch/print-control" --extended
     bun tests/cell/cell.ts "$scratch/print-control"
+    bun tests/cell/turn-loop.ts "$scratch/print-control"
+    bun tests/cell/replay.ts "$scratch/print-control"
+    bun tests/cell/live-tools.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/waiting.ts "$scratch/print-control"
 fi

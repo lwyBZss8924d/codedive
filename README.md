@@ -15,7 +15,7 @@ printf '%s\n' 'a = 6 * 7' | codedive --offline \
   --base-url http://127.0.0.1:8080/v1 --model example-model
 ```
 
-`--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. This build uses unencrypted HTTP. Keep credentials and private material off untrusted networks. The command sends the selected input to the server. It does not execute tool calls or retry a failed turn.
+`--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. This build uses unencrypted HTTP. Keep credentials and private material off untrusted networks. The command sends your input to the server. The server can request visible files in the project directory. Use a trusted server and check the [tool permissions](#tool-permissions) before sharing a project.
 
 ### Chat in a terminal
 
@@ -27,7 +27,7 @@ codedive ui --local 8080 --model example-model
 
 With the provider files below, run `codedive` on its own. Start typing as soon as `opening>` appears. The prompt changes to `ready>` once the session is attached. The first Enter waits for that connection.
 
-While an answer streams, you can type the next draft or scroll through the loaded conversation. Headings, list items and fenced code have a simple text layout. The screen labels provider reasoning and shows proposed tool arguments as text. Tool execution is unavailable in this build. A failed or interrupted turn shows an incomplete notice. A token limit has a separate warning.
+While an answer streams, you can type the next draft or scroll through the loaded conversation. Headings, list items and fenced code have a simple text layout. The screen labels provider reasoning, tool requests and their results. A failed or interrupted turn shows an incomplete notice. A token limit has a separate warning.
 
 After a response with usage data, the top line shows the latest token count and, when available, the model's context window. A new connection starts with the current turn. Use the saved transcript for earlier turns.
 
@@ -86,9 +86,30 @@ codedive --offline --provider local --thinking high \
 * Use literal `test`, `dummy` or `unused` only as placeholder profile keys. These words stay visible in prompts and answers. Credentials read from the environment stay protected regardless of length.
 * A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. It buffers streamed text until completion. A token-limited answer includes a warning. Filtered answers and provider failures exit nonzero without printing partial text. Use the exit status when piping the result to another command.
 
+## Tool permissions
+
+Print mode and live chats run the same tool loop. The model can call `echo`, `list_files` and `read_file`. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. These tools cannot launch a shell.
+
+To prevent file access and disable cell execution, add the following object to your private Codedive `settings.json`.
+
+```json
+{
+  "tools": {
+    "deny": ["list_files", "read_file", "python_repl"],
+    "maxRequests": 12
+  }
+}
+```
+
+The limit counts all provider requests for one prompt, including the first and final calls. By default the client continues until the model finishes or you cancel. Set an explicit limit for metered providers. When a reply uses the last request, the client records tool requests as refused and exits the turn with an error. Denied tools are omitted from the request. Unknown, malformed and truncated calls produce errors that the model can correct. Only the final answer goes to stdout.
+
+Codedive identifies itself as Codedive and does not impersonate another client. Gateways can omit the function type or ID or end a complete call with `stop`. A missing ID is generated deterministically from the request and the call order. The server can reuse a call ID in a later reply. Duplicate IDs within the same reply are rejected. A clean `[DONE]` can finish a complete streamed call. A lost stream without a finish signal cannot. The deprecated singular `function_call` field is unsupported and any non-null value stops the turn. Each tool still requires complete JSON matching its schema. Codedive never fixes a backslash escape, adds a missing quote or executes a payload marked `INVALID_JSON`. Even a valid-looking prefix stays inert after truncation. The error includes the original arguments with known credentials redacted. Later requests replace broken arguments with `{}`, because many servers refuse a conversation that contains broken JSON.
+
+With a [trusted cell program](docs/cells.md), the model can call `python_repl` and keep variables between calls. The program can execute provider-supplied code with your account's permissions. It controls its own network and filesystem access. Choose an isolated environment before enabling it. Codedive ships no interpreter.
+
 ## Continue a conversation
 
-Each print command starts a new conversation unless you choose another mode. To keep the exchange out of session storage, add `--no-session`. After configuring your provider, try two turns in the same project directory.
+Each print command starts a new conversation unless you choose another mode. To keep the exchange in memory, add `--no-session`. That option still sends tool results to the provider. It does not prevent a cell program from writing files. After configuring your provider, try two turns in the same project directory.
 
 ```sh
 codedive --offline -p 'Summarize the build requirements.' @SPEC.md
@@ -100,7 +121,7 @@ Use `--continue` to open the most recently modified chat for the current project
 * The private directory defaults to `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The filename without `.jsonl` is the ID. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
 * Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. The whole chat is sent with each new prompt. A prompt stays in the chat if its answer failed, and the failed answer is left out. Nothing is sent without a new prompt.
 * Writers coordinate through a Prime-compatible owner record under `session-leases/`. Mutual exclusion requires a shared canonical filename, lease directory and Linux PID namespace, with all writers observing the same protocol. Do not open a live transcript from a separate container or machine.
-* The writer syncs completed records and repairs a torn final line on reopen. A broken link or a damaged middle row produces a warning. Inspect the original file before relying on incomplete history. A full disk can leave the answer available only on standard output. Save that output and check the transcript before making another request.
+* The writer syncs completed records and repairs a torn final line on reopen. A broken link or a damaged middle row produces a warning. Inspect the original file before relying on incomplete history. The client syncs tool requests before execution and results before the next provider call. A missing result after interruption becomes an unknown outcome in future requests. Check the underlying effect before asking the model to repeat it. A save failure in print mode returns an error without printing an unconfirmed answer.
 
 ## Keep a session open
 
@@ -116,8 +137,8 @@ The first output line gives the session ID, process ID and local Unix socket. In
 {"type":"prompt","text":"Give me an example of a pure function."}
 ```
 
-* `accepted` identifies a turn whose prompt was saved. `queued` gives a position in the in-memory queue by turn number. Each submission gets a distinct number, even when two clients send the same text. At most 32 turns wait behind the current turn. Check for `error` or a later `refused` event.
-* `start` begins a new answer. Append the text in each `delta`. Keep `thinking` text and `tool` previews separate from the answer. A `done` event includes the save status, any error, the truncation flag and the token count if known. A failed answer remains in the local log but stays out of future requests. Its user prompt remains part of the conversation.
+* `accepted` identifies a turn whose prompt was saved. `queued` identifies a waiting prompt saved in the private state directory. Reopening the same session with the original provider, model and tool settings runs waiting prompts in order. Print mode refuses to overtake them. An interrupted prompt that already started is never sent again automatically. Each submission gets a distinct number, even when two clients send the same text. At most 32 turns wait behind the current turn. Check for `error` or a later `refused` event.
+* `start` begins a new answer. Append the text in each `delta`. Keep `thinking` text and `tool` previews separate from the answer. A `toolResult` carries the call ID, name, text and error flag after the result is saved. A `done` event includes the save status, any error, the truncation flag and the token count if known. A failed answer remains in the local log but stays out of future requests. Its user prompt remains part of the conversation.
 * A `snapshot` replaces your view through its `seq`. It carries the current prompt and answer, queue size and the latest saved completion number (`completedSeq`). Apply subsequent events in sequence. Slow readers can receive a fresh snapshot. Disconnecting leaves the turn running. Reconnect to the same socket while the process is live.
 * Send `{"type":"cancel","turn":1}` to cancel a pending turn by number. Send `{"type":"shutdown"}` when the session is idle to close it.
 * A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. Unfinished turns and queued prompts can be lost if it is killed.
@@ -191,6 +212,10 @@ bun crates/codedive-cli/probe/guard.ts "$bin" --extended
 bun crates/codedive-cli/probe/scroll.ts "$bin" --extended
 bun crates/codedive-cli/probe/slow.ts "$bin"
 bun tests/cell/cell.ts "$bin"
+bun tests/cell/turn-loop.ts "$bin"
+bun tests/cell/replay.ts "$bin"
+bun tests/cell/live-tools.ts "$bin" --extended
+bun crates/codedive-cli/probe/waiting.ts "$bin"
 ```
 
 The cell test uses a deterministic peer under `tests/cell` and requires `/usr/bin/python3` version 3.10 or newer. It exercises protocol handling and recovery. It never installs the peer or evaluates arbitrary code.

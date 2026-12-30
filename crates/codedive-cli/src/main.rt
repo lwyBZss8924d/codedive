@@ -2,6 +2,7 @@
 
 //! Foreground completions, live chat processes and local session management.
 
+mod actions;
 mod answer;
 mod catalog;
 mod cell;
@@ -25,6 +26,8 @@ mod viewport;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
+
+const VERSION: &str = "0.1.0-dev";
 
 const HELP: &str = "Codedive 0.1.0-dev
 
@@ -62,6 +65,8 @@ Options
 
 Use @@ to start a literal word with @. Use -- before prompt words that look
 like flags. Only the answer goes to stdout. This build uses HTTP without TLS.
+Use a trusted server. The model can list and read visible files in the project
+root. Use tools.deny in private settings to restrict access.
 Use a local server, avoid sensitive inputs and keep credentials out of shell history.
 ";
 
@@ -77,19 +82,8 @@ fn help(topic: &str) -> io::Result<()> {
 }
 
 fn print(reply: answer::Answer, key: &str) -> io::Result<()> {
-    if !reply.tools.is_empty() || reply.stop == "tool_calls" {
-        return Err(io::Error::other("the provider requested a tool, no tools ran in print mode"));
-    }
-    if !matches!(reply.stop.as_str(), "stop" | "length") {
-        return Err(io::Error::other("incomplete provider response"));
-    }
     if reply.text.is_empty() {
-        let why = if reply.stop == "length" {
-            "the model reached its token limit before any answer"
-        } else if !reply.thinking.is_empty() {
-            "the model returned thinking but no answer"
-        } else { "the model returned no answer" };
-        return Err(io::Error::other(why));
+        return writeln!(io::stderr(), "codedive: the model ended its work without a text answer");
     }
     if reply.stop == "length" {
         writeln!(io::stderr(), "codedive: answer cut short at the token limit")?;
@@ -111,7 +105,7 @@ fn run() -> io::Result<()> {
         [name, action, rest @ ..] if name == "session" && action == "serve" => return serve::run(rest),
         [name, rest @ ..] if name == "worker" => return serve::worker(rest),
         [arg] if matches!(arg.as_str(), "--version" | "-v") =>
-            return writeln!(io::stdout(), "codedive 0.1.0-dev"),
+            return writeln!(io::stdout(), "codedive {}", VERSION),
         [arg] if matches!(arg.as_str(), "--help" | "-h" | "help") => return help(""),
         [name, sub] if name == "help" => return help(sub),
         [name, sub] if sub == "--help" || sub == "-h" => return help(name),
@@ -130,55 +124,11 @@ fn run() -> io::Result<()> {
     let (ephemeral, continuing) = (options.no_session, options.continuing);
     let resume = options.resume.clone();
     let cfg = config::load(options)?;
-    let mut session = if ephemeral { None } else {
+    let session = if ephemeral { None } else {
         Some(codedive_session::Session::open(&config::session_dir()?, resume.as_deref(), continuing)?)
     };
-    let context = session.as_ref().map_or("", |s| s.context());
-    let body = transport::prepare(&cfg, context, &content)?;
-    if let Some(log) = &mut session { log.push_user(&content)?; }
-    let secret = cfg.secret();
-    let mut warned = false;
-    let mut previewed = 0;
-    let result = transport::exchange(&cfg, &body, |text| {
-        if let Some(log) = &mut session {
-            if warned { return; }
-            // Keep a possible split credential out of temporary storage.
-            // If one appears, stop the preview and redact the final answer.
-            if !secret.is_empty() && text[previewed..].contains(secret) {
-                warned = true;
-                return;
-            }
-            let mut end = text.len().saturating_sub(secret.len().saturating_sub(1));
-            while !text.is_char_boundary(end) { end -= 1; }
-            if end > previewed && log.draft(&text[..end]).is_err() {
-                warned = true;
-                let _ = writeln!(io::stderr(), "codedive: partial answer preview unavailable");
-            }
-            previewed = end;
-        }
-    }).map_err(|e| {
-        if e.kind() == io::ErrorKind::BrokenPipe { io::Error::other("provider disconnected") } else { e }
-    });
-    if let Some(log) = &mut session {
-        let error = match &result {
-            Err(e) => Some(transport::redact(&e.to_string(), secret)),
-            Ok(a) if !a.tools.is_empty() => Some(String::from("tool not executed")),
-            Ok(a) if a.text.is_empty() => Some(String::from("no visible answer")),
-            Ok(_) => None,
-        };
-        let reply = result.as_ref().ok();
-        let text = reply.map_or_else(String::new, |a| transport::redact(&a.text, secret));
-        let thinking = reply.map_or_else(String::new, |a| transport::redact(&a.thinking, secret));
-        let turn = codedive_session::Assistant {
-            provider: &cfg.provider, model: &cfg.model, text: &text, thinking: &thinking,
-            usage: reply.and_then(|a| a.usage.as_deref()),
-            truncated: reply.is_some_and(|a| a.stop == "length"), error: error.as_deref(),
-        };
-        if let Err(e) = log.push_answer(&turn) {
-            let _ = writeln!(io::stderr(), "codedive: could not confirm saved answer: {}", e);
-        }
-    }
-    print(result?, secret)
+    let chat = chat::Chat::open(cfg, session)?;
+    print(chat.print(&content)?, "")
 }
 
 fn main() -> ExitCode {

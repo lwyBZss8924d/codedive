@@ -6,10 +6,12 @@
 mod digest;
 mod lease;
 mod log;
+mod queue;
+pub use queue::Waiting;
 mod rows;
 mod time;
 
-pub use rows::Assistant;
+pub use rows::{Assistant, ToolCall};
 pub use digest::checksum;
 use codedive_json::quote;
 use codedive_message::SessionRow;
@@ -208,8 +210,14 @@ impl Session {
     /// A refused user prompt must never get written by the next flush.
     /// Roll back only an exact prefix of the candidate under our lease.
     pub fn admit(&mut self, content: &str) -> io::Result<()> {
+        self.admit_ticket(content, None)
+    }
+
+    fn admit_ticket(&mut self, content: &str, ticket: Option<&str>) -> io::Result<()> {
         if self.pending.is_some() { return Err(broken()); }
-        let result = self.push_user(content);
+        self.ready_for_message()?;
+        self.pending = Some(rows::user_ticket(self.history.parent.as_deref(), content, ticket)?);
+        let result = self.flush();
         if result.is_err() {
             if let Some(row) = self.pending.take() {
                 row.rollback(&self.file, self.end, &self.lease)?;
@@ -222,15 +230,38 @@ impl Session {
     pub fn context(&self) -> &str { &self.history.context }
 
     pub fn push_user(&mut self, content: &str) -> io::Result<()> {
-        self.flush()?;
+        self.ready_for_message()?;
         self.pending = Some(rows::user(self.history.parent.as_deref(), content)?);
         self.flush()
     }
 
     pub fn push_answer(&mut self, answer: &Assistant<'_>) -> io::Result<()> {
-        self.flush()?;
+        self.ready_for_message()?;
         self.pending = Some(rows::assistant(self.history.parent.as_deref(), answer)?);
         self.flush()
+    }
+
+    /// Persist one assistant call group. This records it without admitting effects.
+    pub fn push_calls(&mut self, assistant: &Assistant<'_>, calls: &[ToolCall]) -> io::Result<()> {
+        self.ready_for_message()?;
+        self.pending = Some(rows::calls(self.history.parent.as_deref(), assistant, calls)?);
+        self.flush()
+    }
+
+    /// Persist the result of an active call. Retry a pending write via `flush`.
+    pub fn push_result(&mut self, id: &str, name: &str, content: &str, error: bool) -> io::Result<()> {
+        self.flush()?;
+        if !self.history.awaits(id, name) {
+            return Err(io::Error::other("tool result does not match a pending call"));
+        }
+        self.pending = Some(rows::result(self.history.parent.as_deref(), id, name, content, error)?);
+        self.flush()
+    }
+
+    fn ready_for_message(&mut self) -> io::Result<()> {
+        self.flush()?;
+        if self.history.settled() { Ok(()) }
+        else { Err(io::Error::other("tool results are still pending")) }
     }
 
     /// Retry an interrupted write without constructing another record.
@@ -245,8 +276,7 @@ impl Session {
             self.end = entry.commit(&self.file, start, &self.lease)?;
             // Apply the same projection as a reopen, only to the newly
             // committed row. A failed sync leaves no speculative context.
-            let appended = rows::history(&self.path, start, entry.data.as_bytes());
-            self.history.context.push_str(&appended.context);
+            self.history.append(&self.path, start, entry.data.as_bytes());
             self.history.parent = Some(entry.id.clone());
             self.pending = None;
             if self.draft.take().is_some() {
@@ -272,6 +302,65 @@ impl Session {
         file.write_all(more.as_bytes())?;
         *offset = text.len();
         Ok(())
+    }
+}
+
+/// The same call/result projection is used for a saved conversation or
+/// one foreground turn in memory. A volatile transcript acquires no lease,
+/// creates no directory and never writes a preview.
+pub struct Transcript {
+    saved: Option<Session>,
+    memory: rows::History,
+}
+
+impl Transcript {
+    pub fn new(saved: Option<Session>) -> Self {
+        Self { saved, memory: rows::history(Path::new("memory"), 0, &[]) }
+    }
+
+    pub fn context(&self) -> &str {
+        match &self.saved { Some(log) => log.context(), None => self.memory.context.as_str() }
+    }
+
+    pub fn storage_fd(&self) -> Option<i32> { self.saved.as_ref().map(Session::storage_fd) }
+    pub fn needs_flush(&self) -> bool { self.saved.as_ref().is_some_and(Session::needs_flush) }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        match &mut self.saved { Some(log) => log.flush(), None => Ok(()) }
+    }
+
+    pub fn draft(&mut self, text: &str) -> io::Result<()> {
+        match &mut self.saved { Some(log) => log.draft(text), None => Ok(()) }
+    }
+
+    fn remember(&mut self, entry: log::Pending) -> io::Result<()> {
+        self.memory.append(Path::new("memory"), 1, entry.data.as_bytes());
+        if self.memory.parent.as_deref() != Some(&entry.id) { return Err(broken()); }
+        Ok(())
+    }
+
+    pub fn admit(&mut self, content: &str) -> io::Result<()> {
+        if let Some(log) = &mut self.saved { return log.admit(content); }
+        if !self.memory.settled() { return Err(broken()); }
+        self.remember(rows::user(self.memory.parent.as_deref(), content)?)
+    }
+
+    pub fn push_answer(&mut self, reply: &Assistant<'_>) -> io::Result<()> {
+        if let Some(log) = &mut self.saved { return log.push_answer(reply); }
+        if !self.memory.settled() { return Err(broken()); }
+        self.remember(rows::assistant(self.memory.parent.as_deref(), reply)?)
+    }
+
+    pub fn push_calls(&mut self, reply: &Assistant<'_>, calls: &[ToolCall]) -> io::Result<()> {
+        if let Some(log) = &mut self.saved { return log.push_calls(reply, calls); }
+        if !self.memory.settled() { return Err(broken()); }
+        self.remember(rows::calls(self.memory.parent.as_deref(), reply, calls)?)
+    }
+
+    pub fn push_result(&mut self, id: &str, name: &str, content: &str, error: bool) -> io::Result<()> {
+        if let Some(log) = &mut self.saved { return log.push_result(id, name, content, error); }
+        if !self.memory.awaits(id, name) { return Err(broken()); }
+        self.remember(rows::result(self.memory.parent.as_deref(), id, name, content, error)?)
     }
 }
 

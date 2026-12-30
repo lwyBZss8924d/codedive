@@ -1,0 +1,220 @@
+//! Offer the same functions that dispatch actually permits. The provider
+//! supplies data only. A configured program is selected by its owner.
+use crate::{answer::Answer, cell::Cells, config, host, transport};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_session::ToolCall;
+use std::collections::{BTreeSet, VecDeque};
+use std::io;
+use std::path::PathBuf;
+
+const CELL: &str = r#"{"type":"function","function":{"name":"python_repl","description":"Run code in the configured persistent cell program.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}}}"#;
+const OUTPUT: usize = 2 * 1024 * 1024;
+
+pub struct Policy {
+    pub schema: String,
+    pub profile: String,
+    pub requests: usize,
+    cwd: PathBuf,
+    deny: Vec<String>,
+    pub cell: bool,
+}
+
+fn settings_error() -> io::Error { io::Error::other("invalid private tool settings") }
+
+impl Policy {
+    pub fn load(cells: &mut Cells) -> io::Result<Self> {
+        // Stateless print can have a provider but no state directory.
+        // A provider override never grants tools or selects a cell program.
+        let file = if ["CODEDIVE_HOME", "CODEDIVE_STATE_DIR", "HOME"].iter()
+            .all(|name| std::env::var_os(name).is_none()) {
+            Document::parse("{}").map_err(|_| settings_error())?
+        } else {
+            config::config(&config::session_dir()?, "settings.json")?
+        };
+        let mut deny = Vec::new();
+        let mut requests = usize::MAX;
+        if let Some(tools) = config::single(file.root(), "tools")? {
+            if tools.kind() != Kind::Object { return Err(settings_error()); }
+            if let Some(names) = config::single(tools, "deny")? {
+                if names.kind() != Kind::Array { return Err(settings_error()); }
+                for value in names.items() {
+                    let name = value.text().ok_or_else(settings_error)?;
+                    if !host::known(&name) && name != "python_repl" { return Err(settings_error()); }
+                    deny.push(name);
+                }
+            }
+            if let Some(limit) = config::single(tools, "maxRequests")? {
+                requests = limit.unsigned().filter(|n| *n > 0)
+                    .and_then(|n| usize::try_from(n).ok()).ok_or_else(settings_error)?;
+            }
+        }
+        let cell = config::single(file.root(), "cell")?.is_some() &&
+            !deny.iter().any(|s| s == "python_repl");
+        if cell { cells.configure(&mut deny)?; }
+        let mut schema = host::tools(&deny);
+        if cell {
+            schema = if schema == "[]" { format!("[{}]", CELL) }
+                else { format!("[{},{}", CELL, &schema[1..]) };
+        }
+        let config = |name| file.root().get(name).map_or("", |v| v.raw());
+        let profile = codedive_session::checksum(&format!("{:?}", (config("tools"), config("cell"))));
+        Ok(Self { schema, profile, requests, cwd: std::env::current_dir()?, deny, cell })
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Calls {
+    pub list: Vec<ToolCall>,
+    pub fault: Option<String>,
+}
+
+impl Calls {
+    pub fn read(answer: &Answer, key: &str, request: &str) -> io::Result<Self> {
+        if answer.tools.is_empty() { return Ok(Self::default()); }
+        let mut fault = if answer.error.is_some() || !matches!(answer.stop.as_str(), "tool_calls" | "function_call" | "stop") {
+            Some(String::from("incomplete or truncated tool call: invalid finish reason"))
+        } else if answer.invalid_tools { Some(String::from("invalid tool call envelope")) }
+        else { None };
+        let mut list = Vec::new();
+        let mut ids = BTreeSet::new();
+        let reserved: BTreeSet<_> = answer.tools.iter().map(|t| t.id.as_str()).collect();
+        let mut prefix = None;
+        let mut sequence = 0;
+        let mut reference = || {
+            let hash = prefix.get_or_insert_with(|| codedive_session::checksum(request));
+            loop {
+                sequence += 1;
+                let value = format!("call_{}_{}", &hash[..32], sequence);
+                if !reserved.contains(value.as_str()) { return value; }
+            }
+        };
+        for part in &answer.tools {
+            // A missing reference is normal for some gateways. Duplicate
+            // or unsafe references invalidate the whole group. Still give
+            // every error a distinct reference for model-side recovery.
+            let mut id = if part.id.is_empty() { reference() } else { part.id.clone() };
+            if id.trim().is_empty() || id.chars().any(char::is_control) ||
+                (!key.is_empty() && id.contains(key)) || !ids.insert(id.clone()) {
+                fault = Some(String::from("invalid or duplicate tool call identity"));
+                id = reference();
+                if !ids.insert(id.clone()) { return Err(io::Error::other("duplicate generated id")); }
+            }
+            let mut name = part.name.clone();
+            if name.trim().is_empty() || name.chars().any(char::is_control) ||
+                (!key.is_empty() && name.contains(key)) {
+                if name.is_empty() && answer.stop == "stop" && !answer.invalid_tools &&
+                    part.arguments.is_empty() { continue; }
+                name = String::from("unknown_tool");
+                fault = Some(String::from("invalid tool name"));
+            }
+            let arguments = transport::redact(&part.arguments, key);
+            if arguments != part.arguments { fault = Some(String::from("credential rejected in tool arguments")); }
+            list.push(ToolCall { id, name, arguments });
+        }
+        Ok(Self { list, fault })
+    }
+}
+
+pub struct Outcome {
+    pub text: String,
+    pub error: bool,
+}
+
+pub struct Batch {
+    pub queue: VecDeque<ToolCall>,
+    pub result: Option<Outcome>,
+    pub cancelled: bool,
+    fault: Option<String>,
+    running: Option<String>,
+    text: String,
+    failure: Option<String>,
+}
+
+impl Batch {
+    pub fn new(calls: Calls) -> Self {
+        Self { queue: calls.list.into(), fault: calls.fault, result: None, cancelled: false,
+               running: None, text: String::new(), failure: None }
+    }
+
+    pub fn waiting(&self) -> bool { self.running.is_some() }
+
+    fn reject(&mut self, why: &str) {
+        let Some(call) = self.queue.front() else { return; };
+        self.result = Some(Outcome { text: format!("{{\"error\":{},\"raw\":{}}}", quote(why),
+            quote(&call.arguments)), error: true });
+    }
+
+    pub fn start(&mut self, cells: &mut Cells, policy: &Policy, key: &str) {
+        if let Err(e) = self.execute(cells, policy, key) {
+            self.reject(&transport::redact(&e.to_string(), key));
+        }
+    }
+
+    fn execute(&mut self, cells: &mut Cells, policy: &Policy, key: &str) -> io::Result<()> {
+        let Some(call) = self.queue.front() else { return Ok(()); };
+        if self.cancelled { return Err(io::Error::other("cancelled")); }
+        if !host::known(&call.name) && call.name != "python_repl" {
+            return Err(io::Error::other(format!("Tool {} not found", call.name)));
+        }
+        if let Some(message) = &self.fault { return Err(io::Error::other(message.clone())); }
+        let invalid = || io::Error::other("invalid tool arguments: expected a complete JSON object");
+        let args = Document::parse(&call.arguments).map_err(|_| invalid())?;
+        let params = args.root();
+        if params.kind() != Kind::Object || params.get("INVALID_JSON").is_some() ||
+            params.get("type").is_some() { return Err(invalid()); }
+        if policy.deny.contains(&call.name) {
+            return Err(io::Error::other(format!("tool denied by policy deny:{}", call.name)));
+        }
+        if call.name == "python_repl" {
+            if !policy.cell { return Err(io::Error::other("cell tool not enabled")); }
+            let code = params.get("code").and_then(Value::text).ok_or_else(invalid)?;
+            if params.len() != 1 || code.contains('\0') { return Err(invalid()); }
+            let request = format!("{{\"type\":\"cell\",\"action\":\"execute\",\"code\":{}}}", quote(&code));
+            let req = Document::parse(&request).map_err(|_| invalid())?;
+            cells.request(req.root(), key)?;
+            self.running = Some(cells.current().ok_or_else(invalid)?.to_string());
+            self.text.clear();
+            self.failure = None;
+        } else {
+            let result = host::call(&policy.cwd, &policy.deny, &call.name, params)?;
+            self.result = Some(Outcome { text: transport::redact(&result, key), error: false });
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self, cells: &mut Cells) -> io::Result<()> {
+        self.cancelled = true;
+        if let Some(id) = &self.running {
+            let raw = format!("{{\"type\":\"cell\",\"action\":\"interrupt\",\"id\":{}}}", quote(id));
+            let doc = Document::parse(&raw).map_err(|_| io::Error::other("invalid interrupt"))?;
+            cells.request(doc.root(), "")?;
+        }
+        Ok(())
+    }
+
+    pub fn event(&mut self, id: &str, raw: &str, key: &str) {
+        if self.running.as_deref() != Some(id) { return; }
+        let Ok(doc) = Document::parse(raw) else { return; };
+        let msg = doc.root();
+        let field = |name| msg.get(name).and_then(Value::text).unwrap_or_default();
+        match field("event").as_str() {
+            "stdout" | "stderr" | "result" => {
+                let piece = field("text");
+                if piece.len() > OUTPUT.saturating_sub(self.text.len()) {
+                    self.failure = Some(String::from("cell output exceeds 2 MiB"));
+                } else { self.text.push_str(&piece); }
+            }
+            "error" => self.failure = Some(format!("{}: {}", field("ename"), field("evalue"))),
+            "done" => {
+                self.running = None;
+                if field("status") != "ok" && self.failure.is_none() {
+                    self.failure = Some(msg.get("reason").and_then(Value::text)
+                        .unwrap_or_else(|| String::from("cell failed")));
+                }
+                let result = self.failure.as_ref().unwrap_or(&self.text);
+                self.result = Some(Outcome { text: transport::redact(result, key), error: self.failure.is_some() });
+            }
+            _ => {}
+        }
+    }
+}

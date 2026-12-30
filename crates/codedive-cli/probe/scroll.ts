@@ -32,7 +32,7 @@ const lines = ["abcd".repeat(70), ...Array.from({length: 8}, (_, i) => "item " +
 const report = lines.join("\n");
 const release = Promise.withResolvers<void>(), stopRelease = Promise.withResolvers<void>();
 const encoder = new TextEncoder(), advance = "\x1b[6~", rewind = "\x1b[5~";
-let allowed = 1;
+let allowed = 1, results = 0;
 if (option === "--details") { expected.splice(0, 2); allowed = 0; }
 
 async function wait<T>(label: string, read: () => T | undefined, ms = 5000): Promise<T> {
@@ -186,11 +186,11 @@ async function details() {
   assert(done.includes("── go") && done.includes("fmt.Println(42)"));
   await resize(80, value => value.includes("9000 / 10000 tokens"));
   enter(tool);
-  const all = (value: string) => value.includes("tool not executed") && value.includes("Tool · view") &&
+  const all = (value: string) => value.includes("Tool error · Tool view not found") && value.includes("Tool · view") && value.includes("Next step") &&
     flat(value).includes(lines[0]) && lines.slice(1).every(line => flat(value).includes(flat(line)));
   await painted("inert tool arguments and complete status", all);
   for (const width of [100, 120, 80]) await resize(width, all);
-  await resize(24, value => flat(value).includes("toolnotexecuted"));
+  await resize(24, value => flat(value).includes("Toolerror·Toolviewnotfound"));
   enter(full);
   await painted("narrow context window warning", value => flat(value).includes("contextwindowfull") &&
     value.includes("incomplete") && value.includes("…"));
@@ -229,6 +229,14 @@ try {
       assert(request.method === "POST" && new URL(request.url).pathname === "/v1/chat/completions" &&
         !request.headers.has("authorization") && !request.headers.has("proxy-authorization"));
       const body = await request.json(), last = body.messages.at(-1), prompt = content(last.content);
+      if (last.role === "tool") {
+        assert.equal(++results, 1);
+        assert.equal(last.tool_call_id, "tc1");
+        const error = JSON.parse(last.content);
+        assert.match(error.error, /Tool view not found/);
+        assert.equal(JSON.parse(error.raw).text, report);
+        return sse(chunk("Next step") + done("stop"));
+      }
       assert(body.model === model && body.stream === true && last.role === "user" &&
         posted.length < allowed && prompt === expected[posted.length], "unexpected provider prompt");
       posted.push(prompt);
@@ -298,6 +306,7 @@ try {
 
   if (option) {
     await details();
+    assert.equal(results, 1);
     allowed++;
     send(limitPrompt + "\r");
     await painted("narrow token-limit notice", value => value.includes("limit answer prefix") &&
@@ -338,4 +347,4 @@ try {
 }
 if (faults.length) throw faults[0];
 console.log(JSON.stringify({ answer_bytes: option === "--details" ? 0 : bytes,
-  verified_rows: option === "--details" ? 0 : corpus.length, details: Boolean(option), posts: posted.length }));
+  verified_rows: option === "--details" ? 0 : corpus.length, details: Boolean(option), posts: posted.length + results }));

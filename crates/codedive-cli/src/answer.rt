@@ -19,12 +19,17 @@ pub struct Answer {
     pub thinking: String,
     pub stop: String,
     pub tools: Vec<Tool>,
+    pub invalid_tools: bool,
     pub usage: Option<String>,
     pub error: Option<String>,
 }
 
 fn append(delta: Value<'_>, name: &str, out: &mut String) {
     if let Some(value) = delta.get(name).and_then(|v| v.text()) { out.push_str(&value); }
+}
+
+fn duplicates(value: Value<'_>, names: &[&str]) -> bool {
+    names.iter().any(|name| value.members().filter(|(key, _)| key == *name).count() > 1)
 }
 
 fn index(object: Value<'_>, default: usize) -> io::Result<usize> {
@@ -54,6 +59,7 @@ impl Answer {
             self.error = Some(error_message(root).unwrap_or_else(|| String::from("model request failed")));
             return Ok(());
         }
+        if duplicates(root, &["choices", "error"]) { self.invalid_tools = true; }
         if let Some(usage) = root.get("usage") {
             if usage.kind() == Kind::Object { self.usage = Some(usage.raw().to_string()); }
         }
@@ -63,10 +69,13 @@ impl Answer {
         for (pos, choice) in choices.items().enumerate() {
             if choice.kind() != Kind::Object { return Err(invalid()); }
             if index(choice, pos)? != 0 { continue; }
-            // Text uses one envelope. A call in any other envelope or
-            // shadowed member must never disappear behind that selection.
+            // Only one envelope can supply modern calls. Inspect every
+            // member first so a second copy cannot hide behind an empty
+            // delta, an escaped key or a duplicate null field.
             let selected = choice.get("delta").or_else(|| choice.get("message"));
             let calls = selected.and_then(|v| v.get("tool_calls"));
+            let dual = duplicates(choice, &["delta", "message"]) ||
+                (choice.get("delta").is_some() && choice.get("message").is_some());
             for (key, envelope) in choice.members() {
                 if !matches!(key.as_str(), "message" | "delta") || envelope.kind() != Kind::Object { continue; }
                 for (field, value) in envelope.members() {
@@ -74,10 +83,18 @@ impl Answer {
                     if field == "function_call" {
                         return Err(io::Error::other("the provider requested a legacy tool call"));
                     }
-                    if field == "tool_calls" && (value.kind() != Kind::Array ||
-                        (!value.is_empty() && calls.is_none_or(|v| v.raw() != value.raw()))) {
+                    if field == "tool_calls" && (value.kind() != Kind::Array || !value.is_empty()) &&
+                        (dual || duplicates(envelope, &["tool_calls"])) {
                         return Err(io::Error::other("ambiguous provider tool calls"));
                     }
+                }
+            }
+            if dual || duplicates(choice, &["index", "finish_reason", "error"]) {
+                self.invalid_tools = true;
+            }
+            if self.usage.is_none() {
+                if let Some(usage) = choice.get("usage").filter(|v| v.kind() == Kind::Object) {
+                    self.usage = Some(usage.raw().to_string());
                 }
             }
             let reason = match choice.get("finish_reason") {
@@ -94,6 +111,8 @@ impl Answer {
                 self.error = Some(error_message(choice).unwrap_or_else(|| String::from("completion failed")));
                 return Ok(());
             }
+            let finished = !self.stop.is_empty();
+            if finished && !reason.is_empty() && reason != self.stop { self.invalid_tools = true; }
             // Never let a later stop erase failure or a token limit. Keep
             // collecting tool data and usage until the stream terminates.
             if !reason.is_empty() && (matches!(self.stop.as_str(), "" | "stop") ||
@@ -114,16 +133,43 @@ impl Answer {
             }
             if let Some(calls) = calls {
                 if calls.kind() == Kind::Null { continue; }
-                if calls.kind() != Kind::Array { return Err(invalid()); }
+                if calls.kind() != Kind::Array {
+                    self.invalid_tools = true;
+                    continue;
+                }
+                if finished || duplicates(delta, &["tool_calls", "content"]) { self.invalid_tools = true; }
+                let mut indices = std::collections::BTreeSet::new();
                 for (position, call) in calls.items().enumerate() {
                     if call.kind() != Kind::Object { return Err(invalid()); }
                     let n = index(call, position)?;
+                    if !indices.insert(n) || duplicates(call, &["function", "id", "index", "type"]) {
+                        self.invalid_tools = true;
+                    }
                     if n == self.tools.len() { self.tools.push(Tool::default()); }
                     let tool = self.tools.get_mut(n).ok_or_else(invalid)?;
-                    append(call, "id", &mut tool.id);
+                    if let Some(kind) = call.get("type") {
+                        if kind.text().as_deref() != Some("function") { self.invalid_tools = true; }
+                    }
+                    if let Some(id) = call.get("id").filter(|v| v.kind() != Kind::Null) {
+                        let fragment = id.text().ok_or_else(invalid)?;
+                        if tool.id.is_empty() { tool.id = fragment; }
+                        else if !fragment.is_empty() && tool.id != fragment { self.invalid_tools = true; }
+                    }
                     if let Some(function) = call.get("function") {
-                        append(function, "name", &mut tool.name);
-                        append(function, "arguments", &mut tool.arguments);
+                        if function.kind() != Kind::Object || duplicates(function, &["name", "arguments"]) {
+                            self.invalid_tools = true;
+                        }
+                        if let Some(name) = function.get("name") {
+                            if let Some(piece) = name.text() { tool.name.push_str(&piece); }
+                            else { self.invalid_tools = true; }
+                        }
+                        if let Some(args) = function.get("arguments") {
+                            if let Some(piece) = args.text() { tool.arguments.push_str(&piece); }
+                            else {
+                                self.invalid_tools = true;
+                                tool.arguments.push_str(args.raw());
+                            }
+                        }
                     }
                 }
             }
@@ -207,9 +253,24 @@ impl Events {
         Ok(false)
     }
 
+    pub fn reject(mut self, reason: io::Error) -> io::Result<Answer> {
+        if self.answer.tools.is_empty() { return Err(reason); }
+        self.answer.error = Some(String::from("incomplete provider tool stream"));
+        self.answer.invalid_tools = true;
+        Ok(self.answer)
+    }
+
     pub fn finish(mut self) -> io::Result<Answer> {
-        if !self.line.is_empty() { self.line()?; }
-        if !self.done { self.deliver()?; }
+        if !self.line.is_empty() {
+            if let Err(e) = self.line() { return self.reject(e); }
+        }
+        if !self.done {
+            if let Err(e) = self.deliver() { return self.reject(e); }
+        }
+        if self.answer.stop.is_empty() && !self.answer.tools.is_empty() && !self.done {
+            self.answer.invalid_tools = true;
+            self.answer.stop = String::from("missing tool finish");
+        }
         if self.answer.stop.is_empty() && self.answer.error.is_none() {
             if !self.done { return Err(io::Error::other("incomplete event stream")); }
             // A standalone [DONE] also terminates an otherwise valid stream.

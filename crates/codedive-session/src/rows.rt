@@ -5,7 +5,8 @@
 use crate::{broken, millis, nonce, time};
 use crate::log::Pending;
 use codedive_json::{Document, Kind, Value, quote};
-use codedive_message::{Role, SessionRow};
+use codedive_message::{Content, Message, Role, SessionRow, StopReason};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -19,9 +20,20 @@ pub struct Assistant<'a> {
     pub error: Option<&'a str>,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Original function-argument text, including whitespace.
+    pub arguments: String,
+}
+
 fn entry(parent: Option<&str>, fields: &str) -> io::Result<Pending> {
+    identified(parent, fields, nonce()?)
+}
+
+fn identified(parent: Option<&str>, fields: &str, id: String) -> io::Result<Pending> {
     let ms = millis()?;
-    let id = nonce()?;
     let previous = parent.map(quote).unwrap_or_else(|| "null".to_string());
     let data = format!(concat!("{{\"type\":\"message\",\"id\":\"{}\",\"parentId\":{},",
         "\"timestamp\":\"{}\",\"message\":{{{},\"timestamp\":{}}}}}\n"),
@@ -62,11 +74,47 @@ fn content(value: Value<'_>, save: bool) -> io::Result<String> {
 }
 
 pub(super) fn user(parent: Option<&str>, input: &str) -> io::Result<Pending> {
+    user_ticket(parent, input, None)
+}
+
+pub(super) fn user_ticket(parent: Option<&str>, input: &str, ticket: Option<&str>) -> io::Result<Pending> {
     let doc = Document::parse(input).map_err(|_| broken())?;
-    entry(parent, &format!("\"role\":\"user\",\"content\":{}", content(doc.root(), true)?))
+    let id = match ticket { Some(id) => id.to_string(), None => nonce()? };
+    identified(parent, &format!("\"role\":\"user\",\"content\":{}", content(doc.root(), true)?), id)
 }
 
 pub(super) fn assistant(parent: Option<&str>, turn: &Assistant<'_>) -> io::Result<Pending> {
+    assistant_row(parent, turn, &[])
+}
+
+pub(super) fn calls(parent: Option<&str>, turn: &Assistant<'_>, calls: &[ToolCall]) -> io::Result<Pending> {
+    let mut ids = BTreeSet::new();
+    if calls.is_empty() || calls.iter().any(|call| !identity(&call.id) || !identity(&call.name)
+        || !ids.insert(call.id.as_str())) { return Err(broken()); }
+    assistant_row(parent, turn, calls)
+}
+
+fn identity(value: &str) -> bool { !value.trim().is_empty() && !value.chars().any(|c| c.is_control()) }
+
+fn call_block(call: &ToolCall) -> String {
+    let raw = call.arguments.as_str();
+    let (object, preserve) = match Document::parse(raw) {
+        Ok(doc) if doc.root().kind() == Kind::Object => {
+            // JSONL needs one physical line. A parsed object's literal line
+            // endings are whitespace, never part of a JSON string.
+            let mut line = String::with_capacity(raw.len());
+            for ch in raw.chars() { line.push(if matches!(ch, '\n' | '\r') { ' ' } else { ch }); }
+            let preserve = doc.root().raw() != raw || line.as_str() != raw;
+            (line, preserve)
+        }
+        _ => ("{}".to_string(), true),
+    };
+    let extra = if preserve { format!(",\"rawArguments\":{}", quote(raw)) } else { String::new() };
+    format!("{{\"type\":\"toolCall\",\"id\":{},\"name\":{},\"arguments\":{}{}}}",
+            quote(&call.id), quote(&call.name), object, extra)
+}
+
+fn assistant_row(parent: Option<&str>, turn: &Assistant<'_>, calls: &[ToolCall]) -> io::Result<Pending> {
     let mut blocks = Vec::new();
     if !turn.thinking.is_empty() {
         blocks.push(format!("{{\"type\":\"thinking\",\"thinking\":{}}}", quote(turn.thinking)));
@@ -74,13 +122,15 @@ pub(super) fn assistant(parent: Option<&str>, turn: &Assistant<'_>) -> io::Resul
     if !turn.text.is_empty() {
         blocks.push(format!("{{\"type\":\"text\",\"text\":{}}}", quote(turn.text)));
     }
+    blocks.extend(calls.iter().map(call_block));
     let usage = turn.usage.and_then(|raw| Document::parse(raw).ok());
     let count = |name| usage.as_ref().and_then(|doc| doc.root().get(name)).and_then(|v| v.unsigned());
     let input = count("prompt_tokens");
     let output = count("completion_tokens");
     let total = count("total_tokens");
     let known = input.is_some() && output.is_some() && total.is_some();
-    let reason = if turn.error.is_some() { "error" } else if turn.truncated { "length" } else { "stop" };
+    let reason = if !calls.is_empty() { "toolUse" } else if turn.error.is_some() { "error" }
+        else if turn.truncated { "length" } else { "stop" };
     let error = turn.error.map(|e| format!(",\"errorMessage\":{}", quote(e))).unwrap_or_default();
     // Prime requires numeric placeholders. Explicit flags distinguish
     // unknown usage and cost from measured zero.
@@ -95,9 +145,17 @@ pub(super) fn assistant(parent: Option<&str>, turn: &Assistant<'_>) -> io::Resul
         input.unwrap_or(0), output.unwrap_or(0), total.unwrap_or(0)))
 }
 
+pub(super) fn result(parent: Option<&str>, id: &str, name: &str, text: &str, error: bool) -> io::Result<Pending> {
+    entry(parent, &format!(concat!("\"role\":\"toolResult\",\"toolCallId\":{},\"toolName\":{},",
+        "\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":{}"), quote(id), quote(name), quote(text), error))
+}
+
+#[derive(Default)]
 pub(super) struct History {
     pub parent: Option<String>,
     pub context: String,
+    pub users: BTreeSet<String>,
+    pending_calls: Vec<(String, String)>,
 }
 
 fn damaged(path: &Path, offset: u64) {
@@ -105,50 +163,125 @@ fn damaged(path: &Path, offset: u64) {
     let _ = writeln!(io::stderr(), "codedive: damaged or disconnected record in {} at byte {}", quote(name), offset);
 }
 
-pub(super) fn history(path: &Path, mut offset: u64, data: &[u8]) -> History {
-    let mut state = History { parent: None, context: String::with_capacity(data.len().min(64 * 1024)) };
-    let end = offset + data.len() as u64;
-    for bytes in data.split(|&c| c == b'\n') {
-        let start = offset;
-        offset += bytes.len() as u64 + 1;
-        if start == 0 || start == end { continue; }
-        let Ok(row) = SessionRow::parse_bytes(bytes) else {
-            damaged(path, start);
-            continue;
-        };
-        let Some(id) = row.id() else {
-            damaged(path, start);
-            continue;
-        };
-        if state.parent.is_some() && row.parent_id() != state.parent { damaged(path, start); }
-        state.parent = Some(id);
-        let Some(message) = row.message() else { continue; };
-        match message.role() {
-            Some(Role::User) => {
-                let Some(value) = message.value().get("content") else { damaged(path, start); continue; };
-                // A JSON string is already in wire form. Borrow it from
-                // the validated row instead of copying and formatting it.
-                let converted;
-                let user = if value.kind() == Kind::String { value.raw() } else {
-                    let Ok(blocks) = content(value, false) else { damaged(path, start); continue; };
-                    converted = blocks;
-                    &converted
-                };
-                state.context.push_str("{\"role\":\"user\",\"content\":");
-                state.context.push_str(user);
-                state.context.push_str("},");
+pub(super) fn history(path: &Path, offset: u64, data: &[u8]) -> History {
+    let mut state = History { context: String::with_capacity(data.len().min(64 * 1024)), ..History::default() };
+    state.append(path, offset, data);
+    state.finish_calls();
+    state
+}
+
+impl History {
+    pub(super) fn settled(&self) -> bool { self.pending_calls.is_empty() }
+
+    pub(super) fn awaits(&self, id: &str, name: &str) -> bool { self.call_index(id, name).is_some() }
+
+    fn call_index(&self, id: &str, name: &str) -> Option<usize> {
+        self.pending_calls.iter().position(|(call, tool)| call.as_str() == id && tool.as_str() == name)
+    }
+
+    pub(super) fn append(&mut self, path: &Path, mut offset: u64, data: &[u8]) {
+        let end = offset + data.len() as u64;
+        for bytes in data.split(|&c| c == b'\n') {
+            let start = offset;
+            offset += bytes.len() as u64 + 1;
+            if start == 0 || start == end { continue; }
+            let Ok(row) = SessionRow::parse_bytes(bytes) else { damaged(path, start); continue; };
+            let Some(id) = row.id() else { damaged(path, start); continue; };
+            if self.parent.is_some() && row.parent_id() != self.parent {
+                damaged(path, start);
+                self.finish_calls();
             }
-            Some(Role::Assistant) => {
-                if !matches!(message.stop_reason(),
-                    Some(codedive_message::StopReason::Stop | codedive_message::StopReason::Length)) { continue; }
-                let Some(text) = message.text() else { damaged(path, start); continue; };
-                if text.is_empty() { continue; }
-                state.context.push_str("{\"role\":\"assistant\",\"content\":");
-                codedive_json::write_string(&mut state.context, &text);
-                state.context.push_str("},");
+            if row.message().is_some_and(|m| m.role() == Some(Role::User)) {
+                self.users.insert(id.clone());
             }
-            _ => {}
+            self.parent = Some(id);
+            if let Some(message) = row.message() {
+                if self.message(message).is_err() { damaged(path, start); }
+            }
         }
     }
-    state
+
+    fn message(&mut self, message: Message<'_>) -> io::Result<()> {
+        match message.role() {
+            Some(Role::User) => {
+                self.finish_calls();
+                let value = message.value().get("content").ok_or_else(broken)?;
+                let converted;
+                let user = if value.kind() == Kind::String { value.raw() } else {
+                    converted = content(value, false)?;
+                    &converted
+                };
+                self.context.push_str("{\"role\":\"user\",\"content\":");
+                self.context.push_str(user);
+                self.context.push_str("},");
+            }
+            Some(Role::Assistant) => {
+                self.finish_calls();
+                match message.stop_reason() {
+                    Some(StopReason::ToolUse) => self.assistant_calls(message)?,
+                    Some(StopReason::Stop | StopReason::Length) => {
+                        let text = message.text().ok_or_else(broken)?;
+                        if !text.is_empty() {
+                            self.context.push_str("{\"role\":\"assistant\",\"content\":");
+                            codedive_json::write_string(&mut self.context, &text);
+                            self.context.push_str("},");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(Role::ToolResult) => self.tool_result(message)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn assistant_calls(&mut self, message: Message<'_>) -> io::Result<()> {
+        let Some(Content::Blocks(blocks)) = message.content() else { return Err(broken()); };
+        let mut calls = Vec::new();
+        let mut pending: Vec<(String, String)> = Vec::new();
+        for block in blocks.iter() {
+            let Some(call) = block.tool_call() else { continue; };
+            let id = call.id().filter(|value| identity(value)).ok_or_else(broken)?;
+            let name = call.name().filter(|value| identity(value)).ok_or_else(broken)?;
+            if pending.iter().any(|(saved, _)| saved == &id) { return Err(broken()); }
+            // Servers that parse earlier calls refuse the whole chat for one broken
+            // argument text. The result of the call carries that text to the model.
+            let args = match block.value().get("rawArguments").and_then(Value::text) {
+                Some(raw) if Document::parse(&raw).is_ok_and(|doc| doc.root().kind() == Kind::Object) => raw,
+                _ => call.arguments().ok_or_else(broken)?.raw().to_string(),
+            };
+            calls.push(format!(concat!("{{\"id\":{},\"type\":\"function\",",
+                "\"function\":{{\"name\":{},\"arguments\":{}}}}}"), quote(&id), quote(&name), quote(&args)));
+            pending.push((id, name));
+        }
+        if calls.is_empty() { return Err(broken()); }
+        let text = message.text().ok_or_else(broken)?;
+        let content = if text.is_empty() { "null".to_string() } else { quote(&text) };
+        self.context.push_str(&format!("{{\"role\":\"assistant\",\"content\":{},\"tool_calls\":[{}]}},", content, calls.join(",")));
+        self.pending_calls = pending;
+        Ok(())
+    }
+
+    fn tool_result(&mut self, message: Message<'_>) -> io::Result<()> {
+        let result = message.tool_result().ok_or_else(broken)?;
+        let id = result.tool_call_id().ok_or_else(broken)?;
+        let name = result.tool_name().ok_or_else(broken)?;
+        let index = self.call_index(&id, &name).ok_or_else(broken)?;
+        let text: Vec<String> = result.content().ok_or_else(broken)?.iter().filter_map(|b| b.text()).collect();
+        provider_result(&mut self.context, &id, &text.join("\n"));
+        self.pending_calls.remove(index);
+        Ok(())
+    }
+
+    fn finish_calls(&mut self) {
+        for (id, _) in &self.pending_calls {
+            provider_result(&mut self.context, id, "Tool completion is unknown after interruption.");
+        }
+        self.pending_calls.clear();
+    }
+}
+
+fn provider_result(context: &mut String, id: &str, text: &str) {
+    context.push_str(&format!("{{\"role\":\"tool\",\"tool_call_id\":{},\"content\":{}}},", quote(id), quote(text)));
 }
