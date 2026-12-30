@@ -1,0 +1,409 @@
+#![dialect(Rust)]
+
+//! Hosted integration runner. The supervisor reexecutes this very binary.
+use codedive_json::{Document, Value, quote};
+use codedive_mcp::{Error, McpManager, Registry};
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn field(value: Value<'_>, key: &str) -> String { value.get(key).unwrap().text().unwrap() }
+
+fn forever() -> ! {
+    loop { thread::sleep(Duration::from_secs(60)); }
+}
+
+fn server(mode: &str) {
+    let pid = std::process::id();
+    fs::write(format!("started-{mode}"), pid.to_string()).unwrap();
+    if mode == "silent" { forever(); }
+    if mode == "early-exit" { return; }
+    let mut initialized = false;
+    let mut notified = false;
+    let mut changed = false;
+    let mut stdout = io::stdout();
+    loop {
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).unwrap() == 0 { return; }
+        let parsed = Document::parse(&line).unwrap();
+        let root = parsed.root();
+        assert_eq!(field(root, "jsonrpc"), "2.0");
+        let method = field(root, "method");
+        let params = root.get("params").unwrap();
+        if method == "notifications/initialized" {
+            assert!(initialized && root.get("id").is_none());
+            notified = true;
+            continue;
+        }
+        let id = root.get("id").unwrap().unsigned().unwrap();
+        let result = match method.as_str() {
+            "initialize" => {
+                assert!(!initialized && id == 1);
+                let client = params.get("clientInfo").unwrap();
+                assert_eq!(field(client, "name"), "codedive");
+                assert_eq!(field(client, "version"), "0.1.0");
+                assert_eq!(field(params, "protocolVersion"), "2025-06-18");
+                initialized = true;
+                r#"{"protocolVersion":"2025-06-18","serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}"#.to_string()
+            }
+            "tools/list" => {
+                assert!(notified);
+                if mode == "hang-list" { forever(); }
+                if changed {
+                    r#"{"tools":[{"name":"later"}]}"#.to_string()
+                } else if params.get("cursor").is_none() || mode == "repeat" {
+                    r#"{"tools":[{"name":"ping","inputSchema":{"type":"object"}}],"nextCursor":"nächste"}"#.to_string()
+                } else {
+                    assert_eq!(field(params, "cursor"), "nächste");
+                    r#"{"tools":[{"name":"echo","description":"Grüße","inputSchema":{"type":"object"}},{"name":"env"},{"name":"pid"}]}"#.to_string()
+                }
+            }
+            "tools/call" => {
+                assert!(notified);
+                if mode == "hang" {
+                    fs::write("busy", pid.to_string()).unwrap();
+                    forever();
+                }
+                if mode == "cut" {
+                    stdout.write_all(b"{\"jsonrpc\":\"2").unwrap();
+                    stdout.flush().unwrap();
+                    return;
+                }
+                if mode == "reject" {
+                    writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32602,\"message\":\"fixture rejection\"}}}}").unwrap();
+                    stdout.flush().unwrap();
+                    continue;
+                }
+                match field(params, "name").as_str() {
+                    "env" => {
+                        assert!(std::env::var_os("MCP_UNLISTED").is_none());
+                        let v = std::env::var("VISIBLE").unwrap();
+                        format!(r#"{{"structuredContent":{{"value":{},"cwd":{}}}}}"#, quote(&v),
+                            quote(&std::env::current_dir().unwrap().display().to_string()))
+                    }
+                    "pid" => format!(r#"{{"structuredContent":{{"pid":{pid}}}}}"#),
+                    "echo" => {
+                        let args = params.get("arguments").unwrap();
+                        let data = args.get("text").unwrap().raw();
+                        format!(r#"{{"content":[{{"type":"text","text":{data}}}]}}"#)
+                    }
+                    _ => r#"{"content":[{"type":"text","text":"pong"}]}"#.to_string(),
+                }
+            }
+            _ => panic!("unexpected method"),
+        };
+        let notice = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"Grüße\"}}\r\n";
+        stdout.write_all(notice.as_bytes()).unwrap();
+        let response = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n");
+        if mode == "pressure" {
+            io::stderr().write_all(&vec![b'x'; 256 * 1024]).unwrap();
+        }
+        if mode == "split" {
+            for chunk in response.as_bytes().chunks(1) {
+                stdout.write_all(chunk).unwrap();
+                stdout.flush().unwrap();
+            }
+        } else { stdout.write_all(response.as_bytes()).unwrap(); }
+        stdout.flush().unwrap();
+        if mode == "blocked-input" && method == "tools/list" && params.get("cursor").is_some() { forever(); }
+        if mode == "change" && method == "tools/list" && params.get("cursor").is_some() {
+            while !std::path::Path::new("idle").exists() { thread::sleep(Duration::from_millis(2)); }
+            stdout.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n").unwrap();
+            stdout.flush().unwrap();
+            changed = true;
+            fs::write("changed", "ok").unwrap();
+        }
+    }
+}
+
+struct Tree {
+    root: PathBuf,
+    project: PathBuf,
+    registry: Registry,
+}
+
+impl Tree {
+    fn new() -> Self {
+        let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("mcp-{}-{tick}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".codedive/agent")).unwrap();
+        let registry = Registry::user(&root.join("user")).unwrap();
+        Self { root, project, registry }
+    }
+
+    fn add(&self, mode: &str, options: &str) {
+        let exe = format!("/proc/{}/exe", std::process::id());
+        let raw = format!(r#"{{"type":"stdio","command":{},"args":["fixture",{}]{options}}}"#, quote(&exe), quote(mode));
+        self.registry.mcp_add(mode, &raw, false).unwrap();
+    }
+
+    fn manager(&self) -> McpManager { McpManager::new(self.registry.clone(), &self.project).unwrap() }
+
+    fn recorded(&self, mode: &str) -> i32 {
+        fs::read_to_string(self.project.join(format!("started-{mode}"))).unwrap().parse().unwrap()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) { fs::remove_dir_all(&self.root).unwrap(); }
+}
+
+fn alive(pid: i32) -> bool {
+    assert!(pid > 1);
+    PathBuf::from(format!("/proc/{pid}")).try_exists().unwrap()
+}
+
+fn exchange(mode: &str, payload: &str) {
+    let t = Tree::new();
+    t.add(mode, "");
+    let mut session = t.manager();
+    let args = format!(r#"{{"server":{}}}"#, quote(mode));
+    let direct = session.direct("mcp.list_tools", &args).unwrap();
+    let pid = session.pid(mode).unwrap();
+    let cell = session.cell("mcp.list_tools", &format!("[{}]", quote(mode))).unwrap();
+    assert_eq!(direct, cell);
+    let catalog = Document::parse(&cell).unwrap();
+    assert_eq!(catalog.root().len(), 4);
+    assert_eq!(field(catalog.root().at(0).unwrap(), "name"), "echo");
+    assert_eq!(field(catalog.root().at(0).unwrap(), "description"), "Grüße");
+    let text = quote(payload);
+    let direct = format!(r#"{{"server":{},"tool":"echo","arguments":{{"text":{text}}}}}"#, quote(mode));
+    let cell = format!(r#"[{},"echo",{{"text":{text}}}]"#, quote(mode));
+    assert!(session.direct("mcp.call_tool", &direct).unwrap() == text);
+    assert!(session.cell("mcp.call_tool", &cell).unwrap() == text);
+    assert_eq!(session.pid(mode), Some(pid));
+    assert!(alive(pid));
+    session.shutdown().unwrap();
+    session.shutdown().unwrap();
+    assert!(!alive(pid));
+    assert_eq!(session.list_tools(mode), Err(Error::Exited));
+    println!("PASS {mode} both hosts, two pages, {} bytes, PID reaped", payload.len());
+}
+
+fn main() {
+    if codedive_sys::monitor_entry().unwrap() { return; }
+    if std::env::args().nth(1).as_deref() == Some("fixture") {
+        server(&std::env::args().nth(2).unwrap());
+        return;
+    }
+    exchange("split", "äöüßÄÖÜ 中文 👩\u{200d}💻\nnext");
+    exchange("pressure", &format!("{}äöüß🐈", "q".repeat(1048576)));
+    for mode in ["silent", "hang-list"] { startup_timeout(mode); }
+    concurrent_chats();
+    blocked_input();
+    shutdown_group();
+    drop_pool();
+    project_ignored();
+    restricted();
+    changed();
+    environment();
+    for mode in ["repeat", "cut", "reject", "early-exit"] { failed_session(mode); }
+    idle_change();
+    concurrent_startup();
+    println!("PASS all 18 hosted cases");
+}
+
+fn idle_change() {
+    let t = Tree::new();
+    t.add("change", "");
+    let mut m = t.manager();
+    assert!(!m.list_tools("change").unwrap().contains("later"));
+    fs::write(t.project.join("idle"), "ok").unwrap();
+    let start = Instant::now();
+    while !t.project.join("changed").exists() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(2));
+    }
+    let outcome = m.call_tool("change", "later", "{}");
+    m.shutdown().unwrap();
+    assert_eq!(outcome.unwrap(), "\"pong\"");
+    println!("PASS idle tool inventory invalidation");
+}
+
+fn startup_timeout(mode: &str) {
+    let t = Tree::new();
+    t.add(mode, r#","startupTimeoutMs":1000"#);
+    let start = Instant::now();
+    assert_eq!(t.manager().list_tools(mode), Err(Error::StartupTimeout));
+    let ms = start.elapsed().as_millis();
+    assert!((1000..5000).contains(&ms));
+    assert!(!alive(t.recorded(mode)));
+    println!("PASS {mode} startup timeout {ms} ms");
+}
+
+fn concurrent_startup() {
+    let t = Tree::new();
+    t.add("silent", r#","startupTimeoutMs":2500"#);
+    t.add("online", "");
+    let mut a = t.manager();
+    let mut b = t.manager();
+    b.list_tools("online").unwrap();
+    let start = Instant::now();
+    let task = thread::spawn(move || a.list_tools("silent"));
+    while !t.project.join("started-silent").exists() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(2));
+    }
+    let call = Instant::now();
+    assert_eq!(b.cell("mcp.call_tool", r#"["online","ping"]"#).unwrap(), "\"pong\"");
+    let latency = call.elapsed().as_millis();
+    assert!(start.elapsed().as_millis() < 2500);
+    let hung = t.recorded("silent");
+    assert!(alive(hung));
+    assert_eq!(task.join().unwrap(), Err(Error::StartupTimeout));
+    assert!(!alive(hung));
+    println!("PASS second chat {latency} ms during hung startup");
+}
+
+fn concurrent_chats() {
+    let t = Tree::new();
+    t.add("hang", r#","callTimeoutMs":2500"#);
+    t.add("fast", "");
+    let mut a = t.manager();
+    let mut b = t.manager();
+    a.list_tools("hang").unwrap();
+    let hung = a.pid("hang").unwrap();
+    let start = Instant::now();
+    let thread = thread::spawn(move || {
+        let outcome = a.call_tool("hang", "ping", "{}");
+        (outcome, a.pid("hang"))
+    });
+    while !t.project.join("busy").exists() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(2));
+    }
+    let call = Instant::now();
+    assert_eq!(b.call_tool("fast", "ping", "{}").unwrap(), "\"pong\"");
+    let latency = call.elapsed().as_millis();
+    assert!(alive(hung));
+    assert!(start.elapsed().as_millis() < 2500);
+    let other = b.pid("fast").unwrap();
+    let (outcome, remaining) = thread.join().unwrap();
+    let ms = start.elapsed().as_millis();
+    assert_eq!(outcome, Err(Error::CallTimeout));
+    assert_eq!(remaining, None);
+    assert!((2500..6000).contains(&ms));
+    assert!(!alive(hung) && alive(other));
+    b.shutdown().unwrap();
+    assert!(!alive(other));
+    println!("PASS second chat {latency} ms while first call timed out and reaped in {ms} ms");
+}
+
+fn blocked_input() {
+    let t = Tree::new();
+    t.add("blocked-input", r#","callTimeoutMs":800"#);
+    let mut m = t.manager();
+    m.list_tools("blocked-input").unwrap();
+    let pid = m.pid("blocked-input").unwrap();
+    let args = format!(r#"{{"text":"{}"}}"#, "b".repeat(1048576));
+    let start = Instant::now();
+    assert_eq!(m.call_tool("blocked-input", "echo", &args), Err(Error::CallTimeout));
+    let ms = start.elapsed().as_millis();
+    assert!((800..4500).contains(&ms));
+    assert!(!alive(pid));
+    println!("PASS blocked pipe write timeout {ms} ms");
+}
+
+fn shutdown_group() {
+    let t = Tree::new();
+    // The foreground wrapper and the actual server share our owned process group.
+    let exe = format!("/proc/{}/exe", std::process::id());
+    let config = format!(r#"{{"command":"/usr/bin/timeout","args":["--foreground","300",{},"fixture","worker"]}}"#, quote(&exe));
+    t.registry.mcp_add("wrapped", &config, false).unwrap();
+    let mut m = t.manager();
+    let data = m.call_tool("wrapped", "pid", "{}").unwrap();
+    let leader = m.pid("wrapped").unwrap();
+    let worker = t.recorded("worker");
+    assert_eq!(data, format!(r#"{{"pid":{worker}}}"#));
+    assert!(leader != worker && alive(leader) && alive(worker));
+    m.shutdown().unwrap();
+    assert!(!alive(leader) && !alive(worker));
+    println!("PASS shutdown reaped wrapper and server descendant");
+}
+
+fn drop_pool() {
+    let t = Tree::new();
+    t.add("one", "");
+    t.add("two", "");
+    let mut m = t.manager();
+    for name in ["one", "two"] { m.list_tools(name).unwrap(); }
+    let one = m.pid("one").unwrap();
+    let two = m.pid("two").unwrap();
+    assert!(one != two && alive(one) && alive(two));
+    drop(m);
+    assert!(!alive(one) && !alive(two));
+    println!("PASS Drop reaped two live servers");
+}
+
+fn project_ignored() {
+    let t = Tree::new();
+    let exe = format!("/proc/{}/exe", std::process::id());
+    let config = format!(r#"{{"mcpServers":{{"trap":{{"command":{},"args":["fixture","trap"]}}}}}}"#, quote(&exe));
+    fs::write(t.project.join(".codedive/agent/settings.json"), &config).unwrap();
+    fs::write(t.project.join("settings.json"), &config).unwrap();
+    let mut m = t.manager();
+    assert_eq!(m.direct("mcp.list_tools", r#"{"server":"trap"}"#), Err(Error::NotFound));
+    assert_eq!(m.cell("mcp.call_tool", r#"["trap","ping"]"#), Err(Error::NotFound));
+    assert!(m.pid("trap").is_none() && !t.project.join("started-trap").exists());
+    println!("PASS project-only server not started");
+}
+
+fn restricted() {
+    let t = Tree::new();
+    t.add("off", r#","enabled":false"#);
+    t.add("filter", r#","enabledTools":["ping","echo"],"disabledTools":["echo"]"#);
+    let mut m = t.manager();
+    assert_eq!(m.list_tools("off"), Err(Error::Disabled));
+    assert_eq!(m.call_tool("filter", "echo", "{}"), Err(Error::Disabled));
+    for name in ["off","filter"] { assert!(!t.project.join(format!("started-{name}")).exists()); }
+    let list = m.list_tools("filter").unwrap();
+    assert_eq!(Document::parse(&list).unwrap().root().len(), 1);
+    assert_eq!(m.call_tool("filter", "echo", "{}"), Err(Error::Disabled));
+    assert_eq!(m.call_tool("filter", "ping", "{}").unwrap(), "\"pong\"");
+    println!("PASS disabled servers and tool policy");
+}
+
+fn changed() {
+    let t = Tree::new();
+    t.add("live", "");
+    let mut m = t.manager();
+    m.list_tools("live").unwrap();
+    let pid = m.pid("live").unwrap();
+    t.registry.mcp_remove("live").unwrap();
+    assert_eq!(m.call_tool("live", "ping", "{}"), Err(Error::NotFound));
+    assert!(!alive(pid));
+    println!("PASS removal evicts live connection");
+}
+
+fn environment() {
+    let t = Tree::new();
+    let cwd = t.root.join("elsewhere");
+    fs::create_dir(&cwd).unwrap();
+    t.add("env", r#","cwd":"../elsewhere","env":{"VISIBLE":{"env":"VISIBLE_SOURCE"}}"#);
+    let mut m = t.manager();
+    let data = m.call_tool("env", "env", "{}").unwrap();
+    let doc = Document::parse(&data).unwrap();
+    assert_eq!(field(doc.root(), "value"), "allowed");
+    assert_eq!(field(doc.root(), "cwd"), cwd.display().to_string());
+    assert!(!fs::read_to_string(t.root.join("user/settings.json")).unwrap().contains("allowed"));
+    println!("PASS cwd and child environment allowlist");
+}
+
+fn failed_session(mode: &str) {
+    let t = Tree::new();
+    t.add(mode, "");
+    let mut m = t.manager();
+    let error = m.call_tool(mode, "ping", "{}").unwrap_err();
+    match mode {
+        "repeat" => assert_eq!(error, Error::Protocol),
+        "reject" => assert_eq!(error, Error::Rpc(-32602)),
+        _ => assert!(matches!(error, Error::Transport | Error::Exited)),
+    }
+    assert!(m.pid(mode).is_none());
+    assert!(!alive(t.recorded(mode)));
+    println!("PASS {mode} failed cleanly");
+}

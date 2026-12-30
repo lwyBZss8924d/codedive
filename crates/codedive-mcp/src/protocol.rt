@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+
+use crate::{Error, Result, Server, object};
+use codedive_json::{Document, Kind, Value, quote};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const INIT: &str = r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codedive","version":"0.1.0"}}"#;
+pub(super) const READY: &str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n";
+pub(super) const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+const PAGE_LIMIT: usize = 25;
+
+pub(super) fn request(id: u64, method: &str, params: &str) -> Result<Vec<u8>> {
+    // JSON arguments can have structural newlines. A literal newline inside
+    // a string has already been rejected by the JSON parser.
+    let mut line = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":{},"params":{params}}}"#, quote(method));
+    if line.len() > FRAME_LIMIT { return Err(Error::Limit); }
+    line.retain(|c| c != '\r' && c != '\n');
+    line.push('\n');
+    Ok(line.into_bytes())
+}
+
+pub(super) fn initialized(response: Value<'_>) -> Result<()> {
+    object(response)?;
+    match response.get("protocolVersion").and_then(|v| v.text()).as_deref() {
+        Some("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25") => (),
+        _ => return Err(Error::Unsupported),
+    }
+    let caps = response.get("capabilities").ok_or(Error::Protocol)?;
+    object(caps)?;
+    object(caps.get("tools").ok_or(Error::Unsupported)?)?;
+    let info = response.get("serverInfo").ok_or(Error::Protocol)?;
+    object(info)?;
+    for field in ["name", "version"] {
+        if info.get(field).and_then(|v| v.text()).is_none() { return Err(Error::Protocol); }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Framer {
+    partial: Vec<u8>,
+    pub changed: bool,
+}
+
+impl Framer {
+    pub fn between_lines(&self) -> bool { self.partial.is_empty() }
+
+    // Decode only complete lines. Never repeatedly scan the retained prefix.
+    pub fn push(&mut self, mut bytes: &[u8], expected: Option<u64>, reply: &mut Option<Document>,
+        writes: &mut Vec<u8>) -> Result<()> {
+        while !bytes.is_empty() {
+            let n = bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len());
+            if self.partial.len() + n > FRAME_LIMIT { return Err(Error::Limit); }
+            self.partial.extend_from_slice(&bytes[..n]);
+            if n == bytes.len() { break; }
+            bytes = &bytes[n+1..];
+            if !self.partial.iter().all(|b| b.is_ascii_whitespace()) {
+                let doc = Document::parse_bytes(&self.partial).map_err(|_| Error::Protocol)?;
+                self.handle(doc, expected, reply, writes)?;
+            }
+            self.partial.clear();
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, doc: Document, expected: Option<u64>, reply: &mut Option<Document>,
+        writes: &mut Vec<u8>) -> Result<()> {
+        let root = doc.root();
+        object(root)?;
+        if root.get("jsonrpc").and_then(|v| v.text()).as_deref() != Some("2.0") { return Err(Error::Protocol); }
+        let id = root.get("id");
+        let result = root.get("result");
+        let error = root.get("error");
+        if let Some(method) = root.get("method") {
+            let name = method.text().filter(|s| !s.is_empty()).ok_or(Error::Protocol)?;
+            if result.is_some() || error.is_some() { return Err(Error::Protocol); }
+            if root.get("params").is_some_and(|v| !matches!(v.kind(), Kind::Array | Kind::Object)) {
+                return Err(Error::Protocol);
+            }
+            if let Some(key) = id {
+                if !matches!(key.kind(), Kind::String | Kind::Number) { return Err(Error::Protocol); }
+                let field = if name == "ping" { r#""result":{}"# }
+                    else { r#""error":{"code":-32601,"message":"Method not found"}"# };
+                let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{},{field}}}\n", key.raw());
+                if writes.len() + line.len() > FRAME_LIMIT + 1 { return Err(Error::Limit); }
+                writes.extend_from_slice(line.as_bytes());
+            } else if name == "notifications/tools/list_changed" {
+                self.changed = true;
+            }
+            return Ok(());
+        }
+        if expected.is_none() || id.and_then(|v| v.unsigned()) != expected ||
+            reply.is_some() || result.is_some() == error.is_some() { return Err(Error::Protocol); }
+        if let Some(e) = error {
+            object(e)?;
+            let code = e.get("code").and_then(|v| v.raw().parse::<i64>().ok()).ok_or(Error::Protocol)?;
+            if e.get("message").and_then(|v| v.text()).is_none() { return Err(Error::Protocol); }
+            return Err(Error::Rpc(code));
+        }
+        object(result.ok_or(Error::Protocol)?)?;
+        *reply = Some(doc);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Inventory {
+    tools: BTreeMap<String, String>,
+    cursors: BTreeSet<String>,
+    bytes: usize,
+}
+
+impl Inventory {
+    pub fn has(&self, name: &str) -> bool { self.tools.contains_key(name) }
+
+    pub fn json(&self) -> String {
+        let items: Vec<_> = self.tools.values().map(|s| s.as_str()).collect();
+        format!("[{}]", items.join(","))
+    }
+
+    pub fn page(&mut self, result: Value<'_>, config: &Server) -> Result<Option<String>> {
+        self.bytes += result.raw().len();
+        if self.bytes > FRAME_LIMIT { return Err(Error::Limit); }
+        let list = result.get("tools").filter(|v| v.kind() == Kind::Array).ok_or(Error::Protocol)?;
+        for item in list.items() {
+            object(item)?;
+            let name = item.get("name").and_then(|v| v.text())
+                .filter(|s| !s.trim().is_empty()).ok_or(Error::Protocol)?;
+            if !config.allows(&name) { continue; }
+            let schema = match item.get("inputSchema") {
+                None => "{}",
+                Some(s) => { object(s)?; s.raw() }
+            };
+            let description = item.get("description").and_then(|v| v.text()).unwrap_or_default();
+            let json = format!(r#"{{"name":{},"description":{},"inputSchema":{schema}}}"#, quote(&name), quote(&description));
+            if self.tools.insert(name, json).is_some() { return Err(Error::Protocol); }
+        }
+        let Some(cursor) = result.get("nextCursor").filter(|c| c.kind() != Kind::Null) else { return Ok(None); };
+        let value = cursor.text().filter(|s| !s.is_empty()).ok_or(Error::Protocol)?;
+        if self.cursors.len() + 1 >= PAGE_LIMIT { return Err(Error::Limit); }
+        if !self.cursors.insert(value.clone()) { return Err(Error::Protocol); }
+        Ok(Some(value))
+    }
+}
+
+/// Return a JSON value to either host. Structured content wins even if empty.
+pub(super) fn output(value: Value<'_>) -> Result<String> {
+    if let Some(flag) = value.get("isError") {
+        if flag.boolean().ok_or(Error::Protocol)? { return Err(Error::ToolFailed); }
+    }
+    if let Some(data) = value.get("structuredContent").filter(|v| v.kind() != Kind::Null) {
+        return Ok(data.raw().to_string());
+    }
+    let blocks = value.get("content").filter(|v| v.kind() == Kind::Array).ok_or(Error::Protocol)?;
+    if blocks.is_empty() { return Ok(value.raw().to_string()); }
+    let mut texts = Vec::new();
+    for item in blocks.items() {
+        object(item)?;
+        let kind = item.get("type").and_then(|v| v.text()).ok_or(Error::Protocol)?;
+        if kind == "text" {
+            texts.push(item.get("text").and_then(|v| v.text()).ok_or(Error::Protocol)?);
+        }
+    }
+    if texts.is_empty() { Ok(blocks.raw().to_string()) } else { Ok(quote(&texts.join("\n"))) }
+}
