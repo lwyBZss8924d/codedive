@@ -1,0 +1,191 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::Document;
+
+const MD: &str = r#"---
+name: outline
+version: 1
+description: Write an outline
+---
+```machine-spec
+{"nodes":[{"id":"plan","subagent":{"prompt":"Plan"},"outputs":[{"name":"note","type":"text"}]},
+{"id":"finish","subagent":{"prompt":"Read {note}"},"inputs":[{"name":"note","type":"text","from":"plan.note"}]}]}
+```
+"#;
+
+const FLOW: &str = r#"format = 1
+name = "example"
+version = 1
+description = "Decide"
+[params]
+topic = {type = "text"}
+[run]
+budget = "1h30m"
+[types.verdict]
+vote = "enum(ok, no)"
+[states.start]
+entry = true
+agent = { prompt = "act.md" }
+next = ["a", # branch
+        "b"]
+[states.a]
+agent = { prompt = "act.md" }
+next = "join"
+outputs = { note = "text" }
+[states.b]
+agent = { prompt = "act.md" }
+next = "join"
+[states.join]
+agent = { prompt = "act.md" }
+join = ["a","b"]
+inputs = { note = "a.note" }
+outputs = { answer = "verdict" }
+route = { on = "answer.vote", ok = "end", no = "start" }
+[states.end]
+agent = { prompt = "act.md" }
+"#;
+
+struct Trial(PathBuf);
+impl Trial {
+    fn new(label: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("factory-{label}-{}",std::process::id()));
+        fs::create_dir(&p).unwrap();
+        fs::write(p.join("act.md"),"Study {{ topic }}").unwrap();
+        Self(p)
+    }
+    fn check(&self, src: &str) -> Result<Machine> {
+        fs::write(self.0.join("machine.toml"),src).unwrap();
+        load(&self.0,None)
+    }
+}
+impl Drop for Trial {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+#[test]
+fn all_operations_preserve_the_document_and_refuse_bad_input() {
+    let t = Trial::new("cli");
+    let path = |s:&str| t.0.join(s).display().to_string();
+    let home = t.0.join("machines");
+    let call = |args:&[&str]| run(&args.iter().map(|v| v.to_string()).collect::<Vec<_>>(),&home,None);
+    fs::write(path("source.md"), MD).unwrap();
+    call(&["import",&path("source.md")]).unwrap();
+    assert!(call(&["list","--json"]).unwrap().contains("outline"));
+    call(&["export","outline","--out",&path("out.md")]).unwrap();
+    assert!(call(&["export","outline","--out",&path("out.md")]).is_err());
+    assert_eq!(fs::read_to_string(path("out.md")).unwrap(),MD);
+    call(&["import",&path("out.md")]).unwrap();
+    call(&["convert","outline","--out",&path("converted")]).unwrap();
+    call(&["validate",&path("converted")]).unwrap();
+    let spec = call(&["compile",&path("converted")]).unwrap();
+    assert!(spec.contains("Read {note}") && spec.contains(r#""from":"plan","to":"finish""#));
+    fs::write(path("out.md"), MD.replace("plan.note","plan.unknown")).unwrap();
+    assert!(call(&["import",&path("out.md")]).is_err());
+    assert_eq!(fs::read_to_string(home.join("outline/MACHINE.md")).unwrap(), MD);
+}
+
+#[test]
+fn joined_routes_compile_to_typed_contracts_and_guards() {
+    let t = Trial::new("compile");
+    t.check(FLOW).unwrap();
+    assert!(load(&t.0,Some(&[])).is_err());
+    let machine = load(&t.0,Some(&["topic=design".into()])).unwrap();
+    let doc = Document::parse(&machine.spec).unwrap();
+    let spec = doc.root();
+    assert_eq!(spec.get("run").unwrap().get("budget_ms").unwrap().unsigned(),Some(5400000));
+    assert_eq!(spec.get("params").unwrap().get("topic").unwrap().text().unwrap(),"design");
+    let edges = spec.get("transitions").unwrap();
+    assert_eq!(edges.len(),5);
+    assert_eq!(edges.at(2).unwrap().get("when").unwrap().get("value").unwrap().text().unwrap(),"ok");
+    assert_eq!(edges.at(4).unwrap().get("from").unwrap().len(),2);
+    assert!(machine.spec.contains("Study {topic}") && machine.spec.contains("one of ok | no"));
+}
+
+#[test]
+fn syntax_and_graph_errors_name_the_source_line() {
+    let t = Trial::new("errors");
+    for (old,new,line) in [
+        ("version = 1","version = ",3), ("version = 1","version = \"1\"",3),
+        ("[params]","unknown = 3",5), ("entry = true","entry = false",12),
+        ("a.note","a.typo",26), ("join = [\"a\",\"b\"]","join = [\"a\",\"a\"]",25),
+        ("enum(ok, no)","enum(ok, no, maybe)",28), ("ok = \"end\"","ok = \"start\"",29),
+        ("answer = \"verdict\"","answer = \"bad\"",27),
+        ("entry = true","resident = true\nentry = true",12),
+    ] {
+        let error = t.check(&FLOW.replace(old,new)).err().unwrap();
+        assert!(error.contains(&format!("machine.toml:{line}:")), "{error}");
+    }
+    fs::write(t.0.join("judge.toml"), "[[rule]]\nid='one'\ncheck='{{missing}}'\ndefault='nit'\n").unwrap();
+    let rubbed = FLOW.replace("prompt =", "rubric = 'judge.toml', prompt =");
+    assert!(t.check(&rubbed).err().unwrap().contains("judge.toml:3:"));
+    fs::write(t.0.join("act.md"), "text\n{{unknown}}").unwrap();
+    assert!(t.check(FLOW).err().unwrap().contains("act.md:2:"));
+}
+
+#[test]
+fn literal_backslashes_do_not_escape_the_closing_quote() {
+    let t = Trial::new("literal");
+    let with = |value: &str| FLOW.replace("\"Decide\"", value);
+    let literal = t.check(&with(r#"'ends\'"#)).unwrap();
+    let basic = t.check(&with(r#""ends\\""#)).unwrap();
+    assert_eq!(literal.description, "ends\\");
+    assert_eq!(basic.description, literal.description);
+    assert_eq!(basic.spec, literal.spec);
+    assert_eq!(t.check(&with(r#"'a\nb'"#)).unwrap().description, r#"a\nb"#);
+    for value in [r#"'ends\"#, r#""ends\""#] {
+        let err = t.check(&with(value)).err().unwrap();
+        assert!(err.contains("machine.toml:4: unterminated string"), "{err}");
+    }
+}
+
+#[test]
+fn directory_and_stored_labels_share_generated_suffix_rules() {
+    let t = Trial::new("names");
+    let named = |first: &str, second: &str| {
+        FLOW.replace("[states.a]\nagent = {", &format!("[states.a]\nagent = {{ name = '{first}',"))
+            .replace("[states.b]\nagent = {", &format!("[states.b]\nagent = {{ name = '{second}',"))
+    };
+    for other in ["worker-i1", "worker-a2", "worker-i3-a2", " worker-i1 ", "worker"] {
+        for pair in [named("worker",other), named(other,"worker")] {
+            let err = t.check(&pair).err().expect("compiled conflicting labels");
+            assert!(err.contains("conflicting label"), "{err}");
+        }
+    }
+    for other in ["worker-i0", "worker-a1", "worker-id"] {
+        let machine = t.check(&named("worker",other)).unwrap();
+        validate_spec(&machine.spec).unwrap();
+    }
+}
+
+#[test]
+fn stored_graphs_must_be_reachable_from_their_entries() {
+    let states = r#"{"states":[{"id":"start","entry":true,"subagent":"go"},{"id":"leaf","subagent":"stop"}]"#;
+    let isolated = format!("{states}}}");
+    assert!(validate_spec(&isolated).unwrap_err().contains("unreachable state leaf"));
+    let linked = format!(r#"{states},"transitions":[{{"from":"start","to":"leaf"}},{{"from":"leaf","to":"start"}}]}}"#);
+    validate_spec(&linked).unwrap();
+    validate_spec(&isolated.replace(r#""id":"leaf""#,r#""id":"leaf","entry":true"#)).unwrap();
+    let cycle = r#"{"nodes":[{"id":"root","subagent":"start"},
+        {"id":"a","depends_on":["b"],"subagent":"one"},{"id":"b","depends_on":["a"],"subagent":"two"}]}"#;
+    assert!(validate_spec(cycle).unwrap_err().contains("unreachable state"));
+    let t = Trial::new("isolated");
+    let path = t.0.join("source.md");
+    let home = t.0.join("machines");
+    let document = |raw: &str| format!("---\nname: test\ndescription: Example\n---\n```machine-spec\n{raw}\n```\n");
+    let call = |cmd: &str| run(&[cmd.into(),path.display().to_string()],&home,None);
+    fs::write(&path,document(&linked)).unwrap();
+    call("import").unwrap();
+    fs::write(&path,document(&isolated)).unwrap();
+    for cmd in ["validate","import","compile"] {
+        assert!(call(cmd).unwrap_err().contains("unreachable state leaf"));
+    }
+    assert_eq!(fs::read_to_string(home.join("test/MACHINE.md")).unwrap(),document(&linked));
+}
+
+#[test]
+fn stored_graph_rejects_type_mismatch_and_duplicate_keys() {
+    assert!(legacy::markdown(&MD.replace("\"name\":\"note\",\"type\":\"text\",\"from\"", "\"name\":\"note\",\"type\":\"json\",\"from\"")).is_err());
+    assert!(validate_spec(r#"{"nodes":[],"nodes":[]}"#).is_err());
+    assert!(legacy::markdown(&format!("{MD}\n```machine-spec\n{{}}\n```")).is_err());
+}

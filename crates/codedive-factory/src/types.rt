@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+use super::*;
+
+pub fn list(s: &str) -> Option<&str> { s.strip_prefix("list[")?.strip_suffix(']').map(str::trim) }
+pub fn variants(s: &str) -> Option<Vec<&str>> {
+    Some(s.strip_prefix("enum(")?.strip_suffix(')')?.split(',').map(str::trim).collect())
+}
+fn primitive(t: &str) -> bool { matches!(t,"text"|"int"|"float"|"bool"|"file"|"json") }
+
+pub fn spelling(t: &str) -> String {
+    let t = t.trim();
+    if let Some(x) = t.strip_suffix('?') { return format!("{}?",spelling(x)); }
+    if let Some(x) = list(t) { return format!("list[{}]",spelling(x)); }
+    if let Some(values) = variants(t) { return format!("enum({})",values.join(", ")); }
+    t.to_string()
+}
+
+fn slot<'a>(v: &'a Node, types: &Node, field: bool) -> Result<&'a str> {
+    let mut ty = v.text()?.trim();
+    if field { ty = ty.strip_suffix('?').unwrap_or(ty).trim(); }
+    let mut depth = 0;
+    while let Some(inner) = list(ty) {
+        depth += 1;
+        v.check(depth <= 32, "nested lists too deep")?;
+        ty = inner;
+    }
+    if let Some(values) = variants(ty) {
+        let mut unique = BTreeSet::new();
+        v.check(values.iter().all(|s| word(s) && unique.insert(*s)), "invalid enum")?;
+    } else {
+        v.check(primitive(ty) || types.has(ty), &format!("unknown type {ty}"))?;
+    }
+    v.check(ty != "file" || (!field && depth == 0), "nested file type")?;
+    Ok(ty)
+}
+
+fn visit<'a>(key: &'a str, types: &'a Node, seen: &mut Vec<&'a str>, stack: &mut Vec<&'a str>) -> Result<()> {
+    if !types.has(key) { return Ok(()); }
+    let record = types.get(key);
+    record.check(!stack.contains(&key) && stack.len() < 48, "recursive or over-deep record")?;
+    if seen.contains(&key) { return Ok(()); }
+    record.check(record.kind == Kind::Object && !record.fields.is_empty(), "empty record")?;
+    seen.push(key);
+    stack.push(key);
+    for (name, field) in &record.fields {
+        field.check(ident(name), "invalid record field")?;
+        visit(slot(field, types, true)?,types,seen,stack)?;
+    }
+    stack.pop();
+    Ok(())
+}
+
+pub fn records(types: &Node) -> Result<()> {
+    let mut seen = Vec::new();
+    for (name, t) in &types.fields {
+        t.check(word(name) && !primitive(name), "invalid record name")?;
+        visit(name,types,&mut seen,&mut Vec::new())?;
+    }
+    Ok(())
+}
+
+fn matches_type(v: &Node, t: &str, types: &Node, depth: usize) -> bool {
+    if depth > 64 { return false; }
+    match t.trim() {
+        "json" => true,
+        "text" => v.kind == Kind::String,
+        "file" => v.kind == Kind::String && !v.value.trim().is_empty(),
+        "int" => v.kind == Kind::Number && (v.value.parse::<i64>().is_ok() || v.value.parse::<u64>().is_ok()),
+        "float" => v.kind == Kind::Number,
+        "bool" => v.kind == Kind::Bool,
+        t => {
+            if let Some(item) = list(t) {
+                return v.kind == Kind::Array && v.items().all(|x| matches_type(x,item,types,depth+1));
+            }
+            if let Some(values) = variants(t) { return v.kind == Kind::String && values.contains(&v.value.as_str()); }
+            let record = types.get(t);
+            v.kind == Kind::Object && v.fields.iter().all(|(k,_)| record.has(k)) &&
+                record.fields.iter().all(|(k, f)| {
+                    let ty = f.value.trim();
+                    if !v.has(k) { return ty.ends_with('?'); }
+                    v.get(k).present() && matches_type(v.get(k),ty.trim_end_matches('?'),types,depth+1)
+                })
+        }
+    }
+}
+
+pub fn params(params: &Node, types: &Node, given: Option<&[String]>) -> Result<String> {
+    let mut args = BTreeMap::new();
+    for pair in given.unwrap_or_default() {
+        let (k,v) = pair.split_once('=').ok_or("1: expected name=value")?;
+        params.check(params.has(k) && args.insert(k,v).is_none(), &format!("unknown or repeated param {k}"))?;
+    }
+    let mut fields = Vec::new();
+    for (k,p) in &params.fields {
+        p.check(ident(k), "invalid param name")?;
+        p.schema("type default description")?;
+        let ty = p.need("type")?;
+        slot(ty,types,false)?;
+        let t = ty.value.trim();
+        if p.has("description") { p.get("description").text()?; }
+        let default = p.get("default");
+        if p.has("default") { default.check(matches_type(default,t,types,0), "invalid param default")?; }
+        let parsed;
+        let value = if let Some(&raw) = args.get(k.as_str()) {
+            let data = if let Some(path) = raw.strip_prefix('@') { read(&expand(path))? } else { raw.to_string() };
+            parsed = if matches!(t,"text"|"file") || variants(t).is_some_and(|vs| vs.contains(&data.as_str())) {
+                json(&quote(&data),ty.line)?
+            } else { json(&data,ty.line).or_else(|_| json(&quote(&data),ty.line))? };
+            ty.check(matches_type(&parsed,t,types,0), &format!("wrong type for {k}"))?;
+            &parsed
+        } else {
+            p.check(p.has("default") || given.is_none(), &format!("required param {k}"))?;
+            if !p.has("default") { continue; }
+            default
+        };
+        fields.push((k.as_str(),value.json()));
+    }
+    Ok(object(fields))
+}
+
+fn describe(t: &str) -> String {
+    let ty = t.trim();
+    if let Some(values) = variants(ty) { return format!("one of {}",values.join(" | ")); }
+    if let Some(item) = list(ty) {
+        let plural = match item {
+            "text" => "strings", "int" => "integers", "float" => "numbers",
+            "bool" => "booleans", "file" => "file paths", "json" => "JSON values",
+            x if word(x) => return format!("a list of {x} objects"),
+            _ => return format!("a list; each item is {}",describe(item)),
+        };
+        return format!("a list of {plural}");
+    }
+    match ty {
+        "text" => "text", "int" => "an integer", "float" => "a number", "bool" => "true or false",
+        "file" => "a file path", "json" => "any JSON value", _ => return format!("a {ty}"),
+    }.to_string()
+}
+
+pub fn emit(outputs: &Node, types: &Node, python: bool) -> Result<(String,String)> {
+    let mut seen = Vec::new();
+    let mut ports = Vec::new();
+    let mut details = String::new();
+    let keywords = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield";
+    for (name, ty) in &outputs.fields {
+        ty.check(ident(name) && !keywords.split_whitespace().any(|k| k == name), "invalid output name")?;
+        let key = slot(ty,types,false)?;
+        ty.check(!python || key != "file", "Python file output")?;
+        visit(key,types,&mut seen,&mut Vec::new())?;
+        ports.push(object([("name",quote(name)),("type",quote(&spelling(&ty.value)))]));
+        details.push_str(&format!("- `{name}`: {}\n",describe(&ty.value)));
+    }
+    let mut records = BTreeMap::new();
+    for name in seen {
+        details.push_str(&format!("\nA {name} is an object with these fields:\n"));
+        let mut fields = Vec::new();
+        for (k, v) in &types.get(name).fields {
+            let ty = spelling(&v.value);
+            let note = if ty.ends_with('?') { " (optional)" } else { "" };
+            details.push_str(&format!("  - `{k}`: {}{note}\n", describe(ty.trim_end_matches('?'))));
+            fields.push(array([quote(k),quote(&ty)]));
+        }
+        records.insert(name,array(fields));
+    }
+    Ok((object([("outputs",array(ports)),("records",object(records))]),details))
+}

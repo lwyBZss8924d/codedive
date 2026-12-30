@@ -1,0 +1,211 @@
+#![dialect(Rust)]
+
+use super::*;
+
+pub struct Graph<'a> {
+    pub states: Vec<(&'a str, &'a Node)>,
+    pub entries: BTreeSet<&'a str>,
+    pub edges: Vec<(Vec<&'a str>, &'a str)>,
+    pub guarded: bool,
+}
+
+fn resident(state: &Node) -> bool { state.get("lifecycle").value == "resident" }
+
+fn port(ty: &str) -> u8 { match ty { "text" => 1, "json" => 2, _ => 0 } }
+
+fn output(state: &Node, name: &str) -> u8 {
+    state.get("outputs").items().find(|v| v.get("name").value == name)
+        .map(|v| port(&v.get("type").value)).unwrap_or(0)
+}
+
+fn guard(v: &Node, src: &Node) -> Result<()> {
+    let ty = output(src, v.string("output")?);
+    v.check(ty != 0, "unknown guard output")?;
+    if v.get("path").present() {
+        v.check(ty == 2 && !v.string("path")?.is_empty(), "guard path needs JSON")?;
+    }
+    let arg = v.get("value");
+    let ok = match v.string("op")? {
+        "exists" => true,
+        "eq" | "ne" => !matches!(arg.kind, Kind::Array | Kind::Object),
+        "gt" | "gte" | "lt" | "lte" => arg.kind == Kind::Number,
+        "contains" => arg.kind == Kind::Array && !arg.fields.is_empty(),
+        _ => false,
+    };
+    v.check(ok, "invalid transition guard")
+}
+
+fn suffix(base: &str, name: &str) -> bool {
+    name.strip_prefix(base).and_then(|s| s.strip_prefix('-')).is_some_and(|rest| rest.split('-').all(|p| {
+        let mut chars = p.chars();
+        let min = match chars.next() { Some('i') => 1, Some('a') => 2, _ => return false };
+        let digits = chars.as_str();
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && digits.parse::<u128>().unwrap_or(u128::MAX) >= min
+    }))
+}
+
+pub(super) fn register_label<'a>(label: &'a Node, labels: &mut Vec<&'a str>) -> Result<()> {
+    if !label.present() { return Ok(()); }
+    let name = label.text()?.trim();
+    label.check(!name.is_empty() && name.chars().count() <= 64, "invalid agent name")?;
+    label.check(!labels.iter().any(|p| *p == name || suffix(p,name) || suffix(name,p)), "conflicting label")?;
+    labels.push(name);
+    Ok(())
+}
+
+fn work<'a>(s: &'a Node, labels: &mut Vec<&'a str>, run: &Node) -> Result<()> {
+    if s.has("lifecycle") { s.check(matches!(s.string("lifecycle")?, "task" | "resident"), "invalid lifecycle")?; }
+    s.check(!s.get("wait").present(), "unsupported wait")?;
+    let agent = s.get("subagent");
+    if s.has("python") {
+        let py = s.get("python");
+        s.check(!s.has("subagent") && !resident(s) && !s.has("foreach"), "invalid python state")?;
+        py.string("import")?;
+        py.string("callable")?;
+        if py.has("path") { py.check(py.string("path")?.starts_with('/'), "expected absolute directory")?; }
+    } else if agent.kind == Kind::Object {
+        register_label(agent.get("name"), labels)?;
+        for k in ["prompt", "model", "thinking"] {
+            if k != "prompt" && !agent.get(k).present() { continue; }
+            let val = agent.string(k)?.trim();
+            agent.check(!val.is_empty(), "empty agent field")?;
+        }
+    } else { s.string("subagent")?; }
+    if s.has("emit") { s.check(s.get("emit").get("outputs").kind == Kind::Array, "invalid emit")?; }
+    let ceiling = run.get("budget_ms").value.parse().unwrap_or(u64::MAX);
+    bounds(s, &[("budget_ms", 1, ceiling), ("max_entries", 1, 1_000_000), ("retries", 0, if resident(s) { 0 } else { 10 })])?;
+    for k in ["inputs", "outputs"] {
+        let list = s.get(k);
+        if !list.present() { continue; }
+        list.check(list.kind == Kind::Array, "expected port list")?;
+        let mut seen = BTreeSet::new();
+        for v in list.items() {
+            v.check(seen.insert(v.string("name")?) && port(v.string("type")?) > 0, "invalid or duplicate port")?;
+        }
+    }
+    s.check(policy::terminal(resident(s), 0, s.get("outputs").fields.len() as u64), "resident outputs")?;
+    let each = s.get("foreach");
+    if each.present() {
+        let key = each.string("over")?;
+        each.need("max")?.number(1,256)?;
+        each.check(!resident(s) && s.get("inputs").items().any(|v| v.get("name").value == key && v.get("type").value == "json"), "invalid foreach input")?;
+    }
+    Ok(())
+}
+
+pub fn graph(spec: &Node) -> Result<Graph<'_>> {
+    let dag = spec.has("nodes");
+    spec.check(!dag || !(spec.has("states") || spec.has("transitions")), "mixed machine and DAG")?;
+    let run = spec.get("run");
+    run.check(!run.present() || run.kind == Kind::Object, "invalid run")?;
+    bounds(run, &[("budget_ms",1,u64::MAX), ("max_parallel",1,64), ("max_children",1,1_000_000), ("max_transitions",1,10_000)])?;
+    let params = spec.get("params");
+    if !dag && params.present() {
+        params.check(params.kind == Kind::Object && params.fields.iter().all(|(k,_)| ident(k)), "invalid params")?;
+    }
+    let list = spec.need(if dag { "nodes" } else { "states" })?;
+    list.check(list.kind == Kind::Array && (1..=1024).contains(&list.fields.len()), "invalid states list")?;
+    let mut index = BTreeMap::new();
+    let mut g = Graph { states: Vec::new(), entries: BTreeSet::new(), edges: Vec::new(), guarded: false };
+    let mut labels = Vec::new();
+    for s in list.items() {
+        let id = s.string("id")?;
+        s.check(state_id(id) && index.insert(id,s).is_none(), "invalid or duplicate state")?;
+        work(s, &mut labels, run)?;
+        g.states.push((id,s));
+    }
+    let source = |id: &str| index.get(id).copied().filter(|s| !resident(s))
+        .ok_or_else(|| list.err(&format!("unknown or resident source {id}")));
+    for &(id, s) in &g.states {
+        let mut deps = Vec::new();
+        if dag {
+            for dep in s.get("depends_on").strings(false)? {
+                source(dep)?;
+                s.check(id != dep, "self dependency")?;
+                if !deps.contains(&dep) { deps.push(dep); }
+            }
+        }
+        let entry = !dag && s.flag("entry")?;
+        for p in s.get("inputs").items() {
+            let (from, name) = p.string("from")?.split_once('.').ok_or_else(|| p.err("invalid input source"))?;
+            let optional = p.get("optional").present() && p.flag("optional")?;
+            p.check(policy::binding(output(source(from)?, name), port(p.string("type")?), entry || id == from, optional), "input port mismatch")?;
+            if dag {
+                p.check(id != from, "self dependency")?;
+                if !deps.contains(&from) { deps.push(from); }
+            } else { p.check(!params.has(p.string("name")?), "input shadows param")?; }
+        }
+        if entry || (dag && deps.is_empty()) { g.entries.insert(id); }
+        if !deps.is_empty() { g.edges.push((deps,id)); }
+    }
+    list.check(!g.entries.is_empty(), "missing entry")?;
+    let edges = spec.get("transitions");
+    edges.check(!edges.present() || edges.kind == Kind::Array, "expected transitions list")?;
+    for edge in edges.items() {
+        let dest = edge.string("to")?;
+        let from = edge.need("from")?;
+        let names = from.strings(true)?;
+        let mut unique = BTreeSet::new();
+        edge.check(index.contains_key(dest) && !names.is_empty(), "invalid transition")?;
+        if edge.has("on") { edge.check(edge.string("on")? == "settled", "unsupported trigger")?; }
+        for &name in &names {
+            edge.check(unique.insert(name), "duplicate source")?;
+            let node = source(name)?;
+            if edge.get("when").present() {
+                edge.check(from.kind == Kind::String, "guarded join")?;
+                guard(edge.get("when"), node)?;
+                g.guarded = true;
+            }
+        }
+        g.edges.push((names, dest));
+    }
+    let mut successors = BTreeMap::new();
+    for (sources, dest) in &g.edges {
+        for &source in sources {
+            successors.entry(source).or_insert_with(BTreeSet::new).insert(*dest);
+        }
+    }
+    check_reachability(list, g.states.iter().copied(), g.entries.iter().copied().collect(), &successors)?;
+    Ok(g)
+}
+
+pub fn markdown(src: &str) -> Result<(BTreeMap<String,String>, Node)> {
+    let mut lines = src.lines().enumerate();
+    if lines.next().is_none_or(|(_, s)| s.trim_end() != "---") { return Err("1: missing frontmatter".into()); }
+    let mut meta = BTreeMap::new();
+    loop {
+        let (i, row) = lines.next().ok_or("1: open frontmatter")?;
+        if row.trim_end() == "---" { break; }
+        let bad = || format!("{}: invalid frontmatter", i+1);
+        let (key, raw) = row.split_once(':').ok_or_else(bad)?;
+        let val = raw.trim();
+        if !matches!(key, "name"|"version"|"description"|"author") || val.is_empty() || meta.contains_key(key) { return Err(bad()); }
+        let value = if val.starts_with('"') {
+            json(val, i+1)?.text()?.to_string()
+        } else if let Some(s) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            s.replace("''","'")
+        } else if val.contains(':') { return Err(bad()); } else { val.to_string() };
+        if (key == "name" && !machine_name(&value)) || (key == "description" &&
+            (value.trim().is_empty() || value.chars().count() > 1024 || value.contains(['\n','\r']))) { return Err(bad()); }
+        meta.insert(key.to_string(), value);
+    }
+    if !meta.contains_key("name") || !meta.contains_key("description") { return Err("1: missing name or description".into()); }
+    let mut spec = None;
+    while let Some((i, row)) = lines.next() {
+        let Some(info) = row.trim().strip_prefix("```") else { continue; };
+        let mut body = String::new();
+        loop {
+            let (_, line) = lines.next().ok_or_else(|| format!("{}: unclosed fence", i+1))?;
+            if line.trim_end() == "```" { break; }
+            body.push_str(line);
+            body.push('\n');
+        }
+        if info.trim() == "machine-spec" {
+            if spec.is_some() { return Err(format!("{}: duplicate machine-spec",i+1)); }
+            spec = Some(json(&body,i+2)?);
+        }
+    }
+    let spec = spec.ok_or("1: missing machine-spec")?;
+    graph(&spec)?;
+    Ok((meta, spec))
+}

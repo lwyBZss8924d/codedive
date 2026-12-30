@@ -1,0 +1,267 @@
+#![dialect(Rust)]
+
+//! Offline Factory formats. Loading a Python state reads its source without running it.
+use codedive_json::{Kind, quote};
+use factory_policy as policy;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+mod reader;
+mod legacy;
+mod machine;
+mod types;
+mod convert;
+use reader::{Node, json, toml};
+
+type Result<T> = std::result::Result<T, String>;
+
+fn object<'a>(fields: impl IntoIterator<Item=(&'a str, String)>) -> String {
+    let pairs = fields.into_iter().map(|(k, v)| format!("{}:{v}", quote(k))).collect::<Vec<_>>();
+    format!("{{{}}}", pairs.join(","))
+}
+fn array(values: impl IntoIterator<Item=String>) -> String {
+    format!("[{}]", values.into_iter().collect::<Vec<_>>().join(","))
+}
+fn ident(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') &&
+        s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+fn word(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with(['-', '_']) &&
+        s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
+}
+fn state_id(s: &str) -> bool { s.len() <= 64 && word(s) && !s.contains('_') }
+fn machine_name(s: &str) -> bool { state_id(s) && !s.ends_with('-') }
+
+fn check_reachability<'a>(
+    list: &Node,
+    states: impl Iterator<Item=(&'a str, &'a Node)>,
+    mut queue: Vec<&'a str>,
+    successors: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+) -> Result<()> {
+    let entries = queue.len();
+    let mut reached = BTreeSet::new();
+    while let Some(id) = queue.pop() {
+        if reached.insert(id) {
+            if let Some(next) = successors.get(id) { queue.extend(next.iter().copied()); }
+        }
+    }
+    if policy::coverage(entries as u64, list.fields.len() as u64, reached.len() as u64) {
+        return Ok(());
+    }
+    if entries == 0 {
+        let at = list.items().find(|s| s.has("entry")).map(|s| s.get("entry")).unwrap_or(list);
+        return Err(at.err("missing entry state"));
+    }
+    for (id, s) in states {
+        s.check(reached.contains(id), &format!("unreachable state {id}"))?;
+    }
+    Err(list.err("invalid state count"))
+}
+
+fn bounds(n: &Node, ranges: &[(&str,u64,u64)]) -> Result<()> {
+    for &(key, min, max) in ranges {
+        if n.has(key) { n.get(key).number(min,max).map_err(|e| format!("{e} for {key}"))?; }
+    }
+    if n.has("failure_policy") {
+        n.get("failure_policy").check(matches!(n.string("failure_policy")?, "fail_fast"|"continue"|"escalate"), "unknown failure policy")?;
+    }
+    Ok(())
+}
+
+fn read(path: &Path) -> Result<String> {
+    let load = || -> std::io::Result<String> {
+        let mut s = String::new();
+        if !path.is_file() { return Err(std::io::Error::other("expected regular file")); }
+        let file = fs::File::open(path)?;
+        if !file.metadata()?.is_file() { return Err(std::io::Error::other("expected regular file")); }
+        file.take(4_194_305).read_to_string(&mut s)?;
+        if s.len() > 4_194_304 { return Err(std::io::Error::other("file exceeds 4 MiB")); }
+        Ok(s)
+    };
+    load().map_err(|e| format!("{}:1: {e}",path.display()))
+}
+
+fn expand(s: &str) -> PathBuf {
+    if let Some(tail) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::home_dir() { return home.join(tail.trim_start_matches('/')); }
+    }
+    PathBuf::from(s)
+}
+
+struct Machine {
+    name: String, version: String, description: String, author: String,
+    count: usize, spec: String,
+}
+
+/// Check a stored v1 machine or DAG without interpreting any instructions.
+pub fn validate_spec(raw: &str) -> Result<()> {
+    legacy::graph(&json(raw,1)?).map(|_| ())
+}
+
+fn load(path: &Path, params: Option<&[String]>) -> Result<Machine> {
+    let file = if path.is_dir() {
+        if path.join("machine.toml").is_file() { path.join("machine.toml") } else { path.join("MACHINE.md") }
+    } else { path.to_path_buf() };
+    let data = read(&file)?;
+    let parse = || {
+        if file.file_name().is_some_and(|n| n == "machine.toml") {
+            let dir = file.parent().unwrap_or(Path::new("."));
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+            return machine::compile(&toml(&data)?, dir, params);
+        }
+        if params.is_some_and(|p| !p.is_empty()) { return Err("1: parameters need a machine directory".into()); }
+        let (mut meta, v) = legacy::markdown(&data)?;
+        Ok(Machine { name: meta.remove("name").unwrap(), description: meta.remove("description").unwrap(),
+            version: meta.remove("version").unwrap_or_default(), author: meta.remove("author").unwrap_or_default(),
+            count: v.get("states").fields.len() + v.get("nodes").fields.len(), spec: v.json() })
+    };
+    parse().map_err(|e| {
+        if e.starts_with(|c: char| c.is_ascii_digit()) { format!("{}:{e}",file.display()) }
+        else { format!("{}: {e}",file.parent().unwrap_or(Path::new(".")).display()) }
+    })
+}
+
+fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+    let publish = || -> std::io::Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(".factory-{}.tmp", std::process::id()));
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut write = || {
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            if replace { fs::rename(&tmp,path) } else { fs::hard_link(&tmp,path) }
+        };
+        let result = write();
+        let _ = fs::remove_file(&tmp);
+        result
+    };
+    publish().map_err(|e| format!("{}: {e}",path.display()))
+}
+
+struct Catalog {
+    rows: BTreeMap<String,(PathBuf,String)>,
+    warnings: Vec<String>,
+    claimed: BTreeSet<String>,
+}
+
+impl Catalog {
+    fn scan(&mut self, dir: &Path, source: &str, as_json: bool) -> Result<()> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let folder = entry.map_err(|e| e.to_string())?.path();
+            if !folder.is_symlink() && folder.is_dir() {
+                let md = !folder.join("machine.toml").is_file();
+                if !md || folder.join("MACHINE.md").is_file() { dirs.push((md,folder)); }
+            }
+        }
+        dirs.sort();
+        for (md,folder) in dirs {
+            let file = if md { folder.join("MACHINE.md") } else { folder.clone() };
+            let key = folder.file_name().unwrap().to_string_lossy().into_owned();
+            let m = match load(&file,None) {
+                Ok(m) if md || key == m.name => m,
+                other => {
+                    self.warnings.push(other.err().unwrap_or_else(|| format!("{}: folder and name differ",folder.display())));
+                    self.claimed.insert(key);
+                    continue;
+                }
+            };
+            if !self.claimed.insert(m.name.clone()) { continue; }
+            let row = if as_json {
+                object([("name",quote(&m.name)),("version",quote(&m.version)),("description",quote(&m.description)),
+                    ("author",quote(&m.author)),("kind",quote(if md { "file" } else { "directory" })),
+                    ("source",quote(source)),("path",quote(&file.display().to_string()))])
+            } else { format!("{}  {source}  {}",m.name,m.description) };
+            self.rows.insert(m.name,(file,row));
+        }
+        Ok(())
+    }
+}
+
+fn library(home: &Path, repo: Option<&Path>, as_json: bool) -> Result<Catalog> {
+    let mut catalog = Catalog { rows: BTreeMap::new(), warnings: Vec::new(), claimed: BTreeSet::new() };
+    if let Some(dir) = repo { catalog.scan(dir,"repo",as_json)?; }
+    catalog.scan(home,"user",as_json)?;
+    Ok(catalog)
+}
+
+/// Run one Factory file operation against the caller's personal machines directory.
+pub fn run(args: &[String], home: &Path, repo: Option<&Path>) -> Result<String> {
+    let mut it = args.iter().map(String::as_str);
+    let cmd = it.next().ok_or("expected factory command")?;
+    let (mut arg, mut output, mut as_json, mut params) = (None, None, false, Vec::new());
+    while let Some(a) = it.next() {
+        match a {
+            "--json" => as_json = true,
+            "--param" if cmd == "compile" => params.push(it.next().ok_or("missing parameter")?.to_string()),
+            "--out" if matches!(cmd,"convert"|"export") && output.is_none() => output = Some(expand(it.next().ok_or("missing destination")?)),
+            _ if !a.starts_with('-') && arg.is_none() => arg = Some(a),
+            _ => return Err(format!("unexpected argument {a}")),
+        }
+    }
+    if cmd == "list" && arg.is_none() {
+        let catalog = library(home,repo,as_json)?;
+        let mut rows: Vec<_> = catalog.rows.into_iter().map(|(_,(_,row))| row).collect();
+        if !as_json { rows.extend(catalog.warnings); return Ok(rows.join("\n")); }
+        return Ok(object([("ok","true".into()), ("machines",array(rows)),
+            ("warnings",array(catalog.warnings.iter().map(|w| quote(w))))]));
+    }
+    if !matches!(cmd,"compile"|"validate"|"convert"|"import"|"export") { return Err("unknown factory command".into()); }
+    let input = arg.ok_or("missing machine")?;
+    let mut path = expand(input);
+    if matches!(cmd,"validate"|"compile") {
+        let m = load(&path, if cmd == "compile" { Some(&params) } else { None })?;
+        if cmd == "compile" { return Ok(m.spec); }
+        if !as_json { return Ok(format!("{} v{} is valid: {} states.",m.name,m.version,m.count)); }
+        let version = if path.ends_with("machine.toml") || (path.is_dir() && path.join("machine.toml").exists()) { m.version } else { quote(&m.version) };
+        return Ok(object([("ok","true".into()),("name",quote(&m.name)),("version",version),
+            ("states",m.count.to_string()),("path",quote(&path.display().to_string()))]));
+    }
+    if cmd == "export" || (cmd == "convert" && !path.is_file()) {
+        if !machine_name(input) { return Err("invalid library name".into()); }
+        let mut catalog = library(home,repo,false)?;
+        path = catalog.rows.remove(input).ok_or("unknown or invalid library machine")?.0;
+        if !path.is_file() || path.is_symlink() { return Err("expected stored Markdown machine".into()); }
+    }
+    let bytes = read(&path)?;
+    let (meta, spec) = legacy::markdown(&bytes).map_err(|e| format!("{}:{e}",path.display()))?;
+    let name = &meta["name"];
+    let mut fields = vec![("ok","true".to_string()), ("name",quote(name))];
+    let destination = match cmd {
+        "import" => {
+            let dir = home.join(name);
+            if dir.is_symlink() || dir.join("machine.toml").exists() { return Err("library directory conflict".into()); }
+            let dest = dir.join("MACHINE.md");
+            fields.push(("created",(!dest.exists()).to_string()));
+            save(&dest,bytes.as_bytes(),true)?;
+            dest
+        }
+        "export" | "convert" => {
+            let out = output.ok_or("missing --out")?;
+            if cmd == "export" {
+                if name != input { return Err("library name mismatch".into()); }
+                save(&out,bytes.as_bytes(),false)?;
+                fields.push(("source",quote("library")));
+            } else {
+                let files = convert::write(&meta,&spec,&out).map_err(|e| format!("{}:{e}",path.display()))?;
+                fields.push(("files",array(files.iter().map(|s| quote(s)))));
+            }
+            out
+        }
+        _ => return Err("unknown factory command".into()),
+    };
+    fields.push(("path",quote(&destination.display().to_string())));
+    if as_json { Ok(object(fields)) } else { Ok(format!("{cmd} {name} -> {}",destination.display())) }
+}
+
+#[cfg(test)]
+mod tests;

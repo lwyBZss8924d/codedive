@@ -1,0 +1,118 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn budget(n: &Node) -> Result<String> {
+    let ms = n.number(1,u64::MAX)?;
+    n.check(ms % 1000 == 0, "budget must use whole seconds")?;
+    let mut sec = ms / 1000;
+    let mut words = String::new();
+    for (unit, size) in [("d",86400),("h",3600),("m",60),("s",1)] {
+        if sec >= size { words.push_str(&format!("{}{unit}",sec/size)); }
+        sec %= size;
+    }
+    Ok(format!("budget = {}\n",quote(&words)))
+}
+
+fn prompt(text: &str, inputs: &Node) -> String {
+    let mut out = String::new();
+    let mut rest = text.trim_end();
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..=i]);
+        rest = &rest[i+1..];
+        if rest.starts_with('{') {
+            out.push('{');
+            rest = &rest[1..];
+        } else if let Some((name, tail)) = rest.split_once('}') {
+            if inputs.items().any(|p| p.get("name").value == name) {
+                out.push('{');
+                out.push_str(name);
+                out.push_str("}}");
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.push('\n');
+    out
+}
+
+pub fn write(meta: &BTreeMap<String,String>, spec: &Node, out: &Path) -> Result<Vec<String>> {
+    let g = legacy::graph(spec)?;
+    spec.check(!g.guarded && spec.get("params").fields.is_empty(), "cannot convert guards or params")?;
+    let version = meta.get("version").and_then(|s| s.parse::<u64>().ok()).unwrap_or(1).max(1);
+    let mut text = format!("format = 1\nname = {}\nversion = {version}\ndescription = {}\n",quote(&meta["name"]),quote(&meta["description"]));
+    if let Some(a) = meta.get("author") { text.push_str(&format!("author = {}\n",quote(a))); }
+    let run = spec.get("run");
+    if !run.fields.is_empty() {
+        text.push_str("\n[run]\n");
+        if run.has("budget_ms") { text.push_str(&budget(run.get("budget_ms"))?); }
+        for k in ["max_parallel","max_children","max_transitions","failure_policy"] {
+            if run.has(k) { text.push_str(&format!("{k} = {}\n",run.get(k).json())); }
+        }
+    }
+    let mut files = Vec::new();
+    for (id, s) in g.states {
+        text.push_str(&format!("\n[states.{id}]\n"));
+        if g.entries.contains(id) { text.push_str("entry = true\n"); }
+        let agent = s.need("subagent")?;
+        agent.schema("prompt model thinking name")?;
+        let file = format!("prompts/{id}.md");
+        let mut fields = vec![format!("prompt = {}",quote(&file))];
+        files.push((file,prompt(agent.string("prompt")?,s.get("inputs"))));
+        for k in ["model","thinking","name"] {
+            if agent.get(k).present() { fields.push(format!("{k} = {}",agent.get(k).json())); }
+        }
+        text.push_str(&format!("agent = {{ {} }}\n",fields.join(", ")));
+        for k in ["inputs","outputs"] {
+            let mut ports = Vec::new();
+            for p in s.get(k).items() {
+                let key = p.string("name")?;
+                p.check(ident(key), "invalid port identifier")?;
+                let value = if k == "inputs" {
+                    let suffix = if p.get("optional").value == "true" { "?" } else { "" };
+                    format!("{}{suffix}",p.string("from")?)
+                } else { p.string("type")?.to_string() };
+                ports.push(format!("{key} = {}",quote(&value)));
+            }
+            if !ports.is_empty() { text.push_str(&format!("{k} = {{ {} }}\n",ports.join(", "))); }
+        }
+        for (k,default) in [("max_entries","1"),("retries","0")] {
+            if s.has(k) && s.get(k).value != default { text.push_str(&format!("{k} = {}\n",s.get(k).json())); }
+        }
+        if s.has("budget_ms") { text.push_str(&budget(s.get("budget_ms"))?); }
+        if s.has("failure_policy") && s.get("failure_policy").value != run.get("failure_policy").value {
+            text.push_str(&format!("failure_policy = {}\n",s.get("failure_policy").json()));
+        }
+        let each = s.get("foreach");
+        if each.present() {
+            text.push_str(&format!("foreach = {{ over = {}, max = {} }}\n",each.get("over").json(),each.get("max").json()));
+        }
+        if s.get("lifecycle").value == "resident" { text.push_str("resident = true\n"); }
+        let mut next = Vec::new();
+        let mut joined = false;
+        for (from,to) in &g.edges {
+            if from.contains(&id) { next.push(quote(to)); }
+            if *to == id && from.len() > 1 {
+                s.check(!joined,"multiple joins at state")?;
+                joined = true;
+                text.push_str(&format!("join = [{}]\n",from.iter().map(|k| quote(k)).collect::<Vec<_>>().join(", ")));
+            }
+        }
+        if next.len() == 1 { text.push_str(&format!("next = {}\n",next[0])); }
+        else if !next.is_empty() { text.push_str(&format!("next = [{}]\n",next.join(", "))); }
+    }
+    files.insert(0,("machine.toml".to_string(),text));
+    spec.check(!out.exists() && !out.is_symlink(), "output already exists")?;
+    let stage = out.with_file_name(format!(".factory-convert-{}",std::process::id()));
+    fs::create_dir_all(stage.parent().unwrap()).map_err(|e| spec.err(&e.to_string()))?;
+    fs::create_dir(&stage).map_err(|e| spec.err(&e.to_string()))?;
+    let publish = || {
+        for (file, content) in &files { save(&stage.join(file),content.as_bytes(),false)?; }
+        load(&stage,None)?;
+        spec.check(!out.exists(), "output already exists")?;
+        fs::rename(&stage,out).map_err(|e| spec.err(&e.to_string()))
+    };
+    if let Err(e) = publish() { let _ = fs::remove_dir_all(stage); return Err(e); }
+    Ok(files.into_iter().map(|(k,_)| k).collect())
+}
