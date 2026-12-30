@@ -1,6 +1,6 @@
 // Offline Step 3 print-mode probe. The synthetic provider binds only IPv4 loopback.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 const [binary, option, ...extra] = Bun.argv.slice(2);
@@ -27,45 +27,36 @@ async function bounded<T>(label: string, task: Promise<T>, timeout = 10_000): Pr
   }
 }
 
-async function firstLine(stream: ReadableStream<Uint8Array>) {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  try {
-    while (!text.includes("\n")) {
-      const next = await reader.read();
-      if (next.done) break;
-      text += decoder.decode(next.value, { stream: true });
-    }
-    return text.split("\n", 1)[0];
-  } finally {
-    await reader.cancel();
-  }
-}
+// Input null is a pipe that stays open and silent.
+type Input = string | Uint8Array | null;
 
-async function invoke(args: string[], input?: string, earlyClose = false, timeout?: number) {
-  const command = args.includes("-p") ? ["--no-session", ...args] : args;
+async function invoke(args: string[], input?: Input, earlyClose = false, timeout?: number) {
+  if (args.includes("-p")) args = ["--no-session", ...args];
   const variables: Record<string, string> = { ...env, FIXTURE_CREDENTIAL: marker };
-  // The Codedive adapter supplies just one explicit directory.
   if (args.includes("PROMPT57")) {
     delete variables.CODEDIVE_HOME;
     delete variables.PRIME_AGENT_CODING_AGENT_DIR;
     variables.CODEDIVE_STATE_DIR = home;
   }
-  const child = Bun.spawn([binary, ...command], {
+  // Bun's socket-based cancellation can produce ENOTCONN on macOS.
+  // Exercise an actual shell pipe, passing all client arguments as data.
+  const cmd = earlyClose
+    ? ["/bin/bash", "-o", "pipefail", "-c", '"$@" | head -n 1', "pipe-test", binary, ...args]
+    : [binary, ...args];
+  const child = Bun.spawn(cmd, {
     cwd: project, env: variables,
-    stdin: input === undefined ? "ignore" : new Blob([input]),
+    stdin: input === undefined ? "ignore" : input === null ? "pipe" : new Blob([input]),
     stdout: "pipe", stderr: "pipe",
   });
   try {
     const [code, stdout, stderr] = await bounded("fixture child", Promise.all([
-      child.exited, earlyClose ? firstLine(child.stdout) : new Response(child.stdout).text(),
+      child.exited, new Response(child.stdout).text(),
       new Response(child.stderr).text(),
     ]), timeout);
     assert(!stdout.includes(marker) && !stderr.includes(marker), "client output disclosed the synthetic marker");
-    if (earlyClose) assert(!child.signalCode || child.signalCode === "SIGPIPE");
-    else assert(!child.signalCode, "client exited on a signal");
-    return { code, stdout, stderr };
+    assert(!child.signalCode, "fixture exited on a signal");
+    if (earlyClose) assert(code === 0 || code === 141, "unexpected exit through head");
+    return { code, stdout: earlyClose ? stdout.replace(/\n$/, "") : stdout, stderr };
   } finally {
     if (child.exitCode === null && !child.signalCode) {
       try {
@@ -93,10 +84,10 @@ function failed(reply: Reply, reason: RegExp) {
   assert.match(reply.stderr, reason);
 }
 
-function models(baseUrl: string) {
+function models(baseUrl: string, apiKey = marker) {
   const list = ["fake-1", "fake-2"].map(id => ({ id, name: id, contextWindow: 200_000, maxTokens: 8_000 }));
   writeFileSync(join(home, "models.json"), "/* synthetic JSONC model setup */\n" + JSON.stringify({
-    providers: { parity: { baseUrl, apiKey: marker, api: "openai-completions", models: list } },
+    providers: { parity: { baseUrl, apiKey, api: "openai-completions", models: list } },
   }));
 }
 
@@ -155,7 +146,7 @@ function newText(rows: { role?: string; content?: unknown }[]) {
 }
 
 type Plan = {
-  prompt: string; contents?: string[]; model?: string;
+  prompt: string; contents?: string[]; model?: string; key?: string;
   response: () => Response | Promise<Response>;
 };
 let active: Plan | undefined;
@@ -171,7 +162,7 @@ async function requestHandler(request: Request) {
     assert(!request.url.includes(marker), "provider endpoint disclosed the synthetic marker");
     const target = new URL(request.url);
     assert.equal(target.pathname + target.search, "/v1/chat/completions");
-    assert(request.headers.get("authorization") === "Bearer " + marker, "wrong authorization header");
+    assert(request.headers.get("authorization") === "Bearer " + (expected.key ?? marker), "wrong authorization header");
     for (const [name, value] of request.headers) {
       assert(name === "authorization" || !value.includes(marker), "another request header disclosed the synthetic marker");
     }
@@ -192,7 +183,7 @@ async function requestHandler(request: Request) {
   }
 }
 
-async function print(plan: Plan, args: string[] = [], input?: string, earlyClose = false, timeout?: number) {
+async function print(plan: Plan, args: string[] = [], input?: Input, earlyClose = false, timeout?: number) {
   const before = contacts;
   active = plan;
   try {
@@ -229,6 +220,27 @@ try {
   models(server.url.origin + "/v1");
   failed(await invoke(["--offline", "-p", "missing", "--api-key-env", "DOES_NOT_EXIST"]), /credential/);
   assert.equal(contacts, 0);
+  // A complete HTTP 200 response can still be a failed turn. Do not print
+  // the prefix, even if the provider appends a second finish reason.
+  failed(await print({ prompt: "FILTER", response: () => answer("partial answer", "content_filter") }), /filter/i);
+  failed(await print({ prompt: "FILTER_JSON", response: () => Response.json({
+    choices: [{ index: 0, message: { content: "partial answer" }, finish_reason: "content_filter" }],
+  }) }), /filter/i);
+  const detail = "blocked \x1b" + marker;
+  for (const failure of [
+    data({ choices: [{ index: 0, finish_reason: "error", error: { message: detail } }] }),
+    data({ choices: [{ error: { message: detail } }] }),
+    "event: error\r\n" + data({ message: detail }),
+  ]) {
+    const result = await print({ prompt: "LATE_ERROR", response: () => stream([
+      delta({ content: "partial answer" }), failure, delta({}, "stop"), done,
+    ]) });
+    failed(result, /blocked\s+\[redacted\]/);
+    assert(!result.stderr.includes("\x1b"), "control characters escaped into the terminal");
+  }
+  failed(await print({ prompt: "PLAIN_ERROR", response: () => stream([
+    delta({ content: "partial" }), "event: error\ndata: invalid\n\n", done,
+  ]) }), /provider error/i);
   visible(await print({ prompt: "CONFINED", response: () => answer("Reply " + marker) },
     ["--base-url", server.url.origin + "/v1", "--api-key-env", "FIXTURE_CREDENTIAL"]),
     "Reply [redacted]");
@@ -241,6 +253,24 @@ try {
   writeFileSync(join(project, "note.txt"), file);
   visible(await print({ prompt: "PROMPT57", contents: [file, input], response: () => answer("only-answer57") },
     ["@note.txt"], input), "only-answer57");
+
+  // Links, full names, damaged text, a silent pipe and the two kinds of key follow Prime.
+  symlinkSync("note.txt", join(project, "link.txt"));
+  visible(await print({ prompt: "LINK57", contents: ['<file name="' + join(project, "link.txt") + '">\n' + file],
+    response: () => answer("Link read.") }, ["@./link.txt"]), "Link read.");
+  visible(await print({ prompt: "BYTES57", contents: ["a\ufffdb\n\nBYTES57"], response: () => answer("Bytes read.") },
+    [], new Uint8Array([32, 97, 255, 98, 10])), "Bytes read.");
+  visible(await print({ prompt: "SILENT57", response: () => answer("Did not wait.") }, [], null, false, 4_000),
+    "Did not wait.", /^stdin did not close within 250ms/);
+  models(server.url.origin + "/v1", "FIXTURE_CREDENTIAL");
+  visible(await print({ prompt: "VARIABLE57", response: () => answer("Key found.") }), "Key found.");
+  models(server.url.origin + "/v1", "test");
+  visible(await print({ prompt: "run the test suite", key: "test", response: () => answer("The test suite passed.") }),
+    "The test suite passed.");
+  models(server.url.origin + "/v1", "short-key");
+  visible(await print({ prompt: "SHORT", key: "short-key", response: () => answer("Reply short-key") }),
+    "Reply [redacted]");
+  models(server.url.origin + "/v1");
 
   const prefix = "FILE100K-HEAD\n", suffix = "\nFILE100K-TAIL";
   const largeFile = prefix + "u".repeat(100_000 - prefix.length - suffix.length) + suffix;

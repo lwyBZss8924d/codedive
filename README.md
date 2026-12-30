@@ -50,9 +50,11 @@ codedive --offline --provider local --thinking high \
   --system-prompt 'Answer briefly.' -p 'What are the build dependencies?' @MODULE.bazel
 ```
 
-* For a trusted local server that requires authentication, inject a credential into the process and pass `--api-key-env NAME`. A literal `--api-key` may appear in shell history or process listings. The optional profile field `apiKey` is a literal value. Shell commands in this field are unsupported. An explicit `--base-url` never inherits a profile's key.
-* Input order is piped text, file contents and prompt words. Type `@@name` for a literal `@name`. Piped text cannot select a file. Regular files with PNG, JPEG, GIF or WebP signatures become image blocks. Other files are decoded as UTF-8 with replacement for invalid sequences.
-* A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. A token-limited answer includes a warning. A failed turn or thinking without an answer exits nonzero. Use the exit status when piping the result to another command.
+* For a trusted local server that requires authentication, inject a credential into the process and pass `--api-key-env NAME`. A literal `--api-key` may appear in shell history or process listings. The optional profile field `apiKey` names an environment variable. Without such a variable, the value itself is the key. Shell commands in this field are unsupported. An explicit `--base-url` never inherits a profile's key.
+* Input order is piped text, file contents and prompt words. The client trims piped text and stops waiting when a pipe stays silent for 250 ms. For slower commands, set `PI_STDIN_TIMEOUT_MS` to at most 30000. Type `@@name` for a literal `@name`. Piped text cannot select a file. Regular files with PNG, JPEG, GIF or WebP signatures become image blocks. Other files are decoded as UTF-8 with replacement for invalid sequences.
+* A zero stdin timeout skips piped input. An explicit `@file` follows symbolic links to regular files. The server receives the absolute attachment name. Check the target and path before sharing a file.
+* Use literal `test`, `dummy` or `unused` only as placeholder profile keys. These words stay visible in prompts and answers. Credentials read from the environment stay protected regardless of length.
+* A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. It buffers streamed text until completion. A token-limited answer includes a warning. Filtered answers and provider failures exit nonzero without printing partial text. Use the exit status when piping the result to another command.
 
 ## Continue a conversation
 
@@ -115,6 +117,7 @@ codedive list --json
 * Use `codedive stop ID` to stop one chat or `codedive shutdown --force` to end all live chats in the directory and stop the manager. Wait for saved completions first. These commands can interrupt an active turn and discard queued input. They leave the saved files in place.
 * The default management socket is `$CODEDIVE_HOME/door.sock`. Use `--socket /absolute/private/path` before the command to choose another socket for all clients. Only use a directory you control. Keep the same state directory for a given socket.
 * A client can start a missing manager automatically. For this mode, set up a local model in the provider files first. Command-line settings from an earlier manager are lost after a restart. Existing session processes survive the manager and appear again in `list`. An unresponsive chat may be absent until it responds.
+* When a profile names an environment variable, start the manager with that variable available. The automatically started manager carries only the selected profile credential into its workers, alongside basic runtime settings. A change to that profile's endpoint or key name requires restarting the manager. Restart it after rotating a credential. Use a trusted account and keep this directory private.
 
 ## Build and test
 
@@ -141,8 +144,10 @@ bun crates/codedive-cli/probe/recovery.ts "$bin" --extended
 bun crates/codedive-cli/probe/durability.ts "$bin"
 bun crates/codedive-cli/probe/context.ts "$bin" --extended
 bun crates/codedive-cli/probe/events.ts "$bin" --extended
+bun crates/codedive-cli/probe/turn.ts "$bin"
 bun crates/codedive-cli/probe/queue.ts "$bin" --extended
 bun crates/codedive-cli/probe/coexist.ts "$bin"
+bun crates/codedive-cli/probe/profile.ts "$bin"
 ```
 
 Run the manager crash probes inside a disposable Linux container with an init process, a private PID namespace and read-only `/sys`. Use `bun crates/codedive-cli/probe/door.ts "$bin" --extended` and `bun crates/codedive-cli/probe/restart.ts "$bin"`. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).

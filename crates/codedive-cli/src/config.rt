@@ -76,9 +76,15 @@ pub struct Settings {
     pub model: String,
     pub base: String,
     pub key: String,
+    placeholder: bool,
     pub thinking: Option<String>,
     pub system: String,
     pub offline: bool,
+}
+
+impl Settings {
+    /// Only explicit local placeholders can be ordinary prompt words.
+    pub fn secret(&self) -> &str { if self.placeholder { "" } else { &self.key } }
 }
 
 // Comments occupy whitespace, including between adjacent JSON tokens.
@@ -173,6 +179,51 @@ fn field(object: Value<'_>, key: &str) -> io::Result<Option<String>> {
     single(object, key)?.map(|value| value.text().ok_or_else(bad)).transpose()
 }
 
+// Pass one environment-backed profile across an exec under fixed names.
+// A configuration file must never choose a variable that the loader reads.
+const PROFILE: &str = "_CODEDIVE_PROFILE_BINDING";
+const BEARER: &str = "_CODEDIVE_PROFILE_VALUE";
+
+fn binding(provider: &str, url: &str, name: &str) -> String {
+    format!("{:?}", (provider, url, name))
+}
+
+pub fn service_profile(dir: &Path, args: &[String], vars: &mut Vec<(String, String)>) -> io::Result<()> {
+    let options = Options::parse(args)?;
+    if options.base.is_some() { return Ok(()); }
+    // Preserve the original binding through the manager. The worker
+    // checks it against the very same parsed profile used for the request.
+    let pair = if let Ok(tag) = env::var(PROFILE) {
+        (tag, env::var(BEARER).map_err(|_| bad())?)
+    } else {
+        let provider = match options.provider {
+            Some(p) => p,
+            None => {
+                let settings = config(dir, "settings.json")?;
+                let Some(p) = field(settings.root(), "defaultProvider")? else { return Ok(()); };
+                p
+            }
+        };
+        let models = config(dir, "models.json")?;
+        let Some(list) = single(models.root(), "providers")? else { return Ok(()); };
+        let Some(profile) = single(list, &provider)? else { return Ok(()); };
+        let Some(name) = field(profile, "apiKey")? else { return Ok(()); };
+        if name.starts_with('!') || name.contains('\0') || name == PROFILE || name == BEARER {
+            return Err(bad());
+        }
+        let value = match env::var(&name) {
+            Ok(s) => s,
+            Err(env::VarError::NotPresent) => return Ok(()),
+            Err(_) => return Err(bad()),
+        };
+        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
+        (binding(&provider, &url, &name), value)
+    };
+    vars.push((PROFILE.to_string(), pair.0));
+    vars.push((BEARER.to_string(), pair.1));
+    Ok(())
+}
+
 fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::Result<Settings> {
     let provider = options.provider.or(field(settings, "defaultProvider")?);
     let model = options.model.or(field(settings, "defaultModel")?)
@@ -183,6 +234,7 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
             return Err(usage());
         }
     }
+    let mut placeholder = false;
     // An explicit URL does not inherit credentials from another origin.
     let (base, provider) = if let Some(base) = options.base {
         (base, String::from("custom"))
@@ -195,8 +247,29 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
                 return Err(io::Error::other("print mode requires an OpenAI chat completions provider"));
             }
         }
-        if options.key.is_none() { options.key = field(profile, "apiKey")?; }
-        (field(profile, "baseUrl")?.ok_or_else(bad)?, selected)
+        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
+        if options.key.is_none() {
+            // As in Prime, the value names an environment variable or is the key itself.
+            if let Some(key) = field(profile, "apiKey")? {
+                if key.starts_with('!') || key.contains('\0') || key == PROFILE || key == BEARER { return Err(bad()); }
+                let value = if let Ok(tag) = env::var(PROFILE) {
+                    if tag != binding(&selected, &url, &key) {
+                        return Err(io::Error::other("credential profile changed, restart the session manager"));
+                    }
+                    Ok(env::var(BEARER).map_err(|_| bad())?)
+                } else { env::var(&key) };
+                options.key = Some(match value {
+                    Ok(value) if value.is_empty() => return Err(io::Error::other("selected credential is empty")),
+                    Ok(value) => value,
+                    Err(env::VarError::NotPresent) => {
+                        placeholder = matches!(key.as_str(), "test" | "dummy" | "unused");
+                        key
+                    }
+                    Err(_) => return Err(bad()),
+                });
+            }
+        }
+        (url, selected)
     };
     let key = options.key.unwrap_or_default();
     if key.starts_with('!') || !key.bytes().all(|c| c.is_ascii_graphic()) ||
@@ -204,7 +277,7 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
         return Err(bad());
     }
     let system = options.system.unwrap_or_else(|| String::from("You are Codedive, a coding assistant."));
-    Ok(Settings { provider, model, base, key, system, thinking, offline: options.offline })
+    Ok(Settings { provider, model, base, key, placeholder, system, thinking, offline: options.offline })
 }
 
 pub fn load(options: Options) -> io::Result<Settings> {
@@ -233,7 +306,10 @@ mod tests {
     fn keys_stay_with_one_named_profile() {
         let d = jsonc(r#"{"defaultProvider":"p","defaultModel":"m"}"#).unwrap();
         let m = jsonc(r#"{"providers":{"p":{"baseUrl":"http://localhost/v1","apiKey":"marker"}}}"#).unwrap();
-        assert_eq!(resolve(Options::default(), d.root(), m.root()).unwrap().key, "marker");
+        let mut cfg = resolve(Options::default(), d.root(), m.root()).unwrap();
+        assert_eq!((cfg.key.as_str(), cfg.secret()), ("marker", "marker"));
+        cfg.key = "a-real-key-0123456789".to_string();
+        assert_eq!(cfg.secret(), cfg.key);
         let o = Options { base: Some("http://localhost:321/v1".to_string()), ..Options::default() };
         assert!(resolve(o, d.root(), m.root()).unwrap().key.is_empty());
         let duplicate = jsonc(r#"{"providers":{"p":{"baseUrl":"a","base\u0055rl":"b"}}}"#).unwrap();

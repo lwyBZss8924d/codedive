@@ -20,8 +20,8 @@ for unit in json message session cli; do
         sed '1{/^#!\[dialect(Rust)\]$/d;}' "$path" > "$scratch/$unit/$module.rs"
     done
     if [[ $unit == cli && $(uname -s) == Darwin ]]; then
-        # Only the external macOS control needs Darwin open(2) flags.
-        sed -i '' -e 's/NONBLOCK: i32 = 0o4000;/NONBLOCK: i32 = 0x04;/;s/NOFOLLOW: i32 = 0o400000;/NOFOLLOW: i32 = 0x100;/' "$scratch/cli/input.rs"
+        # Only the external macOS control needs the Darwin open(2) flag.
+        sed -i '' -e 's/NONBLOCK: i32 = 0o4000;/NONBLOCK: i32 = 0x04;/' "$scratch/cli/input.rs"
     fi
     name=codedive_$unit
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
@@ -53,6 +53,7 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
 fi
 bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
+bun crates/codedive-cli/probe/compat.ts "$scratch/print-control"
 if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/session.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/lease.ts "$scratch/print-control"
@@ -60,6 +61,8 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/durability.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/context.ts "$scratch/print-control" --extended
     bun crates/codedive-cli/probe/events.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/turn.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/queue.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/coexist.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/profile.ts "$scratch/print-control"
 fi
