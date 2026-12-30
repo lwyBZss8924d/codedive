@@ -5,7 +5,7 @@ use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::Program;
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -54,9 +54,148 @@ fn encode(map: &Map) -> String {
     out
 }
 
-fn fields(value: Value<'_>) -> Result<Map> {
-    object(value).map_err(|_| Error::Config)?;
-    Ok(value.members().map(|(k, v)| (k, v.raw().to_string())).collect())
+// Comments occupy whitespace, including between adjacent JSON tokens.
+// Leave quotes, slashes and escapes inside strings untouched.
+fn jsonc(source: &str) -> Result<Document> {
+    let mut bytes = source.as_bytes().to_vec();
+    if source.starts_with('\u{feff}') { bytes[..3].fill(b' '); }
+    let mut i = 0;
+    let mut quoted = false;
+    let mut comma = None;
+    let mut previous = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quoted {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'"' { quoted = false; }
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
+            continue;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 >= bytes.len() { return Err(Error::Config); }
+            i += 2;
+            bytes[start..i].fill(b' ');
+            continue;
+        } else if !c.is_ascii_whitespace() {
+            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err(Error::Config); }
+            if let Some(index) = comma {
+                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
+            }
+            comma = if c == b',' { Some(i) } else { None };
+            previous = c;
+            if c == b'"' { quoted = true; }
+        }
+        i += 1;
+    }
+    let doc = Document::parse_bytes(&bytes).map_err(|_| Error::Config)?;
+    object(doc.root()).map_err(|_| Error::Config)?;
+    if let Some(entries) = servers(&doc) {
+        object(entries).map_err(|_| Error::Config)?;
+        for (name, entry) in entries.members() {
+            object(entry).map_err(|_| Error::Config)?;
+            if !remote(entry) && !name_ok(&name) { return Err(Error::Config); }
+        }
+    }
+    Ok(doc)
+}
+
+fn servers(doc: &Document) -> Option<Value<'_>> {
+    doc.root().get("mcpServers").filter(|v| v.kind() != Kind::Null)
+}
+
+fn remote(entry: Value<'_>) -> bool {
+    entry.get("url").is_some() ||
+        entry.get("type").and_then(|v| v.text()).is_some_and(|s| s != "stdio")
+}
+
+// Offsets in the masked JSON still address the original JSONC, including comments.
+fn member<'a>(parent: Value<'a>, name: &str) -> Option<(usize, usize, Value<'a>)> {
+    let bytes = parent.raw().as_bytes();
+    let mut cursor = 1;
+    for (key, value) in parent.members() {
+        while bytes[cursor] != b'"' { cursor += 1; }
+        let start = cursor;
+        cursor += 1;
+        while bytes[cursor] != b'"' {
+            if bytes[cursor] == b'\\' { cursor += 1; }
+            cursor += 1;
+        }
+        cursor += 1;
+        while bytes[cursor] == b':' || bytes[cursor].is_ascii_whitespace() { cursor += 1; }
+        if key == name { return Some((start, cursor, value)); }
+        cursor += value.raw().len();
+    }
+    None
+}
+
+fn edit(source: &mut String, doc: &Document, name: &str, data: Option<&str>, force: bool) -> Result<bool> {
+    let root = doc.root();
+    let start = doc.raw().find('{').ok_or(Error::Config)?;
+    let group = member(root, "mcpServers");
+    let field = |value: &str| format!("{}:{}", quote(name), value.trim());
+    let Some((_, offset, map)) = group.filter(|(_, _, m)| m.kind() != Kind::Null) else {
+        let entry = format!("{{{}}}", field(data.ok_or(Error::NotFound)?));
+        if let Some((_, pos, null)) = group {
+            source.replace_range(start+pos..start+pos+null.raw().len(), &entry);
+        } else {
+            let comma = if root.len() == 0 { "" } else { "," };
+            source.insert_str(start+1, &format!("\"mcpServers\":{entry}{comma}"));
+        }
+        return Ok(false);
+    };
+    let base = start + offset;
+    let Some((key, pos, old)) = member(map, name) else {
+        let comma = if map.len() == 0 { "" } else { "," };
+        source.insert_str(base+1, &format!("{}{comma}", field(data.ok_or(Error::NotFound)?)));
+        return Ok(false);
+    };
+    if remote(old) { return Err(Error::Unsupported); }
+    let end = pos + old.raw().len();
+    if let Some(raw) = data {
+        if !force { return Err(Error::Exists); }
+        source.replace_range(base+pos..base+end, raw.trim());
+    } else if map.len() == 1 {
+        source.replace_range(base..base+map.raw().len(), "{}");
+    } else {
+        // Ignore punctuation inside comments and strings when removing a separator.
+        if let Some(next) = map.raw()[end..].find(',') {
+            source.remove(base + end + next);
+            source.replace_range(base+key..base+end, "");
+        } else {
+            let prev = map.raw()[..key].rfind(',').ok_or(Error::Config)?;
+            source.replace_range(base+key..base+end, "");
+            source.remove(base + prev);
+        }
+    }
+    Ok(true)
+}
+
+fn writer_lock(dir: &Path) -> Result<File> {
+    let path = dir.join("settings.json.lock");
+    if let Ok(m) = path.symlink_metadata() {
+        if !m.is_file() || m.nlink() != 1 { return Err(Error::Config); }
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
+        .open(&path).map_err(|_| Error::SettingsIo)?;
+    for attempt in 0..10 {
+        match file.try_lock() {
+            Ok(()) => {
+                let m = path.symlink_metadata().map_err(|_| Error::SettingsIo)?;
+                let opened = file.metadata().map_err(|_| Error::SettingsIo)?;
+                if !m.is_file() || m.nlink() != 1 || m.dev() != opened.dev() || m.ino() != opened.ino() {
+                    return Err(Error::Config);
+                }
+                return Ok(file);
+            }
+            Err(TryLockError::WouldBlock) if attempt < 9 => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+            Err(TryLockError::Error(_)) => return Err(Error::SettingsIo),
+        }
+    }
+    Err(Error::Busy)
 }
 
 // Arguments may contain private data. Diagnostics and management output use Summary.
@@ -152,20 +291,8 @@ pub struct Summary {
 
 impl Summary {
     fn from(name: &str, raw: &str) -> Result<Self> {
-        let doc = Document::parse(raw).map_err(|_| Error::Config)?;
-        let entry = doc.root();
-        object(entry).map_err(|_| Error::Config)?;
-        let (kind, enabled) = if entry.get("type").and_then(|v| v.text()).as_deref() == Some("http") {
-            if entry.get("command").is_some() { return Err(Error::Config); }
-            let enabled = match entry.get("enabled") {
-                Some(v) => v.boolean().ok_or(Error::Config)?,
-                None => true,
-            };
-            ("http", enabled)
-        } else {
-            ("stdio", Server::parse(raw)?.enabled)
-        };
-        Ok(Self { name: name.to_string(), kind: kind.to_string(), enabled })
+        let enabled = Server::parse(raw)?.enabled;
+        Ok(Self { name: name.to_string(), kind: "stdio".to_string(), enabled })
     }
 
     fn format(&self, json: bool) -> String {
@@ -200,11 +327,28 @@ impl Registry {
         Err(Error::Config)
     }
 
-    fn read(&self) -> Result<(Map, Map)> {
+    // Allow aliases above the root. A scoped .codedive path must stay under it.
+    fn check_scope(&self) -> Result<()> {
+        if self.dir.ends_with(".codedive/agent") {
+            let config = self.dir.parent().ok_or(Error::Config)?;
+            let root = config.parent().ok_or(Error::Config)?;
+            for dir in [config, self.dir.as_path()] {
+                if dir.is_symlink() {
+                    let target = dir.canonicalize().map_err(|_| Error::Config)?;
+                    if !target.starts_with(root.canonicalize().map_err(|_| Error::Config)?) {
+                        return Err(Error::Config);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self) -> Result<(String, Document)> {
         let path = self.dir.join("settings.json");
-        if self.dir.ancestors().any(|p| p.is_symlink()) { return Err(Error::Config); }
+        self.check_scope()?;
         let meta = match path.symlink_metadata() {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Map::new(), Map::new())),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(("{}".to_string(), jsonc("{}")?)),
             Err(_) => return Err(Error::SettingsIo),
             Ok(m) => m,
         };
@@ -218,46 +362,46 @@ impl Registry {
         file.take(SETTINGS_LIMIT as u64 + 1).read_to_end(&mut bytes)
             .map_err(|_| Error::SettingsIo)?;
         if bytes.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
-        let doc = Document::parse_bytes(&bytes).map_err(|_| Error::Config)?;
-        let mut root = fields(doc.root())?;
-        root.remove("mcpServers");
-        let servers = match doc.root().get("mcpServers") {
-            Some(v) if v.kind() != Kind::Null => fields(v)?,
-            _ => Map::new(),
-        };
-        if servers.keys().any(|k| !name_ok(k)) { return Err(Error::Config); }
-        Ok((root, servers))
+        let source = String::from_utf8(bytes).map_err(|_| Error::Config)?;
+        let doc = jsonc(&source)?;
+        Ok((source, doc))
     }
 
     pub(super) fn entry(&self, name: &str) -> Result<String> {
         if !name_ok(name) { return Err(Error::Name); }
-        self.read()?.1.remove(name).ok_or(Error::NotFound)
+        let (_, doc) = self.read()?;
+        let entry = servers(&doc).and_then(|map| map.get(name)).ok_or(Error::NotFound)?;
+        if remote(entry) { return Err(Error::Unsupported); }
+        Ok(entry.raw().to_string())
     }
 
     pub fn mcp_get(&self, name: &str) -> Result<Server> { Server::parse(&self.entry(name)?) }
 
     pub fn mcp_list(&self) -> Result<Vec<Summary>> {
-        self.read()?.1.iter().map(|(name, raw)| Summary::from(name, raw)).collect()
+        let (_, doc) = self.read()?;
+        let mut list = Vec::new();
+        if let Some(entries) = servers(&doc) {
+            for (name, entry) in entries.members() {
+                if !remote(entry) { list.push(Summary::from(&name, entry.raw())?); }
+            }
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(list)
     }
 
     fn update(&self, name: &str, data: Option<&str>, force: bool) -> Result<bool> {
         if !name_ok(name) { return Err(Error::Name); }
-        if self.dir.ancestors().any(|p| p.is_symlink()) { return Err(Error::Config); }
+        self.check_scope()?;
         fs::create_dir_all(&self.dir).map_err(|_| Error::SettingsIo)?;
-        // Exclusive sibling creation serializes writers before reading the old document.
+        let _lock = writer_lock(&self.dir)?;
+        let (mut output, doc) = self.read()?;
+        let old = edit(&mut output, &doc, name, data, force)?;
+        if output.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
+        jsonc(&output)?;
         let temp = self.dir.join(".settings.json.mcp-new");
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)
             .map_err(|e| if e.kind() == ErrorKind::AlreadyExists { Error::Busy } else { Error::SettingsIo })?;
         let write = || {
-            let (mut root, mut servers) = self.read()?;
-            let old = servers.contains_key(name);
-            if let Some(raw) = data {
-                if old && !force { return Err(Error::Exists); }
-                servers.insert(name.to_string(), raw.trim().to_string());
-            } else if servers.remove(name).is_none() { return Err(Error::NotFound); }
-            root.insert("mcpServers".to_string(), encode(&servers));
-            let output = encode(&root);
-            if output.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
             file.write_all(output.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| Error::SettingsIo)?;
             drop(file);
             fs::rename(&temp, self.dir.join("settings.json")).map_err(|_| Error::SettingsIo)?;

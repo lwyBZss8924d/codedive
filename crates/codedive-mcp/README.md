@@ -12,8 +12,10 @@ command without a chat or provider account.
 instead supply a trusted absolute user directory to `Registry::user`. Its
 `settings.json` is the sole source of server definitions. Never supply a
 project path, workspace-supplied environment or merged settings document.
-Project settings cannot add or override a server. The registry rejects
-symlink components and multiply linked settings files.
+Project settings cannot add or override a server. Ancestor aliases such as
+the macOS temporary directory are supported. Links in a scoped
+`.codedive/agent` path must resolve under its canonical root. The settings
+and lock files themselves must be regular files with a single link.
 
 ```json
 {
@@ -48,9 +50,15 @@ Bare commands resolve against absolute PATH entries. The working directory
 defaults to the workspace. Relative directories and executable paths resolve
 against the workspace and effective working directory respectively.
 
-Edits preserve other settings and server entries. A writer exclusively creates
-a private sibling file, reads current settings, syncs the replacement and
-renames it atomically. A concurrent writer gets `Busy`. If a crash leaves
+The settings reader accepts JSONC comments and trailing commas. The stdio
+list skips URL, HTTP, SSE and other transports. Their entries remain intact,
+even when a stdio add with `--force` or a remove names them. Tool arguments
+and wire messages still require strict JSON.
+
+Writers lock the stable `settings.json.lock` file before reading the current
+document. Contention gets ten attempts 20 ms apart, then `Busy`. Each edit
+changes the selected entry in the original text, syncs a private sibling
+file and renames it atomically. If a crash leaves
 `.settings.json.mcp-new`, check for an active writer and preserve any needed
 contents before removing the stale file. Settings are limited to 4 MiB.
 
@@ -69,7 +77,9 @@ accepts named JSON arguments. The cell adapter also accepts positional arrays.
 
 Pass the function and input to `direct` or `cell`. The return value is JSON.
 The first use starts the program, initializes the connection and fetches all
-tool pages under one 20-second deadline. Discovery rejects repeated cursors,
+advertised tool pages under one 20-second deadline. The server version string
+may be empty or absent. Servers without a tools capability expose an empty list
+and receive no discovery calls. Discovery rejects repeated cursors,
 duplicate tool names and more than 25 pages. Optional `enabledTools` limits
 the inventory and `disabledTools` always wins. Both filters apply to calls.
 The manager rereads the entry before use and retires removed or changed

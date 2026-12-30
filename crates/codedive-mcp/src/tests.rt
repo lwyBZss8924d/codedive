@@ -20,9 +20,18 @@ impl Home {
     fn new() -> Self {
         let tick = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("registry-{}-{tick}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        let registry = Registry::user(&path).unwrap();
-        Self { path, registry }
+        for id in 0..1024 {
+            let path = path.with_extension(id.to_string());
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    let registry = Registry::user(&path).unwrap();
+                    return Self { path, registry };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create settings fixture: {e}"),
+            }
+        }
+        panic!("no free fixture directory")
     }
 
     fn settings(&self) -> PathBuf { self.path.join("settings.json") }
@@ -100,7 +109,7 @@ fn replacing_requires_force_and_changes_file_identity() {
     assert_ne!(old.ino(), new.ino());
     assert_eq!(new.mode() & 0o077, 0);
     assert_eq!(h.registry.mcp_get("srv").unwrap().command, "replaced");
-    assert_eq!(fs::read_dir(&h.path).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&h.path).unwrap().count(), 2);
 }
 
 #[test]
@@ -111,7 +120,8 @@ fn settings_and_non_stdio_sections_survive_edits() {
     h.registry.mcp_remove("local").unwrap();
     let doc = Document::parse(&h.read()).unwrap();
     assert_eq!(doc.root().get("other").unwrap().raw(), "[1.00,true]");
-    assert_eq!(h.registry.manage(&["list"]).unwrap(), "remote: http");
+    assert_eq!(h.registry.manage(&["list","--json"]).unwrap(), "[]");
+    assert_eq!(doc.root().get("mcpServers").unwrap().get("remote").unwrap().get("url").unwrap().text().unwrap(), "example");
     assert!(matches!(h.registry.mcp_get("remote"), Err(Error::Unsupported)));
 }
 
@@ -130,7 +140,7 @@ fn invalid_settings_are_never_clobbered() {
         h.store(raw);
         assert_eq!(h.registry.mcp_add("a", CONFIG, false), Err(Error::Config));
         assert_eq!(h.read(), raw);
-        assert_eq!(fs::read_dir(&h.path).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&h.path).unwrap().count(), 2);
     }
 }
 
@@ -279,12 +289,13 @@ fn intermediate_directory_symlink_cannot_redirect_user_registry() {
 }
 
 #[test]
-fn listing_refuses_invalid_stdio_and_http_mixtures() {
+fn listing_refuses_invalid_stdio_and_skips_url_entries() {
     let h = Home::new();
     h.store(r#"{"mcpServers":{"broken":{"command":9,"type":false}}}"#);
     assert_eq!(h.registry.mcp_list(), Err(Error::Config));
     h.store(r#"{"mcpServers":{"broken":{"command":"x","url":"unexpected"}}}"#);
-    assert!(h.registry.mcp_list().is_err());
+    assert!(h.registry.mcp_list().unwrap().is_empty());
+    assert!(matches!(h.registry.mcp_get("broken"), Err(Error::Unsupported)));
 }
 
 fn parse(line: &str) -> Result<Document> {
@@ -412,10 +423,13 @@ fn handshake_names_codedive_honestly() {
 }
 
 #[test]
-fn handshake_requires_supported_version_tools_and_server_info() {
+fn handshake_validates_the_type_of_advertised_tools_and_version() {
     let ok = r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"echo","version":"1"}}"#;
-    assert!(protocol::initialized(Document::parse(ok).unwrap().root()).is_ok());
-    for bad in [ok.replace("2025-06-18","unknown"), ok.replace("tools","none"), ok.replace("serverInfo","ignored")] {
+    assert_eq!(protocol::initialized(Document::parse(ok).unwrap().root()), Ok(true));
+    let empty = ok.replace("\"1\"", "\"\"");
+    assert_eq!(protocol::initialized(Document::parse(&empty).unwrap().root()), Ok(true));
+    for bad in [ok.replace("2025-06-18","unknown"), ok.replace("\"tools\":{}", "\"tools\":true"),
+        ok.replace("\"1\"", "false"), ok.replace("serverInfo","ignored")] {
         assert!(protocol::initialized(Document::parse(&bad).unwrap().root()).is_err());
     }
 }
@@ -506,4 +520,94 @@ fn failed_tools_never_become_successful_text() {
 fn empty_content_retains_result_metadata() {
     let raw = r#"{"content":[],"_meta":{"sample":1}}"#;
     assert_eq!(output(raw).unwrap(), raw);
+}
+
+#[test]
+fn mixed_jsonc_keeps_remote_entries_and_adjacent_comments_byte_exact() {
+    let h = Home::new();
+    let remote = r#""cloud.example": { "url": "https://example.test/ü/*literal*/", /* keep */ "scopes":["a",], },
+        "legacy": {"type":"sse","future":1.00},
+        "remote": {"type":"http","oauth":true}"#;
+    let original = format!("{{// user\n\"mcpServers\":{{{remote},}}, \"other\":[1,2,],}}\n");
+    h.store(&original);
+    assert!(h.registry.mcp_list().unwrap().is_empty());
+    h.registry.mcp_add("local", CONFIG, false).unwrap();
+    assert_eq!(h.registry.manage(&["list"]).unwrap(), "local: stdio");
+    assert_eq!(h.registry.mcp_get("local").unwrap().command, "echo");
+    let stored = h.read();
+    assert!(stored.contains(remote));
+    assert_eq!(h.registry.mcp_add("legacy", CONFIG, true), Err(Error::Unsupported));
+    assert_eq!(h.registry.mcp_remove("remote"), Err(Error::Unsupported));
+    assert_eq!(h.read(), stored);
+    h.registry.mcp_remove("local").unwrap();
+    assert_eq!(h.read(), original);
+}
+
+#[test]
+fn trusted_root_can_be_reached_through_a_directory_alias() {
+    let root = Home::new();
+    let alias = Home::new();
+    let link = alias.path.join("tmp");
+    std::os::unix::fs::symlink(&root.path, &link).unwrap();
+    let reg = Registry::user(&link.join("user")).unwrap();
+    reg.mcp_add("test", CONFIG, false).unwrap();
+    assert_eq!(reg.mcp_get("test").unwrap().command, "echo");
+    assert!(root.path.join("user/settings.json").is_file());
+}
+
+#[test]
+fn writer_obeys_the_shared_settings_lock() {
+    let h = Home::new();
+    let lock = fs::File::create(h.path.join("settings.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let start = Instant::now();
+    assert_eq!(h.registry.mcp_add("local", CONFIG, false), Err(Error::Busy));
+    assert!(start.elapsed() >= Duration::from_millis(80));
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(!h.settings().exists());
+    drop(lock);
+    h.registry.mcp_add("local", CONFIG, false).unwrap();
+}
+
+#[test]
+fn accepts_server_without_version_or_tools() {
+    let raw = r#"{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"ok"}}"#;
+    assert_eq!(protocol::initialized(Document::parse(raw).unwrap().root()), Ok(false));
+}
+
+#[test]
+fn jsonc_edits_preserve_neighbor_bytes_and_reject_invalid_tokens() {
+    let h = Home::new();
+    for raw in [r#"{"x":1/* gap */2}"#, r#"{"x":[,]}"#, r#"{"foo":1,,}"#, r#"{"foo":1,/* open}"#] {
+        h.store(raw);
+        assert_eq!(h.registry.mcp_add("test", CONFIG, false), Err(Error::Config));
+        assert_eq!(h.read(), raw);
+    }
+    let remote = r#""external":{/*stay*/"url":"sse://opaque,/* */"}"#;
+    for entries in [
+        format!(r#"{remote}, "test": {CONFIG}, // trailing"#),
+        format!(r#""test":{CONFIG} /* , */, {remote}"#),
+        format!(r#"{remote}, "te\u0073t":{CONFIG}, "z":{CONFIG}"#),
+    ] {
+        h.store(&format!("\u{feff} /* start */ {{\"mcp\\u0053ervers\":{{{entries}\n}},}}"));
+        assert!(h.registry.mcp_add("test", r#"{"command":"new"}"#, true).unwrap());
+        assert_eq!(h.registry.mcp_get("test").unwrap().command, "new");
+        h.registry.mcp_remove("test").unwrap();
+        assert!(h.read().contains(remote));
+        assert!(matches!(h.registry.mcp_get("test"), Err(Error::NotFound)));
+    }
+}
+
+#[test]
+fn registry_accepts_an_internal_scoped_link_and_rejects_lock_links() {
+    let h = Home::new();
+    let internal = h.path.join("internal");
+    fs::create_dir(&internal).unwrap();
+    std::os::unix::fs::symlink(&internal, h.path.join(".codedive")).unwrap();
+    let scoped = Registry::user(&h.path.join(".codedive/agent")).unwrap();
+    scoped.mcp_add("local", CONFIG, false).unwrap();
+    assert_eq!(scoped.mcp_get("local").unwrap().command, "echo");
+    std::os::unix::fs::symlink(internal.join("agent/settings.json"), h.path.join("settings.json.lock")).unwrap();
+    assert_eq!(h.registry.mcp_add("blocked", CONFIG, false), Err(Error::Config));
+    assert!(!h.settings().exists());
 }
