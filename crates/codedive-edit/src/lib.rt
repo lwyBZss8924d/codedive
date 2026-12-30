@@ -35,21 +35,10 @@ pub struct Output {
     pub diffs: Vec<Diff>,
 }
 
-impl Output {
-    fn new(mut text: String, diffs: Vec<Diff>) -> Self {
-        for change in &diffs {
-            if !change.diff.is_empty() {
-                text.push_str(&format!("\n{}\n{}", change.path, change.diff));
-            }
-        }
-        Self { text, diffs }
-    }
-}
-
 struct Write {
     key: String,
     before: Option<Stamp>,
-    mode: Option<u32>,
+    mode: Option<(u32, u32)>,
     bytes: Vec<u8>,
 }
 
@@ -71,7 +60,9 @@ fn comparison_key(key: &str) -> String {
 
 impl ReadLedger {
     pub fn new(root: &Path) -> io::Result<Self> {
-        Ok(Self { workspace: Workspace::open(root)?, seen: BTreeMap::new() })
+        let workspace = Workspace::open(root)?;
+        workspace.sweep();
+        Ok(Self { workspace, seen: BTreeMap::new() })
     }
 
     /// Offset is a one-based line number. Only a successful read grants edit access.
@@ -135,7 +126,7 @@ impl ReadLedger {
             return Err(invalid(format!("Read {key} before editing it")));
         }
         let file = self.workspace.existing(key, true)?.load(true)?;
-        if known.is_some_and(|snapshot| snapshot != &file.stamp) {
+        if require_read && known.is_some_and(|snapshot| snapshot.digest != file.stamp.digest) {
             return Err(invalid(format!("{key} changed on disk since it was last read")));
         }
         Ok(file)
@@ -150,16 +141,16 @@ impl ReadLedger {
         lines.lines('-', change.start_line, &change.removed);
         lines.lines('+', change.start_line, &change.inserted);
         let write = Write {
-            key: key.clone(), mode: Some(file.stamp.mode), before: Some(file.stamp),
+            key: key.clone(), mode: Some((file.stamp.mode, file.stamp.group)), before: Some(file.stamp),
             bytes: change.output.into_bytes(),
         };
         self.commit(Plan { writes: vec![write], removals: Vec::new() })?;
-        Ok(Output::new(format!("Edited {key}"), vec![Diff { path: key, diff: lines.render() }]))
+        Ok(Output { text: format!("Edited {key}"), diffs: vec![Diff { path: key, diff: lines.render() }] })
     }
 
     /// Reserve both ends of a move, including conflicts with a planned directory.
     fn claim(&self, paths: &mut BTreeSet<String>, path: &str) -> io::Result<String> {
-        let key = self.workspace.key(path)?;
+        let key = self.workspace.patch_key(path)?;
         let name = comparison_key(&key);
         for other in paths.iter() {
             if other == &name { return Err(invalid(format!("path used twice: {key}"))); }
@@ -187,16 +178,17 @@ impl ReadLedger {
             match section.action {
                 Action::Add(content) => {
                     self.workspace.absent(&key)?;
-                    diff.lines('+', 1, &content);
+                    diff.added = content.lines().count();
                     summaries.push(format!("added {key} (+{})", diff.added));
                     plan.writes.push(Write { key, mode: None, before: None, bytes: content.into_bytes() });
                 }
                 Action::Delete => {
                     let file = self.source(&key, false)?;
-                    let content = String::from_utf8_lossy(&file.bytes);
-                    let binary = checked(&file.bytes).is_err();
-                    for (i, line) in Lines::new(&content).body.iter().enumerate() {
-                        diff.push('-', i + 1, if binary { "[binary]" } else { line });
+                    diff.removed = file.bytes.iter().enumerate().filter(|(i, b)| {
+                        **b == b'\n' || (**b == b'\r' && file.bytes.get(i + 1) != Some(&b'\n'))
+                    }).count();
+                    if !file.bytes.is_empty() && !matches!(file.bytes.last(), Some(b'\r' | b'\n')) {
+                        diff.removed += 1;
                     }
                     deletes.push(format!("deleted {key} (-{})", diff.removed));
                     plan.removals.push((key, file.stamp));
@@ -204,7 +196,7 @@ impl ReadLedger {
                 Action::Update(dest, hunks) => {
                     let file = self.source(&key, false)?;
                     let output = patch::update(&key, checked(&file.bytes)?, &hunks, &mut diff)?;
-                    let mode = Some(file.stamp.mode);
+                    let mode = Some((file.stamp.mode, file.stamp.group));
                     let counts = format!("(+{}/-{})", diff.added, diff.removed);
                     let before = if let Some(to) = dest {
                         display = self.claim(&mut paths, to)?;
@@ -227,12 +219,17 @@ impl ReadLedger {
         let summary = format!("Applied patch: {} file(s) touched, +{added}/-{removed} lines\n  {}",
                               diffs.len(), summaries.join("\n  "));
         self.commit(plan)?;
-        Ok(Output::new(summary, diffs))
+        Ok(Output { text: summary, diffs })
     }
 
     fn commit(&mut self, plan: Plan) -> io::Result<()> {
+        self.workspace.sweep();
         for (key, before) in &plan.removals {
-            self.workspace.existing(key, true)?.check_removal(before)?;
+            let target = self.workspace.existing(key, true)?;
+            target.verify(before)?;
+            // Probe create/remove permission before publishing any replacement.
+            let probe = self.workspace.stage(key, &[], None)?;
+            target.check_sticky(&probe.file)?;
         }
         let mut staged = Vec::new();
         for w in &plan.writes {

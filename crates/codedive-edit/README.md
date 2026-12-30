@@ -32,10 +32,10 @@ Neither hook is exposed to the model.
 
 `edit` requires a matching prior snapshot. The dispatcher also accepts
 `old_string` and `new_string`, or `oldText` and `newText`. It counts overlapping
-occurrences and normalizes line breaks for the search. A loose match covers
-whole lines. Replacement lines inherit the indentation difference where
-they share the search snippet's leading indent. The diff numbers the
-selected snippet from its first source line.
+occurrences and normalizes line breaks for the search. Exactly one match
+is required. The model receives a short confirmation or patch summary.
+Only the UI receives numbered changes, capped at 64 KiB per file. Adds
+and deletes report line counts without reproducing the file.
 
 ## Patch and filesystem rules
 
@@ -44,22 +44,22 @@ selected snippet from its first source line.
   file from the preceding match onward. The first matching tier wins, and
   multiple matches at that tier fail. Tiers compare exact lines, trimmed
   ends, trimmed edges, then Unicode compatibility and punctuation.
-- A patch can update an unread file by matching its context. A stale recorded
-  snapshot still blocks an update, move or deletion. A snapshot includes
-  SHA-256, byte length, device, inode, mode, modification time and change time.
-  Published replacements refresh the ledger. Binary deletion uses a
-  placeholder per line in the preview.
-- Use relative names or canonical absolute paths within the workspace. Parent
-  components, NULs, symlinks, multiple hard links and nonregular targets fail.
-  Home-directory shorthand is not expanded. Use a case-sensitive filesystem
-  on Linux. The macOS checker conservatively folds names for alias checks.
+- Edit freshness uses a SHA-256 digest of the observed bytes. Patch works
+  from current contents and hunk context, independently of the read grant.
+  Published replacements refresh the ledger.
+- Paths may be absolute, relative, or start with `~/`. Read and edit resolve
+  symlinks and parent components to the canonical path. Reads permit hard
+  links. Patch rejects parent components, final symlinks and symlinks within
+  the workspace, but accepts aliases naming the workspace itself. Writes
+  reject multiply linked targets. The caller owns any sandbox restrictions.
+  The macOS checker conservatively folds names for alias checks.
 - Parse and check all paths, source files, permissions and hunks before
   staging. Missing destination directories are created during staging.
   Unchanged context retains its exact bytes. Inserted lines use the first
   line ending, defaulting to LF. Changed patch hunks terminate a missing
   final newline. Pure moves retain it as-is. Replacements preserve the BOM
-  and Unix mode. Ownership, ACLs and extended attributes are not copied.
-- Cooperating writers lock the workspace directory. Linux uses pinned
+  and Unix mode and group. Owner, ACLs and extended attributes are not copied.
+- Cooperating writers lock the workspace directory where supported. Linux uses pinned
   directory descriptors through procfs. Darwin opens with `O_NOFOLLOW_ANY`.
   Keep the directory tree stable during commit. External writers that ignore
   the lock can still race an individual check and rename.
@@ -68,7 +68,11 @@ selected snippet from its first source line.
   file, sync its directory and remove move sources and deletions last.
   Atomicity is per file. After a commit-time failure, inspect the workspace
   before retrying. Earlier renames, an old move source, newly created
-  directories or interrupted temporary files may remain.
+  directories or interrupted temporary files may remain. Session open and
+  commit reclaim interrupted stages from locked, per-stage workspace journals
+  after verifying their device, inode and random name. Keep the workspace
+  writable and trusted. Unsupported directory locks and syncs reduce
+  concurrency and durability guarantees.
 
 ## Verification
 
