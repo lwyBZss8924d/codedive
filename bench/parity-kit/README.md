@@ -63,6 +63,27 @@ Frame completion and the send, delay and final-answer checks are shared with Pri
 Each trial seeds a two-model catalog and shares one private folder between `CODEDIVE_HOME` and `CODEDIVE_STATE_DIR`.
 The kit exercises print, live list and stop. Saved journals cannot prove liveness and relay workers do not count as sessions.
 
+### Select Codedive capabilities
+
+The Codedive adapter creates a new private settings file for each trial. By default it selects no Python runner and grants no shell, edit or child-agent access. To exercise optional features, build the CLI and the matching [native extension](../../docs/cells.md#use-stock-cpython-311) first. In the disposable Linux guest, use absolute paths and only the permissions you intend to test.
+
+```sh
+export CODEDIVE_BIN=/opt/example/codedive
+export CODEDIVE_KIT_PYTHON=/opt/example/bin/python3.11
+export CODEDIVE_KIT_LIBRARY=/opt/example/cells-311
+export CODEDIVE_KIT_SHELL=1
+export CODEDIVE_KIT_EDIT=1
+target/debug/parity-kit check 4 15 16 19 21 23 26 33 43 44 45 46 47 57
+```
+
+For a client that supports child sessions, set `CODEDIVE_KIT_CHILDREN=1` to enable `tools.allowSubagents` in the fixture. Child sessions can make additional model requests. Set the same limits for the entire session tree. Leave this variable unset for the ordinary controls above.
+
+Supply the two interpreter paths together. Use the same settings throughout a comparison. A fixture that supplies its own cell program cannot also use the interpreter overrides. Each host permission is independent. The kit rejects conflicting grants. Shell and Python execution give the tested client real access to its account. Keep unrelated files and credentials outside the guest.
+
+A saved conversation opens through `--resume`. A live observer uses `attach ID`. To check whether a manager recovered without assistance, the kit sends a bounded list request to the existing Unix listener and checks the peer against the trial's process tree and response PID. An absent or busy listener yields no live evidence. The observer never starts a manager to answer that query. The CLI's normal list command has its own integration tests.
+
+The kit recognizes a native Python process by trial ancestry, the configured interpreter path and the initial cell-runner arguments. Use the direct [interpreter probes](../../docs/cells.md#test-the-native-runner) for executable identity, callback details and cancellation. A kit pass measures only the behavior specified by that row. Adding a capability to this adapter does not add a row to `done-rows`.
+
 After the Codedive build, expect 29 differences from this control in a fresh shell.
 
 ```sh
