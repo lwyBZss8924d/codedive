@@ -18,6 +18,8 @@ Run `sys_probe pid1` as the direct entry point in a fresh Linux container withou
 
 The repository's external dialect checks also build a temporary control with rustc on Linux x86-64. Its artifacts stay out of the product and the release evidence.
 
+Run `sys_probe adoptees` separately as PID 1 in a disposable container. It starts three detached echo processes and checks for `ECHILD` after the handles finish. The ordinary and `subreaper` variants in the shell suite use an external init. The suite also checks that an early leader exit preserves a descendant's 80 ms TERM handler and that an ignoring descendant produces `forced=true` under both stop and deadline. The extended `failed-starts` probe checks all 100 startup errors immediately with a non-consuming wait.
+
 ## Use the interface
 
 Call `codedive_sys::monitor_entry()` at program startup, before parsing public commands. Exit immediately on `Ok(true)`. Propagate errors. Both service and monitor starts execute `/proc/<launcher-pid>/exe` using the launching process's numeric PID. This keeps the running version even after an atomic package upgrade or deletion of its install folder. There is one short-lived supervisor process for each command. It receives a bounded request from the parent on an inherited Unix socket. It checks peer identity and keeps the control channel out of the command.
@@ -32,6 +34,8 @@ Once the monitor reports that the group has ended, the owner measures the bytes 
 
 Cancel with `stop` and keep polling through `State::Stopping` to `State::Complete`. The monitor handles timeout and loss of the owner. It sends TERM to the owned group, allows 250 ms, escalates to KILL and reaps the children. It also terminates remaining group members if the leader exits first. The live or unreaped leader reserves the group ID until final signaling. A pidfd wakes the monitor on exit when the kernel permits one. Otherwise it checks at 20 ms intervals. Dropping an unfinished handle closes the control channel and hands its monitor to a cleanup thread. If thread creation fails, drop waits synchronously. Keep the handle for explicit completion and diagnostics.
 
-The owner must own its child waits and allow the launcher to reset SIGCHLD to the default disposition. Install no competing wait handler. A host init or equivalent subreaper must reap orphaned monitors on owner death. The API does not persist running jobs across a host restart.
+A failed launch waits for its exact monitor before returning an error. Once cancellation or a deadline triggers TERM, an early leader exit keeps the group ID reserved through the end of the 250 ms grace period. The result reports forced escalation when the remaining members require SIGKILL. A normal exit without cancellation cleans up group members immediately.
+
+The owner must own its child waits and allow the launcher to reset SIGCHLD to the default disposition. Install no competing wait handler. Each monitor exclusively reaps its own command tree. If a live detached descendant remains, that monitor and one waiting thread in the owner can outlive the completed command. They collect the descendant on exit without signaling outside the group. Only the dedicated monitor waits on all its children. The owner always waits on a specific monitor PID. A host init or equivalent subreaper must reap orphaned monitors on owner death. The API does not persist running jobs across a host restart.
 
 Enter terminal raw mode with `terminal::RawTerminal::enter` from the foreground process group. Call `restore` explicitly to check the result. The guard attempts restoration on ordinary drop. A fatal signal or abort can prevent destructors from running.

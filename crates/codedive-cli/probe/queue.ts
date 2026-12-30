@@ -221,7 +221,10 @@ try {
     try {
       const sent = performance.now();
       lead.send({ type: "prompt", text: prompt });
-      if (gap) await Bun.sleep(gap);
+      // Keep the two writes adjacent. Yielding here lets the fixture's own
+      // provider parse the entire history before the second write. The
+      // session serving both sockets runs in a separate process.
+      if (gap) Bun.sleepSync(gap);
       assert.equal(follow.events.length, heard, "second writer saw the first turn before sending");
       follow.send({ type: "prompt", text: prompt });
       const actual = performance.now() - sent;
@@ -242,7 +245,8 @@ try {
   assert.deepEqual(observer.events.slice(pairStart).filter(row => row.type === "start").map(row => row.turn), pairTurns);
   assert.equal(posted, warmup + pairs * 2);
   assert.equal(pairTurns.length, pairs * 2);
-  if (extended) assert(inWindow >= target, "fewer than 40 measured pairs within 3 ms");
+  if (extended) assert(inWindow >= target,
+    `only ${inWindow}/${pairs} measured pairs within 3 ms, maximum ${maxGap.toFixed(2)} ms`);
   if (extended) assert(longContexts > 0, "exercise histories longer than 256 messages");
   assert.deepEqual(readable(journal()!.messages), expected);
 

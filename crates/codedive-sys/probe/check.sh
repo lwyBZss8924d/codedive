@@ -11,7 +11,7 @@ probe=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd -P)
 run() { timeout --kill-after=6s 70s "$probe" "$@"; }
 
-for test in smoke readiness invalid lifecycle streams delayed abandoned short; do
+for test in smoke readiness invalid quick-failure grace force adoptees subreaper lifecycle streams delayed abandoned short; do
     run "$test"
 done
 (
@@ -25,6 +25,7 @@ fi
 bun "$here/tty-test.ts" "$probe"
 if [[ $# -eq 2 ]]; then
     [[ $2 == --extended ]] || exit 2
+    timeout --kill-after=6s 180s "$probe" failed-starts
     timeout --kill-after=6s 420s "$probe" repeat
     if command -v strace >/dev/null; then
         # Delay only the supervisor that escalates TERM to KILL.
