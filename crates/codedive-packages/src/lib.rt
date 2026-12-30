@@ -1,0 +1,970 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_json::{Document, Kind, quote};
+pub use package_policy::Source;
+use package_policy::{active, auto_install, load_python_skill, reclaim};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const LIMIT: usize = 64 * 1024 * 1024;
+const MAX_FILES: usize = 4096;
+const MAX_TEXT: u64 = 1024 * 1024;
+const INVALID: &str = "invalid package path or state";
+
+/// The caller supplies a supervised, argument-vector runner.
+pub type Run = fn(&Path, &str, &[&str]) -> io::Result<Vec<u8>>;
+
+fn error(reason: &'static str) -> io::Error { io::Error::other(reason) }
+
+fn clean(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+
+fn text(path: &Path) -> io::Result<&str> {
+    path.to_str().filter(|s| clean(s)).ok_or_else(|| error(INVALID))
+}
+
+fn relative(s: &str) -> bool {
+    clean(s) && !s.contains('\\') && s.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+fn read(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_TEXT { return Err(error("expected regular text up to 1 MiB")); }
+    let mut s = String::new();
+    File::open(path)?.take(MAX_TEXT + 1).read_to_string(&mut s)?;
+    if s.len() as u64 > MAX_TEXT { return Err(error("file too large")); }
+    Ok(s)
+}
+
+fn dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(path)?;
+    if !fs::symlink_metadata(path)?.is_dir() { return Err(error(INVALID)); }
+    Ok(())
+}
+
+fn new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(bytes)
+}
+
+fn entries(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for item in fs::read_dir(root)? {
+        if paths.len() >= MAX_FILES { return Err(error("too many entries")); }
+        paths.push(item?.path());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn skip(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "node_modules" | "__pycache__")
+}
+
+fn snapshot(from: &Path, to: &Path, depth: usize, budget: &mut (usize, usize)) -> io::Result<()> {
+    if depth > 32 { return Err(error("package nesting exceeds 32")); }
+    dir(to)?;
+    for path in entries(from)? {
+        let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| error(INVALID))?;
+        if skip(name) && !matches!(name, ".gitignore" | ".ignore" | ".fdignore") { continue; }
+        if !relative(name) { return Err(error(INVALID)); }
+        let dest = to.join(name);
+        budget.0 = budget.0.checked_sub(1).ok_or_else(|| error("too many package entries"))?;
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            snapshot(&path, &dest, depth + 1, budget)?;
+        } else if meta.is_file() {
+            let mut data = Vec::new();
+            File::open(&path)?.take(budget.1 as u64 + 1).read_to_end(&mut data)?;
+            budget.1 = budget.1.checked_sub(data.len()).ok_or_else(|| error("package exceeds 64 MiB"))?;
+            new_file(&dest, &data)?;
+            if meta.mode() & 0o100 != 0 {
+                fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
+            }
+        } else {
+            return Err(error("links and special files cannot be installed"));
+        }
+    }
+    Ok(())
+}
+
+fn tar_field(field: &[u8]) -> io::Result<&str> {
+    let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end]).map_err(|_| error("invalid tar header"))
+}
+
+fn octal(bytes: &[u8]) -> io::Result<usize> {
+    usize::from_str_radix(tar_field(bytes)?.trim(), 8).map_err(|_| error("invalid tar number"))
+}
+
+/// Accept the regular files and directories of an npm USTAR package.
+fn unpack(mut data: &[u8], root: &Path) -> io::Result<()> {
+    let bad = || error("invalid or unsupported npm archive");
+    if data.len() > LIMIT { return Err(bad()); }
+    for _ in 0..=MAX_FILES {
+        let h = data.get(..512).ok_or_else(bad)?;
+        if h.iter().all(|b| *b == 0) {
+            if data.len() < 1024 || !data.iter().all(|b| *b == 0) { return Err(bad()); }
+            return Ok(());
+        }
+        let sum: usize = h[..148].iter().chain(h[156..].iter()).map(|v| *v as usize).sum();
+        if sum + 8 * 32 != octal(&h[148..156])? { return Err(bad()); }
+        let name = tar_field(&h[..100])?;
+        let prefix = tar_field(&h[345..500])?;
+        let full = if prefix.is_empty() { name.to_string() } else { format!("{}/{}", prefix, name) };
+        let path = full.strip_prefix("package/").ok_or_else(bad)?.trim_end_matches('/');
+        let size = octal(&h[124..136])?;
+        if size > LIMIT || (!relative(path) && !path.is_empty()) || path.split('/').count() > 32 {
+            return Err(bad());
+        }
+        let target = root.join(path);
+        match h[156] {
+            b'5' if size == 0 => dir(&target)?,
+            0 | b'0' if !path.is_empty() => {
+                dir(target.parent().ok_or_else(bad)?)?;
+                new_file(&target, data.get(512..512 + size).ok_or_else(bad)?)?;
+            }
+            _ => return Err(bad()),
+        }
+        data = data.get(512 + (size + 511) / 512 * 512..).ok_or_else(bad)?;
+    }
+    Err(bad())
+}
+
+fn source(cwd: &Path, spec: &str) -> io::Result<String> {
+    if !clean(spec) || spec.starts_with('-') { return Err(error("invalid package source")); }
+    let (prefix, rest) = if let Some(s) = spec.strip_prefix("npm:") {
+        ("npm:", s.strip_prefix("file:").unwrap_or(s))
+    } else if let Some(s) = spec.strip_prefix("git:").or_else(|| spec.strip_prefix("git+")) {
+        ("git:", s)
+    } else if spec.starts_with("file://") || spec.starts_with("https://") {
+        ("git:", spec)
+    } else { ("", spec) };
+    if let Some(remote) = rest.strip_prefix("https://").filter(|_| prefix == "git:") {
+        let (host, repo) = remote.split_once('/').ok_or_else(|| error("missing Git repository"))?;
+        if host.is_empty() || host.contains('@') || rest.contains(['?', '\\']) || repo.is_empty() {
+            return Err(error("use a public Git URL without credentials"));
+        }
+        let repo = repo.replace('@', "#");
+        return Ok(format!("git:https://{}/{}", host, repo));
+    }
+    let path = rest.strip_prefix("file://").unwrap_or(rest);
+    if path.is_empty() || path.contains("://") { return Err(error("expected a local path or HTTPS Git repository")); }
+    let joined = if let Some(tail) = path.strip_prefix("~/") {
+        let home = std::env::var("HOME").map_err(|_| error("missing home"))?;
+        if !home.starts_with('/') { return Err(error("expected absolute home")); }
+        Path::new(&home).join(tail.trim_start_matches('/'))
+    } else { cwd.join(path) };
+    let mut normalized = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::ParentDir => { normalized.pop(); }
+            std::path::Component::CurDir => (),
+            _ => normalized.push(part.as_os_str()),
+        }
+    }
+    let id = format!("{}{}", prefix, text(&normalized)?);
+    if !clean(&id) { return Err(error(INVALID)); }
+    Ok(id)
+}
+
+fn acquire(spec: &str, stage: &Path, run: Run) -> io::Result<()> {
+    let target = stage.join("tree");
+    let mut budget = (MAX_FILES, LIMIT);
+    if let Some(git) = spec.strip_prefix("git:") {
+        let (url, branch) = git.split_once('#').unwrap_or((git, ""));
+        let mut args = vec!["-c", "core.hooksPath=/dev/null", "clone", "--no-local",
+                            "--no-recurse-submodules", "--depth=1"];
+        if !branch.is_empty() { args.extend(["--branch", branch]); }
+        args.extend(["--", url, "checkout"]);
+        run(stage, "git", &args)?;
+        let checkout = stage.join("checkout");
+        snapshot(&checkout, &target, 0, &mut budget)?;
+        fs::remove_dir_all(checkout)?;
+    } else {
+        let path = Path::new(spec.strip_prefix("npm:").unwrap_or(spec)).canonicalize()?;
+        if path.is_dir() {
+            if stage.canonicalize()?.starts_with(&path) { return Err(error("source contains package store")); }
+            snapshot(&path, &target, 0, &mut budget)?;
+        } else if spec.starts_with("npm:") && path.is_file() && fs::metadata(&path)?.len() <= LIMIT as u64 {
+            dir(&target)?;
+            if spec.ends_with(".tar") { unpack(&fs::read(&path)?, &target)?; }
+            else { unpack(&run(stage, "gzip", &["-dc", "--", text(&path)?])?, &target)?; }
+        } else { return Err(error("expected a folder, git: repository or npm: archive")); }
+    }
+    if spec.starts_with("npm:") && !target.join("package.json").is_file() {
+        return Err(error("npm package lacks package.json"));
+    }
+    Ok(())
+}
+
+/// Match package-relative patterns without expanding a path outside the snapshot.
+fn matches_path(pattern: &str, path: &str) -> bool {
+    if !pattern.contains(['*', '?']) { return pattern == path; }
+    let mut rest = pattern.as_bytes();
+    let mut row = vec![false; path.len() + 1];
+    row[0] = true;
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c == b'*' {
+            let deep = rest.first() == Some(&b'*');
+            if deep {
+                rest = &rest[1..];
+                if rest.first() == Some(&b'/') {
+                    rest = &rest[1..];
+                    let mut reachable = false;
+                    for (i, b) in path.bytes().enumerate() {
+                        reachable |= row[i];
+                        row[i + 1] |= reachable && b == b'/';
+                    }
+                    continue;
+                }
+            }
+            for (i, b) in path.bytes().enumerate() {
+                row[i + 1] |= row[i] && (deep || b != b'/');
+            }
+        } else {
+            for (i, b) in path.bytes().enumerate().rev() {
+                row[i + 1] = row[i] && if c == b'?' { b != b'/' } else { c == b };
+            }
+            row[0] = false;
+        }
+    }
+    row[path.len()]
+}
+
+fn collect(root: &Path, here: &Path, rules: &mut Vec<String>, files: &mut BTreeSet<String>) -> io::Result<()> {
+    let mark = rules.len();
+    let base = here.strip_prefix(root).map_err(|_| error(INVALID))?.to_string_lossy();
+    for file in [".gitignore", ".ignore", ".fdignore"] {
+        if let Ok(list) = read(&here.join(file)) {
+            for line in list.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+                if rules.len() >= 512 || line.len() > 512 { return Err(error("too many or too long ignore rules")); }
+                let (action, raw) = if let Some(p) = line.strip_prefix('!') { ("+", p) } else { ("-", line) };
+                let p = raw.trim_end_matches('/');
+                let parent = if base.is_empty() { String::new() } else { format!("{}/", base) };
+                let anchor = if p.contains('/') { "" } else { "**/" };
+                rules.push(format!("{}{}{}{}", action, parent, anchor, p.trim_start_matches('/')));
+            }
+        }
+    }
+    for path in entries(here)? {
+        let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| error(INVALID))?;
+        if skip(name) { continue; }
+        let rel = text(path.strip_prefix(root).map_err(|_| error(INVALID))?)?;
+        if !relative(rel) || rel.split('/').count() > 33 { return Err(error(INVALID)); }
+        if rules.iter().rev().find(|s| matches_path(&s[1..], rel)).is_some_and(|s| s.starts_with('-')) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() { collect(root, &path, rules, files)?; }
+        else if meta.is_file() && files.len() < MAX_FILES { files.insert(rel.to_string()); }
+        else { return Err(error(INVALID)); }
+    }
+    rules.truncate(mark);
+    Ok(())
+}
+
+fn visible_skill(files: &BTreeSet<String>, file: &str, start: usize) -> bool {
+    let tail = &file[start..];
+    if tail.contains('/') && !tail.ends_with("/SKILL.md") { return false; }
+    let mut dir = start;
+    loop {
+        let marker = format!("{}SKILL.md", &file[..dir]);
+        if files.contains(&marker) { return file == marker; }
+        let Some(slash) = file[dir..].find('/') else { return true; };
+        dir += slash + 1;
+    }
+}
+
+fn selected(files: &BTreeSet<String>, kind: &str, patterns: &[String]) -> io::Result<BTreeSet<String>> {
+    let mut result = BTreeSet::new();
+    let mut forced = BTreeSet::new();
+    let mut off = BTreeSet::new();
+    let ext = if kind == "themes" { ".json" } else { ".md" };
+    for entry in patterns {
+        let raw = entry.strip_prefix(['!', '+', '-']).unwrap_or(entry);
+        let root = matches!(raw, "." | "./");
+        let base = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
+        if !root && (!relative(base) || raw.len() > 512) {
+            return Err(error("invalid manifest path"));
+        }
+        if entry.starts_with('+') {
+            if base.ends_with(ext) && files.contains(base) { forced.insert(base.to_string()); }
+            continue;
+        }
+        if entry.starts_with('-') { off.insert(base); continue; }
+        if entry.starts_with('!') { continue; }
+        for file in files {
+            if !file.ends_with(ext) { continue; }
+            if matches_path(base, file) { result.insert(file.clone()); continue; }
+            let start = if root { Some(0) } else {
+                file.match_indices('/').find(|(end, _)| matches_path(base, &file[..*end])).map(|(i, _)| i + 1)
+            };
+            if start.is_some_and(|i| kind != "skills" || visible_skill(files, file, i)) {
+                result.insert(file.clone());
+            }
+        }
+    }
+    result.retain(|s| !patterns.iter().any(|p| p.strip_prefix('!').is_some_and(|g| matches_path(g, s))));
+    result.extend(forced);
+    result.retain(|s| !off.contains(s.as_str()));
+    Ok(result)
+}
+
+fn skill(markdown: &str, path: &Path) -> io::Result<(String, String)> {
+    let invalid = || error("broken skill: expected frontmatter with a description");
+    let mut lines = markdown.trim_start_matches('\u{feff}').lines().peekable();
+    if lines.next() != Some("---") { return Err(invalid()); }
+    let mut name = if path.ends_with("SKILL.md") {
+        path.parent().and_then(|p| p.file_name())
+    } else { path.file_stem() }.and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let mut description = String::new();
+    while let Some(line) = lines.next() {
+        if line.trim_end() == "---" {
+            if clean(name.trim()) && clean(description.trim()) && !name.contains(['/', '\\']) {
+                return Ok((name, description));
+            }
+            return Err(invalid());
+        }
+        if line.trim().is_empty() || line.starts_with([' ', '\t', '#']) { continue; }
+        let (key, value) = line.split_once(':').ok_or_else(invalid)?;
+        if !matches!(key, "description" | "name") { continue; }
+        let value = value.trim();
+        let mut scalar = if value.starts_with('"') {
+            Document::parse(value).ok().and_then(|d| d.root().text()).ok_or_else(invalid)?
+        } else if value.starts_with('\'') {
+            value[1..].strip_suffix('\'').ok_or_else(invalid)?.replace("''", "'")
+        } else if value.starts_with(['[', '{']) || matches!(value, "null" | "~") {
+            return Err(invalid());
+        } else { value.to_string() };
+        if matches!(value, ">" | "|" | ">-" | "|-") {
+            scalar.clear();
+            while lines.peek().is_some_and(|s| s.starts_with(' ')) {
+                if !scalar.is_empty() { scalar.push(' '); }
+                scalar.push_str(lines.next().unwrap().trim());
+            }
+        }
+        if key == "description" { description = scalar; }
+        else if !scalar.is_empty() { name = scalar; }
+    }
+    Err(invalid())
+}
+
+pub struct Component {
+    pub kind: &'static str,
+    pub key: String,
+    pub path: PathBuf,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub active: bool,
+}
+
+#[derive(Default)]
+pub struct Inventory {
+    pub components: Vec<Component>,
+    pub warnings: Vec<String>,
+}
+
+impl Inventory {
+    /// Build the first-turn package context separately from diagnostics and cell paths.
+    pub fn request(&self) -> String {
+        let mut system = String::new();
+        let mut python = Vec::new();
+        let mut prompts = Vec::new();
+        let mut themes = Vec::new();
+        for c in self.components.iter().filter(|c| c.active) {
+            let path = quote(&c.path.to_string_lossy());
+            match c.kind {
+                "skills" => system.push_str(&format!("Skill {}: {} ({})\n", c.name, c.description, path)),
+                "context" => system.push_str(&format!("AGENTS.md ({}):\n{}\n", path, c.description)),
+                "python" => python.push(format!("{{\"module\":{},\"path\":{}}}", quote(&c.name), path)),
+                "prompts" => prompts.push(path),
+                _ => themes.push(path),
+            }
+        }
+        format!("{{\"system\":{},\"prompts\":[{}],\"themes\":[{}],\"python\":[{}]}}",
+                quote(&system), prompts.join(","), themes.join(","), python.join(","))
+    }
+}
+
+struct Package {
+    dir: PathBuf,
+    project: String,
+    spec: String,
+    slot: String,
+    disabled: BTreeSet<String>,
+}
+
+impl Package {
+    fn origin(&self) -> Source {
+        if self.project.is_empty() { Source::User } else { Source::ProjectFile }
+    }
+
+    fn scope(&self) -> &'static str {
+        if self.project.is_empty() { "user" } else { "project" }
+    }
+
+    fn root(&self) -> PathBuf { self.dir.join(&self.slot).join("tree") }
+
+    fn discover(&self, ready: bool) -> io::Result<Inventory> {
+        let root = self.root();
+        if !fs::symlink_metadata(&root)?.is_dir() { return Err(error(INVALID)); }
+        let mut files = BTreeSet::new();
+        collect(&root, &root, &mut Vec::new(), &mut files)?;
+        let bad = || error("invalid package.json or pi manifest");
+        let manifest = if root.join("package.json").try_exists()? {
+            let doc = Document::parse(&read(&root.join("package.json"))?).map_err(|_| bad())?;
+            if doc.root().kind() != Kind::Object { return Err(bad()); }
+            Some(doc)
+        } else { None };
+        let pi = manifest.as_ref().and_then(|m| m.root().get("pi"));
+        if pi.is_some_and(|v| v.kind() != Kind::Object) { return Err(bad()); }
+        let mut inventory = Inventory::default();
+        for kind in ["skills", "prompts", "themes", "context"] {
+            let mut paths = Vec::new();
+            if kind == "context" {
+                paths.push("AGENTS.md".to_string());
+            } else if let Some(config) = pi {
+                if let Some(list) = config.get(kind) {
+                    if list.kind() != Kind::Array || list.len() > 256 { return Err(bad()); }
+                    for item in list.items() { paths.push(item.text().ok_or_else(bad)?); }
+                }
+            } else {
+                paths.push(kind.to_string());
+                if kind == "prompts" { paths.push("templates".to_string()); }
+            }
+            for key in selected(&files, kind, &paths)? {
+                if kind == "context" && key != "AGENTS.md" { continue; }
+                let path = root.join(&key);
+                let on = !self.disabled.contains(&key);
+                let info = match kind {
+                    "skills" => read(&path).and_then(|body| skill(&body, &path)),
+                    "context" => read(&path).map(|body| (key.clone(), body)),
+                    _ => Ok((key.clone(), String::new())),
+                };
+                let usable = active(true, info.is_ok(), on);
+                let (name, description) = info.unwrap_or_else(|e| {
+                    if on { inventory.warnings.push(format!("{}: {}", key, e)); }
+                    (key.clone(), String::new())
+                });
+                if kind == "skills" && path.ends_with("SKILL.md") {
+                    let base = key.strip_suffix("SKILL.md").unwrap();
+                    if files.contains(&format!("{}pyproject.toml", base)) {
+                        let import = name.replace('-', "_");
+                        let src = format!("{}src", base);
+                        let module = format!("{}/{}/__init__.py", src, import);
+                        let valid = import.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic()
+                            || i > 0 && b.is_ascii_digit()) && files.contains(&module)
+                            && !text(&root.join(&src))?.contains(':');
+                        let id = format!("python:{}", src);
+                        let enabled = !self.disabled.contains(&id);
+                        let export = load_python_skill(self.origin(), true, usable, enabled, ready && valid);
+                        if usable && !valid { inventory.warnings.push(format!("{}: invalid Python skill, expected {}", key, module)); }
+                        inventory.components.push(Component {
+                            kind: "python", key: id, path: root.join(src), name: import,
+                            description: String::new(), enabled, active: export,
+                        });
+                    }
+                }
+                inventory.components.push(Component {
+                    kind, key, path, name, description, enabled: on, active: usable,
+                });
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn open(dir: PathBuf) -> io::Result<Self> {
+        if !fs::symlink_metadata(&dir)?.is_dir() { return Err(error(INVALID)); }
+        let contents = read(&dir.join("receipt"))?;
+        let mut lines = contents.lines();
+        let mut field = || lines.next().ok_or_else(|| error(INVALID));
+        let project = field()?.to_string();
+        let spec = field()?.to_string();
+        let slot = field()?.to_string();
+        if !matches!(slot.as_str(), "a" | "b") || !clean(&spec)
+            || !(project.is_empty() || clean(&project) && project.starts_with('/')) {
+            return Err(error(INVALID));
+        }
+        if !fs::symlink_metadata(dir.join(&slot))?.is_dir() { return Err(error(INVALID)); }
+        Ok(Self { dir, project, spec, slot, disabled: lines.map(String::from).collect() })
+    }
+
+    fn publish(&self) -> io::Result<()> {
+        let mut data = format!("{}\n{}\n{}\n", self.project, self.spec, self.slot);
+        for key in &self.disabled { data.push_str(key); data.push('\n'); }
+        if data.len() as u64 > MAX_TEXT { return Err(error("too many disabled components")); }
+        let temp = self.dir.join("receipt.new");
+        if temp.try_exists()? { fs::remove_file(&temp)?; }
+        new_file(&temp, data.as_bytes())?;
+        fs::rename(temp, self.dir.join("receipt"))
+    }
+
+    /// Only a complete, validated snapshot can replace the current one.
+    fn refresh(&mut self, run: Run) -> io::Result<Inventory> {
+        let next = if self.slot == "a" { "b" } else { "a" };
+        let stage = self.dir.join(next);
+        if stage.try_exists()? { fs::remove_dir_all(&stage)?; }
+        dir(&stage)?;
+        let old = std::mem::replace(&mut self.slot, next.to_string());
+        let result = acquire(&self.spec, &stage, run)
+            .and_then(|_| self.discover(false))
+            .and_then(|found| self.publish().map(|_| found));
+        if result.is_err() {
+            self.slot = old;
+            fs::remove_dir_all(stage)?;
+        } else if !old.is_empty() {
+            fs::remove_dir_all(self.dir.join(old))?;
+        }
+        result
+    }
+}
+
+pub struct Store {
+    agent: PathBuf,
+    cwd: PathBuf,
+}
+
+#[derive(Default)]
+pub struct Reply {
+    pub output: String,
+    pub warnings: Vec<String>,
+}
+
+impl Store {
+    /// The agent directory must be user controlled. Never derive it from project settings.
+    pub fn new(agent: &Path, cwd: &Path) -> io::Result<Self> {
+        if !agent.is_absolute() { return Err(error("expected an absolute agent directory")); }
+        let cwd = cwd.canonicalize()?;
+        if !cwd.is_dir() { return Err(error("expected a project directory")); }
+        text(&cwd)?;
+        Ok(Self { agent: agent.to_path_buf(), cwd })
+    }
+
+    fn root(&self) -> PathBuf { self.agent.join("packages") }
+
+    fn lock(&self, create: bool) -> io::Result<Option<File>> {
+        if create { dir(&self.agent)?; }
+        if !self.agent.try_exists()? { return Ok(None); }
+        let guard = File::open(&self.agent)?;
+        guard.try_lock().map_err(|_| error("package store is busy"))?;
+        if self.root().try_exists()? && !fs::symlink_metadata(self.root())?.is_dir() {
+            return Err(error(INVALID));
+        }
+        Ok(Some(guard))
+    }
+
+    fn packages(&self) -> io::Result<Vec<Package>> {
+        let root = self.root();
+        let mut packages = Vec::new();
+        if !root.try_exists()? { return Ok(packages); }
+        for path in entries(&root)? {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with("pkg-") && name[4..].parse::<usize>().is_ok() {
+                let package = Package::open(path)?;
+                if package.project.is_empty() || package.project == text(&self.cwd)? {
+                    packages.push(package);
+                }
+            }
+        }
+        packages.sort_by(|a, b| (&a.project, &a.spec).cmp(&(&b.project, &b.spec)));
+        Ok(packages)
+    }
+
+    fn scope(&self, local: bool) -> io::Result<&str> {
+        if local { text(&self.cwd) } else { Ok("") }
+    }
+
+    fn find(&self, spec: &str, local: bool) -> io::Result<Package> {
+        let wanted = source(&self.cwd, spec)?;
+        let scope = self.scope(local)?;
+        self.packages()?.into_iter().find(|p| reclaim(true, p.project == scope, p.spec == wanted))
+            .ok_or_else(|| error("no matching installed package in this scope"))
+    }
+
+    fn tidy(&self) -> io::Result<()> {
+        if fs::read_dir(self.root())?.next().is_none() { fs::remove_dir(self.root())?; }
+        Ok(())
+    }
+
+    /// A settings resolver must supply the declaring scope and leave explicit false.
+    /// No project file, including a copied receipt in the project, is an install request.
+    pub fn install(&self, spec: &str, origin: Source, explicit: bool, run: Run) -> io::Result<Reply> {
+        if !auto_install(origin, explicit) { return Err(error("project packages require explicit installation")); }
+        let project = self.scope(origin == Source::ProjectFile)?.to_string();
+        let spec = source(&self.cwd, spec)?;
+        let _guard = self.lock(true)?;
+        if self.packages()?.iter().any(|p| p.spec == spec && p.project == project) {
+            return Err(error("package already installed, use package update"));
+        }
+        let root = self.root();
+        dir(&root)?;
+        let mut id = 0;
+        while root.join(format!("pkg-{}", id)).try_exists()? { id += 1; }
+        let stage = root.join(".install");
+        if stage.try_exists()? { fs::remove_dir_all(&stage)?; }
+        dir(&stage)?;
+        let mut p = Package { dir: stage, project, spec, slot: String::new(), disabled: BTreeSet::new() };
+        match p.refresh(run).and_then(|inv| {
+            fs::rename(&p.dir, root.join(format!("pkg-{}", id)))?;
+            Ok(inv)
+        }) {
+            Ok(inv) => Ok(Reply {
+                output: format!("installed {} {}\n", p.scope(), p.spec), warnings: inv.warnings,
+            }),
+            Err(e) => {
+                fs::remove_dir_all(p.dir)?;
+                self.tidy()?;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn inventory(&self, python_ready: bool) -> io::Result<Inventory> {
+        let _guard = self.lock(false)?;
+        let mut result = Inventory::default();
+        for p in self.packages()? {
+            match p.discover(python_ready) {
+                Ok(inv) => {
+                    result.components.extend(inv.components);
+                    result.warnings.extend(inv.warnings);
+                }
+                Err(e) => result.warnings.push(format!("{}: {}", p.spec, e)),
+            }
+        }
+        Ok(result)
+    }
+
+    /// Command arguments follow the executable name. An empty list is never a mutation.
+    pub fn command(&self, args: &[&str], run: Run) -> io::Result<Reply> {
+        let local = args.contains(&"--local");
+        let words: Vec<&str> = args.iter().copied().filter(|a| *a != "--local").collect();
+        if args.len() > words.len() + 1 { return Err(error("duplicate --local")); }
+        let words = words.as_slice();
+        if let ["package", "install", spec] = words {
+            let origin = if local { Source::ProjectFile } else { Source::User };
+            return self.install(spec, origin, true, run);
+        }
+        if !local && matches!(words, ["request"] | ["request", "--python"]) {
+            let inv = self.inventory(words.len() == 2)?;
+            return Ok(Reply { output: format!("{}\n", inv.request()), warnings: inv.warnings });
+        }
+        let _guard = self.lock(false)?;
+        let mut reply = Reply::default();
+        match words {
+            ["package", "list"] | ["config"] => {
+                for p in self.packages()? {
+                    if local && p.project.is_empty() { continue; }
+                    reply.output.push_str(&format!("{} {}\n", p.scope(), p.spec));
+                    if words[0] == "config" {
+                        let inv = p.discover(false)?;
+                        reply.warnings.extend(inv.warnings);
+                        for c in inv.components {
+                            let state = if c.enabled { "on" } else { "off" };
+                            reply.output.push_str(&format!("  {} {} {}\n", state, c.kind, c.key));
+                        }
+                    }
+                }
+            }
+            ["package", "update"] | ["package", "update", _] => {
+                let wanted = words.get(2).map(|spec| source(&self.cwd, spec)).transpose()?;
+                for mut p in self.packages()? {
+                    if local && p.project.is_empty() || wanted.as_ref().is_some_and(|s| &p.spec != s) { continue; }
+                    reply.warnings.extend(p.refresh(run)?.warnings);
+                    reply.output.push_str(&format!("updated {} {}\n", p.scope(), p.spec));
+                }
+                if wanted.is_some() && reply.output.is_empty() { return Err(error("package not installed")); }
+            }
+            ["package", "remove" | "uninstall", spec] => {
+                let p = self.find(spec, local)?;
+                fs::remove_dir_all(&p.dir)?;
+                self.tidy()?;
+                reply.output = format!("removed {} {}\n", p.scope(), p.spec);
+            }
+            ["config", spec, key, state @ ("on" | "off")] => {
+                let mut p = self.find(spec, local)?;
+                if !p.discover(false)?.components.iter().any(|c| c.key == *key) {
+                    return Err(error("unknown component, run config to list paths"));
+                }
+                if *state == "off" { p.disabled.insert(key.to_string()); }
+                else { p.disabled.remove(*key); }
+                p.publish()?;
+                reply.output = format!("{} {}\n", state, key);
+            }
+            _ => return Err(error("expected package install|list|update|remove, config [SOURCE PATH on|off] or request [--python]")),
+        }
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("packages-{}-{}", name, std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn put(&self, file: &str, body: &str) {
+            let p = self.0.join(file);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+
+        fn store(&self) -> Store { Store::new(&self.0.join("agent"), &self.0).unwrap() }
+
+        fn cmd(&self, args: &[&str]) -> Reply { self.store().command(args, no_process).unwrap() }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn no_process(_: &Path, _: &str, _: &[&str]) -> io::Result<Vec<u8>> { panic!("unexpected child") }
+
+    const GOOD: &str = "---\ndescription: Gives advice\n---\nDetails";
+
+    #[test]
+    fn source_identity_does_not_require_a_live_checkout() {
+        let base = Path::new("/project/work");
+        assert_eq!(source(base, "git:../repo#tag").unwrap(), "git:/project/repo#tag");
+        assert_eq!(source(base, "file:///project/repo#tag").unwrap(), "git:/project/repo#tag");
+        assert_eq!(source(base, "npm:file:./one.tgz").unwrap(), "npm:/project/work/one.tgz");
+        assert!(source(base, "git:https://user@host/repo").is_err());
+        assert!(source(base, "--option").is_err());
+        assert!(source(base, "npm:bad\nname").is_err());
+    }
+
+    #[test]
+    fn project_declarations_have_no_effect_even_with_a_local_source() {
+        let f = Fixture::new("project");
+        f.put(".codedive/agent/settings.json", r#"{"packages":["git:bad","npm:foo","add"]}"#);
+        f.put(".codedive/agent/packages/pkg-0/receipt", "\nadd\na\n");
+        f.put("add/AGENTS.md", "do not load");
+        for spec in ["git:bad", "npm:foo", "add"] {
+            assert!(f.store().install(spec, Source::ProjectFile, false, no_process).is_err());
+        }
+        assert!(f.cmd(&["package", "update"]).output.is_empty());
+        assert!(f.cmd(&["package", "list"]).output.is_empty());
+        assert!(!f.cmd(&["request", "--python"]).output.contains("do not load"));
+        assert!(!f.0.join("agent").exists());
+    }
+
+    #[test]
+    fn user_project_and_another_project_cannot_remove_each_other() {
+        let f = Fixture::new("scope");
+        f.put("a/AGENTS.md", "A");
+        f.put("b/AGENTS.md", "B");
+        f.put("agent/chats/only", "retain");
+        f.cmd(&["package", "install", "./a"]);
+        f.cmd(&["package", "install", "a", "--local"]);
+        f.cmd(&["package", "install", "b"]);
+        let other = Store::new(&f.0.join("agent"), &f.0.join("b")).unwrap();
+        assert_eq!(other.command(&["package", "list"], no_process).unwrap().output.lines().count(), 2);
+        let a = f.0.join("a");
+        assert!(other.command(&["package", "remove", text(&a).unwrap(), "--local"], no_process).is_err());
+        f.cmd(&["package", "remove", "a"]);
+        assert_eq!(f.cmd(&["package", "list", "--local"]).output.lines().count(), 1);
+        assert!(f.store().command(&["package", "remove", "a"], no_process).is_err());
+        f.cmd(&["package", "uninstall", "a", "--local"]);
+        assert_eq!(f.cmd(&["package", "list"]).output.lines().count(), 1);
+        f.cmd(&["package", "remove", "b"]);
+        assert!(!f.store().root().exists());
+        assert_eq!(read(&f.0.join("agent/chats/only")).unwrap(), "retain");
+        assert_eq!(read(&a.join("AGENTS.md")).unwrap(), "A");
+    }
+
+    #[test]
+    fn snapshot_keeps_only_owner_execute_on_private_files() {
+        let f = Fixture::new("helper");
+        f.put("a/skills/demo/SKILL.md", GOOD);
+        f.put("a/skills/demo/helper", "#!/bin/sh\necho installed\n");
+        fs::set_permissions(f.0.join("a/skills/demo/helper"), fs::Permissions::from_mode(0o755)).unwrap();
+        f.cmd(&["package", "install", "a"]);
+        let inv = f.store().inventory(false).unwrap();
+        let skill = &inv.components[0].path;
+        assert_eq!(fs::metadata(skill).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(fs::metadata(skill.with_file_name("helper")).unwrap().permissions().mode() & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn exact_includes_need_no_other_match_and_minus_wins() {
+        let f = Fixture::new("forced");
+        f.put("a/package.json", r#"{"pi":{"prompts":["+custom/prompt.md","!custom/*","-custom/off.md","+./custom/off.md","+custom/*.md","+custom/other.json","+absent.md"]}}"#);
+        for file in ["prompt.md", "off.md", "other.md", "other.json"] {
+            f.put(&format!("a/custom/{}", file), "text");
+        }
+        f.cmd(&["package", "install", "a"]);
+        let inv = f.store().inventory(false).unwrap();
+        assert_eq!(inv.components.len(), 1);
+        assert_eq!(inv.components[0].key, "custom/prompt.md");
+        assert!(selected(&BTreeSet::new(), "prompts", &["+../escape.md".to_string()]).is_err());
+    }
+
+    #[test]
+    fn pi_paths_globs_exclusions_and_skill_stopping_rule() {
+        let f = Fixture::new("manifest");
+        f.put("a/package.json", r#"{"pi":{"skills":["custom"],"prompts":["p/**/*.md","!p/private/*","+p/private/ok.md","-p/two.md"],"themes":[]}}"#);
+        f.put("a/skills/default/SKILL.md", GOOD);
+        f.put("a/custom/alpha/SKILL.md", GOOD);
+        f.put("a/custom/alpha/beta/SKILL.md", GOOD);
+        f.put("a/custom/plain.md", GOOD);
+        f.put("a/custom/ignoreme/SKILL.md", GOOD);
+        f.put("a/custom/.ignore", "ignoreme/\n");
+        f.put("a/themes/unused.json", "{}");
+        for file in ["one.md", "two.md", "private/ok.md", "private/no.md", "nested/a.md"] {
+            f.put(&format!("a/p/{}", file), "test");
+        }
+        f.cmd(&["package", "install", "npm:./a"]);
+        let inv = f.store().inventory(false).unwrap();
+        let keys: Vec<&str> = inv.components.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, vec!["custom/alpha/SKILL.md", "custom/plain.md", "p/nested/a.md", "p/one.md", "p/private/ok.md"]);
+        assert!(!matches_path("**/abc", "folder/zabc"));
+        assert!(matches_path("**/abc", "abc"));
+        assert!(matches_path("**/abc", "foo/bar/abc"));
+        assert!(!matches_path("a/*", "a/b/c"));
+    }
+
+    #[test]
+    fn root_skill_is_a_leaf_and_no_other_kind_appears_implicitly() {
+        let f = Fixture::new("root");
+        f.put("a/package.json", r#"{"pi":{"skills":["./"]}}"#);
+        f.put("a/SKILL.md", "---\nname: root-skill\ndescription: Test\n---");
+        f.put("a/skills/hidden/SKILL.md", GOOD);
+        f.put("a/prompts/no.md", "not selected");
+        f.cmd(&["package", "install", "a"]);
+        let inv = f.store().inventory(false).unwrap();
+        assert_eq!(inv.components.len(), 1);
+        assert_eq!(inv.components[0].name, "root-skill");
+    }
+
+    #[test]
+    fn python_export_requires_ready_user_skill_and_both_switches() {
+        let f = Fixture::new("python");
+        f.put("a/skills/test-it/SKILL.md", GOOD);
+        f.put("a/skills/test-it/pyproject.toml", "");
+        f.put("a/skills/test-it/src/test_it/__init__.py", "");
+        f.cmd(&["package", "install", "a", "--local"]);
+        let python = || f.cmd(&["request", "--python"]).output;
+        assert!(python().contains("test-it") && !python().contains("test_it"));
+        f.cmd(&["package", "install", "a"]);
+        assert!(!f.cmd(&["request"]).output.contains("test_it"));
+        assert!(python().contains("test_it"));
+        for key in ["python:skills/test-it/src", "skills/test-it/SKILL.md"] {
+            f.cmd(&["config", "a", key, "off"]);
+            f.cmd(&["package", "update", "a"]);
+            assert!(!python().contains("test_it"));
+            f.cmd(&["config", "a", key, "on"]);
+            assert!(python().contains("test_it"));
+        }
+        f.cmd(&["package", "remove", "a"]);
+        assert!(!python().contains("test_it"));
+    }
+
+    #[test]
+    fn warnings_do_not_replace_first_turn_or_expose_invalid_skills() {
+        let f = Fixture::new("warnings");
+        f.put("a/AGENTS.md", "Use \"quoted\" text\n");
+        f.put("a/skills/good/SKILL.md", "---\r\ndescription: >-\r\n  This is\r\n  useful\r\n---\r\n");
+        f.put("a/skills/wrong/SKILL.md", "---\nname: wrong\n---\n");
+        f.put("a/skills/broken/SKILL.md", "---\ndescription: [bad\n---");
+        f.put("a/skills/broken/pyproject.toml", "");
+        f.put("a/skills/broken/src/broken/__init__.py", "");
+        f.cmd(&["package", "install", "a"]);
+        let reply = f.cmd(&["request", "--python"]);
+        let doc = Document::parse(&reply.output).unwrap();
+        let system = doc.root().get("system").unwrap().text().unwrap();
+        assert!(system.contains("good") && system.contains("AGENTS.md") && system.contains("This is useful"));
+        assert!(system.contains("Use \"quoted\" text"));
+        assert!(!reply.output.contains("wrong") && !reply.output.contains("broken"));
+        assert_eq!(reply.warnings.len(), 2);
+        assert!(reply.warnings.iter().any(|s| s.contains("broken/SKILL.md")));
+    }
+
+    #[test]
+    fn failed_refresh_preserves_the_previous_snapshot_and_filters() {
+        let f = Fixture::new("refresh");
+        f.put("a/AGENTS.md", "old");
+        f.put("a/templates/hello.md", "world");
+        f.cmd(&["package", "install", "a"]);
+        f.cmd(&["config", "a", "templates/hello.md", "off"]);
+        let original = f.cmd(&["request"]).output;
+        f.put("a/AGENTS.md", "new");
+        f.put("a/package.json", r#"{"pi":{"skills":["../sibling"]}}"#);
+        assert!(f.store().command(&["package", "update", "a"], no_process).is_err());
+        assert_eq!(f.cmd(&["request"]).output, original);
+        f.put("a/package.json", "{}");
+        f.cmd(&["package", "update", "a"]);
+        let fresh = f.cmd(&["request"]).output;
+        assert!(fresh.contains("new") && !fresh.contains("hello.md"));
+        f.cmd(&["config", "a", "templates/hello.md", "on"]);
+        assert!(f.cmd(&["request"]).output.contains("hello.md"));
+    }
+
+    #[test]
+    fn rejected_links_and_unknown_targets_leave_no_debris() {
+        let f = Fixture::new("links");
+        f.put("agent/chats/keep", "ok");
+        f.put("a/AGENTS.md", "hi");
+        symlink(f.0.join("agent/chats"), f.0.join("a/linked")).unwrap();
+        assert!(f.store().command(&["package", "install", "a"], no_process).is_err());
+        assert!(!f.store().root().exists());
+        symlink(f.0.join("agent/chats"), f.store().root()).unwrap();
+        assert!(f.store().command(&["package", "install", "a"], no_process).is_err());
+        assert!(f.store().command(&["package", "remove", "../chats"], no_process).is_err());
+        assert_eq!(read(&f.0.join("agent/chats/keep")).unwrap(), "ok");
+    }
+
+    fn tar_entry(name: &str, kind: u8) -> Vec<u8> {
+        let mut tar = vec![0u8; 1536];
+        tar[..name.len()].copy_from_slice(name.as_bytes());
+        tar[124] = b'0';
+        tar[156] = kind;
+        let sum = tar.iter().map(|b| *b as usize).sum::<usize>() + 8 * 32;
+        tar[148..154].copy_from_slice(format!("{:06o}", sum).as_bytes());
+        tar
+    }
+
+    #[test]
+    fn corrupt_or_escaping_archives_are_rejected() {
+        let f = Fixture::new("tar");
+        let target = f.0.join("tree");
+        let mut tar = tar_entry("package/ok/file", b'0');
+        unpack(&tar, &target).unwrap();
+        assert!(target.join("ok/file").is_file());
+        assert!(unpack(&tar_entry("package/../file", b'0'), &target).is_err());
+        assert!(unpack(&tar_entry("package/link", b'2'), &target).is_err());
+        assert!(!f.0.join("file").exists());
+        tar[148] ^= 1;
+        assert!(unpack(&tar, &f.0).is_err());
+        assert!(unpack(&tar[..256], &f.0).is_err());
+    }
+
+    #[test]
+    fn policy_truth_tables() {
+        for a in [false, true] {
+            for b in [false, true] {
+                for c in [false, true] {
+                    assert_eq!(active(a, b, c), a && b && c);
+                    assert_eq!(reclaim(a, b, c), a && b && c);
+                    for d in [false, true] {
+                        assert!(!load_python_skill(Source::ProjectFile, a, b, c, d));
+                        assert_eq!(load_python_skill(Source::User, a, b, c, d), a && b && c && d);
+                    }
+                }
+            }
+        }
+    }
+}

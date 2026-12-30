@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use codedive_packages::{Source, Store};
+use codedive_sys::{Child, Program, Reason, State, Stream, monitor_entry, terminal};
+use std::env;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+fn run(cwd: &Path, tool: &str, args: &[&str]) -> io::Result<Vec<u8>> {
+    let program = match tool {
+        "git" => "/usr/bin/git",
+        "gzip" => "/usr/bin/gzip",
+        "find" => "/usr/bin/find",
+        _ => return Err(io::Error::other("unsupported program")),
+    };
+    invoke(cwd, PathBuf::from(program), tool, args)
+}
+
+fn invoke(cwd: &Path, path: PathBuf, tool: &str, args: &[&str]) -> io::Result<Vec<u8>> {
+    let mut child = Child::start(&Program {
+        path,
+        args: args.iter().map(|s| s.to_string()).collect(),
+        cwd: cwd.to_path_buf(),
+        env: [("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent"), ("GIT_CONFIG_NOSYSTEM", "1"),
+              ("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", "file:https")]
+            .iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        timeout: Duration::from_secs(60),
+    })?;
+    child.close_input();
+    let mut data = Vec::new();
+    loop {
+        let state = child.poll(|stream, part| {
+            if stream == Stream::Out {
+                if data.len() + part.len() > 64 * 1024 * 1024 { return Err(io::Error::other("output too large")); }
+                data.extend_from_slice(part);
+            }
+            Ok(())
+        })?;
+        if let State::Complete(exit) = state {
+            if exit.reason == Reason::Exited && exit.code == Some(0) { return Ok(data); }
+            return Err(io::Error::other(format!("{} failed ({:?}, code {:?})", tool, exit.reason, exit.code)));
+        }
+        let fds = child.readers();
+        if fds.is_empty() { std::thread::sleep(Duration::from_millis(1)); }
+        else { terminal::wait(&fds, Duration::from_millis(25))?; }
+    }
+}
+
+fn put(root: &Path, path: &str, body: &str) -> io::Result<()> {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, body)
+}
+
+fn commit(repo: &Path) -> io::Result<()> {
+    run(repo, "git", &["add", "."])?;
+    run(repo, "git", &["-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-m", "resources"])?;
+    Ok(())
+}
+
+fn check(root: &Path) -> io::Result<()> {
+    let user = root.join("agent");
+    let cwd = root.join("project");
+    let repo = cwd.join("repo");
+    put(&cwd, ".codedive/settings.json", r#"{"packages":["folder","git:repo","npm:unknown"]}"#)?;
+    put(&cwd, "folder/AGENTS.md", "first instruction")?;
+    put(&cwd, "folder/skills/hello-world/SKILL.md", "---\nname: hello-world\ndescription: Say hello\n---\nHello")?;
+    put(&cwd, "folder/skills/hello-world/pyproject.toml", "")?;
+    let helper = "folder/skills/hello-world/helper";
+    put(&cwd, helper, "#!/bin/sh\necho installed\n")?;
+    fs::set_permissions(cwd.join(helper), fs::Permissions::from_mode(0o755))?;
+    put(&cwd, "folder/skills/hello-world/src/hello_world/__init__.py", "")?;
+    put(&cwd, "folder/skills/broken/SKILL.md", "no header")?;
+    put(&repo, "prompts/review.md", "review")?;
+    put(&repo, "themes/light.json", "{}")?;
+    run(&repo, "git", &["init"])?;
+    commit(&repo)?;
+    let store = Store::new(&user, &cwd)?;
+    let command = |words: &[&str]| store.command(words, run);
+    assert!(store.install("git:repo", Source::ProjectFile, false, run).is_err());
+    assert!(command(&["package", "update"])?.output.is_empty());
+    assert!(command(&["package", "list"])?.output.is_empty());
+    assert!(!command(&["request", "--python"])?.output.contains("hello-world"));
+    assert!(!user.exists());
+    put(&user, "chats/keep", "sentinel")?;
+    command(&["package", "install", "folder"])?;
+    let installed = store.inventory(false)?.components.into_iter().find(|c| c.name == "hello-world").unwrap();
+    assert_eq!(invoke(&cwd, installed.path.with_file_name("helper"), "helper", &[])?, b"installed\n");
+    command(&["package", "install", "git:repo", "--local"])?;
+    let request = command(&["request"])?;
+    assert!(request.output.contains("hello-world") && request.output.contains("AGENTS.md"));
+    assert!(request.output.contains("first instruction") && !request.output.contains("hello_world"));
+    assert!(request.warnings.iter().any(|w| w.contains("broken/SKILL.md")));
+    println!("{}", request.output);
+    for warning in &request.warnings { eprintln!("warning: {}", warning); }
+    put(&cwd, "folder/AGENTS.md", "second instruction")?;
+    put(&repo, "prompts/new.md", "new")?;
+    commit(&repo)?;
+    command(&["package", "update"])?;
+    let list = command(&["package", "list"])?.output;
+    assert!(list.contains("user ") && list.contains("project git:") && list.lines().count() == 2);
+    println!("{}", list);
+    let turn = || command(&["request", "--python"]).map(|r| r.output);
+    let before = turn()?;
+    assert!(before.contains("new.md") && before.contains("second instruction") && before.contains("hello_world"));
+    for (spec, key, marker) in [
+        ("folder", "AGENTS.md", "second instruction"),
+        ("folder", "skills/hello-world/SKILL.md", "hello-world"),
+        ("folder", "python:skills/hello-world/src", "hello_world"),
+        ("git:repo", "prompts/review.md", "review.md"),
+        ("git:repo", "themes/light.json", "light.json"),
+    ] {
+        let mut words = vec!["config", spec, key, "off"];
+        if spec == "git:repo" { words.push("--local"); }
+        command(&words)?;
+        let off = turn()?;
+        assert!(!off.contains(marker));
+        if key.ends_with("SKILL.md") { assert!(!off.contains("hello_world")); }
+        words[3] = "on";
+        command(&words)?;
+        assert_eq!(turn()?, before);
+    }
+    command(&["package", "remove", "folder"])?;
+    assert!(turn()?.contains("new.md") && !turn()?.contains("hello_world"));
+    command(&["package", "remove", "--local", "git:repo"])?;
+    assert!(run(&user, "find", &[".", "-name", "packages"])?.is_empty());
+    assert!(command(&["package", "list"])?.output.is_empty());
+    assert_eq!(fs::read_to_string(user.join("chats/keep"))?, "sentinel");
+    assert!(repo.join(".git").is_dir() && cwd.join("folder/AGENTS.md").is_file());
+    println!("PASS row63 folder git update list toggles warnings python manifest remove");
+    Ok(())
+}
+
+fn execute() -> io::Result<()> {
+    if monitor_entry()? { return Ok(()); }
+    let args: Vec<String> = env::args().skip(1).collect();
+    let words: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    if words.is_empty() || matches!(words.as_slice(), ["row63"]) {
+        let root = env::temp_dir().join(format!("codedive-packages-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let result = check(&root);
+        fs::remove_dir_all(root)?;
+        return result;
+    }
+    let agent = match env::var_os("CODEDIVE_HOME").or_else(|| env::var_os("CODEDIVE_STATE_DIR")) {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(env::var_os("HOME").ok_or_else(|| io::Error::other("missing home"))?).join(".codedive"),
+    };
+    let reply = Store::new(&agent, &env::current_dir()?)?.command(&words, run)?;
+    for warning in &reply.warnings { eprintln!("warning: {}", warning); }
+    print!("{}", reply.output);
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match execute() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => { eprintln!("packages: {}", e); ExitCode::FAILURE }
+    }
+}
