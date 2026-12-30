@@ -59,8 +59,13 @@ index. The calling UI owns the full palette and terminal painting.
 ```
 
 See [actions.rt](src/actions.rt) for the complete registry. A current ID
-wins over its legacy name. Modifier order and case are immaterial. The
-modifiers are Ctrl, Shift, Alt and Super. Esc and Escape are equivalent.
+wins over its legacy name. Modifier order and ASCII letter case are immaterial.
+Non-ASCII characters keep their exact spelling, so `Ctrl+ı` and `Ctrl+I`
+are different keys. The modifiers are Ctrl, Shift, Alt and Super. Esc and
+Escape are equivalent. The guide calls the characters `|` and `/` Pipe and
+Slash so they cannot be mistaken for column or shortcut separators.
+Emergency shortcuts use names you can enter directly, such as `Ctrl+Up`
+for the up arrow key and `Ctrl+↑` for the literal arrow character.
 Single characters, named navigation keys and function keys are accepted.
 A string or list replaces the action's defaults. An empty list disables
 an ordinary action. A malformed entry keeps its defaults while valid
