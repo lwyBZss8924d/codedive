@@ -66,14 +66,14 @@ async function control(...args: string[]) {
     await bounded(child.exited, "control process reaped", 1500);
   }
 }
-async function denied(id: string, reason: RegExp) {
+async function denied(id: string, reason: RegExp, ...flags: string[]) {
   let output = "";
   const terminal = new Bun.Terminal({ cols: 120, rows: 32, data(_, bytes) {
     if (output.length < 8192) output += new TextDecoder().decode(bytes);
   } });
   let child: Child | undefined;
   try {
-    child = Bun.spawn(command("attach", id), { cwd, env, terminal });
+    child = Bun.spawn(command("attach", id, ...flags), { cwd, env, terminal });
     const code = await bounded(child.exited, "attach refusal");
     assert(code !== 0 && !child.signalCode, "invalid attach must fail");
     await wait("attach error", () => reason.test(output) ? true : undefined, 1500);
@@ -94,7 +94,7 @@ async function roster() {
   return { manager: list.pid, id: entry.activeSessionId as string, worker: entry.pid, socket: entry.socket };
 }
 
-function screen(id?: string, live = false) {
+function screen(id?: string, live = false, literal = false) {
   let grid = "", received = 0, closed = false;
   const terminalScreen = new TerminalScreen((value: string) => { grid = value; });
   const terminal = new Bun.Terminal({ cols: 120, rows: 36, data(term, bytes) {
@@ -106,7 +106,9 @@ function screen(id?: string, live = false) {
   } });
   let child: Child;
   try {
-    child = Bun.spawn(live ? command("attach", id!, "--sync") : command("ui", state, "--sync", "--local", String(server!.port), "--model", model,
+    const args = literal ? command("attach", "--", id!, "--sync") :
+      id === "-case-A" ? [binary, "attach", id] : command("attach", id!, "--sync");
+    child = Bun.spawn(live ? args : command("ui", state, "--sync", "--local", String(server!.port), "--model", model,
       ...(id ? ["--resume", id] : [])), { cwd: live ? home : cwd, env, terminal });
   } catch (error) { terminal.close(); throw error; }
   return {
@@ -218,11 +220,46 @@ function history(path: string, id: string) {
 }
 
 const displays: ReturnType<typeof screen>[] = [];
-function openDisplay(id?: string, live = false) {
-  const display = screen(id, live);
+function openDisplay(id?: string, live = false, literal = false) {
+  const display = screen(id, live, literal);
   displays.push(display);
   return display;
 }
+async function imported(id: string, index: number) {
+  const marker = "SOURCE_MARKER_" + index, decoy = "COPY_MARKER_" + index;
+  const save = (name: string, content: string) => {
+    const file = join(sessions, name + ".jsonl");
+    const rows = [
+      { type: "session", version: 3, id, cwd, timestamp: "2026-01-01T00:00:00.000Z" },
+      { type: "message", id: "a", parentId: null, message: { role: "user", content } },
+    ].map(row => JSON.stringify(row) + "\n").join("");
+    writeFileSync(file, rows, { flag: "wx", mode: 0o600 });
+    return { file, rows };
+  };
+  const source = save("renamed-" + index, marker), copy = save(id, decoy);
+  const opened = await control("open", "--resume", source.file, "--json");
+  const owner = await roster();
+  assert.equal(owner.id, id);
+  assert.equal(owner.worker, opened.pid);
+  assert.equal(owner.socket, opened.socket);
+  const namesBefore = names(sessions).sort();
+  if (id.startsWith("--")) await denied(id, /expected attach/);
+  else await denied(id, /expected attach/, "--unknown");
+  for (const literal of id.startsWith("--") ? [true] : id.startsWith("-") ? [false, true] : [false]) {
+    const display = openDisplay(id, true, literal);
+    await display.draw("selected import " + (literal ? "-- " : "") + id, grid => once(grid, marker) && !grid.includes(decoy));
+    assert.deepEqual(await roster(), owner);
+    await display.quit();
+    assert.deepEqual(await roster(), owner);
+    assert.deepEqual(names(sessions).sort(), namesBefore);
+    for (const { file, rows } of [source, copy]) assert.equal(readFileSync(file, "utf8"), rows);
+  }
+  await control("stop", id);
+  await wait("import stopped", () => !exists(owner.socket) ? true : undefined);
+  assert.deepEqual((await control("list", "--json")).sessions, []);
+  for (const { file, rows } of [source, copy]) assert.equal(readFileSync(file, "utf8"), rows);
+}
+const imports = ["case-A", "-case-A", "--route", "--browse", "--unknown"];
 try {
   for (const dir of [state, cwd, home]) mkdirSync(dir, { mode: 0o700 });
   writeFileSync(join(cwd, filename), toolText, { mode: 0o600 });
@@ -327,6 +364,7 @@ try {
   assert.deepEqual((await control("list", "--json")).sessions, []);
   assert.deepEqual(names(sessions), [room.id + ".jsonl"]);
   assert.deepEqual(readFileSync(journal), bytes, "attach changed a stopped transcript");
+  for (const [i, id] of imports.entries()) await imported(id, i);
 } finally {
   const screens = await Promise.allSettled(displays.map(display => display.cleanup()));
   let stopped = false;
@@ -344,4 +382,4 @@ try {
 if (faults.length) throw faults[0];
 assert.equal(posts, 5, "unexpected POST during closeout");
 console.log(JSON.stringify({ providerPosts: posts, reattached: true, concurrentDisplays: 2,
-  detachedProgress: true, savedFollowUp: true, cancellations: 2, historyRows: 10 }));
+  imported: imports.length, detachedProgress: true, savedFollowUp: true, cancellations: 2, historyRows: 10 }));
