@@ -1,0 +1,125 @@
+//! Private session discovery. Only identifiers and socket addresses pass
+//! through the door. Text and provider traffic go directly to the session.
+
+use crate::serve::Endpoint;
+use codedive_json::{Document, quote};
+use codedive_sys::service;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn invalid() -> io::Error { io::Error::other("invalid session control record") }
+
+pub fn address(path: &Path) -> io::Result<UnixStream> {
+    if path.as_os_str().len() < 108 { return UnixStream::connect(path); }
+    let folder = File::open(path.parent().ok_or_else(invalid)?)?;
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+    UnixStream::connect(format!("/proc/self/fd/{}/{}", folder.as_raw_fd(), name))
+}
+
+pub fn read_record(socket: &UnixStream, limit: u64) -> io::Result<String> {
+    let mut result = String::new();
+    BufReader::new(socket.take(limit)).read_line(&mut result)?;
+    if !result.ends_with('\n') { return Err(invalid()); }
+    result.pop();
+    Ok(result)
+}
+
+fn record(id: &str, socket: &str, pid: i32) -> String {
+    format!("{{\"activeSessionId\":{},\"socket\":{},\"pid\":{}}}", quote(id), quote(socket), pid)
+}
+
+pub fn management(endpoint: &Endpoint, id: &str, address: &str) -> io::Result<bool> {
+    let mut peer = match endpoint.listener.accept() {
+        Ok((socket, _)) => socket,
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted |
+                            ErrorKind::ConnectionAborted) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // A local disconnect, invalid byte or unresponsive peer must never
+    // abort a live turn. Each control request is exactly one byte.
+    if service::peer_pid(&peer).is_err() { return Ok(false); }
+    let timeout = Some(Duration::from_millis(50));
+    peer.set_read_timeout(timeout)?;
+    peer.set_write_timeout(timeout)?;
+    let mut action = [0];
+    if peer.read_exact(&mut action).is_err() || !matches!(action[0], b'?' | b'!') {
+        return Ok(false);
+    }
+    let _ = writeln!(peer, "{}", record(id, address, std::process::id() as i32));
+    Ok(action[0] == b'!')
+}
+
+pub struct Room {
+    pub id: String,
+    pub pid: i32,
+    socket: String,
+    control: PathBuf,
+}
+
+impl Room {
+    pub fn json(&self) -> String { record(&self.id, &self.socket, self.pid) }
+
+    pub fn stop(&self) -> io::Result<()> {
+        let stopped = query(&self.control, Some(self.pid))?;
+        if stopped.id != self.id { return Err(invalid()); }
+        Ok(())
+    }
+}
+
+fn query(control: &Path, stop: Option<i32>) -> io::Result<Room> {
+    let mut peer = address(control)?;
+    let pid = service::peer_pid(&peer)?;
+    if stop.is_some_and(|wanted| wanted != pid) { return Err(io::Error::other("session owner changed")); }
+    let timeout = Some(Duration::from_millis(250));
+    peer.set_read_timeout(timeout)?;
+    peer.set_write_timeout(timeout)?;
+    peer.write_all(if stop.is_some() { b"!" } else { b"?" })?;
+    let raw = read_record(&peer, 16384)?;
+    let parsed = Document::parse(&raw).map_err(|_| invalid())?;
+    let fields = parsed.root();
+    if fields.get("pid").and_then(|v| v.unsigned()) != Some(pid as u64) { return Err(invalid()); }
+    let id = fields.get("activeSessionId").and_then(|v| v.text()).ok_or_else(invalid)?;
+    let socket = fields.get("socket").and_then(|v| v.text()).ok_or_else(invalid)?;
+    if id.is_empty() || !Path::new(&socket).is_absolute() { return Err(invalid()); }
+    Ok(Room { id, pid, socket, control: control.to_path_buf() })
+}
+
+pub fn rooms(root: &Path) -> io::Result<Vec<Room>> {
+    scan(root, false)
+}
+
+pub fn for_shutdown(root: &Path) -> io::Result<Vec<Room>> {
+    scan(root, true)
+}
+
+fn scan(root: &Path, require_all: bool) -> io::Result<Vec<Room>> {
+    let mut result = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue; };
+        let Some(key) = name.strip_prefix("ctl-").and_then(|s| s.strip_suffix(".sock")) else { continue; };
+        if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) { continue; }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+        if meta.mode() & 0o170000 != 0o140000 { continue; }
+        match query(&path, None) {
+            Ok(room) => result.push(room),
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe |
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::UnexpectedEof) => {
+                if require_all {
+                    return Err(io::Error::other("a session is not responding, shutdown unconfirmed"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    result.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(result)
+}

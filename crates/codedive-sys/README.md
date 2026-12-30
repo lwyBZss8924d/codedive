@@ -20,7 +20,9 @@ The repository's external dialect checks also build a temporary control with rus
 
 ## Use the interface
 
-Call `codedive_sys::monitor_entry()` at program startup, before parsing public commands. Exit immediately on `Ok(true)`. Propagate errors. This private mode reuses the same binary via `/proc/self/exe` so a package upgrade does not change the code a running instance launches. There is one short-lived supervisor process for each command. It receives a bounded request from the parent on an inherited Unix socket. It checks peer identity and keeps the control channel out of the command.
+Call `codedive_sys::monitor_entry()` at program startup, before parsing public commands. Exit immediately on `Ok(true)`. Propagate errors. Both service and monitor starts execute `/proc/<launcher-pid>/exe` using the launching process's numeric PID. This keeps the running version even after an atomic package upgrade or deletion of its install folder. There is one short-lived supervisor process for each command. It receives a bounded request from the parent on an inherited Unix socket. It checks peer identity and keeps the control channel out of the command.
+
+Long-lived services run as direct children in their own process groups. Each reports readiness or a startup diagnostic on a private pipe. The launcher tracks exits with a pidfd or a nonblocking wait for that PID. Closing the pipe or losing the launcher does not cancel a service. Session ownership and shutdown belong to the session protocol.
 
 Use `Child::start` with an absolute executable, an absolute working directory, explicit UTF-8 arguments and a complete environment. No shell expansion or PATH search occurs. This API executes programs with the caller's privileges. An upper layer must decide which programs, environment variables, directories, and budgets to authorize. Process groups contain cooperative workloads. A program that deliberately moves to a different group can outlive group cleanup. Use a separate execution sandbox for untrusted workloads.
 

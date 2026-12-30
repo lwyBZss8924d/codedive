@@ -92,6 +92,30 @@ The first output line gives the session ID, process ID and local Unix socket. In
 
 The socket serves at most 64 clients and accepts UTF-8 JSON lines up to 128 KiB including the line feed. A partial line expires after 10 seconds from its first byte. Set `--message-timeout-ms` to 1 through 60000 to change that deadline. Keep the directory private. Other processes running as the same user can access this chat.
 
+## Manage several live chats
+
+Start the session manager in one terminal. This example uses an OpenAI-compatible HTTP server on port 8080. Replace `example-model` with its model ID. Use the same private directory in both terminals.
+
+```sh
+export CODEDIVE_HOME="$HOME/.codedive"
+codedive serve --local 8080 --model example-model
+```
+
+From another terminal, open a chat and get its socket.
+
+```sh
+export CODEDIVE_HOME="$HOME/.codedive"
+codedive open --json
+codedive list --json
+```
+
+`open` returns `activeSessionId`, `socket` and `pid`. Connect a client to that socket using the JSON lines protocol above. `list` returns the manager PID and an array named `sessions`. Each live session runs in a separate process. A print command can run at the same time. Only one process may write a given chat.
+
+* To reconnect, use `codedive open --resume ID --json`. If that chat is no longer live, the manager starts it from the saved transcript. If a reply to `open` is lost, check `list` before starting another chat.
+* Use `codedive stop ID` to stop one chat or `codedive shutdown --force` to end all live chats in the directory and stop the manager. Wait for saved completions first. These commands can interrupt an active turn and discard queued input. They leave the saved files in place.
+* The default management socket is `$CODEDIVE_HOME/door.sock`. Use `--socket /absolute/private/path` before the command to choose another socket for all clients. Only use a directory you control. Keep the same state directory for a given socket.
+* A client can start a missing manager automatically. For this mode, set up a local model in the provider files first. Command-line settings from an earlier manager are lost after a restart. Existing session processes survive the manager and appear again in `list`. An unresponsive chat may be absent until it responds.
+
 ## Build and test
 
 Use Linux x86-64 with AVX2, GCC, Git and Bazelisk installed as `bazel`. Prepare the [pinned Rattle checkout](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle) following its bootstrap instructions. Set `RATTLE_ROOT` to the repository root containing the `rattle/` directory. The repository helper checks this revision against [MODULE.bazel](MODULE.bazel).
@@ -118,9 +142,10 @@ bun crates/codedive-cli/probe/durability.ts "$bin"
 bun crates/codedive-cli/probe/context.ts "$bin" --extended
 bun crates/codedive-cli/probe/events.ts "$bin" --extended
 bun crates/codedive-cli/probe/queue.ts "$bin" --extended
+bun crates/codedive-cli/probe/coexist.ts "$bin"
 ```
 
-The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget` inside an isolated container. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).
+Run the manager crash probes inside a disposable Linux container with an init process, a private PID namespace and read-only `/sys`. Use `bun crates/codedive-cli/probe/door.ts "$bin" --extended` and `bun crates/codedive-cli/probe/restart.ts "$bin"`. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).
 
 To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.
 
