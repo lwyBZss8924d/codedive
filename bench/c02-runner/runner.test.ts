@@ -45,7 +45,63 @@ const chatBill = { choices: [], usage: { prompt_tokens: 9, completion_tokens: 0 
 const generation = { choices: [{ delta: { content: "late" } }], usage: null };
 const completed = { type: "response.completed", response: { status: "completed", usage: responseUsage } };
 
-test.concurrent("Chat SSE requires a final empty-choices usage chunk before DONE", async () => {
+const capRates = { ...tariff, maxInputTokens: 1_050_000, maxOutputTokens: 8_000,
+    inputMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 10_000_000 };
+
+function fullReservation() {
+    const body = { model: "fixture", stream: true, max_completion_tokens: 8_000, stream_options: { include_usage: true }, input: "" };
+    body.input = "x".repeat(168_000 - JSON.stringify(body).length);
+    return body;
+}
+
+function chatFrame(prompt_tokens: number, completion_tokens: number, ending: string) {
+    return "data: " + JSON.stringify({ choices: [], usage: { prompt_tokens, completion_tokens } }) + ending;
+}
+
+test("provisional Chat overruns violate the reservation before DONE or timeout", async () => {
+    for (const ending of ["\n\n", "\r\n\r\n", "\r\r"]) {
+        for (const [input, output, done] of [
+            [168_000, 8_000, false], [168_001, 8_000, false], [168_000, 8_001, false],
+            [168_001, 1, false], [1, 8_001, false], [168_000, 8_001, true],
+        ] as const) {
+            let size = 0;
+            const mock = upstreamMock(async req => {
+                size = (await req.bytes()).length;
+                return eventStream(new ReadableStream({
+                    start(controller) {
+                        const tail = done ? "data: [DONE]" + ending : ": heartbeat\n\n";
+                        controller.enqueue(new TextEncoder().encode(chatFrame(input, output, ending) + tail));
+                        if (done) controller.close();
+                    },
+                }));
+            });
+            const relay = startRelay({ upstream: mock.url.origin, tariff: capRates, drainMs: 20 });
+            try {
+                const a = relay.openAttempt();
+                const reader = (await post(a.rootUrl + "/chat/completions", fullReservation())).body!.getReader();
+                expect(new TextDecoder().decode((await reader.read()).value)).toContain("usage");
+                expect(size).toBe(168_000);
+                const exceeded = input > 168_000 || output > 8_000;
+                expect(relay.violations.has("reservation exceeded")).toBe(exceeded);
+                if (!done) a.cutoff(true);
+                const result = await a.finish();
+                expect(result.violations).toEqual(exceeded ? ["reservation exceeded"] : []);
+                expect(result.relay.calls).toHaveLength(1);
+                const call = result.relay.calls[0]!;
+                expect(call.estimated === true).toBe(!done);
+                expect(call.inputTokens).toBe(Math.max(168_000, input));
+                expect(call.outputTokens).toBe(Math.max(8_000, output));
+                expect(call.costMicros).toBe(Math.max(500_000, Math.ceil(input * 2.5 + output * 10)));
+                await reader.cancel();
+            } finally {
+                await relay.stop();
+                await mock.stop(true);
+            }
+        }
+    }
+}, 10_000);
+
+test("Chat SSE requires a final empty-choices usage chunk before DONE", async () => {
     for (const [valid, events] of [
         [true, [generation, { choices: [], usage: chatUsage }]],
         [false, [chatBill, generation]], [false, [chatBill, chatBill]],
@@ -69,7 +125,7 @@ test.concurrent("Chat SSE requires a final empty-choices usage chunk before DONE
     }
 });
 
-test.concurrent("EOF discards unterminated Chat and Responses SSE data", async () => {
+test("EOF discards unterminated Chat and Responses SSE data", async () => {
     for (const chat of [false, true]) for (const suffix of ["", "\n", "\r\n", "\r"]) {
         const mock = upstreamMock(() => eventStream(": heartbeat\r\n\r\ndata: " +
             JSON.stringify(chat ? chatBill : completed) + suffix));
@@ -88,7 +144,7 @@ test.concurrent("EOF discards unterminated Chat and Responses SSE data", async (
     }
 });
 
-test.concurrent("SSE accepts mixed line endings and flushes a final standalone CR", async () => {
+test("SSE accepts mixed line endings and flushes a final standalone CR", async () => {
     for (const sep of ["\r\r", "\r\n\r", "\n\r", "\r\n\n", "\r\r\n"]) {
         const mock = upstreamMock(req => eventStream(req.url.endsWith("completions")
             ? "data: " + JSON.stringify(chatBill) + sep + "data: [DONE]" + sep
@@ -110,7 +166,7 @@ test.concurrent("SSE accepts mixed line endings and flushes a final standalone C
     }
 });
 
-test.concurrent("unfinished lines and data events after DONE invalidate the Chat bill", async () => {
+test("unfinished lines and data events after DONE invalidate the Chat bill", async () => {
     for (const tail of [": comment", ": heartbeat\r", " ", "data:", "data: [DONE]\r", "data: {}\r\r", "data:\n\n", "data\r\r"]) {
         const mock = upstreamMock(() => eventStream("data: " + JSON.stringify(chatBill) + "\n\ndata: [DONE]\n\n" + tail));
         const relay = startRelay({ upstream: mock.url.origin, tariff });
@@ -128,7 +184,7 @@ test.concurrent("unfinished lines and data events after DONE invalidate the Chat
     }
 });
 
-test.concurrent("a CR heartbeat cannot hide post-usage text or leak an unverified frame", async () => {
+test("a CR heartbeat cannot hide post-usage text or leak an unverified frame", async () => {
     for (const end of ["\n\n", "\r\n\r\n", "\r\r"]) {
         const release = Promise.withResolvers<void>();
         const mock = upstreamMock(() => eventStream(new ReadableStream({
@@ -161,7 +217,7 @@ test.concurrent("a CR heartbeat cannot hide post-usage text or leak an unverifie
     }
 });
 
-test.concurrent("Chat usage stays provisional until DONE on timeout drain and clean EOF", async () => {
+test("Chat usage stays provisional until DONE on timeout drain and clean EOF", async () => {
     for (const mode of ["silent", "usage", "done", "eof", "malformed"]) {
         const mock = upstreamMock(() => eventStream(new ReadableStream({
             start(controller) {
@@ -199,7 +255,7 @@ test.concurrent("Chat usage stays provisional until DONE on timeout drain and cl
     }
 });
 
-test.concurrent("a Chat bill stays provisional across network reads and a split CRLF delimiter", async () => {
+test("a Chat bill stays provisional across network reads and a split CRLF delimiter", async () => {
     const release = Promise.withResolvers<void>();
     const mock = upstreamMock(() => eventStream(new ReadableStream({
         async start(controller) {
@@ -226,7 +282,7 @@ test.concurrent("a Chat bill stays provisional across network reads and a split 
     }
 });
 
-test.concurrent("held-open malformed terminal events cannot turn into timeout estimates", async () => {
+test("held-open malformed terminal events cannot turn into timeout estimates", async () => {
     for (const frame of [
         ...["completed", "incomplete", "failed", "cancelled"].map(status =>
             "data: " + JSON.stringify({ type: "response." + status, response: { status } })),
@@ -264,7 +320,7 @@ test.concurrent("held-open malformed terminal events cannot turn into timeout es
     }
 }, 15_000);
 
-test.concurrent("only consistent terminal Responses evidence releases a full reservation", async () => {
+test("only consistent terminal Responses evidence releases a full reservation", async () => {
     for (const stream of [false, true]) {
         for (const status of ["completed", "in_progress", "queued", "unknown", undefined, "failed"]) {
             const response = { status, usage: responseUsage };
@@ -294,7 +350,7 @@ test.concurrent("only consistent terminal Responses evidence releases a full res
     }
 });
 
-test.concurrent("a stream cannot restart after terminal settlement", async () => {
+test("a stream cannot restart after terminal settlement", async () => {
     const mock = upstreamMock(() => sse({ type: "response.completed",
         response: { status: "completed", usage: responseUsage } }, { type: "response.in_progress" }));
     const relay = startRelay({ upstream: mock.url.origin, tariff });
@@ -311,7 +367,7 @@ test.concurrent("a stream cannot restart after terminal settlement", async () =>
     }
 });
 
-test.concurrent("reasoning must be a safe subset of output across both routes and encodings", async () => {
+test("reasoning must be a safe subset of output across both routes and encodings", async () => {
     for (const chat of [false, true]) for (const stream of [false, true]) {
         for (const reasoning_tokens of [0, 5, -1, 1.5, 25, "2", null, {}, Number.MAX_SAFE_INTEGER + 1]) {
             const usage = chat ? { ...chatUsage, completion_tokens_details: { reasoning_tokens } }
@@ -362,14 +418,16 @@ afterAll(async () => {
 });
 
 // Faults require control over the exact export or an intentionally unfinished request.
-function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "metadata") {
+function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "metadata" | "overrun") {
     return [process.execPath, "-e", `
         import { env } from "node:process";
         const mode = process.argv[1];
         let fault;
         if (mode !== "unmetered") {
-            const response = await fetch(env.OPENAI_BASE_URL + "/responses", {
-                method: "POST", body: JSON.stringify({ model: "fixture", stream: mode === "pending" }) });
+            const chat = mode === "overrun";
+            const body = chat ? (${fullReservation.toString()})() : { model: "fixture", stream: mode === "pending" };
+            const response = await fetch(env.OPENAI_BASE_URL + (chat ? "/chat/completions" : "/responses"), {
+                method: "POST", body: JSON.stringify(body) });
             if (mode === "pending") await response.body.getReader().read();
             else if (mode === "metadata") fault = (await response.json()).id;
             else await response.text();
@@ -380,6 +438,8 @@ function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "me
             session_id: env.CODEDIVE_ATTEMPT_ID, agent: { name: "mock", version: "1" }, steps: [step] };
         if (mode === "malformed") step.observation = { results: [42] };
         if (mode === "metadata") {
+            step.message = fault === "high" ? "😃".slice(0, 1) : fault === "low" ? "😃".slice(1) : "😃";
+            if (fault === "deep") for (let i = 0; i < 210; i++) doc.extra = { child: doc.extra };
             doc.subagent_trajectories = [{ ...doc, trajectory_id: "child", steps: [{ ...step }] }];
             const ref = { trajectory_id: "child", extra: { subagent_type: "worker" } };
             step.tool_calls = [{ tool_call_id: "fork", function_name: "spawn", arguments: {}, extra: {} }];
@@ -387,12 +447,18 @@ function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "me
             if (fault === "observation-extra") step.observation.extra = {};
             if (fault === "reference-type") ref.subagent_type = "worker";
         }
-        const trajectory = JSON.stringify(doc);
+        const trajectory = (fault === "bom" ? "\\ufeff" : "") + JSON.stringify(doc);
         await Bun.write("trajectory.json", trajectory);
         await Bun.write("result.json", JSON.stringify({ outcome: mode === "pending" ? "fail" : "pass",
             trajectorySha256: new Bun.CryptoHasher("sha256").update(trajectory).digest("hex") }));
         process.exit(0);
     `, mode];
+}
+
+// Use the native adapter until the last task needs byte-level control over the export or request.
+function lastTaskCommand(mode: "metadata" | "overrun") {
+    return ["sh", "-c", 'if [ "$1" = pilot-11 ]; then shift 3; exec "$@"; fi; exec "$3" responses 1 "$2" "$1"',
+        "probe", "{taskId}", "{stratum}", join(buildDir, "adapter"), ...faultCommand(mode)];
 }
 
 function config(role: RunRole, upstream: string): RunConfig {
@@ -411,7 +477,7 @@ function approve(pilotRun: string, primary: RunManifest, replay: RunManifest): H
     return { pilotRun, budgetApproval, trustedBudgetApprovalSha256: sha256(budgetApproval) };
 }
 
-test.concurrent("CLI runs a disjoint replay bound to exact primary bytes and the gate rejects a copied call ID", async () => {
+test("CLI runs a disjoint replay bound to exact primary bytes and the gate rejects a copied call ID", async () => {
     const mock = upstreamMock();
     const dir = await mkdtemp(join(tmpdir(), "c02-cli-"));
     try {
@@ -501,7 +567,7 @@ test.concurrent("CLI runs a disjoint replay bound to exact primary bytes and the
     }
 }, 180_000);
 
-test.concurrent("header and URL routing share exact cached and reasoning accounting with per-call rounding", async () => {
+test("header and URL routing share exact cached and reasoning accounting with per-call rounding", async () => {
     const marker = crypto.randomUUID();
     env.C02_MOCK_UPSTREAM = marker;
     let authenticated = 0;
@@ -536,7 +602,7 @@ test.concurrent("header and URL routing share exact cached and reasoning account
 });
 
 for (const cap of ["tokens", "costMicros"] as const) {
-    test.concurrent("reserves parallel work before dispatch and refuses new calls at the " + cap + " cap", async () => {
+    test("reserves parallel work before dispatch and refuses new calls at the " + cap + " cap", async () => {
         let count = 0;
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
@@ -576,7 +642,7 @@ for (const cap of ["tokens", "costMicros"] as const) {
     });
 }
 
-test.concurrent("SSE reaches the client before completion and canceled child usage still settles", async () => {
+test("SSE reaches the client before completion and canceled child usage still settles", async () => {
     const release = Promise.withResolvers<void>();
     const mock = upstreamMock(() => new Response(new ReadableStream({
         async start(controller) {
@@ -610,7 +676,7 @@ test.concurrent("SSE reaches the client before completion and canceled child usa
     }
 });
 
-test.concurrent("unavailable, inconsistent and over-reservation receipts block scoring without dropping paid usage", async () => {
+test("unavailable, inconsistent and over-reservation receipts block scoring without dropping paid usage", async () => {
     for (const usage of [undefined, { ...responseUsage, total_tokens: 23 },
         { ...responseUsage, input_tokens_details: { cached_tokens: 13 } }, { input_tokens: 101, output_tokens: 1 }]) {
         const mock = upstreamMock(() => Response.json({ status: "completed", usage }));
@@ -631,7 +697,7 @@ test.concurrent("unavailable, inconsistent and over-reservation receipts block s
 const slot = { stage: "pilot", runId: "fixture", taskId: "controller", stratum: "harbor",
     seed: 1, arm: "on", environmentId: "fixture" } as const;
 
-test.concurrent("cutoff aborts an outstanding JSON request without mislabeling another attempt", async () => {
+test("cutoff aborts an outstanding JSON request without mislabeling another attempt", async () => {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const mock = upstreamMock(async () => {
@@ -659,7 +725,7 @@ test.concurrent("cutoff aborts an outstanding JSON request without mislabeling a
     }
 });
 
-test.concurrent("an open provider stream at adapter exit cannot earn cleanup-only proof", async () => {
+test("an open provider stream at adapter exit cannot earn cleanup-only proof", async () => {
     const canceled = Promise.withResolvers<void>();
     const mock = upstreamMock(() => new Response(new ReadableStream({
         start(controller) {
@@ -683,8 +749,63 @@ test.concurrent("an open provider stream at adapter exit cannot earn cleanup-onl
     }
 }, 10_000);
 
-test.concurrent("CLI withholds all 48 pilot slots on invalid ATIF, duplicate billing, truncated SSE or late generation", async () => {
+async function pilotCLI(plan: RunConfig, shortDeadline = false) {
+    const file = join(buildDir, "pilot.json");
+    await Bun.write(file, JSON.stringify(plan));
+    const args = [process.execPath];
+    if (shortDeadline) {
+        // Shorten only the controller and meter timers in this CLI subprocess.
+        const preload = join(buildDir, "deadline.js");
+        await Bun.write(preload, `
+            const timer = globalThis.setTimeout;
+            globalThis.setTimeout = (fn, ms, ...args) => timer(fn, ms >= 590000 && ms <= 600000 ? 800 : ms, ...args);
+        `);
+        args.push("--preload", preload);
+    }
+    const cli = Bun.spawn([...args, join(import.meta.dir, "cli.ts"), file], { stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+    const [exit, out, err] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
+    const rows = err.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line)).filter(row => row.observation);
+    expect(rows).toHaveLength(48);
+    expect(rows.slice(0, 47).every(row => row.observation.outcome === "pass")).toBe(true);
+    return { exit, out, err, last: rows[47] };
+}
+
+test("slot 48 cannot hide provisional Chat overruns in a timeout estimate", async () => {
+    for (const ending of ["\n\n", "\r\n\r\n", "\r\r"]) for (const [input, output] of [
+        [168_001, 8_000], [168_000, 8_001],
+    ] as const) {
+        let calls = 0, size = 0;
+        const mock = upstreamMock(async req => {
+            size = (await req.bytes()).length;
+            if (++calls < 48) return req.url.endsWith("completions") ? sse({ choices: [], usage: chatUsage }) : sse(completed);
+            return eventStream(new ReadableStream({
+                start(controller) { controller.enqueue(new TextEncoder().encode(chatFrame(input, output, ending))); },
+            }));
+        });
+        try {
+            const plan = config("diagnostic", mock.url.origin);
+            plan.relay = { ...plan.relay, tariff: capRates, drainMs: 100 };
+            plan.manifest.relayPolicySha256 = policySha256(capRates);
+            for (const arm of ARMS) plan.commands[arm] = lastTaskCommand("overrun");
+            const { exit, out, last } = await pilotCLI(plan, true);
+            expect(calls).toBe(48);
+            expect(size).toBe(168_000);
+            expect(last.audit.cutoff).toBe(true);
+            expect(last.audit.violations).toContain("reservation exceeded");
+            expect(last.observation.outcome).toBe("error");
+            expect(last.observation.relay.calls).toMatchObject([{ inputTokens: input, outputTokens: output,
+                estimated: true, costMicros: input > 168_000 ? 500_003 : 500_010 }]);
+            expect(exit).toBe(2);
+            expect(out).toBe("");
+        } finally {
+            await mock.stop(true);
+        }
+    }
+}, 30_000);
+
+test("CLI verifies all 48 pilot slots and withholds scores for invalid ATIF or SSE", async () => {
     for (const [route, fault] of [
+        ["metadata", "unicode"], ["metadata", "high"], ["metadata", "low"], ["metadata", "bom"], ["metadata", "deep"],
         ["metadata", "observation-extra"], ["metadata", "reference-type"],
         ["responses", "invalid-user"], ["responses", "duplicate"], ["responses", "truncated"],
         ["chat", "truncated"], ["chat", "generation"], ["chat", "cr-generation"],
@@ -704,38 +825,37 @@ test.concurrent("CLI withholds all 48 pilot slots on invalid ATIF, duplicate bil
             if (fault === "missing-done") return eventStream("data: " + JSON.stringify(chatBill) + "\n\n");
             return eventStream("data: " + JSON.stringify(event) + (fault === "truncated-cr" ? "\r" : ""));
         });
-        const dir = await mkdtemp(join(tmpdir(), "c02-refusal-"));
         try {
-            const file = join(dir, "plan.json");
             const plan = config("diagnostic", mock.url.origin);
-            for (const arm of ARMS) plan.commands[arm] = route === "metadata" ? faultCommand(route)
+            for (const arm of ARMS) plan.commands[arm] = fault === "unicode" ? faultCommand("metadata")
+                : route === "metadata" ? lastTaskCommand(route)
                 : [join(buildDir, "adapter"), route, "1", "{stratum}", "{taskId}"];
-            await Bun.write(file, JSON.stringify(plan));
-            const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file], { stdout: "pipe", stderr: "pipe" });
-            const [exit, out, err] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
+            const { exit, out, err, last } = await pilotCLI(plan);
             expect(calls).toBe(48);
+            if (fault === "unicode") {
+                expect(exit).toBe(0);
+                expect(last.observation.outcome).toBe("pass");
+                expect(measureThresholds(JSON.parse(out)).pilotComplete).toBe(true);
+                continue;
+            }
             expect(out).toBe("");
             expect(exit).toBe(2);
             expect(err).toContain("Run refused or incomplete");
             expect(err).not.toContain("Unhandled");
-            const rows = err.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
-            expect(rows).toHaveLength(48);
-            expect(rows.slice(0, 47).every(row => row.observation.outcome === "pass")).toBe(true);
-            expect(rows[47].observation.outcome).toBe("error");
-            expect(rows[47].observation.postCutoffWork).toBeUndefined();
-            expect(rows[47].audit.exitCode).toBe(0);
+            expect(last.observation.outcome).toBe("error");
+            expect(last.observation.postCutoffWork).toBeUndefined();
+            expect(last.audit.exitCode).toBe(0);
             const invalidAtif = route === "metadata" || fault === "invalid-user";
-            if (!invalidAtif) expect(rows[47].audit.trajectory.steps).toBe(1);
-            expect(rows[47].audit.violations).toContain(invalidAtif
+            if (!invalidAtif) expect(last.audit.trajectory.steps).toBe(1);
+            expect(last.audit.violations).toContain(invalidAtif
                 ? "invalid trajectory or adapter result" : "incomplete provider stream");
         } finally {
             await mock.stop(true);
-            await rm(dir, { recursive: true, force: true });
         }
     }
 }, 45_000);
 
-test.concurrent("verified late fail and error retain their outcomes and only receipt lag is exempt", async () => {
+test("verified late fail and error retain their outcomes and only receipt lag is exempt", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     const timeoutMs = 500;
@@ -785,7 +905,7 @@ test.concurrent("verified late fail and error retain their outcomes and only rec
     }
 }, 60_000);
 
-test.concurrent("controller kills a TERM-resistant grandchild after leader exit and reports actual cleanup lag", async () => {
+test("controller kills a TERM-resistant grandchild after leader exit and reports actual cleanup lag", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     try {
@@ -811,14 +931,14 @@ test.concurrent("controller kills a TERM-resistant grandchild after leader exit 
     }
 });
 
-test.concurrent("only an entirely defunct process group can survive the final shutdown probe", () => {
+test("only an entirely defunct process group can survive the final shutdown probe", () => {
     expect(zombiesOnly(42, "  42 Z\n  42 Z+\n  420 S\n")).toBe(true);
     for (const snapshot of ["42 Z\n42 S", "42 D", "42 T", "42 R", "42", "420 Z", ""]) {
         expect(zombiesOnly(42, snapshot)).toBe(false);
     }
 });
 
-test.concurrent("the shutdown probe recognizes a real unreaped group leader", async () => {
+test("the shutdown probe recognizes a real unreaped group leader", async () => {
     const parent = Bun.spawn([join(buildDir, "adapter"), "zombie"], { stdin: "pipe", stdout: "pipe" });
     try {
         const pid = Number(new TextDecoder().decode((await parent.stdout.getReader().read()).value));
@@ -869,7 +989,52 @@ test("a 410 in the TERM handler stays unbilled across a denied shutdown probe", 
     }
 });
 
-test.concurrent("ATIF binds the entire embedded tree to the attempt, ordered steps, digest and cutoff", () => {
+test("ATIF checks exact UTF-8 bytes and all Unicode keys and values before duplicate fields collapse", () => {
+    const now = Date.now();
+    const attemptId = "unicode";
+    const step = { step_id: 1, source: "agent", timestamp: new Date(now).toISOString(), message: "😃" };
+    const doc = { schema_version: "ATIF-v1.8", trajectory_id: "root", session_id: attemptId,
+        agent: { name: "mock", version: "1" }, steps: [step] };
+    const json = JSON.stringify(doc);
+    const encoder = new TextEncoder();
+    function verify(bytes: string | Uint8Array) {
+        return verifyTrajectory(bytes, { startedAtMs: now, cutoffMs: now, attemptId, requireChild: false,
+            contentSha256: sha256(bytes) });
+    }
+    function reject(text: string) {
+        expect(() => verify(encoder.encode(text))).toThrow();
+        expect(() => verify(text)).toThrow();
+    }
+    const extra = (fields: string) => json.slice(0, -1) + ',"extra":{' + fields + '}}';
+    expect(verify(encoder.encode(json)).steps).toBe(1);
+    expect(verify(json.replace("😃", "\\ud83d\\ude03")).steps).toBe(1);
+    expect(verify(extra('"😃":["\\\\ud800","\\ufeff"],"x":-0,"x":18446744073709551616')).steps).toBe(1);
+    reject("\ufeff" + json);
+    reject(json + "!");
+    expect(() => verify(Uint8Array.from([0xed, 0xa0, 0x80]))).toThrow();
+    for (const half of ["😃".slice(0, 1), "😃".slice(1)]) {
+        const escaped = JSON.stringify(half);
+        reject(json.replace('"😃"', escaped));
+        reject(extra(escaped + ':{"key":1}'));
+        reject(extra('"x":[{"key":' + escaped + '}]'));
+        reject(extra('"x":' + escaped + ',"\\u0078":0'));
+        reject(JSON.stringify({ ...doc, agent: { ...doc.agent, tool_definitions: [{ name: half }] } }));
+        reject(JSON.stringify({ ...doc, steps: [{ ...step, tool_calls: [
+            { tool_call_id: "a", function_name: "f", arguments: { nested: [half] } }] }] }));
+        expect(() => verify(json.replace("😃", half))).toThrow();
+    }
+    const nested = (n: number) => '"x":' + "[".repeat(n) + "0" + "]".repeat(n);
+    expect(verify(extra(nested(126))).steps).toBe(1); // Root and extra count toward 128.
+    reject(extra(nested(127)));
+    reject(extra(nested(210) + ',"x":0'));
+    expect(verify(extra('"text":' + JSON.stringify('"{[\\'.repeat(210)))).steps).toBe(1);
+    expect(verify(extra('"x":' + "9".repeat(4_300))).steps).toBe(1);
+    reject(extra('"x":' + "9".repeat(4_301)));
+    reject(extra('"x":NaN'));
+    reject(extra('"x":Infinity'));
+});
+
+test("ATIF binds the entire embedded tree to the attempt, ordered steps, digest and cutoff", () => {
     const attemptId = crypto.randomUUID();
     const now = Date.now();
     const step = { step_id: 1, timestamp: new Date(now).toISOString(), source: "agent", message: "fixture" };
@@ -900,7 +1065,7 @@ test.concurrent("ATIF binds the entire embedded tree to the attempt, ordered ste
     }
 });
 
-test.concurrent("ATIF text results and deterministic dispatch must be structurally consistent", () => {
+test("ATIF text results and deterministic dispatch must be structurally consistent", () => {
     const now = Date.now();
     const attemptId = crypto.randomUUID();
     function verify(extra: object) {
@@ -920,7 +1085,7 @@ test.concurrent("ATIF text results and deterministic dispatch must be structural
     }
 });
 
-test.concurrent("ATIF checks source-specific fields, optional objects and metrics throughout the tree", () => {
+test("ATIF checks source-specific fields, optional objects and metrics throughout the tree", () => {
     const now = Date.now();
     const attemptId = crypto.randomUUID();
     const step = { step_id: 1, timestamp: new Date(now).toISOString(), source: "agent", message: "" };
@@ -987,7 +1152,7 @@ test.concurrent("ATIF checks source-specific fields, optional objects and metric
     }
 });
 
-test.concurrent("preflight rejects wrong cohort, tariff drift, absent evidence and forged approval before dispatch", async () => {
+test("preflight rejects wrong cohort, tariff drift, absent evidence and forged approval before dispatch", async () => {
     const mock = upstreamMock();
     try {
         const pilot = config("diagnostic", mock.url.origin);
@@ -1007,7 +1172,7 @@ test.concurrent("preflight rejects wrong cohort, tariff drift, absent evidence a
     }
 });
 
-test.concurrent("a missing provider receipt stops the matrix instead of emitting a zero-usage score", async () => {
+test("a missing provider receipt stops the matrix instead of emitting a zero-usage score", async () => {
     const mock = upstreamMock(() => Response.json({}));
     const attempts: string[] = [];
     try {
@@ -1021,7 +1186,7 @@ test.concurrent("a missing provider receipt stops the matrix instead of emitting
     }
 });
 
-test.concurrent("a digest-matched late trajectory blocks the run even when the adapter claims success", async () => {
+test("a digest-matched late trajectory blocks the run even when the adapter claims success", async () => {
     const mock = upstreamMock();
     const receipts: string[] = [];
     try {
@@ -1038,7 +1203,7 @@ test.concurrent("a digest-matched late trajectory blocks the run even when the a
     }
 });
 
-test.concurrent("a malformed export cannot support a pass or cutoff proof", async () => {
+test("a malformed export cannot support a pass or cutoff proof", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     try {
@@ -1052,7 +1217,7 @@ test.concurrent("a malformed export cannot support a pass or cutoff proof", asyn
     }
 });
 
-test.concurrent("crashes, missing exports and unmetered pass claims cannot earn credit", async () => {
+test("crashes, missing exports and unmetered pass claims cannot earn credit", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     try {
@@ -1068,7 +1233,7 @@ test.concurrent("crashes, missing exports and unmetered pass claims cannot earn 
     }
 });
 
-test.concurrent("provider HTTP errors are forwarded byte-for-byte and do not poison the next call", async () => {
+test("provider HTTP errors are forwarded byte-for-byte and do not poison the next call", async () => {
     const statuses = [429, 500, 502, 503];
     const replies = ["rate limited", '{"error":"busy"}\n', "gateway", '{"usage":{"output_tokens":0}}'];
     let i = 0;
@@ -1095,7 +1260,7 @@ test.concurrent("provider HTTP errors are forwarded byte-for-byte and do not poi
     }
 });
 
-test.concurrent("a pre-admitted timeout call drains to its actual terminal bill", async () => {
+test("a pre-admitted timeout call drains to its actual terminal bill", async () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const mock = upstreamMock(async () => {
@@ -1123,7 +1288,7 @@ test.concurrent("a pre-admitted timeout call drains to its actual terminal bill"
     }
 });
 
-test.concurrent("a silent provider at the actual controller deadline consumes the full reservation once", async () => {
+test("a silent provider at the actual controller deadline consumes the full reservation once", async () => {
     const release = Promise.withResolvers<void>();
     let bytes = 0;
     const mock = upstreamMock(async req => {
@@ -1153,7 +1318,7 @@ test.concurrent("a silent provider at the actual controller deadline consumes th
     }
 }, 10_000);
 
-test.concurrent.each(["LF", "CR"])("a malformed %s terminal during controller drain makes the timeout an error", async ending => {
+test.each(["LF", "CR"])("a malformed %s terminal during controller drain makes the timeout an error", async ending => {
     const release = Promise.withResolvers<void>();
     const mock = upstreamMock(() => new Response(new ReadableStream({
         async start(controller) {
@@ -1182,7 +1347,7 @@ test.concurrent.each(["LF", "CR"])("a malformed %s terminal during controller dr
     }
 }, 10_000);
 
-test.concurrent("all output fields clamp to the common ceiling and malformed ceilings never dispatch", async () => {
+test("all output fields clamp to the common ceiling and malformed ceilings never dispatch", async () => {
     const bodies: any[] = [];
     const mock = upstreamMock(async req => {
         bodies.push(await req.json());
@@ -1213,7 +1378,7 @@ test.concurrent("all output fields clamp to the common ceiling and malformed cei
 const primeRates = { model: tariff.model, maxInputTokens: 1_050_000, inputMicrosPerMillion: 2_000_000,
     cachedMicrosPerMillion: 100_000, cacheWriteMicrosPerMillion: 2_500_000, outputMicrosPerMillion: 10_000_000 };
 
-test.concurrent("four 48 KB Prime calls overlap with a pinned synthetic input bound and 8000 output clamp", async () => {
+test("four 48 KB Prime calls overlap with a pinned synthetic input bound and 8000 output clamp", async () => {
     const release = Promise.withResolvers<void>();
     const four = Promise.withResolvers<void>();
     const seen: number[] = [];
@@ -1245,7 +1410,7 @@ test.concurrent("four 48 KB Prime calls overlap with a pinned synthetic input bo
     }
 }, 10_000);
 
-test.concurrent("sibling reservations wake a queued child on settlement or refuse it on cutoff", async () => {
+test("sibling reservations wake a queued child on settlement or refuse it on cutoff", async () => {
     for (const stop of [false, true]) {
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
@@ -1285,7 +1450,7 @@ test.concurrent("sibling reservations wake a queued child on settlement or refus
     }
 }, 10_000);
 
-test.concurrent("cache writes use their own rate and cannot overlap cached input", async () => {
+test("cache writes use their own rate and cannot overlap cached input", async () => {
     const rates = { ...tariff, cacheWriteMicrosPerMillion: 2_500_000 };
     expect(policySha256(rates)).not.toBe(policySha256(tariff));
     for (const count of [4, 7, -1, 1.5]) {
@@ -1313,7 +1478,7 @@ test.concurrent("cache writes use their own rate and cannot overlap cached input
     }
 });
 
-test.concurrent("prepare and verify share the workspace but cannot consume run time or override an agent failure", async () => {
+test("prepare and verify share the workspace but cannot consume run time or override an agent failure", async () => {
     const mock = upstreamMock();
     const relay = startRelay({ upstream: mock.url.origin, tariff });
     const run = [join(buildDir, "adapter"), "prime", "1", "harbor", "pilot-phases"];
@@ -1347,7 +1512,7 @@ test.concurrent("prepare and verify share the workspace but cannot consume run t
     }
 }, 15_000);
 
-test.concurrent("resume skips durable slots including provider failures and rejects mismatches before dispatch", async () => {
+test("resume skips durable slots including provider failures and rejects mismatches before dispatch", async () => {
     let calls = 0;
     const mock = upstreamMock(req => {
         if (++calls === 1) return Response.json({ error: "busy" }, { status: 429 });
@@ -1401,7 +1566,7 @@ test.concurrent("resume skips durable slots including provider failures and reje
     }
 }, 30_000);
 
-test.concurrent("resume pins launch-relative adapters, executable bytes, PATH and every phase before restore", async () => {
+test("resume pins launch-relative adapters, executable bytes, PATH and every phase before restore", async () => {
     let calls = 0;
     const mock = upstreamMock(() => {
         calls++;
@@ -1488,7 +1653,7 @@ test.concurrent("resume pins launch-relative adapters, executable bytes, PATH an
     }
 }, 30_000);
 
-test.concurrent("a timeout drain estimates a transport reset but rejects malformed completed replies", async () => {
+test("a timeout drain estimates a transport reset but rejects malformed completed replies", async () => {
     for (const reset of [true, false]) {
         const ready = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
@@ -1529,7 +1694,7 @@ test.concurrent("a timeout drain estimates a transport reset but rejects malform
     }
 }, 10_000);
 
-test.concurrent("generated output in an HTTP error cannot become a free failed receipt", async () => {
+test("generated output in an HTTP error cannot become a free failed receipt", async () => {
     for (const body of [
         JSON.stringify({ usage: { output_tokens: 0 }, response: { usage: { output_tokens: 1 } } }),
         'data: {"type":"response.output_text.delta","delta":"generated"}\n\n',
@@ -1550,7 +1715,7 @@ test.concurrent("generated output in an HTTP error cannot become a free failed r
     }
 });
 
-test.concurrent("a journaled invalid bill cannot be silently retried", async () => {
+test("a journaled invalid bill cannot be silently retried", async () => {
     let count = 0;
     const mock = upstreamMock(() => { count++; return Response.json({}); });
     const dir = await mkdtemp(join(tmpdir(), "c02-invalid-"));

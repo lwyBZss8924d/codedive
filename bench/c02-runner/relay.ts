@@ -271,6 +271,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             const done = Promise.withResolvers<void>();
             entry.dispatched++;
             let bill: RelayCall | undefined;
+            let overrun: ReturnType<typeof receipt> | undefined;
             let readStream: ReturnType<typeof eventReader> | undefined;
             const parseBill = (event: any, eventType?: string): RelayCall => {
                 if (!chat && (!terminal.includes(event.status) ||
@@ -280,7 +281,13 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 const usage = event.usage;
                 if (usage == null) throw new Error("missing terminal usage");
                 if (bill) throw new Error("ambiguous usage");
-                return { scope, callId, ...receipt(usage, chat, tariff) };
+                const reported = receipt(usage, chat, tariff);
+                // Even provisional Chat usage can prove a breach before DONE.
+                if (reported.inputTokens > input || reported.outputTokens > output || reported.costMicros > cost) {
+                    overrun = reported;
+                    entry.violate("reservation exceeded");
+                }
+                return { scope, callId, ...reported };
             };
             const finish = (complete = false, expired = false) => {
                 if (!entry.pending.delete(done.promise)) return;
@@ -296,18 +303,19 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     }
                 }
                 if (!bill && expired && entry.timedOut) {
-                    bill = { scope, callId, inputTokens: input, cachedInputTokens: 0, outputTokens: output,
-                        costMicros: cost, estimated: true };
+                    bill = { scope, callId, cachedInputTokens: 0, estimated: true,
+                        inputTokens: Math.max(input, overrun?.inputTokens ?? 0),
+                        outputTokens: Math.max(output, overrun?.outputTokens ?? 0),
+                        costMicros: Math.max(cost, overrun?.costMicros ?? 0) };
                 }
                 if (bill) {
                     entry.calls.push(bill);
                     // Preserve known charges but never release an unsettled reservation.
-                    if (complete && !late && !entry.timedOut && !abort.signal.aborted) {
+                    if (complete && !overrun && !late && !entry.timedOut && !abort.signal.aborted) {
                         entry.stopped++;
                         entry.tokens += bill.inputTokens + bill.outputTokens - tokens;
                         entry.costMicros += bill.costMicros - cost;
                     }
-                    if (bill.inputTokens > input || bill.outputTokens > output) entry.violate("reservation exceeded");
                 } else {
                     entry.violate("missing provider usage");
                 }

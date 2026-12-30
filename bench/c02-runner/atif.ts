@@ -54,11 +54,33 @@ function metrics(value: any, final = false) {
 
 const agentOnly = ["model_name", "reasoning_content", "reasoning_effort", "tool_calls", "metrics", "llm_call_count"];
 
+function parseTrajectory(bytes: Uint8Array | string) {
+    const text = typeof bytes === "string" ? bytes : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (text.charCodeAt(0) === 0xfeff || !text.isWellFormed()) throw new Error("invalid ATIF encoding");
+    // Inspect every key and value before JSON.parse can discard overwritten members.
+    const tokens = /["{}[\]]|(\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+    let depth = 0, token;
+    while ((token = tokens.exec(text))) {
+        if (token[0] === '"') {
+            let end = tokens.lastIndex;
+            while (end < text.length && text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+            const quoted = text.slice(token.index, end + 1);
+            if (!JSON.parse(quoted).isWellFormed()) throw new Error("invalid ATIF Unicode");
+            tokens.lastIndex = end + 1;
+        } else if (token[0] === "{" || token[0] === "[") {
+            if (++depth > 128) throw new Error("ATIF nesting limit exceeded");
+        } else if (token[1]) {
+            if (token[1].length > 4_300) throw new Error("ATIF number out of range");
+        } else depth--;
+    }
+    return JSON.parse(text);
+}
+
 // The digest covers the entire embedded tree, including messages and tool results.
 export function verifyTrajectory(bytes: Uint8Array | string, window: Window) {
     const contentSha256 = sha256(bytes);
     if (contentSha256 !== window.contentSha256) throw new Error("ATIF content digest mismatch");
-    const root = JSON.parse(typeof bytes === "string" ? bytes : new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    const root = parseTrajectory(bytes);
     if (!nonempty(window.attemptId) || root.session_id !== window.attemptId ||
         !Number.isSafeInteger(window.startedAtMs) || !Number.isSafeInteger(window.cutoffMs) ||
         window.cutoffMs < window.startedAtMs) throw new Error("invalid ATIF session or window");
