@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use codedive_json::Document;
+use crate::{MAX_DELAY_MS, retry_after_ms};
+
+// The raw provider detail stays private until the route table can redact it.
+pub struct Failure {
+    pub(super) detail: String,
+    pub(super) status: Option<u16>,
+    pub(super) floor_ms: u64,
+    transient: bool,
+}
+
+fn permanent(code: &str, text: &str) -> bool {
+    let code = code.to_ascii_lowercase();
+    if matches!(code.as_str(),
+        "invalid_request_error" | "invalid_api_key" | "authentication_error" | "permission_denied" |
+        "quota_exceeded" | "quota_exhausted" | "insufficient_quota" | "servicequotaexceededexception" |
+        "insufficient_credits" | "insufficient_balance" | "billing_exhausted" | "usage_limit_reached" |
+        "usage_not_included" | "billing_hard_limit_reached" | "billing_not_active" | "payment_required" |
+        "content_filter" | "content_filter_error" | "content_policy_violation" |
+        "safety" | "safety_refusal" | "refusal" | "refused" | "blocked") {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    ["insufficient_quota", "insufficient quota", "exceeded your current quota", "quota exhausted",
+        "quota exceeded", "billing hard limit", "billing_hard_limit", "billing not active",
+        "billing exhausted", "insufficient balance", "insufficient credits", "credit balance is too low",
+        "payment required", "out of credits",
+        "content filter", "content_filter", "content policy", "safety refusal", "request refused"]
+        .iter().any(|s| lower.contains(s))
+}
+
+fn retry_code(code: &str) -> bool {
+    matches!(code.to_ascii_lowercase().as_str(), "rate_limit_exceeded" | "rate_limit_error" |
+        "timeout" | "timeout_error" | "server_error" | "api_error" | "overloaded_error" |
+        "service_unavailable" | "throttlingexception" | "modelstreamerrorexception" |
+        "modeltimeoutexception" | "modelnotreadyexception" | "internalserverexception" |
+        "serviceunavailableexception")
+}
+
+impl Failure {
+    pub fn retryable(&self) -> bool { self.transient }
+
+    pub fn terminal(detail: &str) -> Self {
+        Self { detail: detail.to_string(), status: None, floor_ms: 0, transient: false }
+    }
+
+    /// For transport failures such as premature EOF, timeout or a socket reset.
+    pub fn interrupted(detail: &str) -> Self {
+        Self { transient: !permanent("", detail), ..Self::terminal(detail) }
+    }
+
+    pub fn with_retry_after(mut self, ms: u64) -> Self {
+        self.floor_ms = self.floor_ms.max(ms.min(MAX_DELAY_MS));
+        self
+    }
+
+    /// A decoded provider error event. Unknown codes fail closed.
+    pub fn stream(code: &str, message: &str) -> Self {
+        let text = if message.is_empty() { code } else { message };
+        Self { transient: retry_code(code) && !permanent(code, text), ..Self::terminal(text) }
+    }
+
+    /// Use the receipt's Unix time for a date header. Subsequent waits are monotonic.
+    pub fn http(status: u16, headers: &[(&str, &str)], body: &[u8], unix_ms: u64) -> Self {
+        let mut detail;
+        let mut blocked = false;
+        if let Ok(doc) = Document::parse_bytes(body) {
+            let root = doc.root();
+            let err = root.get("error").unwrap_or(root);
+            detail = err.get("message").or_else(|| err.get("Message")).or_else(|| err.get("detail")).and_then(|m| m.text())
+                .or_else(|| err.text()).or_else(|| root.get("message").and_then(|m| m.text()))
+                .or_else(|| root.get("detail").and_then(|m| m.text()))
+                .unwrap_or_default();
+            for obj in [err, root] {
+                for key in ["code", "type", "__type", "status"] {
+                    if let Some(code) = obj.get(key).and_then(|v| v.text()) {
+                        blocked |= permanent(&code, "");
+                        if detail.is_empty() { detail = code; }
+                    }
+                }
+            }
+        } else {
+            detail = String::from_utf8_lossy(body).into_owned();
+        }
+        if detail.trim().is_empty() { detail = format!("HTTP {status}"); }
+        let transient = matches!(status, 408 | 409 | 429 | 500..=599) && !blocked && !permanent(detail.trim(), &detail);
+        Self { detail, status: Some(status), floor_ms: retry_after_ms(headers, unix_ms).unwrap_or(0), transient }
+    }
+}

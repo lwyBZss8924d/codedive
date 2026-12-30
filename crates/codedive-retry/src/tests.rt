@@ -1,0 +1,703 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::quote;
+use std::time::Duration;
+
+const ENTRY: &str = r#"{"baseUrl":"https://fixture.invalid/v1","apiKey":"fixture-primary","models":[{"id":"fake-1"}]}"#;
+
+fn catalog(entries: &str, primary: &str) -> Result<Routes, ConfigError> {
+    Routes::parse(&format!(r#"{{"providers":{{{entries}}}}}"#), primary, "fake-1")
+}
+
+fn routes(names: &[&str]) -> Routes {
+    let entries: Vec<_> = names.iter().map(|n| format!("{}:{ENTRY}", quote(n))).collect();
+    catalog(&entries.join(","), names[0]).unwrap()
+}
+
+#[test]
+fn refuses_invalid_catalog() {
+    for bad in ["", "[]", "{}", r#"{"providers":[42]}"#] {
+        assert_eq!(Routes::parse(bad, "A", "fake-1").err(), Some(ConfigError::InvalidCatalog));
+    }
+}
+
+#[test]
+fn no_silent_primary_substitution() {
+    let entries = format!(r#""A":{{"models":[]}},"B":{ENTRY}"#);
+    assert_eq!(catalog(&entries, "C").err(), Some(ConfigError::UnknownPrimary));
+    assert_eq!(catalog(&entries, "A").err(), Some(ConfigError::MissingModel));
+}
+
+#[test]
+fn matching_ids_only_in_rotated_order() {
+    let other = ENTRY.replace("fake-1", "Fake-1");
+    let set = catalog(&format!(r#""A":{ENTRY},"B":{ENTRY},"C":{other},"D":{ENTRY}"#), "B").unwrap();
+    let names: Vec<_> = set.candidates().iter().map(|r| r.provider.as_str()).collect();
+    assert_eq!(names, ["B", "D", "A"]);
+}
+
+#[test]
+fn deduplicate_decoded_names_and_honor_override() {
+    let b = ENTRY.replace("fixture-primary", "second-value");
+    let set = catalog(&format!(r#""A":{ENTRY},"B":{ENTRY},"\u0042":{b}"#), "A").unwrap();
+    assert_eq!(set.candidates().len(), 2);
+    assert!(set.candidates()[1].api_key() == "second-value");
+}
+
+#[test]
+fn model_overrides_and_first_matching_model_win() {
+    let set = catalog(r#""A":{"api":"base","apiKey":"key-a","baseUrl":"https://base.invalid","models":[
+        {"id":"fake-1","api":"openai-responses","baseUrl":"https://model.invalid/v1"},
+        {"id":"fake-1","api":"ignored"}]}"#, "A").unwrap();
+    let r = &set.candidates()[0];
+    assert_eq!(r.model_id, "fake-1");
+    assert_eq!(r.api.as_deref(), Some("openai-responses"));
+    assert_eq!(r.base_url, "https://model.invalid/v1");
+    assert!(r.api_key() == "key-a");
+}
+
+#[test]
+fn skip_unconfigured_credentials() {
+    for key in ["null", "123", r#""""#, r#""  ""#, r#""bad\r\nvalue""#] {
+        let bad = ENTRY.replace(r#""fixture-primary""#, key);
+        let config = format!(r#""A":{ENTRY},"B":{bad}"#);
+        assert_eq!(catalog(&config, "B").err(), Some(ConfigError::MissingCredential));
+        assert_eq!(catalog(&config, "A").unwrap().candidates().len(), 1);
+    }
+}
+
+#[test]
+fn reject_unusable_base_urls() {
+    for url in ["", "https://", "https:///v1", "http://outside.invalid", "https://abc@fixture.invalid",
+        "https://fixture.invalid?secret", "https://fixture.invalid:0", "https://fixture.invalid:99999",
+        "https://a b", "https://a\nb", "ftp://foo", "http://127.0.0.1:21@host", "https://[bogus]"] {
+        let bad = ENTRY.replace(r#""https://fixture.invalid/v1""#, &quote(url));
+        let config = format!(r#""A":{bad},"B":{ENTRY}"#);
+        assert_eq!(catalog(&config, "A").err(), Some(ConfigError::InvalidEndpoint));
+        assert_eq!(catalog(&config, "B").unwrap().candidates().len(), 1);
+    }
+}
+
+#[test]
+fn accepts_loopback_and_tls() {
+    for url in ["http://127.0.0.1:1234/v1", "http://[::1]:5000", "https://fixture.invalid:443/v1"] {
+        let good = ENTRY.replace("https://fixture.invalid/v1", url);
+        assert_eq!(catalog(&format!(r#""A":{good}"#), "A").unwrap().candidates()[0].base_url, url);
+    }
+}
+
+fn seconds(s: &str) -> Option<u64> { retry_after_ms(&[("Retry-After", s)], 0) }
+
+#[test]
+fn seconds_and_decimal_ceil() {
+    for (s, ms) in [(" 1 ", 1000), ("5", 5000), ("1.234", 1234), (".4", 400),
+        ("0.0000001", 1), ("5.001000", 5001), ("5.0010001", 5002), ("0", 0)] {
+        assert_eq!(seconds(s), Some(ms));
+    }
+}
+
+#[test]
+fn milliseconds_and_case() {
+    assert_eq!(retry_after_ms(&[("ReTry-aFteR-Ms", " 2000.0001 ")], 0), Some(2001));
+}
+
+#[test]
+fn conflicting_headers_keep_longest_valid_floor() {
+    assert_eq!(retry_after_ms(&[("retry-after-ms", "200"), ("Retry-After", "5"),
+        ("Retry-after", "0.25"), ("retry-after-ms", "bad")], 0), Some(5000));
+}
+
+#[test]
+fn cap_seconds_and_overflowing_digits() {
+    for s in ["60", "999", "60.001", "2000000000000000000000000000000"] {
+        assert_eq!(seconds(s), Some(60_000));
+    }
+    assert_eq!(retry_after_ms(&[("retry-after-ms", "60001")], 0), Some(60_000));
+}
+
+#[test]
+fn bad_headers_do_not_override_policy() {
+    for s in ["", "-2", "+3", ".", "2.0s", "1..2", "NaN", "inf", "2e3", "1,2", "99999999?"] {
+        assert_eq!(seconds(s), None);
+    }
+    assert_eq!(retry_after_ms(&[("X-Retry-After", "5")], 0), None);
+}
+
+#[test]
+fn http_date_uses_receipt_clock() {
+    let h = [("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT")];
+    assert_eq!(retry_after_ms(&h, 784111772000), Some(5000));
+    assert_eq!(retry_after_ms(&h, 784111776999), Some(1));
+    assert_eq!(retry_after_ms(&h, 784111778000), Some(0));
+    assert_eq!(retry_after_ms(&h, 0), Some(60_000));
+}
+
+#[test]
+fn http_date_leap_years_and_ranges() {
+    assert_eq!(seconds("Tue, 29 Feb 2000 00:00:00 GMT"), Some(60_000));
+    for s in ["Tue, 29 Feb 2100 00:00:00 GMT", "Thu, 01 Jan 1970 24:00:00 GMT",
+        "Thu, 01 Jan 1970 00:00:60 GMT", "Thu, 01 Jan 1970 00:00:00 UTC", "Fri, 31 Apr 2026 00:00:00 GMT"] {
+        assert_eq!(seconds(s), None);
+    }
+}
+
+#[derive(Default)]
+struct Fake {
+    now: Duration,
+    early: bool,
+}
+
+impl Clock for Fake {
+    fn now(&self) -> Duration { self.now }
+    fn sleep(&mut self, duration: Duration) {
+        let tick = if self.early { duration.min(Duration::from_micros(1333)) } else { duration };
+        self.now += tick;
+    }
+}
+
+#[derive(Default)]
+struct Screen {
+    label: String,
+    answer: String,
+    waits: Vec<u64>,
+    resets: usize,
+}
+
+impl Screen {
+    fn show(&mut self, event: Event) {
+        match event {
+            Event::Provider(name) => self.label = name,
+            Event::Append(delta) => self.answer.push_str(&delta),
+            Event::Reset => { self.answer.clear(); self.resets += 1; }
+            Event::Wait(ms) => self.waits.push(ms),
+        }
+    }
+}
+
+fn answer(text: &str) -> Attempt {
+    let text = quote(text);
+    Ok(Some(SessionRow::parse(&format!(
+        r#"{{"type":"message","message":{{"role":"assistant","stopReason":"stop","content":[{{"type":"text","text":{text}}}]}}}}"#
+    )).unwrap()))
+}
+
+fn busy() -> Attempt { Err(Failure::http(503, &[], b"temporarily unavailable", 0)) }
+
+#[test]
+fn one_plus_three_default_retries() {
+    let mut screen = Screen::default();
+    let mut clock = Fake::default();
+    let error = routes(&["A"]).run(&[], &AtomicBool::new(false), &mut clock,
+        |e| screen.show(e), |_, _, _| busy()).err().unwrap();
+    assert!(matches!(error, Error::Failed { requests: 4, status: Some(503), .. }));
+    assert_eq!(screen.waits, [2000, 4000, 8000]);
+    assert_eq!(clock.now.as_millis(), 14000);
+}
+
+#[test]
+fn fourth_send_can_heal() {
+    let mut sends = 0;
+    let reply = routes(&["A"]).run(&[], &AtomicBool::new(false), &mut Fake::default(), |_| {}, |_, _, _| {
+        sends += 1;
+        if sends < 4 { busy() } else { answer("healed") }
+    }).unwrap();
+    assert_eq!(reply.requests, 4);
+}
+
+#[test]
+fn repeated_early_wakes_never_shorten_delay() {
+    let mut clock = Fake { early: true, ..Fake::default() };
+    let mut first = true;
+    routes(&["A"]).run(&[], &AtomicBool::new(false), &mut clock, |_| {}, |_, _, _| {
+        if first {
+            first = false;
+            Err(Failure::http(429, &[("Retry-After", "5.0001")], b"busy", 0))
+        } else { answer("ok") }
+    }).unwrap();
+    assert_eq!(clock.now, Duration::from_millis(5001));
+}
+
+#[test]
+fn sixty_second_ceiling_in_coordinator() {
+    let mut clock = Fake::default();
+    let mut first = true;
+    routes(&["A"]).run(&[], &AtomicBool::new(false), &mut clock, |_| {}, |_, _, _| {
+        if first {
+            first = false;
+            Err(Failure::http(429, &[("Retry-After", "999")], b"busy", 0))
+        } else { answer("ok") }
+    }).unwrap();
+    assert_eq!(clock.now, Duration::from_secs(60));
+}
+
+#[test]
+fn global_eight_request_ceiling_even_with_many_routes() {
+    let mut sent = Vec::new();
+    let mut screen = Screen::default();
+    let result = routes(&["A","B","C"]).with_max_retries(200).run(&[], &AtomicBool::new(false),
+        &mut Fake::default(), |e| screen.show(e), |r, _, _| { sent.push(r.provider.clone()); busy() });
+    assert!(matches!(result, Err(Error::Failed { requests: 8, .. })));
+    assert_eq!(sent, ["A","A","A","A","B","B","B","B"]);
+    assert_eq!(screen.waits, [2000, 4000, 8000, 2000, 4000, 8000]);
+}
+
+#[test]
+fn configurable_three_sends_per_route() {
+    let mut sent = Vec::new();
+    let reply = routes(&["A","B","C"]).with_max_retries(2).run(&[], &AtomicBool::new(false),
+        &mut Fake::default(), |_| {}, |r, _, _| {
+            sent.push(r.provider.clone());
+            if sent.len() < 8 { busy() } else { answer("ok") }
+        }).unwrap();
+    assert_eq!(sent, ["A","A","A","B","B","B","C","C"]);
+    assert_eq!(reply.provider, "C");
+}
+
+#[test]
+fn switch_respects_server_floor() {
+    let mut clock = Fake::default();
+    let result = routes(&["A","B"]).with_max_retries(0).run(&[], &AtomicBool::new(false),
+        &mut clock, |_| {}, |r, _, _| {
+            if r.provider == "A" { Err(Failure::interrupted("reset").with_retry_after(5100)) }
+            else { answer("ok") }
+        }).unwrap();
+    assert_eq!(result.requests, 2);
+    assert_eq!(clock.now.as_millis(), 5100);
+}
+
+fn rejected(failure: impl Fn() -> Failure) -> String {
+    let mut sends = 0;
+    let result = routes(&["A", "B"]).run(&[], &AtomicBool::new(false), &mut Fake::default(),
+        |event| assert!(!matches!(event, Event::Wait(_))),
+        |_, _, _| { sends += 1; Err(failure()) });
+    assert_eq!(sends, 1);
+    match result {
+        Err(Error::Failed { requests: 1, detail, .. }) => detail,
+        _ => panic!("expected permanent failure"),
+    }
+}
+
+#[test]
+fn terminal_http_errors_preserve_provider_message() {
+    assert_eq!(rejected(|| Failure::http(400, &[], br#"{"detail":"bad tool"}"#, 0)), "bad tool");
+    for status in [400, 401, 402, 403, 404, 422] {
+        let body = br#"{"error":{"message":"wrong model","code":"server_error"}}"#;
+        assert_eq!(rejected(|| Failure::http(status, &[("Retry-After","5")], body, 0)), "wrong model");
+    }
+}
+
+#[test]
+fn quota_code_wins_over_rate_limit() {
+    for code in ["insufficient_quota", "billing_hard_limit_reached", "usage_limit_reached",
+        "serviceQuotaExceededException", "billing_not_active"] {
+        let body = format!(r#"{{"error":{{"code":{},"type":"rate_limit_error","message":"no credit"}}}}"#, quote(code));
+        assert_eq!(rejected(|| Failure::http(429, &[], body.as_bytes(), 0)), "no credit");
+    }
+}
+
+#[test]
+fn billing_text_overrides_transient_status() {
+    for text in ["You exceeded your current quota", "Your credit balance is too low", "Quota exhausted"] {
+        assert_eq!(rejected(|| Failure::http(503, &[], text.as_bytes(), 0)), text);
+    }
+}
+
+#[test]
+fn refusal_and_unknown_stream_errors_do_not_retry() {
+    for code in ["refusal","content_filter","safety","content_policy_violation","new_error"] {
+        assert_eq!(rejected(|| Failure::stream(code, "blocked by policy")), "blocked by policy");
+    }
+}
+
+#[test]
+fn transient_error_families() {
+    for status in [408, 409, 429, 500, 502, 503, 504] {
+        assert!(Failure::http(status, &[], b"busy", 0).retryable());
+    }
+    for code in ["throttlingException", "rate_limit_error", "server_error", "timeout", "modelStreamErrorException"] {
+        assert!(Failure::stream(code, "retry").retryable());
+    }
+}
+
+#[test]
+fn no_credential_in_diagnostics() {
+    let body = br#"{"error":{"message":"bad key fixture-primary\nAuthorization: Bearer accidental"}} "#;
+    let detail = rejected(|| Failure::http(401, &[], body, 0));
+    assert!(detail.contains("bad key"));
+    assert!(!detail.contains("fixture-primary"));
+    assert!(!detail.contains("accidental"));
+    assert_eq!(rejected(|| Failure::terminal("denied API-Key: accidental")), "denied [redacted]");
+    assert_eq!(rejected(|| Failure::terminal("invalid Bearer accidental")), "invalid [redacted]");
+}
+
+#[test]
+fn redact_skipped_provider_and_model_keys() {
+    let set = catalog(&format!(r#""A":{ENTRY},"B":{{"apiKey":"other-secret","models":[{{"apiKey":"extra-secret"}}]}}"#), "A").unwrap();
+    let error = set.run(&[], &AtomicBool::new(false), &mut Fake::default(), |_| {}, |_,_,_| {
+        Err(Failure::terminal("bad other-secret extra-secret"))
+    }).err().unwrap();
+    let shown = format!("{error:?}");
+    assert!(!shown.contains("secret"));
+}
+
+#[test]
+fn clipped_stream_has_no_effect_on_history_or_final_answer() {
+    let input = r#"{"type":"message","message":{"role":"user","content":"busy54"}}"#;
+    let history = [SessionRow::parse(input).unwrap()];
+    let mut view = Screen::default();
+    let mut sends = 0;
+    let result = routes(&["A"]).run(&history, &AtomicBool::new(false), &mut Fake::default(),
+        |e| view.show(e), |_, rows, stream| {
+            sends += 1;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].raw(), input);
+            match sends {
+                1 => Err(Failure::http(429, &[("retry-after", "1")], b"busy", 0)),
+                2 => { stream.delta("whole"); Ok(None) }
+                _ => { stream.delta("whole"); stream.delta("54"); answer("whole54") }
+            }
+        }).unwrap();
+    assert_eq!(result.requests, 3);
+    assert_eq!(view.answer, "whole54");
+    assert_eq!(view.waits, [2000, 4000]);
+    assert_eq!(view.resets, 1);
+}
+
+#[test]
+fn partial_prefix_only_appends_missing_suffix() {
+    let mut view = Screen::default();
+    routes(&["A"]).run(&[], &AtomicBool::new(false), &mut Fake::default(), |e| view.show(e), |_,_,stream| {
+        stream.delta("水");
+        answer("水💧")
+    }).unwrap();
+    assert_eq!(view.resets, 0);
+    assert_eq!(view.answer, "水💧");
+}
+
+#[test]
+fn terminal_correction_replaces_tentative_text() {
+    let mut view = Screen::default();
+    routes(&["A"]).run(&[], &AtomicBool::new(false), &mut Fake::default(), |e| view.show(e), |_,_,stream| {
+        stream.delta("tentative");
+        answer("corrected")
+    }).unwrap();
+    assert_eq!(view.answer, "corrected");
+    assert_eq!(view.resets, 1);
+}
+
+#[test]
+fn socket_reset_and_retryable_error_both_restart() {
+    let mut view = Screen::default();
+    let mut n = 0;
+    let reply = routes(&["A"]).run(&[], &AtomicBool::new(false), &mut Fake::default(),
+        |e| view.show(e), |_, _, stream| {
+            stream.delta("part");
+            n += 1;
+            match n {
+                1 => Err(Failure::interrupted("socket reset")),
+                2 => Err(Failure::stream("server_error", "unavailable")),
+                _ => answer("done"),
+            }
+        }).unwrap();
+    assert_eq!(reply.requests, 3);
+    assert_eq!(view.answer, "done");
+    assert_eq!(view.resets, 3);
+}
+
+#[test]
+fn incomplete_tool_turn_never_commits() {
+    let mut n = 0;
+    let result = routes(&["A"]).run(&[], &AtomicBool::new(false), &mut Fake::default(), |_| {}, |_, _, _| {
+        n += 1;
+        if n == 1 {
+            Ok(Some(SessionRow::parse(r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"partial"}]}}"#).unwrap()))
+        } else { answer("done") }
+    }).unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(result.row.message().unwrap().text().as_deref(), Some("done"));
+}
+
+#[test]
+fn completed_tool_turn_is_returned_intact() {
+    let raw = r#"{"type":"message","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"read","arguments":{}}],"usage":{"input":10}}}"#;
+    let result = routes(&["A"]).run(&[], &AtomicBool::new(false), &mut Fake::default(),
+        |_| {}, |_, _, _| Ok(Some(SessionRow::parse(raw).unwrap()))).unwrap();
+    assert_eq!(result.row.raw(), raw);
+    assert_eq!(result.requests, 1);
+}
+
+#[test]
+fn content_filter_row_clears_partial_and_ends_turn() {
+    let mut view = Screen::default();
+    let result = routes(&["A", "B"]).run(&[], &AtomicBool::new(false), &mut Fake::default(),
+        |e| view.show(e), |_, _, stream| {
+            stream.delta("unfinished");
+            Ok(Some(SessionRow::parse(r#"{"type":"message","message":{"role":"assistant","stopReason":"content_filter","errorMessage":"not permitted"}}"#).unwrap()))
+        });
+    assert_eq!(view.answer, "");
+    assert!(matches!(result, Err(Error::Failed { requests: 1, detail, .. }) if detail == "not permitted"));
+}
+
+#[test]
+fn stop_before_run_prevents_all_sends() {
+    let result = routes(&["A"]).run(&[], &AtomicBool::new(true), &mut Fake::default(),
+        |_| panic!("unexpected event"), |_,_,_| panic!("unexpected dispatch"));
+    assert!(matches!(result, Err(Error::Cancelled)));
+}
+
+#[test]
+fn stop_on_switch_prevents_dispatch() {
+    let stop = AtomicBool::new(false);
+    let result = routes(&["A", "B"]).with_max_retries(0).run(&[], &stop, &mut Fake::default(),
+        |e| if matches!(e, Event::Provider(p) if p == "B") { stop.store(true, Ordering::Release); },
+        |r,_,_| { assert_eq!(r.provider, "A"); busy() });
+    assert!(matches!(result, Err(Error::Cancelled)));
+}
+
+#[test]
+fn stop_inside_stream_clears_draft() {
+    let stop = AtomicBool::new(false);
+    let mut view = Screen::default();
+    let result = routes(&["A"]).run(&[], &stop, &mut Fake::default(), |e| view.show(e),
+        |_, _, stream| {
+            stream.delta("remove me");
+            stop.store(true, Ordering::Release);
+            assert!(stream.cancelled());
+            answer("ignored")
+        });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(view.answer, "");
+    assert_eq!(view.resets, 1);
+}
+
+#[test]
+fn stop_during_real_wait_returns_promptly() {
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut worker = None;
+    let mut requests = 0;
+    let result = routes(&["A", "B"]).run(&[], &stop, &mut RealClock::default(), |event| {
+        if let Event::Wait(_) = event {
+            let flag = stop.clone();
+            worker = Some(thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                let signalled = Instant::now();
+                flag.store(true, Ordering::Release);
+                signalled
+            }));
+        }
+    }, |_,_,_| { requests += 1; busy() });
+    let returned = Instant::now();
+    let elapsed = returned.duration_since(worker.unwrap().join().unwrap());
+    println!("STOP elapsed {} us", elapsed.as_micros());
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(requests, 1);
+    assert!(elapsed <= Duration::from_millis(50));
+}
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Instant;
+
+// A scripted loopback peer. Each turn alternates the client and server ends of
+// one socket. Small fixed fixtures need no background accept loop or shutdown race.
+struct Peer {
+    listener: TcpListener,
+    requests: Vec<(Instant, String)>,
+}
+
+fn fail(status: u16, headers: &str) -> String {
+    let body = r#"{"error":{"message":"scripted failure","type":"scripted"}}"#;
+    format!("HTTP/1.1 {status} Scripted\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+fn say(text: &str, cut: bool) -> String {
+    let mut wire = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_string();
+    let mut event = |json: &str| {
+        let data = format!("data: {json}\n\n");
+        wire.push_str(&format!("{:x}\r\n{data}\r\n", data.len()));
+    };
+    event(&format!(r#"{{"object":"chat.completion.chunk","choices":[{{"delta":{{"role":"assistant","content":{}}},"finish_reason":null}}]}}"#, quote(text)));
+    if !cut {
+        event(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        event(r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}"#);
+        event("[DONE]");
+        wire.push_str("0\r\n\r\n");
+    }
+    wire
+}
+
+impl Peer {
+    fn new() -> Self {
+        Self { listener: TcpListener::bind("127.0.0.1:0").unwrap(), requests: Vec::new() }
+    }
+
+    fn entry(&self, provider: &str) -> String {
+        let addr = self.listener.local_addr().unwrap();
+        format!(r#""{provider}":{{"baseUrl":"http://{addr}/v1","apiKey":"fixture-{provider}","api":"openai-completions","models":[{{"id":"fake-1"}}]}}"#)
+    }
+
+    fn exchange<F: FnMut(Event)>(&mut self, route: &Route, rows: &[SessionRow],
+        stream: &mut Stream<'_, F>, reply: &str) -> Attempt {
+        let addr = self.listener.local_addr().unwrap();
+        assert_eq!(route.base_url, format!("http://{addr}/v1"));
+        assert!(route.api_key() == format!("fixture-{}", route.provider));
+        let messages: Vec<_> = rows.iter().map(|row| row.message().unwrap().value().raw()).collect();
+        let body = format!(r#"{{"model":{},"stream":true,"messages":[{}]}}"#, quote(&route.model_id), messages.join(","));
+        let request = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let (mut server, _) = self.listener.accept().unwrap();
+        let mut bytes = vec![0; request.len()];
+        server.read_exact(&mut bytes).unwrap();
+        self.requests.push((Instant::now(), String::from_utf8(bytes).unwrap()));
+        server.write_all(reply.as_bytes()).unwrap();
+        drop(server);
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let (head, mut body) = response.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        let status = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        let headers: Vec<_> = lines.map(|s| s.split_once(':').unwrap()).collect();
+        if status != 200 { return Err(Failure::http(status, &headers, body.as_bytes(), 0)); }
+        let mut answer_text = String::new();
+        while let Some((size, rest)) = body.split_once("\r\n") {
+            let n = usize::from_str_radix(size, 16).unwrap();
+            if n == 0 { break; }
+            let data = rest[..n].strip_prefix("data: ").unwrap().trim_end();
+            body = &rest[n+2..];
+            if data == "[DONE]" { return answer(&answer_text); }
+            let doc = codedive_json::Document::parse(data).unwrap();
+            let choice = doc.root().get("choices").unwrap().at(0);
+            if let Some(s) = choice.and_then(|v| v.get("delta")?.get("content")?.text()) {
+                stream.delta(&s);
+                answer_text.push_str(&s);
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn user(word: &str) -> SessionRow {
+    SessionRow::parse(&format!(r#"{{"type":"message","message":{{"role":"user","content":{}}}}}"#, quote(word))).unwrap()
+}
+
+fn pair(word: &str, first: &str, final_text: &str) -> Duration {
+    let mut peer = Peer::new();
+    let set = catalog(&peer.entry("parity"), "parity").unwrap();
+    let mut view = Screen::default();
+    let mut received = None;
+    let mut gap = None;
+    let result = set.run(&[user(word)], &AtomicBool::new(false), &mut RealClock::default(),
+        |e| view.show(e), |r, rows, stream| {
+            if let Some(t) = received {
+                gap = Some(Instant::now().duration_since(t));
+                peer.exchange(r, rows, stream, &say(final_text, false))
+            } else {
+                let result = peer.exchange(r, rows, stream, first);
+                received = Some(Instant::now());
+                result
+            }
+        }).unwrap();
+    assert_eq!(result.requests, 2);
+    assert_eq!(peer.requests.len(), 2);
+    let (a, b) = (&peer.requests[0], &peer.requests[1]);
+    assert!(a.1.contains(word));
+    assert_eq!(a.1, b.1);
+    assert!(!b.1.contains("lost-half54"));
+    assert!(!view.answer.contains("lost-half54"));
+    assert_eq!(view.answer.matches(final_text).count(), 1);
+    assert_eq!(view.answer, final_text);
+    let delta = gap.unwrap();
+    let server_gap = b.0.duration_since(a.0);
+    assert!(server_gap >= delta);
+    assert!(server_gap < Duration::from_secs(if word == "slow54" { 8 } else { 30 }));
+    println!("{word} elapsed {} us, peer {} us", delta.as_micros(), server_gap.as_micros());
+    delta
+}
+
+#[test]
+fn row54_busy_ten_real_trials() {
+    for _ in 0..10 {
+        let gap = pair("busy54", &fail(429, "Retry-After: 1\r\n"), "healed54");
+        assert!(gap >= Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn row54_slow_never_early() {
+    let gap = pair("slow54", &fail(429, "Retry-After: 5\r\n"), "later54");
+    assert!(gap >= Duration::from_secs(5));
+}
+
+#[test]
+fn row54_cut_replays_original_without_partial() {
+    let gap = pair("cut54", &say("lost-half54 ", true), "whole54");
+    assert!(gap >= Duration::from_secs(2));
+}
+
+#[test]
+fn row54_bad_request_once() {
+    let mut peer = Peer::new();
+    let set = catalog(&peer.entry("parity"), "parity").unwrap();
+    let result = set.run(&[user("bad54")], &AtomicBool::new(false), &mut RealClock::default(),
+        |event| assert!(!matches!(event, Event::Wait(_))),
+        |r, rows, stream| peer.exchange(r, rows, stream, &fail(400, "")));
+    assert!(matches!(result, Err(Error::Failed { detail, requests: 1, .. }) if detail == "scripted failure"));
+    assert_eq!(peer.requests.len(), 1);
+}
+
+fn failover(recover: bool) {
+    let mut a = Peer::new();
+    let mut b = Peer::new();
+    let set = catalog(&format!("{},{}", a.entry("A"), b.entry("B")), "A").unwrap();
+    let mut view = Screen::default();
+    let result = set.run(&[user("fallback55")], &AtomicBool::new(false), &mut Fake::default(),
+        |e| view.show(e), |r, rows, stream| {
+            if r.provider == "A" { a.exchange(r, rows, stream, &fail(503, "")) }
+            else if recover { b.exchange(r, rows, stream, &say("healed55", false)) }
+            else { b.exchange(r, rows, stream, &fail(503, "")) }
+        });
+    assert_eq!(a.requests.len(), 4);
+    assert_eq!(view.label, "B");
+    assert_eq!(b.requests.len(), if recover { 1 } else { 4 });
+    assert!(a.requests.len() + b.requests.len() <= 8);
+    if recover {
+        let result = result.unwrap();
+        assert_eq!(result.requests, 5);
+        assert_eq!(result.provider, "B");
+        assert_eq!(view.answer, "healed55");
+    } else {
+        assert!(matches!(result, Err(Error::Failed { provider, requests: 8, .. }) if provider == "B"));
+    }
+}
+
+#[test]
+fn row55_success_names_backup() { failover(true); }
+
+#[test]
+fn row55_both_down_never_nine() { failover(false); }
+
+#[test]
+fn structured_quota_and_safety_codes_override_429() {
+    assert_eq!(rejected(|| Failure::http(429, &[], br#"{"error":"quota_exhausted"}"#, 0)), "quota_exhausted");
+    for code in ["quota_exhausted", "insufficient_credits", "insufficient_balance",
+        "billing_exhausted", "content_filter_error", "safety_refusal"] {
+        let body = format!(r#"{{"error":{{"code":{},"message":"cannot continue"}}}}"#, quote(code));
+        assert_eq!(rejected(|| Failure::http(429, &[], body.as_bytes(), 0)), "cannot continue");
+    }
+}
+
+#[test]
+fn diagnostic_markers_respect_word_boundaries() {
+    let set = routes(&["A"]);
+    assert_eq!(set.redact("task-id invalid"), "task-id invalid");
+    for text in ["denied Bearer\taccidental", "request?key=accidental", "denied api_key: accidental",
+        "header authorization: accidental", "bad x-api-key=accidental", "denied token=accidental"] {
+        assert!(!set.redact(text).contains("accidental"));
+    }
+}

@@ -1,0 +1,96 @@
+#![dialect(Rust)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub const MAX_DELAY_MS: u64 = 60_000;
+
+// Saturate before multiplying and round positive sub-millisecond tails up.
+fn decimal(s: &str, scale: u64) -> Option<u64> {
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    if int.is_empty() && frac.is_empty() { return None; }
+    if !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) { return None; }
+    let mut whole = 0;
+    for b in int.bytes() {
+        whole = (whole * 10 + u64::from(b - b'0')).min(MAX_DELAY_MS);
+    }
+    let mut ms = whole * scale;
+    let mut unit = scale;
+    for b in frac.bytes() {
+        unit /= 10;
+        if unit == 0 && b != b'0' {
+            ms += 1;
+            break;
+        }
+        ms += unit * u64::from(b - b'0');
+    }
+    Some(ms.min(MAX_DELAY_MS))
+}
+
+// IMF-fixdate. Wall time is sampled only when interpreting the header.
+fn http_date(s: &str) -> Option<u64> {
+    let f: Vec<_> = s.split_whitespace().collect();
+    if f.len() != 6 || !matches!(f[0], "Sun,"|"Mon,"|"Tue,"|"Wed,"|"Thu,"|"Fri,"|"Sat,")
+        || f[5] != "GMT" { return None; }
+    let number = |s: &str, n| {
+        if s.len() == n && s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u64>().ok() } else { None }
+    };
+    let day = number(f[1], 2)?;
+    let year = number(f[3], 4)?;
+    let months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    let month = months.iter().position(|m| *m == f[2])?;
+    let mut t = f[4].split(':');
+    let h = number(t.next()?, 2)?;
+    let m = number(t.next()?, 2)?;
+    let s = number(t.next()?, 2)?;
+    if t.next().is_some() || year == 0 || h >= 24 || m >= 60 || s >= 60 { return None; }
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let feb = 28 + leaps(year) - leaps(year - 1);
+    let lengths = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > lengths[month] { return None; }
+    if year < 1970 { return Some(0); }
+    let days = (year - 1970) * 365 + leaps(year - 1) - leaps(1969) + lengths[..month].iter().sum::<u64>() + day - 1;
+    Some((((days * 24 + h) * 60 + m) * 60 + s) * 1000)
+}
+
+/// Keep the strongest valid floor even if a proxy repeated a header.
+pub fn retry_after_ms(headers: &[(&str, &str)], unix_ms: u64) -> Option<u64> {
+    let mut floor = None;
+    for (key, value) in headers {
+        let raw = value.trim();
+        let wait = if key.eq_ignore_ascii_case("retry-after-ms") {
+            decimal(raw, 1)
+        } else if key.eq_ignore_ascii_case("retry-after") {
+            decimal(raw, 1000).or_else(|| http_date(raw).map(|v| v.saturating_sub(unix_ms).min(MAX_DELAY_MS)))
+        } else { None };
+        floor = floor.max(wait);
+    }
+    floor
+}
+
+pub trait Clock {
+    fn now(&self) -> Duration;
+    fn sleep(&mut self, duration: Duration);
+}
+
+pub struct RealClock(Instant);
+
+impl Default for RealClock {
+    fn default() -> Self { Self(Instant::now()) }
+}
+
+impl Clock for RealClock {
+    fn now(&self) -> Duration { self.0.elapsed() }
+    fn sleep(&mut self, duration: Duration) { std::thread::sleep(duration); }
+}
+
+pub(super) fn wait(clock: &mut impl Clock, stop: &AtomicBool, ms: u64) -> bool {
+    let start = clock.now();
+    let delay = Duration::from_millis(ms);
+    while !stop.load(Ordering::Acquire) {
+        let elapsed = clock.now().saturating_sub(start);
+        if elapsed >= delay { return true; }
+        clock.sleep((delay - elapsed).min(Duration::from_millis(5)));
+    }
+    false
+}

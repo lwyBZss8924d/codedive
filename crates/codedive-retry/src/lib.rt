@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+//! Bounded per-turn retry and same-model failover. A dispatch sends exactly one request.
+mod delay;
+mod failure;
+mod routes;
+
+use codedive_message::{Role, SessionRow, StopReason};
+use std::sync::atomic::{AtomicBool, Ordering};
+pub use delay::{Clock, RealClock, MAX_DELAY_MS, retry_after_ms};
+pub use failure::Failure;
+pub use routes::{ConfigError, Route, Routes};
+
+pub const MAX_REQUESTS: u8 = 8;
+
+/// Reset erases only the current assistant's tentative text. Provider replaces the status label.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Provider(String),
+    Append(String),
+    Reset,
+    Wait(u64),
+}
+
+pub struct Stream<'a, F> {
+    emit: &'a mut F,
+    stop: &'a AtomicBool,
+    shown: String,
+}
+
+impl<F: FnMut(Event)> Stream<'_, F> {
+    pub fn cancelled(&self) -> bool { self.stop.load(Ordering::Acquire) }
+
+    pub fn delta(&mut self, text: &str) {
+        if !text.is_empty() && !self.cancelled() {
+            self.shown.push_str(text);
+            (self.emit)(Event::Append(text.to_string()));
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.shown.is_empty() {
+            (self.emit)(Event::Reset);
+            self.shown.clear();
+        }
+    }
+
+    fn settle(&mut self, text: &str) {
+        if !text.starts_with(&self.shown) { self.clear(); }
+        if text.len() > self.shown.len() {
+            (self.emit)(Event::Append(text[self.shown.len()..].to_string()));
+        }
+    }
+}
+
+/// Ok(None) means the stream ended before a terminal event.
+pub type Attempt = Result<Option<SessionRow>, Failure>;
+
+pub struct Reply {
+    pub provider: String,
+    pub requests: u8,
+    pub row: SessionRow,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Cancelled,
+    Failed { provider: String, requests: u8, status: Option<u16>, detail: String },
+}
+
+fn terminal(row: &SessionRow) -> Result<String, Failure> {
+    let Some(message) = row.message().filter(|m| m.role() == Some(Role::Assistant)) else {
+        return Err(Failure::terminal("expected an assistant message"));
+    };
+    let text = message.text().unwrap_or_default();
+    match message.stop_reason() {
+        Some(StopReason::Stop | StopReason::Length | StopReason::ToolUse) => Ok(text),
+        None => Err(Failure::interrupted("missing stream terminator")),
+        Some(_) => {
+            let detail = message.error_message().filter(|s| !s.is_empty())
+                .or_else(|| (!text.is_empty()).then_some(text))
+                .or_else(|| message.stop_reason_raw())
+                .or_else(|| message.value().get("stopReason").and_then(|v| v.text()))
+                .unwrap_or_else(|| "provider rejected request".to_string());
+            Err(Failure::terminal(&detail))
+        }
+    }
+}
+
+impl Routes {
+    /// The callback gets the same immutable history on every attempt. Only the winning
+    /// row may be journaled or used for tool execution.
+    pub fn run<C, F, S>(&self, history: &[SessionRow], stop: &AtomicBool, clock: &mut C,
+        mut emit: F, mut send: S) -> Result<Reply, Error>
+    where
+        C: Clock,
+        F: FnMut(Event),
+        S: FnMut(&Route, &[SessionRow], &mut Stream<'_, F>) -> Attempt,
+    {
+        let mut requests = 0;
+        let mut index = 0;
+        let mut retries = 0;
+        loop {
+            if stop.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+            let route = &self.ordered[index];
+            let provider = self.redact(&route.provider);
+            if retries == 0 { emit(Event::Provider(provider.clone())); }
+            let mut stream = Stream { stop, emit: &mut emit, shown: String::new() };
+            if stream.cancelled() { return Err(Error::Cancelled); }
+            requests += 1;
+            let result = send(route, history, &mut stream);
+            if stream.cancelled() {
+                stream.clear();
+                return Err(Error::Cancelled);
+            }
+            let failure = match result {
+                Ok(Some(row)) => match terminal(&row) {
+                    Ok(text) => {
+                        stream.settle(&text);
+                        return Ok(Reply { provider, requests, row });
+                    }
+                    Err(error) => error,
+                },
+                Ok(None) => Failure::interrupted("incomplete provider stream"),
+                Err(error) => error,
+            };
+            stream.clear();
+            let switch = retries == self.retries;
+            if !failure.retryable() || requests == MAX_REQUESTS || (switch && index + 1 == self.ordered.len()) {
+                return Err(Error::Failed { provider, requests, status: failure.status,
+                    detail: self.redact(&failure.detail) });
+            }
+            let backoff = if switch {
+                index += 1;
+                retries = 0;
+                0
+            } else {
+                retries += 1;
+                1000u64 << retries
+            };
+            let ms = backoff.max(failure.floor_ms);
+            if ms > 0 {
+                emit(Event::Wait(ms));
+                if !delay::wait(clock, stop, ms) { return Err(Error::Cancelled); }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

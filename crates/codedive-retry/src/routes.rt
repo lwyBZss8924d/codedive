@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+use codedive_json::{Document, Kind, Value};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError { InvalidCatalog, UnknownPrimary, MissingModel, InvalidEndpoint, MissingCredential }
+
+// No Debug on routes or credentials.
+pub struct Route {
+    pub provider: String,
+    pub model_id: String,
+    pub api: Option<String>,
+    pub base_url: String,
+    key: String,
+}
+
+impl Route {
+    pub fn api_key(&self) -> &str { &self.key }
+}
+
+pub struct Routes {
+    pub(super) ordered: Vec<Route>,
+    pub(super) retries: u8,
+    secrets: Vec<String>,
+}
+
+fn visible(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| (33..=126).contains(&b))
+}
+
+fn valid_base(url: &str) -> bool {
+    if !visible(url) || url.contains(['?', '#', '@', '\\']) { return false; }
+    let Some((scheme, rest)) = url.split_once("://") else { return false; };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
+        let Some((addr, suffix)) = ip.split_once(']') else { return false; };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() { return false; }
+        if suffix.is_empty() { (addr, None) }
+        else if let Some(port) = suffix.strip_prefix(':') { (addr, Some(port)) }
+        else { return false; }
+    } else {
+        let (name, port) = match authority.split_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (authority, None),
+        };
+        if !name.split('.').all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) { return false; }
+        (name, port)
+    };
+    if let Some(port) = port {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().unwrap_or(0) == 0 { return false; }
+    }
+    scheme == "https" || (scheme == "http" && matches!(host, "127.0.0.1" | "::1" | "localhost"))
+}
+
+fn route(entry: Value<'_>, provider: &str, model: &str) -> Result<Route, ConfigError> {
+    use ConfigError::*;
+    if !visible(provider) || !visible(model) { return Err(InvalidCatalog); }
+    let item = entry.get("models").and_then(|items| items.items()
+        .find(|v| v.get("id").and_then(|x| x.text()).as_deref() == Some(model))).ok_or(MissingModel)?;
+    let field = |key| item.get(key).or_else(|| entry.get(key)).and_then(|v| v.text());
+    let base_url = field("baseUrl").filter(|url| valid_base(url)).ok_or(InvalidEndpoint)?;
+    let key = field("apiKey").filter(|s| visible(s)).ok_or(MissingCredential)?;
+    Ok(Route { provider: provider.to_string(), model_id: model.to_string(), api: field("api"), base_url, key })
+}
+
+impl Routes {
+    /// Parse a resolved models catalog. Invalid primary routes always fail closed.
+    pub fn parse(source: &str, primary: &str, model: &str) -> Result<Self, ConfigError> {
+        use ConfigError::*;
+        let doc = Document::parse(source).map_err(|_| InvalidCatalog)?;
+        let providers = doc.root().get("providers").filter(|p| p.kind() == Kind::Object).ok_or(InvalidCatalog)?;
+        let mut names = Vec::new();
+        let mut secrets = Vec::new();
+        for (name, entry) in providers.members() {
+            if !names.contains(&name) { names.push(name); }
+            if let Some(models) = entry.get("models") {
+                for item in models.items() { collect_keys(item, &mut secrets); }
+            }
+            collect_keys(entry, &mut secrets);
+        }
+        let index = names.iter().position(|s| s == primary).ok_or(UnknownPrimary)?;
+        let mut ordered = Vec::new();
+        // Preserve catalog order, wrap once, and resolve duplicate names by JSON's last value.
+        for name in names[index..].iter().chain(&names[..index]) {
+            let entry = providers.get(name).ok_or(InvalidCatalog)?;
+            match route(entry, name, model) {
+                Ok(r) => ordered.push(r),
+                Err(e) if name == primary => return Err(e),
+                Err(_) => (),
+            }
+        }
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        Ok(Self { ordered, retries: 3, secrets })
+    }
+
+    pub fn candidates(&self) -> &[Route] { &self.ordered }
+
+    pub fn with_max_retries(mut self, retries: u8) -> Self {
+        self.retries = retries.min(3);
+        self
+    }
+
+    pub(super) fn redact(&self, text: &str) -> String {
+        let mut clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let lower = clean.to_ascii_lowercase();
+        let markers = ["authorization:", "bearer ", "api-key:", "api_key:", "apikey:", "apikey=",
+            "key=", "token=", "x-amz-security-token:", "x-amz-credential=", "signature=", "sk-"];
+        let cut = markers.iter().filter_map(|marker| {
+            lower.match_indices(*marker).map(|(i, _)| i)
+                .find(|&i| i == 0 || !lower.as_bytes()[i-1].is_ascii_alphanumeric())
+        }).min();
+        if let Some(at) = cut {
+            clean.truncate(at);
+            clean.push_str("[redacted]");
+        }
+        for secret in &self.secrets {
+            clean = clean.replace(secret.as_str(), "[redacted]");
+        }
+        clean
+    }
+}
+
+fn collect_keys(entry: Value<'_>, secrets: &mut Vec<String>) {
+    for (name, value) in entry.members() {
+        if name == "apiKey" {
+            if let Some(key) = value.text().filter(|k| !k.trim().is_empty()) { secrets.push(key); }
+        }
+    }
+}
