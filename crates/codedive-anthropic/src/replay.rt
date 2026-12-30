@@ -272,25 +272,187 @@ fn a_complete_initial_tool_object_is_retained() {
     assert_eq!(args.get("x").unwrap().boolean(), Some(true));
 }
 
-#[test]
-fn a_cut_or_broken_call_keeps_the_answer_and_carries_its_own_text() {
+const MALFORMED: [&str; 4] = [
+    r#"{"path":"a\q"}"#,
+    r#"{"path":"x\u12"}"#,
+    "{\"path\":\"a\nb\"}",
+    "{\"path\":\"a\tb\"}",
+];
+
+fn input_event(part: &str, reason: &str) -> String {
     let start = RECORDED.find(r#""partial_json":"#).unwrap();
     let end = start + RECORDED[start..].find("\n\n").unwrap();
-    for part in [r#"{"code":"print(1"#, "null", "[]", "{}garbage", ""] {
-        let wire = format!("{}\"partial_json\":{}}}}}{}", &RECORDED[..start], quote(part), &RECORDED[end..])
-            .replace(r#""stop_reason":"tool_use""#, r#""stop_reason":"max_tokens""#);
-        let row = run(wire.as_bytes()).unwrap();
-        let m = row.message().unwrap();
-        assert_eq!(m.text().as_deref(), Some("a\n🌱"));
-        assert_eq!(m.stop_reason(), Some(StopReason::Length));
-        let Content::Blocks(blocks) = m.content().unwrap() else {
-            panic!("no blocks");
-        };
-        let args = blocks.at(3).unwrap().tool_call().unwrap().arguments().unwrap();
-        // A call without arguments arrives as one empty piece. That is not an error.
-        assert_eq!(args.len(), if part.is_empty() { 0 } else { 1 });
-        assert_eq!(args.get(INVALID_JSON).and_then(|v| v.text()).unwrap_or_default(), part);
+    format!("{}\"partial_json\":{}}}}}{}", &RECORDED[..start], quote(part), &RECORDED[end..])
+        .replace(r#""stop_reason":"tool_use""#, &format!(r#""stop_reason":"{}""#, reason))
+}
+
+fn body_with_input(input: &str, reason: &str) -> String {
+    let begin = COMPLETE.find(r#"{"code":"print"#).unwrap();
+    format!("{}{}}}]}}", &COMPLETE[..begin], input)
+        .replace(r#""stop_reason":"tool_use""#, &format!(r#""stop_reason":"{}""#, reason))
+}
+
+fn arguments(row: &SessionRow, index: usize) -> Value<'_> {
+    let Content::Blocks(blocks) = row.message().unwrap().content().unwrap() else {
+        panic!("no blocks");
+    };
+    blocks.at(index).unwrap().tool_call().unwrap().arguments().unwrap()
+}
+
+fn assert_invalid(row: &SessionRow, raw: &str, stop: &StopReason) {
+    let m = row.message().unwrap();
+    assert_eq!(m.text().as_deref(), Some("a\n🌱"));
+    assert_eq!(m.stop_reason().as_ref(), Some(stop));
+    let args = arguments(row, 3);
+    assert_eq!(args.len(), 1);
+    assert_eq!(args.get(INVALID_JSON).and_then(|v| v.text()).as_deref(), Some(raw));
+}
+
+#[test]
+fn a_cut_or_broken_call_keeps_the_answer_and_carries_its_own_text() {
+    for (reason, stop) in [("max_tokens", StopReason::Length), ("tool_use", StopReason::ToolUse)] {
+        for part in MALFORMED.into_iter().chain([r#"{"code":"print(1"#, "null", "[]", "[1]", "{}garbage"]) {
+            for eol in ["\n", "\r\n", "\r"] {
+                let wire = input_event(part, reason).replace('\n', eol);
+                assert_invalid(&run(wire.as_bytes()).unwrap(), part, &stop);
+            }
+        }
     }
+}
+
+#[test]
+fn split_escapes_are_validated_only_after_the_last_argument_fragment() {
+    for part in MALFORMED.into_iter().chain([r#"{"path":"x\u1234"}"#, r#"{"path":"a\\q"}"#]) {
+        let marker = r#""partial_json":"placeholder""#;
+        let wire = input_event("placeholder", "tool_use");
+        let pieces: Vec<_> = part.chars().map(|c| {
+            format!("\"partial_json\":{}", quote(&c.to_string()))
+        }).collect();
+        let split = concat!(
+            "}}\n\nevent: content_block_delta\n",
+            r#"data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","#,
+        );
+        let wire = wire.replace(marker, &pieces.join(split));
+        let target = model();
+        let mut stream = Decoder::new(&target, 123).stream();
+        let mut fragments = 0;
+        for byte in wire.bytes() {
+            for event in stream.push(&[byte]).unwrap() {
+                if let Delta::InputJson(3, _) = event { fragments += 1; }
+            }
+        }
+        assert_eq!(fragments, part.chars().count());
+        let row = stream.finish().unwrap();
+        if MALFORMED.contains(&part) {
+            assert_invalid(&row, part, &StopReason::ToolUse);
+        } else {
+            assert_eq!(arguments(&row, 3).raw(), part);
+        }
+    }
+}
+
+#[test]
+fn complete_responses_retain_the_original_input_even_after_envelope_recovery() {
+    for (reason, stop) in [("max_tokens", StopReason::Length), ("tool_use", StopReason::ToolUse)] {
+        for part in MALFORMED.into_iter().chain(["null", "[1]", "false"]) {
+            let body = body_with_input(part, reason);
+            let row = Decoder::new(&model(), 1).decode(body.as_bytes()).unwrap();
+            assert_invalid(&row, part, &stop);
+        }
+    }
+}
+
+#[test]
+fn empty_fragment_at_the_output_limit_is_not_an_explicit_object() {
+    for eol in ["\n", "\r\n", "\r"] {
+        for (part, reason) in [("", "max_tokens"), ("", "tool_use"), ("{}", "max_tokens")] {
+            let wire = input_event(part, reason).replace('\n', eol);
+            let row = run(wire.as_bytes()).unwrap();
+            if part.is_empty() && reason == "max_tokens" {
+                assert_invalid(&row, "", &StopReason::Length);
+            } else {
+                assert_eq!(arguments(&row, 3).raw(), "{}");
+            }
+        }
+    }
+    let body = body_with_input("{}", "tool_use");
+    let row = Decoder::new(&model(), 1).decode(body.as_bytes()).unwrap();
+    assert_eq!(arguments(&row, 3).raw(), "{}");
+}
+
+#[test]
+fn only_the_last_call_can_be_cut_off_before_its_first_argument() {
+    let begin = COMPLETE.find(r#"{"code":"print"#).unwrap();
+    for (rest, cut) in [("{}}]}", true), (r#"{}},{"type":"later"}]}"#, false)] {
+        let body = format!("{}{}", &COMPLETE[..begin], rest).replace("\"tool_use\",\"content", "\"max_tokens\",\"content");
+        let row = Decoder::new(&model(), 1).decode(body.as_bytes()).unwrap();
+        if cut {
+            assert_invalid(&row, "", &StopReason::Length);
+        } else {
+            assert_eq!(arguments(&row, 3).raw(), "{}");
+        }
+    }
+}
+
+#[test]
+fn escaped_backslashes_are_valid_and_malformed_input_cannot_turn_valid_on_replay() {
+    let valid = r#"{"path":"a\\q"}"#;
+    let body = body_with_input(valid, "tool_use");
+    let complete = Decoder::new(&model(), 123).decode(body.as_bytes()).unwrap();
+    let stream = run(input_event(valid, "tool_use").as_bytes()).unwrap();
+    assert_eq!(complete.raw(), stream.raw());
+    assert_eq!(arguments(&stream, 3).raw(), valid);
+
+    let row = run(input_event(MALFORMED[0], "tool_use").as_bytes()).unwrap();
+    let user = message(r#"{"role":"user","content":"look up"}"#);
+    let target = model();
+    let messages = [user.message().unwrap(), row.message().unwrap()];
+    let next = request(&target, &messages, &Options::default(), "test").unwrap();
+    let turns = next.body.root().get("messages").unwrap();
+    let input = turns.at(1).unwrap().get("content").unwrap().at(3).unwrap().get("input").unwrap();
+    assert_eq!(input.get(INVALID_JSON).unwrap().text().as_deref(), Some(MALFORMED[0]));
+}
+
+#[test]
+fn a_recovered_envelope_preserves_distinct_inputs_at_their_original_offsets() {
+    let valid = r#"{"path":"a\\q"}"#;
+    let body = body_with_input(valid, "tool_use")
+        .replace("🌱", "🌱\t")
+        .replace("}]}", r#"},{"type":"tool_use","name":"lookup","id":"t2","input":{"path":"a\q"}}]}"#);
+    let row = Decoder::new(&model(), 1).decode(body.as_bytes()).unwrap();
+    for (index, raw) in [(3, valid), (4, MALFORMED[0])] {
+        let args = arguments(&row, index);
+        assert_eq!(args.len(), 1);
+        assert_eq!(args.get(INVALID_JSON).unwrap().text().as_deref(), Some(raw));
+    }
+}
+
+#[test]
+fn a_repaired_tool_start_cannot_be_overwritten_by_a_later_delta() {
+    let head = RECORDED.find("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3").unwrap();
+    let tail = RECORDED.find("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3").unwrap();
+    let wire = format!("{}{}", &RECORDED[..head], &RECORDED[tail..])
+        .replace(r#""input":{}"#, &format!(r#""input":{}"#, MALFORMED[0]));
+    assert_invalid(&run(wire.as_bytes()).unwrap(), MALFORMED[0], &StopReason::ToolUse);
+    let more = input_event("{}", "tool_use")
+        .replace(r#""input":{}"#, &format!(r#""input":{}"#, MALFORMED[0]));
+    assert_invalid(&run(more.as_bytes()).unwrap(), MALFORMED[0], &StopReason::ToolUse);
+}
+
+#[test]
+fn a_recovered_start_placeholder_does_not_hide_later_argument_text() {
+    for raw in [MALFORMED[0], r#"{"path":"valid"}"#] {
+        let wire = input_event(raw, "tool_use")
+            .replace(r#""input":{}"#, "\"extra\":\"\t\",\"input\":{}");
+        assert_invalid(&run(wire.as_bytes()).unwrap(), raw, &StopReason::ToolUse);
+    }
+}
+
+#[test]
+fn even_a_recovered_delta_with_valid_looking_inner_json_stays_invalid() {
+    let wire = input_event("{}", "tool_use")
+        .replace(r#""partial_json":"{}""#, "\"partial_json\":\"\t{}\"");
+    assert_invalid(&run(wire.as_bytes()).unwrap(), "\t{}", &StopReason::ToolUse);
 }
 
 #[test]

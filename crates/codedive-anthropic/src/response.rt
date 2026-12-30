@@ -1,11 +1,16 @@
 #![dialect(Rust)]
 
-use super::{API, Error, Model, Stream, document, name, object, retry::provider_error, string, text_block};
-use codedive_json::{Kind, Value, quote};
+use super::{API, Envelope, Error, Model, Stream, document, name, object, retry::provider_error, string, text_block};
+use codedive_json::{Document, Kind, Value, quote};
 use codedive_message::SessionRow;
 
-/// The only argument of a call whose arguments were not a complete JSON object.
+/// The only argument of a call whose arguments were not one valid JSON object.
 pub const INVALID_JSON: &str = "INVALID_JSON";
+
+// Such a call must not run. The model gets its own text back.
+fn invalid(text: &str) -> String {
+    format!(r#"{{"{}":{}}}"#, INVALID_JSON, quote(text))
+}
 
 /// Context retained across a response. Never needs the API key itself.
 #[derive(Clone, Copy)]
@@ -24,19 +29,21 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn decode(self, body: &[u8]) -> Result<SessionRow, Error> {
-        let doc = document(body)?;
-        let value = doc.root();
+        let envelope = document(body)?;
+        let value = envelope.doc.root();
         if string(value, "type")? == "error" {
             return Err(provider_error(value));
         }
         let mut message = MessageState::begin(value, false)?;
         for block in value.get("content").ok_or(Error::Invalid("content"))?.items() {
-            message.add(self.block(block, false)?)?;
+            message.add(self.block(block, &envelope, false)?)?;
         }
         message.finish(self, &name(value, "stop_reason")?)
     }
 
-    pub(super) fn block(self, value: Value<'_>, stream: bool) -> Result<Block, Error> {
+    pub(super) fn block(
+        self, value: Value<'_>, envelope: &Envelope, streaming: bool,
+    ) -> Result<Block, Error> {
         match string(value, "type")?.as_str() {
             "text" => Ok(Block::Text(string(value, "text")?)),
             "thinking" => {
@@ -50,10 +57,18 @@ impl<'a> Decoder<'a> {
             "redacted_thinking" => Ok(Block::Redacted(name(value, "data")?)),
             "tool_use" => {
                 let label = name(value, "name")?;
-                let input = object(value, "input")?;
-                let initial =
-                    if stream && input.is_empty() { String::new() } else { input.raw().to_string() };
-                Ok(Block::Tool { id: name(value, "id")?, label, initial, partial: String::new() })
+                let input = value.get("input").ok_or(Error::Invalid("input"))?;
+                // In SSE the empty start object is a placeholder even after envelope recovery.
+                let empty = input.kind() == Kind::Object && input.is_empty();
+                let initial = if empty && (streaming || !envelope.recovered()) {
+                    String::new()
+                } else {
+                    envelope.original(input)?
+                };
+                Ok(Block::Tool {
+                    id: name(value, "id")?, label, initial, partial: String::new(),
+                    damaged: envelope.recovered(),
+                })
             }
             _ => Ok(Block::Skipped),
         }
@@ -64,7 +79,7 @@ pub(super) enum Block {
     Text(String),
     Thinking(String, String),
     Redacted(String),
-    Tool { id: String, label: String, initial: String, partial: String },
+    Tool { id: String, label: String, initial: String, partial: String, damaged: bool },
     /// A block type that is newer than this client.
     Skipped,
 }
@@ -75,6 +90,8 @@ pub(super) struct MessageState {
     usage: [Option<u64>; 4],
     pub blocks: Vec<String>,
     calls: Vec<String>,
+    /// The last block is a call that ended before any argument arrived.
+    cutoff: Option<String>,
 }
 
 impl MessageState {
@@ -93,7 +110,7 @@ impl MessageState {
         }
         let model = if message.get("model").is_some() { Some(name(message, "model")?) } else { None };
         let id = message.get("id").and_then(|v| v.text());
-        let mut result = Self { id, model, usage: [None; 4], blocks: Vec::new(), calls: Vec::new() };
+        let mut result = Self { id, model, usage: [None; 4], blocks: Vec::new(), calls: Vec::new(), cutoff: None };
         if let Ok(usage) = object(message, "usage") {
             result.update(usage)?;
         }
@@ -114,6 +131,7 @@ impl MessageState {
     }
 
     pub fn add(&mut self, block: Block) -> Result<(), Error> {
+        self.cutoff = None;
         let content = match block {
             Block::Text(text) => text_block(&text),
             Block::Thinking(text, signature) => format!(
@@ -125,29 +143,31 @@ impl MessageState {
                 r#"{{"type":"thinking","thinking":"[Reasoning redacted]","redacted":true,"thinkingSignature":{}}}"#,
                 quote(&data)
             ),
-            Block::Tool { id, label, initial, partial } => {
+            Block::Tool { id, label, initial, partial, damaged } => {
                 if self.calls.contains(&id) {
                     return Err(Error::Invalid("duplicate tool id"));
                 }
-                let mut args = if partial.is_empty() { initial } else { partial };
-                if args.is_empty() {
-                    args.push_str("{}");
-                }
-                let compact = match document(args.as_bytes()) {
-                    // Outside strings, JSON whitespace must not split a session row.
-                    Ok(input) if input.root().kind() == Kind::Object => {
-                        input.root().raw().replace('\n', " ").replace('\r', " ")
-                    }
-                    // The output limit can cut a call off, and eager streaming can deliver broken JSON.
-                    // Such a call must not run. The model gets its own text back.
-                    _ => format!(r#"{{"{}":{}}}"#, INVALID_JSON, quote(&args)),
-                };
-                let encoded = format!(
+                let encode = |args: &str| format!(
                     r#"{{"type":"toolCall","id":{},"name":{},"arguments":{}}}"#,
-                    quote(&id),
-                    quote(&label),
-                    compact
+                    quote(&id), quote(&label), args
                 );
+                let args = if initial.is_empty() { &partial } else { &initial };
+                let compact = if damaged || (!initial.is_empty() && !partial.is_empty()) {
+                    // A later delta cannot replace a damaged or already populated input.
+                    invalid(args)
+                } else if args.is_empty() {
+                    // The stop reason arrives after the final block.
+                    self.cutoff = Some(encode(&invalid("")));
+                    "{}".to_string()
+                } else {
+                    match Document::parse(args) {
+                        // Outside strings, JSON whitespace must not split a session row.
+                        Ok(input) if input.root().kind() == Kind::Object =>
+                            input.root().raw().replace('\n', " ").replace('\r', " "),
+                        _ => invalid(args),
+                    }
+                };
+                let encoded = encode(&compact);
                 self.calls.push(id);
                 encoded
             }
@@ -157,7 +177,7 @@ impl MessageState {
         Ok(())
     }
 
-    pub fn finish(self, decoder: Decoder<'_>, reason: &str) -> Result<SessionRow, Error> {
+    pub fn finish(mut self, decoder: Decoder<'_>, reason: &str) -> Result<SessionRow, Error> {
         let stop = match reason {
             "end_turn" | "stop_sequence" | "pause_turn" => "stop",
             "max_tokens" | "model_context_window_exceeded" => "length",
@@ -165,6 +185,12 @@ impl MessageState {
             "refusal" | "sensitive" => "error",
             _ => return Err(Error::Invalid("stop_reason")),
         };
+        // The limit came before the first argument, so nobody knows whether the call has any.
+        if stop == "length" {
+            if let (Some(last), Some(cut)) = (self.blocks.last_mut(), self.cutoff) {
+                *last = cut;
+            }
+        }
         let known = self.usage[0].is_some() && self.usage[1].is_some();
         let [input, output, read, write] = self.usage.map(|count| count.unwrap_or(0));
         let total = input

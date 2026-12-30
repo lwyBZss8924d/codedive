@@ -18,8 +18,9 @@ only the standard library, `codedive_json` and `codedive_message`.
    to retain additional constraints. Set `options.max_tokens`: without it the
    request allows a third of the model's limit.
 3. Send the returned method, path, headers and `body.raw()` through the shared
-   transport. Keep headers private. The codec selects API key or bearer
-   authentication and the applicable tool streaming and thinking betas.
+   transport. Keep headers private. Requests identify the client with
+   `User-Agent: codedive/0.1.0`. The codec selects API key or bearer authentication
+   and the applicable tool streaming and thinking betas.
    Cache marks are body fields. Short retention marks the last system block,
    last tool and final block of a trailing user turn. `Cache::Off` removes
    those marks.
@@ -36,9 +37,16 @@ The stream reader skips event, block and delta types it does not know, as the
 [streaming guide](https://platform.claude.com/docs/en/build-with-claude/streaming)
 asks. Nothing after `message_stop` changes the answer.
 
-The output limit can cut a tool call off, and eager streaming can deliver broken
-JSON. Such a call has the single argument `INVALID_JSON` with its own text. Never
-run it, whatever the tool accepts. Send the text back in an error result.
+Tool input must be one complete JSON object. The decoder parses accumulated
+argument text strictly. For malformed input the call's only argument is
+`INVALID_JSON`, containing the original text. Never run a marked call. Send the
+text back in an error result. A final call cut off before its first argument
+has an empty marker string. A completed argumentless call uses `{}`.
+
+For compatibility, the decoder can still recover text from an envelope with
+stray backslashes or raw control characters. It marks every tool call in a
+recovered body and any call whose start or input delta needed recovery. Later
+deltas cannot turn a marked call into an ordinary one.
 
 Both paths return a `SessionRow` holding an assistant message. The session writer
 supplies the outer row ID, parent and timestamp. Save the entire message to
