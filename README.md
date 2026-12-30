@@ -15,7 +15,7 @@ printf '%s\n' 'a = 6 * 7' | codedive --offline \
   --base-url http://127.0.0.1:8080/v1 --model example-model
 ```
 
-`--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. This build uses unencrypted HTTP. Keep credentials and private material off untrusted networks. The command sends the selected input to the server. It does not execute tool calls, retry a failed turn or write a session.
+`--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. This build uses unencrypted HTTP. Keep credentials and private material off untrusted networks. The command sends the selected input to the server. It does not execute tool calls or retry a failed turn.
 
 ### Choose a provider
 
@@ -43,7 +43,7 @@ For repeated use, create a private `~/.codedive` directory and put these two fil
 }
 ```
 
-`CODEDIVE_HOME` selects a different absolute configuration directory. For compatibility, the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` and falls back to `~/.prime/agent` when the Codedive directory is absent. The first explicit directory wins. Use a dedicated configuration for Codedive to keep provider choices separate.
+`CODEDIVE_HOME` selects a different absolute directory for configuration and sessions. `CODEDIVE_STATE_DIR` is a compatibility alias used when `CODEDIVE_HOME` is unset. Without either setting the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` for provider configuration and falls back to `~/.prime/agent` if the default Codedive directory has no provider files. Use a dedicated configuration for Codedive to keep provider choices separate.
 
 ```sh
 codedive --offline --provider local --thinking high \
@@ -55,6 +55,22 @@ codedive --offline --provider local --thinking high \
 * A zero stdin timeout skips piped input. An explicit `@file` follows symbolic links to regular files. The server receives the absolute attachment name. Check the target and path before sharing a file.
 * Use literal `test`, `dummy` or `unused` only as placeholder profile keys. These words stay visible in prompts and answers. Credentials read from the environment stay protected regardless of length.
 * A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. It buffers streamed text until completion. A token-limited answer includes a warning. Filtered answers and provider failures exit nonzero without printing partial text. Use the exit status when piping the result to another command.
+
+## Continue a conversation
+
+Each print command starts a new conversation unless you choose another mode. To keep the exchange out of session storage, add `--no-session`. After configuring your provider, try two turns in the same project directory.
+
+```sh
+codedive --offline -p 'Summarize the build requirements.' @SPEC.md
+codedive --offline --continue -p 'Which requirement affects the build machine?'
+```
+
+Use `--continue` to open the most recently modified chat for the current project. Without a match it starts a new chat. Use `--resume ID` or `--resume PATH` for a specific transcript in the same sessions directory. Its header must identify the same project path.
+
+* The private directory is `$CODEDIVE_HOME` or `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The filename without `.jsonl` is the ID. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
+* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. The whole chat is sent with each new prompt. A prompt stays in the chat if its answer failed, and the failed answer is left out. Nothing is sent without a new prompt.
+* Writers coordinate through a Prime-compatible owner record under `session-leases/`. Mutual exclusion requires a shared canonical filename, lease directory and Linux PID namespace, with all writers observing the same protocol. Do not open a live transcript from a separate container or machine.
+* The writer syncs completed records and repairs a torn final line on reopen. A broken link or a damaged middle row produces a warning. Inspect the original file before relying on incomplete history. A full disk can leave the answer available only on standard output. Save that output and check the transcript before making another request.
 
 ## Build and test
 
@@ -75,6 +91,11 @@ Bun 1.3.14 runs the external, loopback-only integration tests. They use syntheti
 ```sh
 bun crates/codedive-cli/probe/print.ts "$bin"
 bun crates/codedive-cli/probe/print-wire.ts "$bin"
+bun crates/codedive-cli/probe/session.ts "$bin"
+bun crates/codedive-cli/probe/lease.ts "$bin" --extended
+bun crates/codedive-cli/probe/recovery.ts "$bin" --extended
+bun crates/codedive-cli/probe/durability.ts "$bin"
+bun crates/codedive-cli/probe/context.ts "$bin" --extended
 ```
 
 To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.

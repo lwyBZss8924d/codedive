@@ -1,0 +1,154 @@
+//! Format v3 messages for the session file. Every prompt returns to the
+//! model with the next one, also if its answer failed. The user expects the
+//! model to know it. Failed answers do not return.
+
+use crate::{broken, millis, nonce, time};
+use crate::log::Pending;
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::{Role, SessionRow};
+use std::io;
+use std::path::Path;
+
+pub struct Assistant<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub text: &'a str,
+    pub thinking: &'a str,
+    pub usage: Option<&'a str>,
+    pub truncated: bool,
+    pub error: Option<&'a str>,
+}
+
+fn entry(parent: Option<&str>, fields: &str) -> io::Result<Pending> {
+    let ms = millis()?;
+    let id = nonce()?;
+    let previous = parent.map(quote).unwrap_or_else(|| "null".to_string());
+    let data = format!(concat!("{{\"type\":\"message\",\"id\":\"{}\",\"parentId\":{},",
+        "\"timestamp\":\"{}\",\"message\":{{{},\"timestamp\":{}}}}}\n"),
+        id, previous, time::timestamp(ms), fields, ms);
+    Ok(Pending { id, data })
+}
+
+fn image_url(value: Value<'_>) -> io::Result<String> {
+    let mime = value.get("mimeType").and_then(|v| v.text()).ok_or_else(broken)?;
+    let payload = value.get("data").and_then(|v| v.text()).ok_or_else(broken)?;
+    let url = format!("data:{};base64,{}", mime, payload);
+    Ok(format!("{{\"type\":\"image_url\",\"image_url\":{{\"url\":{}}}}}", quote(&url)))
+}
+
+fn attachment(value: Value<'_>) -> io::Result<String> {
+    let url = value.get("image_url").and_then(|v| v.get("url")).and_then(|v| v.text()).ok_or_else(broken)?;
+    let (mime, encoded) = url.strip_prefix("data:").and_then(|s| s.split_once(";base64,")).ok_or_else(broken)?;
+    Ok(format!("{{\"type\":\"image\",\"mimeType\":{},\"data\":{}}}", quote(mime), quote(encoded)))
+}
+
+fn content(value: Value<'_>, save: bool) -> io::Result<String> {
+    if value.kind() == Kind::String { return Ok(value.raw().to_string()); }
+    if value.kind() != Kind::Array { return Err(broken()); }
+    let mut parts = Vec::new();
+    for block in value.items() {
+        match block.get("type").and_then(|v| v.text()).as_deref() {
+            Some("text") => {
+                let text = block.get("text").and_then(|v| v.text()).ok_or_else(broken)?;
+                parts.push(format!("{{\"type\":\"text\",\"text\":{}}}", quote(&text)));
+            }
+            Some("image_url") if save => parts.push(attachment(block)?),
+            Some("image") if !save => parts.push(image_url(block)?),
+            _ => return Err(broken()),
+        }
+    }
+    if parts.is_empty() { return Err(broken()); }
+    Ok(format!("[{}]", parts.join(",")))
+}
+
+pub(super) fn user(parent: Option<&str>, input: &str) -> io::Result<Pending> {
+    let doc = Document::parse(input).map_err(|_| broken())?;
+    entry(parent, &format!("\"role\":\"user\",\"content\":{}", content(doc.root(), true)?))
+}
+
+pub(super) fn assistant(parent: Option<&str>, turn: &Assistant<'_>) -> io::Result<Pending> {
+    let mut blocks = Vec::new();
+    if !turn.thinking.is_empty() {
+        blocks.push(format!("{{\"type\":\"thinking\",\"thinking\":{}}}", quote(turn.thinking)));
+    }
+    if !turn.text.is_empty() {
+        blocks.push(format!("{{\"type\":\"text\",\"text\":{}}}", quote(turn.text)));
+    }
+    let usage = turn.usage.and_then(|raw| Document::parse(raw).ok());
+    let count = |name| usage.as_ref().and_then(|doc| doc.root().get(name)).and_then(|v| v.unsigned());
+    let input = count("prompt_tokens");
+    let output = count("completion_tokens");
+    let total = count("total_tokens");
+    let known = input.is_some() && output.is_some() && total.is_some();
+    let reason = if turn.error.is_some() { "error" } else if turn.truncated { "length" } else { "stop" };
+    let error = turn.error.map(|e| format!(",\"errorMessage\":{}", quote(e))).unwrap_or_default();
+    // Prime requires numeric placeholders. Explicit flags distinguish
+    // unknown usage and cost from measured zero.
+    entry(parent, &format!(concat!(
+        "\"role\":\"assistant\",\"content\":[{}],\"api\":\"openai-completions\",",
+        "\"provider\":{},\"model\":{},\"stopReason\":\"{}\"{},",
+        "\"usageKnown\":{},\"costKnown\":false,",
+        "\"usage\":{{\"input\":{},\"output\":{},\"cacheRead\":0,\"cacheWrite\":0,",
+        "\"totalTokens\":{},\"cost\":{{\"input\":0,\"output\":0,",
+        "\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}}"),
+        blocks.join(","), quote(turn.provider), quote(turn.model), reason, error, known,
+        input.unwrap_or(0), output.unwrap_or(0), total.unwrap_or(0)))
+}
+
+pub(super) struct History {
+    pub parent: Option<String>,
+    pub context: String,
+}
+
+fn damaged(path: &Path, offset: u64) {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("session");
+    eprintln!("codedive: damaged or disconnected record in {} at byte {}", quote(name), offset);
+}
+
+pub(super) fn history(path: &Path, mut offset: u64, data: &[u8]) -> History {
+    let mut state = History { parent: None, context: String::with_capacity(data.len().min(64 * 1024)) };
+    let end = offset + data.len() as u64;
+    for bytes in data.split(|&c| c == b'\n') {
+        let start = offset;
+        offset += bytes.len() as u64 + 1;
+        if start == 0 || start == end { continue; }
+        let Ok(row) = SessionRow::parse_bytes(bytes) else {
+            damaged(path, start);
+            continue;
+        };
+        let Some(id) = row.id() else {
+            damaged(path, start);
+            continue;
+        };
+        if state.parent.is_some() && row.parent_id() != state.parent { damaged(path, start); }
+        state.parent = Some(id);
+        let Some(message) = row.message() else { continue; };
+        match message.role() {
+            Some(Role::User) => {
+                let Some(value) = message.value().get("content") else { damaged(path, start); continue; };
+                // A JSON string is already in wire form. Borrow it from
+                // the validated row instead of copying and formatting it.
+                let converted;
+                let user = if value.kind() == Kind::String { value.raw() } else {
+                    let Ok(blocks) = content(value, false) else { damaged(path, start); continue; };
+                    converted = blocks;
+                    &converted
+                };
+                state.context.push_str("{\"role\":\"user\",\"content\":");
+                state.context.push_str(user);
+                state.context.push_str("},");
+            }
+            Some(Role::Assistant) => {
+                if !matches!(message.stop_reason(),
+                    Some(codedive_message::StopReason::Stop | codedive_message::StopReason::Length)) { continue; }
+                let Some(text) = message.text() else { damaged(path, start); continue; };
+                if text.is_empty() { continue; }
+                state.context.push_str("{\"role\":\"assistant\",\"content\":");
+                codedive_json::write_string(&mut state.context, &text);
+                state.context.push_str("},");
+            }
+            _ => {}
+        }
+    }
+    state
+}

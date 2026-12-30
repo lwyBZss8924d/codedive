@@ -1,0 +1,68 @@
+use super::*;
+use std::time::Instant;
+
+#[test]
+fn time_and_lease_key_boundaries() {
+    assert_eq!(time::timestamp(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(time::timestamp(951782400007), "2000-02-29T00:00:00.007Z");
+    assert_eq!(digest::checksum(&"0".repeat(55)),
+               "9f8ef876f51f5313c91cc3f6b8119af09d8bbdd72098fa149b2780eb3591d6be");
+}
+
+#[test]
+fn a_failed_prompt_stays_in_the_chat_without_its_failed_answer() -> io::Result<()> {
+    let user = rows::user(None, "\"hello\"")?;
+    let args = Assistant { provider: "local", model: "test", text: "world", thinking: "private",
+        usage: None, truncated: false, error: None };
+    let answer = rows::assistant(Some(&user.id), &args)?;
+    let lost = rows::user(Some(&answer.id), "\"big task\"")?;
+    let failed = rows::assistant(Some(&lost.id), &Assistant { text: "half", error: Some("HTTP 500"), ..args })?;
+    let bytes = format!("{}{}{}{}", user.data, answer.data, lost.data, failed.data);
+    let history = rows::history(Path::new("fixture.jsonl"), 50, bytes.as_bytes());
+    assert_eq!(history.parent.as_deref(), Some(failed.id.as_str()));
+    assert_eq!(history.context, concat!(r#"{"role":"user","content":"hello"},{"role":"assistant","content":"world"},"#,
+        r#"{"role":"user","content":"big task"},"#));
+    Ok(())
+}
+
+#[test]
+fn image_round_trip_keeps_content_order() -> io::Result<()> {
+    let content = r#"[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}}]"#;
+    let user = rows::user(None, content)?;
+    assert!(user.data.contains("\"type\":\"image\""));
+    let args = Assistant { provider: "local", model: "test", text: "ok", thinking: "",
+        usage: None, truncated: false, error: None };
+    let answer = rows::assistant(Some(&user.id), &args)?;
+    let bytes = format!("{}{}", user.data, answer.data);
+    assert!(rows::history(Path::new("fixture.jsonl"), 50, bytes.as_bytes()).context.contains(content));
+    Ok(())
+}
+
+#[test]
+fn tail_reads_only_the_last_fifty_of_five_thousand() -> io::Result<()> {
+    let temp = std::env::temp_dir().join(format!("codedive-tail-{}", nonce()?));
+    let mut file = OpenOptions::new().create_new(true).read(true).write(true).mode(0o600).open(&temp)?;
+    fs::remove_file(&temp)?;
+    let mut text = String::from("{\"type\":\"session\"}\n");
+    for i in 0..5000 {
+        let role = if i % 2 == 0 { "\"role\":\"user\",\"content\":\"hello\"" }
+            else { "\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stopReason\":\"stop\"" };
+        text.push_str(&format!("{{\"type\":\"message\",\"id\":\"{}\",\"parentId\":\"{}\",\"message\":{{{}}}}}\n",
+                               i + 1, i, role));
+    }
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    let now = Instant::now();
+    let (pos, data) = log::tail(&file, file.metadata()?.len(), 50)?;
+    let history = rows::history(&temp, pos, &data);
+    let elapsed = now.elapsed().as_micros();
+    assert_eq!(data.split(|&b| b == b'\n').count(), 51);
+    assert_eq!(history.context.matches("\"role\":\"user\"").count(), 25);
+    let (pos_all, all) = log::tail(&file, text.len() as u64, usize::MAX)?;
+    assert_eq!(pos_all, 0);
+    assert_eq!(rows::history(&temp, 0, &all).context.matches("\"role\":\"user\"").count(), 2500);
+    assert_eq!(history.parent.as_deref(), Some("5000"));
+    assert!(pos > text.len() as u64 / 2);
+    println!("last 50 of 5000 rows, read and project in {} us", elapsed);
+    Ok(())
+}

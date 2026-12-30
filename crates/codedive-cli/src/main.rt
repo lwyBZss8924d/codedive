@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! Run one foreground chat completion without a daemon or persistent state.
+//! Run one foreground chat completion, optionally resuming a local transcript.
 
 mod answer;
 mod config;
@@ -30,7 +30,9 @@ Options
   --thinking LEVEL       off, minimal, low, medium, high, xhigh or max
   --system-prompt TEXT   Set the system message
   --offline              Allow only loopback connections
-  --no-session           Run without saving a session (currently the default)
+  --continue             Continue the latest conversation for this project
+  --resume ID_OR_PATH    Open a session from the selected sessions directory
+  --no-session           Run without reading or saving a conversation
   -h, --help             Display this help
 
 Use @@ to start a literal word with @. Use -- before prompt words that look
@@ -42,7 +44,7 @@ fn help(topic: &str) -> io::Result<()> {
     let mut out = io::stdout();
     match topic {
         "" | "help" | "print" | "-p" | "--print" => out.write_all(HELP.as_bytes()),
-        "list" => writeln!(out, "codedive list will show saved sessions. This build has foreground print mode only."),
+        "list" => writeln!(out, "Use --continue for the latest chat or --resume ID for a specific session."),
         _ => Err(io::Error::other("unknown help topic, see codedive --help")),
     }
 }
@@ -92,11 +94,58 @@ fn run() -> io::Result<()> {
     }
     let content = input::content(&options.words, &piped)?;
     if content == "\"\"" { return Err(io::Error::other("empty prompt")); }
+    let (ephemeral, continuing) = (options.no_session, options.continuing);
+    let resume = options.resume.clone();
     let cfg = config::load(options)?;
-    let reply = transport::exchange(&cfg, &content).map_err(|e| {
+    let mut session = if ephemeral { None } else {
+        Some(codedive_session::Session::open(&config::session_dir()?, resume.as_deref(), continuing)?)
+    };
+    let context = session.as_ref().map_or("", |s| s.context());
+    let body = transport::prepare(&cfg, context, &content)?;
+    if let Some(log) = &mut session { log.push_user(&content)?; }
+    let secret = cfg.secret();
+    let mut warned = false;
+    let mut previewed = 0;
+    let result = transport::exchange(&cfg, &body, |text| {
+        if let Some(log) = &mut session {
+            if warned { return; }
+            // Keep a possible split credential out of temporary storage.
+            // If one appears, stop the preview and redact the final answer.
+            if !secret.is_empty() && text[previewed..].contains(secret) {
+                warned = true;
+                return;
+            }
+            let mut end = text.len().saturating_sub(secret.len().saturating_sub(1));
+            while !text.is_char_boundary(end) { end -= 1; }
+            if end > previewed && log.draft(&text[..end]).is_err() {
+                warned = true;
+                let _ = writeln!(io::stderr(), "codedive: partial answer preview unavailable");
+            }
+            previewed = end;
+        }
+    }).map_err(|e| {
         if e.kind() == io::ErrorKind::BrokenPipe { io::Error::other("provider disconnected") } else { e }
-    })?;
-    print(reply, cfg.secret())
+    });
+    if let Some(log) = &mut session {
+        let error = match &result {
+            Err(e) => Some(transport::redact(&e.to_string(), secret)),
+            Ok(a) if !a.tools.is_empty() => Some(String::from("tool not executed")),
+            Ok(a) if a.text.is_empty() => Some(String::from("no visible answer")),
+            Ok(_) => None,
+        };
+        let reply = result.as_ref().ok();
+        let text = reply.map_or_else(String::new, |a| transport::redact(&a.text, secret));
+        let thinking = reply.map_or_else(String::new, |a| transport::redact(&a.thinking, secret));
+        let turn = codedive_session::Assistant {
+            provider: &cfg.provider, model: &cfg.model, text: &text, thinking: &thinking,
+            usage: reply.and_then(|a| a.usage.as_deref()),
+            truncated: reply.is_some_and(|a| a.stop == "length"), error: error.as_deref(),
+        };
+        if let Err(e) = log.push_answer(&turn) {
+            let _ = writeln!(io::stderr(), "codedive: could not confirm saved answer: {}", e);
+        }
+    }
+    print(result?, secret)
 }
 
 fn main() -> ExitCode {

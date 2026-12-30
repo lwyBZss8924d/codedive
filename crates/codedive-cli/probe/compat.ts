@@ -57,11 +57,13 @@ try {
     const env: Record<string, string> = { HOME: root, CODEDIVE_HOME: home, PATH: "/usr/bin:/bin",
       TMPDIR: root, PI_OFFLINE: "1", [alias]: token };
     if (item.zero) env.PI_STDIN_TIMEOUT_MS = "0";
+    env.CODEDIVE_STATE_DIR = item.name === "alias" ? home : join(root, "unused");
+    if (item.name === "alias") delete env.CODEDIVE_HOME;
     const start = performance.now();
     seen = ""; auth = ""; count = 0;
     answer = item.expected ?? "reply";
     headers = item.raw ?? "";
-    const child = Bun.spawn([bin, "-p", item.prompt ?? "help", ...(item.extra ?? [])], { cwd: project, env,
+    const child = Bun.spawn([bin, "--no-session", "-p", item.prompt ?? "help", ...(item.extra ?? [])], { cwd: project, env,
       stdin: item.open ? "pipe" : item.input ?? "ignore", stdout: "pipe", stderr: "pipe", timeout: 2400 });
     let code: number, out: string, err: string;
     try {
@@ -98,6 +100,7 @@ try {
     { name: "trim", input: Buffer.from("  clean \n") },
     { name: "lossy", input: Buffer.from([32, 97, 255, 98, 10]) },
     { name: "configuration", key: alias },
+    { name: "alias" },
     { name: "dummy_reply", key: "test", expected: "Run the test suite with cargo test." },
     { name: "dummy_prompt", key: "test", prompt: "please test it" },
     { name: "link", extra: ["@link.txt"] }, { name: "loop", extra: ["@loop"] },

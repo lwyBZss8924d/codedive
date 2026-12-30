@@ -31,6 +31,7 @@ async function bounded<T>(label: string, task: Promise<T>, timeout = 10_000): Pr
 type Input = string | Uint8Array | null;
 
 async function invoke(args: string[], input?: Input, earlyClose = false, timeout?: number) {
+  if (args.includes("-p")) args = ["--no-session", ...args];
   // Bun's socket-based cancellation can produce ENOTCONN on macOS.
   // Exercise an actual shell pipe, passing all client arguments as data.
   const cmd = earlyClose
