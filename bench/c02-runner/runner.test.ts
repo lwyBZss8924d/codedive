@@ -70,7 +70,7 @@ test.concurrent("Chat SSE requires a final empty-choices usage chunk before DONE
 });
 
 test.concurrent("EOF discards unterminated Chat and Responses SSE data", async () => {
-    for (const chat of [false, true]) for (const suffix of ["", "\n", "\r\n", "\r\n\r"]) {
+    for (const chat of [false, true]) for (const suffix of ["", "\n", "\r\n", "\r"]) {
         const mock = upstreamMock(() => eventStream(": heartbeat\r\n\r\ndata: " +
             JSON.stringify(chat ? chatBill : completed) + suffix));
         const relay = startRelay({ upstream: mock.url.origin, tariff });
@@ -81,6 +81,117 @@ test.concurrent("EOF discards unterminated Chat and Responses SSE data", async (
             expect(result.violations).toContain("incomplete provider stream");
             expect(result.providerStoppedByCutoff).toBe(false);
             expect(result.relay.calls).toEqual([]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("SSE accepts mixed line endings and flushes a final standalone CR", async () => {
+    for (const sep of ["\r\r", "\r\n\r", "\n\r", "\r\n\n", "\r\r\n"]) {
+        const mock = upstreamMock(req => eventStream(req.url.endsWith("completions")
+            ? "data: " + JSON.stringify(chatBill) + sep + "data: [DONE]" + sep
+            : "event: response.completed\rdata: " + JSON.stringify(completed) + sep));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            for (const route of ["/responses", "/chat/completions"]) {
+                const body = await (await post(a.rootUrl + route, { stream: true })).text();
+                expect(body).toContain(route === "/responses" ? "response.completed" : "[DONE]");
+            }
+            const result = await a.finish();
+            expect(result.violations).toEqual([]);
+            expect(result.relay.calls.map(c => c.outputTokens)).toEqual([5, 0]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("unfinished lines and data events after DONE invalidate the Chat bill", async () => {
+    for (const tail of [": comment", ": heartbeat\r", " ", "data:", "data: [DONE]\r", "data: {}\r\r", "data:\n\n", "data\r\r"]) {
+        const mock = upstreamMock(() => eventStream("data: " + JSON.stringify(chatBill) + "\n\ndata: [DONE]\n\n" + tail));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            const body = await (await post(a.rootUrl + "/chat/completions", { stream: true })).text();
+            expect(body).not.toContain("heartbeat");
+            const result = await a.finish();
+            expect(result.violations).toContain("incomplete provider stream");
+            expect(result.relay.calls).toEqual([]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("a CR heartbeat cannot hide post-usage text or leak an unverified frame", async () => {
+    for (const end of ["\n\n", "\r\n\r\n", "\r\r"]) {
+        const release = Promise.withResolvers<void>();
+        const mock = upstreamMock(() => eventStream(new ReadableStream({
+            async start(controller) {
+                const encode = (s: string) => new TextEncoder().encode(s);
+                controller.enqueue(encode("data: " + JSON.stringify(chatBill) + end + ": wait" + end +
+                    "data: " + JSON.stringify(generation) + "\r"));
+                await release.promise;
+                controller.enqueue(encode("\rdata: [DONE]\n\n"));
+                controller.close();
+            },
+        })));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            const reader = (await post(a.rootUrl + "/chat/completions", { stream: true })).body!.getReader();
+            const first = new TextDecoder().decode((await reader.read()).value);
+            expect(first).toContain("usage");
+            expect(first).not.toContain("late");
+            release.resolve();
+            expect((await reader.read()).done).toBe(true);
+            const result = await a.finish();
+            expect(result.violations).toContain("incomplete provider stream");
+            expect(result.relay.calls).toEqual([]);
+        } finally {
+            release.resolve();
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("Chat usage stays provisional until DONE on timeout drain and clean EOF", async () => {
+    for (const mode of ["silent", "usage", "done", "eof", "malformed"]) {
+        const mock = upstreamMock(() => eventStream(new ReadableStream({
+            start(controller) {
+                const usage = mode === "malformed" ? { choices: [], usage: {} } : chatBill;
+                const frame = mode === "silent" ? ": active" : "data: " + JSON.stringify(usage);
+                controller.enqueue(new TextEncoder().encode(frame + "\n\n" + (mode === "done" ? "data: [DONE]\r\r" : "")));
+                if (mode === "eof") controller.close();
+            },
+        })));
+        const relay = startRelay({ upstream: mock.url.origin, tariff, drainMs: 80 });
+        try {
+            const a = relay.openAttempt();
+            const reader = (await post(a.rootUrl + "/chat/completions", { stream: true, input: "x".repeat(100) })).body!.getReader();
+            await reader.read();
+            if (mode !== "eof") a.cutoff(true);
+            const result = await a.finish();
+            if (mode === "eof" || mode === "malformed") {
+                expect(result.violations).toContain("incomplete provider stream");
+                expect(result.relay.calls).toEqual([]);
+            } else {
+                expect(result.violations).toEqual([]);
+                expect(result.relay.calls).toHaveLength(1);
+                if (mode === "done") {
+                    expect(result.relay.calls[0]).toMatchObject({ inputTokens: 9, outputTokens: 0, costMicros: 18 });
+                    expect(result.relay.calls[0]!.estimated).toBeUndefined();
+                } else {
+                    expect(result.relay.calls[0]).toMatchObject({ estimated: true, inputTokens: 100, outputTokens: 20, costMicros: 260 });
+                }
+            }
+            await reader.cancel();
         } finally {
             await relay.stop();
             await mock.stop(true);
@@ -157,7 +268,11 @@ test.concurrent("only consistent terminal Responses evidence releases a full res
     for (const stream of [false, true]) {
         for (const status of ["completed", "in_progress", "queued", "unknown", undefined, "failed"]) {
             const response = { status, usage: responseUsage };
-            const mock = upstreamMock(() => stream ? sse({ type: "response.completed", response }) : Response.json(response));
+            const mock = upstreamMock(async req => {
+                // Consume the large upload before the next request reuses the connection.
+                await req.bytes();
+                return stream ? sse({ type: "response.completed", response }) : Response.json(response);
+            });
             const relay = startRelay({ upstream: mock.url.origin, tariff: { ...tariff, maxInputTokens: LIMITS.tokens - 40, maxOutputTokens: 40,
                 inputMicrosPerMillion: 1, cachedMicrosPerMillion: 1 } });
             try {
@@ -247,21 +362,32 @@ afterAll(async () => {
 });
 
 // Faults require control over the exact export or an intentionally unfinished request.
-function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered") {
+function faultCommand(mode: "pending" | "late" | "malformed" | "unmetered" | "metadata") {
     return [process.execPath, "-e", `
         import { env } from "node:process";
         const mode = process.argv[1];
+        let fault;
         if (mode !== "unmetered") {
             const response = await fetch(env.OPENAI_BASE_URL + "/responses", {
                 method: "POST", body: JSON.stringify({ model: "fixture", stream: mode === "pending" }) });
             if (mode === "pending") await response.body.getReader().read();
+            else if (mode === "metadata") fault = (await response.json()).id;
             else await response.text();
         }
         const timestamp = new Date(Date.now() + (mode === "late" ? 700000 : 0)).toISOString();
-        const trajectory = JSON.stringify({ schema_version: "ATIF-v1.8", trajectory_id: "root",
-            session_id: env.CODEDIVE_ATTEMPT_ID, agent: { name: "mock", version: "1" },
-            steps: [{ step_id: 1, source: "agent", message: "", timestamp,
-                observation: mode === "malformed" ? { results: [42] } : undefined }] });
+        const step = { step_id: 1, source: "agent", message: "", timestamp };
+        const doc = { schema_version: "ATIF-v1.8", trajectory_id: "root",
+            session_id: env.CODEDIVE_ATTEMPT_ID, agent: { name: "mock", version: "1" }, steps: [step] };
+        if (mode === "malformed") step.observation = { results: [42] };
+        if (mode === "metadata") {
+            doc.subagent_trajectories = [{ ...doc, trajectory_id: "child", steps: [{ ...step }] }];
+            const ref = { trajectory_id: "child", extra: { subagent_type: "worker" } };
+            step.tool_calls = [{ tool_call_id: "fork", function_name: "spawn", arguments: {}, extra: {} }];
+            step.observation = { results: [{ source_call_id: "fork", subagent_trajectory_ref: [ref] }] };
+            if (fault === "observation-extra") step.observation.extra = {};
+            if (fault === "reference-type") ref.subagent_type = "worker";
+        }
+        const trajectory = JSON.stringify(doc);
         await Bun.write("trajectory.json", trajectory);
         await Bun.write("result.json", JSON.stringify({ outcome: mode === "pending" ? "fail" : "pass",
             trajectorySha256: new Bun.CryptoHasher("sha256").update(trajectory).digest("hex") }));
@@ -418,7 +544,8 @@ for (const cap of ["tokens", "costMicros"] as const) {
         const rate = cap === "tokens" ? 0 : 1_000_000;
         const rates = { ...tariff, maxInputTokens, maxOutputTokens: 1,
             inputMicrosPerMillion: rate, cachedMicrosPerMillion: rate, outputMicrosPerMillion: rate };
-        const mock = upstreamMock(async () => {
+        const mock = upstreamMock(async req => {
+            await req.bytes();
             count++;
             entered.resolve();
             await release.promise;
@@ -455,9 +582,9 @@ test.concurrent("SSE reaches the client before completion and canceled child usa
         async start(controller) {
             const encode = (s: string) => new TextEncoder().encode(s);
             controller.enqueue(encode('data: {"type":"response.in_progress","delta":"first","response":' +
-                '{"usage":{"input_tokens":1,"output_tokens":0}}}\n\n'));
+                '{"usage":{"input_tokens":1,"output_tokens":0}}}\n\nevent: response.completed\r'));
             await release.promise;
-            const bytes = encode('event: response.completed\r\ndata: {"response":\r\ndata: ' +
+            const bytes = encode('\ndata: {"response":\r\ndata: ' +
                 JSON.stringify({ status: "completed", usage: responseUsage }) + '}\r\n\r\n');
             controller.enqueue(bytes.slice(0, 33));
             await Bun.sleep(5);
@@ -558,23 +685,31 @@ test.concurrent("an open provider stream at adapter exit cannot earn cleanup-onl
 
 test.concurrent("CLI withholds all 48 pilot slots on invalid ATIF, duplicate billing, truncated SSE or late generation", async () => {
     for (const [route, fault] of [
+        ["metadata", "observation-extra"], ["metadata", "reference-type"],
         ["responses", "invalid-user"], ["responses", "duplicate"], ["responses", "truncated"],
-        ["chat", "truncated"], ["chat", "generation"],
+        ["chat", "truncated"], ["chat", "generation"], ["chat", "cr-generation"],
+        ["responses", "truncated-cr"], ["chat", "missing-done"],
     ] as const) {
         let calls = 0;
         const mock = upstreamMock(() => {
             const event = route === "chat" ? { choices: [], usage: chatUsage } : completed;
-            if (++calls < 48) return sse(event);
+            calls++;
+            if (route === "metadata") return Response.json({ ...completed.response, id: calls === 48 ? fault : "valid" });
+            if (calls < 48) return sse(event);
             if (fault === "invalid-user") return sse({ ...event, id: fault });
             if (fault === "duplicate") return sse(event, event);
             if (fault === "generation") return sse(chatBill, generation);
-            return eventStream("data: " + JSON.stringify(event));
+            if (fault === "cr-generation") return eventStream("data: " + JSON.stringify(chatBill) +
+                "\n\n: heartbeat\r\rdata: " + JSON.stringify(generation) + "\n\ndata: [DONE]\n\n");
+            if (fault === "missing-done") return eventStream("data: " + JSON.stringify(chatBill) + "\n\n");
+            return eventStream("data: " + JSON.stringify(event) + (fault === "truncated-cr" ? "\r" : ""));
         });
         const dir = await mkdtemp(join(tmpdir(), "c02-refusal-"));
         try {
             const file = join(dir, "plan.json");
             const plan = config("diagnostic", mock.url.origin);
-            for (const arm of ARMS) plan.commands[arm] = [join(buildDir, "adapter"), route, "1", "{stratum}", "{taskId}"];
+            for (const arm of ARMS) plan.commands[arm] = route === "metadata" ? faultCommand(route)
+                : [join(buildDir, "adapter"), route, "1", "{stratum}", "{taskId}"];
             await Bun.write(file, JSON.stringify(plan));
             const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file], { stdout: "pipe", stderr: "pipe" });
             const [exit, out, err] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
@@ -589,8 +724,9 @@ test.concurrent("CLI withholds all 48 pilot slots on invalid ATIF, duplicate bil
             expect(rows[47].observation.outcome).toBe("error");
             expect(rows[47].observation.postCutoffWork).toBeUndefined();
             expect(rows[47].audit.exitCode).toBe(0);
-            if (fault !== "invalid-user") expect(rows[47].audit.trajectory.steps).toBe(1);
-            expect(rows[47].audit.violations).toContain(fault === "invalid-user"
+            const invalidAtif = route === "metadata" || fault === "invalid-user";
+            if (!invalidAtif) expect(rows[47].audit.trajectory.steps).toBe(1);
+            expect(rows[47].audit.violations).toContain(invalidAtif
                 ? "invalid trajectory or adapter result" : "incomplete provider stream");
         } finally {
             await mock.stop(true);
@@ -790,16 +926,17 @@ test.concurrent("ATIF checks source-specific fields, optional objects and metric
     const step = { step_id: 1, timestamp: new Date(now).toISOString(), source: "agent", message: "" };
     const child = { schema_version: "ATIF-v1.8", agent: { name: "mock", version: "1", extra: {} },
         trajectory_id: "child", steps: [step] };
-    const reference = { trajectory_id: "child", session_id: attemptId, subagent_type: "worker", extra: {} };
+    const reference = { trajectory_id: "child", session_id: attemptId, extra: { subagent_type: "worker" } };
     const result = { content: "ok", source_call_id: "fork", subagent_trajectory_ref: [reference], extra: {} };
     const agent = { ...step, step_id: 2, model_name: "mock", reasoning_content: "", reasoning_effort: 0.5,
         metrics: { prompt_tokens: 3, completion_tokens: 2, cached_tokens: 3, cost_usd: 0.001,
             prompt_token_ids: [1, 2, 3], completion_token_ids: [1, 2], logprobs: [-2, -1], extra: {} },
         tool_calls: [{ tool_call_id: "fork", function_name: "spawn", arguments: {}, extra: {} }],
-        observation: { results: [result], extra: {} }, extra: {} };
+        observation: { results: [result] }, extra: {} };
     const user = { ...step, source: "user", observation: { results: [{ content: "event" }] } };
     const root = { ...child, trajectory_id: "root", session_id: attemptId, steps: [user, agent],
-        final_metrics: { total_steps: 2, total_cost_usd: 0.001 }, extra: {}, subagent_trajectories: [child] };
+        agent: { ...child.agent, model_name: "mock", tool_definitions: [{ name: "spawn" }] },
+        final_metrics: { total_steps: 2, total_cost_usd: 0.001, extra: {} }, extra: {}, subagent_trajectories: [child] };
     function verify(change: object) {
         const bytes = JSON.stringify({ ...root, ...change });
         return verifyTrajectory(bytes, { startedAtMs: now, cutoffMs: now, attemptId, requireChild: true, contentSha256: sha256(bytes) });
@@ -807,6 +944,9 @@ test.concurrent("ATIF checks source-specific fields, optional objects and metric
     const invalid = (change: object) => expect(() => verify(change)).toThrow();
     const badStep = (change: object) => invalid({ steps: [user, { ...agent, ...change }] });
     const badResult = (change: object) => badStep({ observation: { results: [{ ...result, ...change }] } });
+    expect(verify({}).steps).toBe(3);
+    for (const extra of [{}, null]) badStep({ observation: { ...agent.observation, extra } });
+    badResult({ subagent_trajectory_ref: [{ ...reference, subagent_type: "worker" }] });
     for (const source of ["user", "system"]) {
         const event = { ...user, source };
         expect(verify({ steps: [{ ...event, metrics: null, extra: null }, agent] }).steps).toBe(3);
@@ -818,6 +958,7 @@ test.concurrent("ATIF checks source-specific fields, optional objects and metric
     for (const extra of [17, [], "text", false]) {
         invalid({ extra });
         invalid({ agent: { ...child.agent, extra } });
+        invalid({ final_metrics: { ...root.final_metrics, extra } });
         invalid({ subagent_trajectories: [{ ...child, extra }] });
         badStep({ extra });
         badStep({ tool_calls: [{ ...agent.tool_calls[0], extra }] });
@@ -1012,13 +1153,14 @@ test.concurrent("a silent provider at the actual controller deadline consumes th
     }
 }, 10_000);
 
-test.concurrent("a malformed terminal during controller drain makes the timeout an error", async () => {
+test.concurrent.each(["LF", "CR"])("a malformed %s terminal during controller drain makes the timeout an error", async ending => {
     const release = Promise.withResolvers<void>();
     const mock = upstreamMock(() => new Response(new ReadableStream({
         async start(controller) {
             controller.enqueue(new TextEncoder().encode(": active\n\n"));
             await release.promise;
-            controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{"status":"completed"}}\n\n'));
+            controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{"status":"completed"}}' +
+                (ending === "LF" ? "\n\n" : "\r\r")));
         },
     }), { headers: { "content-type": "Text/Event-Stream; charset=utf-8" } }));
     const relay = startRelay({ upstream: mock.url.origin, tariff, drainMs: 1_000 });
@@ -1108,7 +1250,8 @@ test.concurrent("sibling reservations wake a queued child on settlement or refus
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
         let requests = 0;
-        const mock = upstreamMock(async () => {
+        const mock = upstreamMock(async req => {
+            await req.bytes();
             requests++;
             entered.resolve();
             await release.promise;
@@ -1390,6 +1533,7 @@ test.concurrent("generated output in an HTTP error cannot become a free failed r
     for (const body of [
         JSON.stringify({ usage: { output_tokens: 0 }, response: { usage: { output_tokens: 1 } } }),
         'data: {"type":"response.output_text.delta","delta":"generated"}\n\n',
+        ': heartbeat\r\rdata: {"type":"response.output_text.delta","delta":"generated"}\r\r',
     ]) {
         const mock = upstreamMock(() => new Response(body, { status: 500 }));
         const relay = startRelay({ upstream: mock.url.origin, tariff });

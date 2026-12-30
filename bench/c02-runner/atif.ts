@@ -21,9 +21,9 @@ function object(value: unknown) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function fields(value: any, allowed: string[]) {
+function fields(value: any, allowed: string[], allowExtra: boolean) {
     if (!object(value) || (value.extra != null && !object(value.extra)) ||
-        Object.keys(value).some(key => key !== "extra" && !allowed.includes(key))) {
+        Object.keys(value).some(key => key === "extra" ? !allowExtra : !allowed.includes(key))) {
         throw new Error("invalid ATIF object");
     }
 }
@@ -43,7 +43,7 @@ function metrics(value: any, final = false) {
     if (final) counts.push("total_steps");
     const ids = final ? [] : ["prompt_token_ids", "completion_token_ids"];
     const cost = prefix + "cost_usd";
-    fields(value, [...counts, cost, ...ids, ...(final ? [] : ["logprobs"])]);
+    fields(value, [...counts, cost, ...ids, ...(final ? [] : ["logprobs"])], true);
     if (counts.some(key => value[key] != null && !count(value[key])) ||
         (value[prefix + "cached_tokens"] ?? 0) > (value[prefix + "prompt_tokens"] ?? 0) ||
         (value[cost] != null && (!Number.isFinite(value[cost]) || value[cost] < 0)) ||
@@ -67,8 +67,8 @@ export function verifyTrajectory(bytes: Uint8Array | string, window: Window) {
 
     function visit(doc: any, start: number) {
         fields(doc, ["schema_version", "session_id", "trajectory_id", "agent", "steps", "notes", "final_metrics",
-            "continued_trajectory_ref", "subagent_trajectories"]);
-        fields(doc.agent, ["name", "version", "model_name", "tool_definitions"]);
+            "continued_trajectory_ref", "subagent_trajectories"], true);
+        fields(doc.agent, ["name", "version", "model_name", "tool_definitions"], true);
         metrics(doc.final_metrics, true);
         if (doc.schema_version !== "ATIF-v1.8" || !nonempty(doc.agent.name) || !nonempty(doc.agent.version) ||
             !optionalText(doc.agent.model_name) || !list(doc.agent.tool_definitions ?? []).every(object) ||
@@ -85,7 +85,7 @@ export function verifyTrajectory(bytes: Uint8Array | string, window: Window) {
         const turns = list(doc.steps);
         if (!turns.some(step => step.source === "agent")) throw new Error("missing ATIF agent step");
         for (const [index, step] of turns.entries()) {
-            fields(step, ["step_id", "timestamp", "source", "message", "observation", "is_copied_context", ...agentOnly]);
+            fields(step, ["step_id", "timestamp", "source", "message", "observation", "is_copied_context", ...agentOnly], true);
             if (step.step_id !== index + 1 || !["agent", "user", "system"].includes(step.source) ||
                 typeof step.message !== "string" || typeof step.timestamp !== "string" ||
                 (step.source !== "agent" && agentOnly.some(key => step[key] != null)) ||
@@ -108,15 +108,15 @@ export function verifyTrajectory(bytes: Uint8Array | string, window: Window) {
             steps++;
             const tools = new Set<string>();
             for (const call of list(step.tool_calls ?? [])) {
-                fields(call, ["tool_call_id", "function_name", "arguments"]);
+                fields(call, ["tool_call_id", "function_name", "arguments"], true);
                 if (!nonempty(call.tool_call_id) || tools.has(call.tool_call_id) ||
                     !nonempty(call.function_name) || !object(call.arguments)) throw new Error("invalid ATIF tool call");
                 tools.add(call.tool_call_id);
             }
             if (step.observation == null) continue;
-            fields(step.observation, ["results"]);
+            fields(step.observation, ["results"], false);
             for (const result of list(step.observation.results)) {
-                fields(result, ["source_call_id", "content", "subagent_trajectory_ref"]);
+                fields(result, ["source_call_id", "content", "subagent_trajectory_ref"], true);
                 const refs = list(result.subagent_trajectory_ref ?? []);
                 if (!optionalText(result.content) || (result.content == null && !refs.length) ||
                     (result.subagent_trajectory_ref != null && !refs.length)) {
@@ -126,9 +126,9 @@ export function verifyTrajectory(bytes: Uint8Array | string, window: Window) {
                     throw new Error("unknown ATIF tool call");
                 }
                 for (const ref of refs) {
-                    fields(ref, ["trajectory_id", "session_id", "subagent_type", "trajectory_path"]);
+                    fields(ref, ["trajectory_id", "session_id", "trajectory_path"], true);
                     const child = children.get(ref.trajectory_id);
-                    if (!nonempty(ref.trajectory_id) || !optionalText(ref.subagent_type) || !child ||
+                    if (!nonempty(ref.trajectory_id) || !child ||
                         !tools.has(result.source_call_id) || ref.trajectory_path != null ||
                         (ref.session_id != null && ref.session_id !== window.attemptId)) {
                         throw new Error("invalid ATIF child reference");

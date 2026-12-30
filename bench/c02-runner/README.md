@@ -184,7 +184,11 @@ Exit zero after exporting the verifier result. Standard streams are discarded.
   Each observation result must be an object with text content or child
   references. Only agent steps may include model name, reasoning effort or
   content, tool calls, metrics or LLM call counts. User and system steps may
-  carry observations. Use objects for `extra` and `metrics`, nonnegative
+  carry observations. In the [pinned Harbor models](https://github.com/harbor-framework/harbor/tree/40e942491c849dadf9316b6e8ea66e7735ab33ad/src/harbor/models/trajectories),
+  an observation allows only `results`. Each result, tool call and child
+  reference can carry its own `extra` object. Put custom child metadata
+  such as `subagent_type` inside the reference's `extra` object.
+  Use objects for `extra` and `metrics`, nonnegative
   integer token counts, cached counts within prompt totals and nonnegative
   finite costs. A deterministic dispatch (`llm_call_count: 0`) requires tool
   calls and excludes LLM metrics and reasoning content.
@@ -202,9 +206,12 @@ The relay binds `127.0.0.1:0`. Clients POST JSON to
 `/attempt/<id>/<scope>/v1/responses`. Plain `/v1` routes accept
 `x-codedive-attempt-id` and `x-codedive-call-scope` (`root` or `child`).
 Only the relay supplies upstream authorization. It requests final chat SSE
-usage. The Chat stream must end with one empty-choices usage chunk followed
-by `[DONE]`. Every SSE event needs a terminating blank line. Truncated data
-or generation after billing invalidates the stream.
+usage. The empty-choices Chat usage chunk is provisional until `[DONE]`.
+Clean EOF without that marker, duplicate usage or generation after usage
+invalidates the stream. The relay recognizes LF, CRLF and standalone CR,
+including split CRLF pairs. It forwards only complete, validated events
+with LF line endings. Every event, including a comment, needs a terminating
+blank line. Any unfinished line or event at EOF invalidates the stream.
 Successful Responses JSON must report `completed`, `incomplete`, `failed` or
 `cancelled`. A terminal Responses SSE event must match the embedded status.
 Interim counters cannot release reservations. Any reported reasoning count
@@ -236,7 +243,9 @@ or disqualifying the matrix. Upstream fetch uses the controller deadline.
 On a controller timeout, already admitted calls can drain for `relay.drainMs`
 (default 120,000) from cutoff, with no more output sent to the agent.
 If transport is lost or the window expires without a terminal bill, the
-relay charges the entire reservation once with `estimated: true`.
+relay charges the entire reservation once with `estimated: true`. This
+includes a Chat stream held open after usage without `[DONE]`. The relay
+checks any final CR for a complete event before estimating.
 A malformed terminal event immediately disqualifies the run even if the
 provider keeps the connection open through the drain window.
 An open provider call at any non-timeout cutoff is aborted and disqualifies

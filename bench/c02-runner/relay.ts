@@ -85,9 +85,11 @@ function hasOutput(value: any) {
         (usage?.completion_tokens !== undefined && usage.completion_tokens !== 0);
 }
 
+const lineBreak = /\r\n|[\r\n]/;
+
 function validateErrorBody(bytes: Uint8Array) {
     const text = new TextDecoder().decode(bytes);
-    const events = text.split(/\r?\n/).filter(line => line.startsWith("data:"));
+    const events = text.split(lineBreak).filter(line => line.startsWith("data:"));
     for (const part of events.length ? events.map(line => line.slice(5).trim()) : [text]) {
         if (part === "[DONE]") continue;
         let value;
@@ -102,50 +104,72 @@ function validateErrorBody(bytes: Uint8Array) {
 
 const terminal = ["completed", "incomplete", "failed", "cancelled"];
 
-// Parse event boundaries independently of network chunks, including split UTF-8 and CRLF.
-function eventReader(chat: boolean, accept: (value: any, eventType?: string) => void) {
+function eventReader(chat: boolean, parseBill: (value: any, eventType?: string) => RelayCall,
+    accept: (charge: RelayCall) => void) {
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    let buffer = "";
+    const encoder = new TextEncoder();
+    let currentLine = "";
+    let eventLines: string[] = [];
+    let pendingCr = false;
+    let provisional: RelayCall | undefined;
     let state: "open" | "billed" | "done" = "open";
-    return (chunk?: Uint8Array) => {
-        buffer += decoder.decode(chunk, { stream: chunk !== undefined });
-        const events = buffer.split(/\r?\n\r?\n/);
-        buffer = events.pop()!;
-        for (const event of events) {
-            const lines = event.split(/\r?\n/);
-            const names = lines.filter(line => line.startsWith("event:")).map(line => line.slice(6).trim());
-            const name = names[0];
-            if (names.some(other => other !== name)) throw new Error("conflicting SSE event names");
-            const data = lines.filter(line => line.startsWith("data:"))
-                .map(line => line.slice(5).trimStart()).join("\n");
-            if (!chat && terminal.some(status => name === "response." + status) && (!data || data === "[DONE]")) {
-                throw new Error("empty terminal event");
-            }
-            if (!data) continue;
-            if (data === "[DONE]") {
-                if (state !== "billed") throw new Error("unexpected stream end");
-                state = "done";
+
+    function dispatch(lines: string[]) {
+        const names = lines.filter(line => line.startsWith("event:")).map(line => line.slice(6).trim());
+        const name = names[0];
+        if (names.some(other => other !== name)) throw new Error("conflicting SSE event names");
+        const fields = lines.filter(line => line === "data" || line.startsWith("data:"));
+        const data = fields.map(line => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!chat && terminal.some(status => name === "response." + status) && (!data || data === "[DONE]")) {
+            throw new Error("empty terminal event");
+        }
+        if (!fields.length) return state === "open";
+        if (data === "[DONE]") {
+            if (state !== "billed") throw new Error("unexpected stream end");
+            if (provisional) accept(provisional);
+            state = "done";
+            return true;
+        }
+        if (state !== "open") throw new Error("data after terminal event");
+        const value = JSON.parse(data);
+        if (chat) {
+            if (value.usage == null) return true;
+            if (!Array.isArray(value.choices) || value.choices.length) throw new Error("invalid Chat usage chunk");
+            provisional = parseBill(value);
+        } else {
+            if (name && value.type !== undefined && name !== value.type) throw new Error("conflicting SSE event");
+            const type = value.type ?? name;
+            if (!terminal.some(status => type === "response." + status)) return true;
+            accept(parseBill(value.response, type));
+        }
+        state = "billed";
+        return true;
+    }
+
+    function read(chunk?: Uint8Array, interrupted = false) {
+        // Hold a trailing CR until it can be distinguished from a split CRLF.
+        let text = (pendingCr ? "\r" : "") + (interrupted ? "" : decoder.decode(chunk, { stream: chunk !== undefined }));
+        pendingCr = chunk !== undefined && text.endsWith("\r");
+        if (pendingCr) text = text.slice(0, -1);
+        const lines = text.split(lineBreak);
+        lines[0] = currentLine + lines[0];
+        currentLine = lines.pop()!;
+        let output = "";
+        for (const line of lines) {
+            if (line) {
+                eventLines.push(line);
                 continue;
             }
-            if (state !== "open") throw new Error("data after terminal event");
-            const value = JSON.parse(data);
-            if (chat) {
-                if (value.usage == null) continue;
-                if (!Array.isArray(value.choices) || value.choices.length) throw new Error("invalid Chat usage chunk");
-                accept(value);
-            } else {
-                if (name && value.type !== undefined && name !== value.type) throw new Error("conflicting SSE event");
-                const type = value.type ?? name;
-                // Interim counters cannot release headroom.
-                if (!terminal.some(status => type === "response." + status)) continue;
-                accept(value.response, type);
-            }
-            state = "billed";
+            if (!eventLines.length) continue;
+            if (dispatch(eventLines)) output += eventLines.join("\n") + "\n\n";
+            eventLines = [];
         }
-        if (chunk === undefined && (buffer.trim() || (chat && state !== "done"))) {
+        if (chunk === undefined && !interrupted && (currentLine || eventLines.length || (chat && state !== "done"))) {
             throw new Error("incomplete provider stream");
         }
-    };
+        return output ? encoder.encode(output) : undefined;
+    }
+    return read;
 }
 
 export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = protocol.controller.drainMs }: RelayConfig) {
@@ -247,7 +271,8 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             const done = Promise.withResolvers<void>();
             entry.dispatched++;
             let bill: RelayCall | undefined;
-            const accept = (event: any, eventType?: string) => {
+            let readStream: ReturnType<typeof eventReader> | undefined;
+            const parseBill = (event: any, eventType?: string): RelayCall => {
                 if (!chat && (!terminal.includes(event.status) ||
                     (eventType && eventType !== "response." + event.status))) {
                     throw new Error("unsettled provider response");
@@ -255,12 +280,21 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 const usage = event.usage;
                 if (usage == null) throw new Error("missing terminal usage");
                 if (bill) throw new Error("ambiguous usage");
-                bill = { scope, callId, ...receipt(usage, chat, tariff) };
+                return { scope, callId, ...receipt(usage, chat, tariff) };
             };
             const finish = (complete = false, expired = false) => {
                 if (!entry.pending.delete(done.promise)) return;
                 const late = performance.now() > entry.deadline;
                 if (late && !entry.timedOut) entry.violate("provider active at cutoff");
+                if (expired && entry.timedOut && readStream) {
+                    // A pending CR can complete a terminal event even when the socket never closes.
+                    try { readStream(undefined, true); }
+                    catch {
+                        entry.violate("incomplete provider stream");
+                        if (chat) bill = undefined;
+                        expired = false;
+                    }
+                }
                 if (!bill && expired && entry.timedOut) {
                     bill = { scope, callId, inputTokens: input, cachedInputTokens: 0, outputTokens: output,
                         costMicros: cost, estimated: true };
@@ -313,12 +347,13 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 if (mediaType !== "text/event-stream") {
                     const bytes = await response.bytes();
                     receiving = false;
-                    accept(JSON.parse(new TextDecoder().decode(bytes)));
+                    bill = parseBill(JSON.parse(new TextDecoder().decode(bytes)));
                     finish(true);
                     if (!bill || cutoff()) return new Response(null, { status: 502 });
                     return new Response(bytes, { headers: { "content-type": "application/json" } });
                 }
-                const read = eventReader(chat, accept);
+                const read = eventReader(chat, parseBill, charge => { bill = charge; });
+                readStream = read;
                 const reader = response.body!.getReader();
                 let canceled = false;
                 const stream = new ReadableStream<Uint8Array>({
@@ -329,12 +364,12 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                                 receiving = true;
                                 const { value, done } = await reader.read();
                                 receiving = false;
-                                if (done) break;
-                                read(value);
+                                if (abort.signal.aborted) return;
+                                const verified = read(done ? undefined : value);
                                 // Keep metering even when the downstream client has disconnected.
-                                if (!canceled && !cutoff()) controller.enqueue(value);
+                                if (verified && !canceled && !cutoff()) controller.enqueue(verified);
+                                if (done) break;
                             }
-                            read();
                             finish(true);
                         } catch {
                             // Chat usage is provisional until the stream ends without further generation.
