@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn run() -> Run {
+    Run {
+        machine: "build".into(), owner: "here".into(), id: "42".into(), revision: 1,
+        phase: Phase::Working, state: "Hold".into(), cost_micros: 100,
+        children: vec![Child { id: "one".into(), alive: true }], last_output: "waiting".into(),
+    }
+}
+
+struct Unexpected;
+impl Runner for Unexpected {
+    fn apply(&mut self, _: Action, _: &str, _: Option<&Run>) -> io::Result<Run> {
+        panic!("unexpected control")
+    }
+}
+
+#[test]
+fn exact_actions_for_every_row() {
+    use Action::*;
+    use Phase::*;
+    for phase in [Idle, Working, Stopped, Finished] {
+        for action in [Start, Stop, Continue] {
+            assert_eq!(transition(phase, action, false), (phase, false));
+            let expected = match (phase, action) {
+                (Idle, Start) | (Stopped, Continue) => (Working, true),
+                (Working, Stop) => (Stopped, true),
+                _ => (phase, false),
+            };
+            assert_eq!(transition(phase, action, true), expected);
+        }
+    }
+}
+
+#[test]
+fn selection_follows_owner_and_run_across_insertions() {
+    let mut page = Page::open("/factory", "here", true, &["lint", "build"]).unwrap();
+    page.push(run()).unwrap();
+    for _ in 0..2 { page.key("down", &mut Unexpected).unwrap(); }
+    let mut other = run();
+    other.owner = "there".into();
+    other.machine = "lint".into();
+    page.push(other.clone()).unwrap();
+    assert_eq!(page.selected_run(), Some(&run()));
+    for _ in 0..2 { page.key("up", &mut Unexpected).unwrap(); }
+    assert_eq!(page.selected_run(), Some(&other));
+    for key in ["ctrl+x", "ctrl+x", "r", "enter"] { page.key(key, &mut Unexpected).unwrap(); }
+    assert!(page.lines(80, 24).join("\n").contains("Read only"));
+}
+
+#[test]
+fn conflicting_or_late_push_preserves_last_good_snapshot() {
+    let mut page = Page::open("/factory", "here", true, &["build"]).unwrap();
+    let mut latest = run();
+    latest.revision = 2;
+    page.push(latest.clone()).unwrap();
+    page.key("down", &mut Unexpected).unwrap();
+    assert!(!page.push(run()).unwrap());
+    assert!(!page.push(latest.clone()).unwrap());
+    let mut bad = latest.clone();
+    bad.state = "changed".into();
+    assert!(page.push(bad.clone()).is_err());
+    bad.revision += 1;
+    bad.phase = Phase::Stopped;
+    assert!(page.push(bad.clone()).is_err());
+    bad.phase = Phase::Finished;
+    assert!(page.push(bad.clone()).is_err());
+    assert_eq!(page.selected_run(), Some(&latest));
+    bad.children[0].alive = false;
+    assert!(page.push(bad).unwrap());
+    latest.revision = 4;
+    assert!(page.push(latest).is_err());
+    assert_eq!(page.selected_run().unwrap().phase, Phase::Finished);
+}
+
+#[test]
+fn confirmation_does_not_survive_navigation_or_new_revision() {
+    let mut page = Page::open("/factory", "here", true, &["build"]).unwrap();
+    page.push(run()).unwrap();
+    for key in ["down", "ctrl+x", "up", "down", "ctrl+x"] { page.key(key, &mut Unexpected).unwrap(); }
+    assert!(page.armed);
+    let mut next = run();
+    next.revision += 1;
+    page.push(next).unwrap();
+    page.key("ctrl+x", &mut Unexpected).unwrap();
+    page.key("esc", &mut Unexpected).unwrap();
+    assert!(!page.is_open());
+    assert!(page.lines(80, 24).is_empty());
+}
+
+#[test]
+fn stop_needs_correlated_ack_and_no_surviving_child() {
+    struct Bad(Run);
+    impl Runner for Bad {
+        fn apply(&mut self, _: Action, _: &str, _: Option<&Run>) -> io::Result<Run> {
+            Ok(self.0.clone())
+        }
+    }
+    let mut page = Page::open("/factory", "here", true, &["build"]).unwrap();
+    page.push(run()).unwrap();
+    page.key("down", &mut Unexpected).unwrap();
+    let mut ack = run();
+    ack.phase = Phase::Stopped;
+    ack.revision += 1;
+    for variant in 0..4 {
+        let mut bad = ack.clone();
+        if variant != 0 { bad.children[0].alive = false; }
+        match variant {
+            1 => bad.id = "wrong".into(),
+            2 => bad.revision = 1,
+            3 => bad.owner = "foreign".into(),
+            _ => {}
+        }
+        page.key("ctrl+x", &mut Unexpected).unwrap();
+        assert!(page.key("ctrl+x", &mut Bad(bad)).is_err());
+        assert_eq!(page.selected_run(), Some(&run()));
+    }
+}
+
+#[test]
+fn empty_disabled_and_malformed_input() {
+    assert!(Page::open("/factory on", "here", false, &[]).is_err());
+    assert!(Page::open("/factory", "here", true, &["a", "a"]).is_err());
+    let mut page = Page::open("/factory", "here", true, &[]).unwrap();
+    assert!(page.lines(80, 24).join("\n").contains("No machines"));
+    page.key("enter", &mut Unexpected).unwrap();
+    assert!(page.push(run()).is_err());
+    let mut page = Page::open("/factory", "here", false, &["build"]).unwrap();
+    page.key("enter", &mut Unexpected).unwrap();
+    let mut stopped = run();
+    stopped.phase = Phase::Stopped;
+    stopped.children.clear();
+    page.push(stopped).unwrap();
+    page.key("down", &mut Unexpected).unwrap();
+    page.key("r", &mut Unexpected).unwrap();
+}
+
+#[test]
+fn renderer_clips_cells_and_never_passes_terminal_controls() {
+    let mut page = Page::open("/factory", "here", true, &["build"]).unwrap();
+    let mut hostile = run();
+    hostile.last_output = "\x1b[2J\n好🙂".repeat(50);
+    page.push(hostile).unwrap();
+    page.key("down", &mut Unexpected).unwrap();
+    for width in [1, 21, 80, 120] {
+        let lines = page.lines(width, 9);
+        assert!(lines.len() <= 9);
+        for line in lines {
+            assert!(!line.contains(['\n', '\x1b']));
+            assert!(codedive_tui::text::width(&line) <= width as usize);
+        }
+    }
+    let mut renderer = codedive_tui::render::Renderer::new(true);
+    let mut buf = Vec::new();
+    assert!(page.present(&mut renderer, &mut buf, 80, 24).unwrap() > 0);
+    assert_eq!(page.present(&mut renderer, &mut buf, 80, 24).unwrap(), 0);
+}

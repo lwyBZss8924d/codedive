@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+//! Two live child tasks wait on Hold. Only their supervisor publishes the final event.
+use codedive_factory_page::{Action, Child, Page, Phase, Run, Runner};
+use codedive_tui::render::Renderer;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+
+const NARROW: &str = "Factory  /factory  [on]
+Machine / run        Status    State            Live/total Cost
+--------------------------------------------------------------------------------
+  review
+>   run-7            working   Hold             2/2        $0.012500
+  test
+Children  A (alive), B (alive)
+Output    waiting
+Enter start  |  Ctrl+X stop  |  r continue  |  Esc close";
+const WIDE: &str = "Factory  /factory  [on]
+Machine / run                Status    State                  Live/total Cost         Last output
+------------------------------------------------------------------------------------------------------------------------
+  review
+>   run-7                    working   Hold                   2/2        $0.012500    waiting
+  test
+Children  A (alive), B (alive)
+Output    waiting
+Enter start  |  Ctrl+X stop  |  r continue  |  Esc close";
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Hold {
+    alive: Arc<AtomicUsize>,
+    gates: Vec<mpsc::Sender<bool>>,
+    supervisor: Option<thread::JoinHandle<()>>,
+    events: mpsc::Receiver<Run>,
+    updates: mpsc::Sender<Run>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        let (updates, events) = mpsc::channel();
+        Self { alive: Arc::new(AtomicUsize::new(0)), gates: Vec::new(), supervisor: None, events, updates }
+    }
+
+    fn signal(&mut self, release: bool) {
+        for gate in self.gates.drain(..) { gate.send(release).unwrap(); }
+    }
+
+    fn event(&mut self) -> Run {
+        let snapshot = self.events.recv_timeout(WAIT).unwrap();
+        self.supervisor.take().unwrap().join().unwrap();
+        assert_eq!(self.alive.load(Ordering::SeqCst), 0);
+        assert!(snapshot.children.iter().all(|child| !child.alive));
+        snapshot
+    }
+}
+
+impl Runner for Hold {
+    fn apply(&mut self, action: Action, machine: &str, current: Option<&Run>) -> io::Result<Run> {
+        if action == Action::Stop {
+            self.signal(false);
+            return Ok(self.event());
+        }
+        assert!(self.supervisor.is_none());
+        assert_eq!(action == Action::Continue, current.is_some());
+        let mut run = Run {
+            machine: machine.into(), id: current.map_or("run-7", |r| r.id.as_str()).into(),
+            owner: "local".into(), revision: current.map_or(1, |r| r.revision + 1),
+            phase: Phase::Working, state: "Hold".into(), children: Vec::new(),
+            cost_micros: 12500, last_output: "waiting".into(),
+        };
+        let mut tasks = Vec::new();
+        for id in ["A", "B"] {
+            let (ready, ack) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            self.gates.push(tx);
+            let alive = self.alive.clone();
+            tasks.push(thread::spawn(move || {
+                alive.fetch_add(1, Ordering::SeqCst);
+                ready.send(()).unwrap();
+                let released = rx.recv_timeout(WAIT).unwrap();
+                alive.fetch_sub(1, Ordering::SeqCst);
+                released
+            }));
+            ack.recv_timeout(WAIT).unwrap();
+            run.children.push(Child { id: id.into(), alive: true });
+        }
+        let mut end = run.clone();
+        let updates = self.updates.clone();
+        self.supervisor = Some(thread::spawn(move || {
+            let mut released = true;
+            for (task, child) in tasks.into_iter().zip(&mut end.children) {
+                released &= task.join().unwrap();
+                child.alive = false;
+            }
+            end.revision += 1;
+            end.phase = if released { Phase::Finished } else { Phase::Stopped };
+            if released {
+                end.state = "Done".into();
+                end.cost_micros = 15000;
+                end.last_output = "complete".into();
+            }
+            updates.send(end).unwrap();
+        }));
+        Ok(run)
+    }
+}
+
+fn start(runner: &mut Hold) -> io::Result<Page> {
+    let mut page = Page::open("/factory", "local", true, &["review", "test"])?;
+    page.key("enter", runner)?;
+    assert_eq!(runner.alive.load(Ordering::SeqCst), 2);
+    assert_eq!(page.selected_run().unwrap().phase, Phase::Working);
+    Ok(page)
+}
+
+fn main() -> io::Result<()> {
+    let mut runner = Hold::new();
+    let mut page = start(&mut runner)?;
+    let mut renderer = Renderer::new(true);
+    let mut frame = Vec::new();
+    let show = std::env::args().nth(1);
+    for (width, expected) in [(80, NARROW), (120, WIDE)] {
+        assert_eq!(page.lines(width, 36).join("\n"), expected);
+        assert_eq!(page.present(&mut renderer, &mut frame, width, 36)?, 9);
+        if show.as_deref() == Some(&width.to_string()) {
+            page.present(&mut Renderer::new(true), &mut io::stdout(), width, 36)?;
+        }
+    }
+    runner.signal(true);
+    assert!(page.push(runner.event())?);
+    assert_eq!(page.selected_run().unwrap().phase, Phase::Finished);
+    assert_eq!(page.present(&mut renderer, &mut frame, 120, 36)?, 3);
+    let done = page.lines(120, 36).join("\n");
+    assert!(done.contains("finished") && done.contains("complete") && done.contains("$0.015000"));
+
+    let mut page = start(&mut runner)?;
+    page.key("ctrl+x", &mut runner)?;
+    assert_eq!(runner.alive.load(Ordering::SeqCst), 2);
+    page.key("ctrl+x", &mut runner)?;
+    assert_eq!(page.selected_run().unwrap().phase, Phase::Stopped);
+    assert!(page.selected_run().unwrap().children.iter().all(|c| !c.alive));
+    page.key("r", &mut runner)?;
+    assert_eq!(page.selected_run().unwrap().id, "run-7");
+    assert_eq!(runner.alive.load(Ordering::SeqCst), 2);
+    runner.signal(true);
+    assert!(page.push(runner.event())?);
+    assert_eq!(page.selected_run().unwrap().phase, Phase::Finished);
+    if show.is_none() {
+        println!("80/120 exact; Hold -> release -> finished (no key); stop alive=false x2; continue -> finished");
+    }
+    Ok(())
+}
