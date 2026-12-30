@@ -51,15 +51,7 @@ Row 4 checks the complete answer and each word's timing. Row 33 checks all turns
 Row 57 requires an HTTP 400 and application failure, excluding signals and exit 124.
 
 Codedive starts `serve` on a private socket and the provider's loopback port. The kit opens `ui --sync --catalog`,
-waits for `ready>` and sends plain text and Enter. Escape stops a turn. Ctrl-D detaches the display.
-The resume path forwards the complete ID or file argument. Session discovery reads v3 JSONL files.
-
-The Codedive terminal has a model header and a separate activity bar. On a complete
-120×36 chat screen the adapter presents those two fields together to the shared
-single-status-row check. Only the first user line loses its leading `› ` decoration.
-The echoed prompt text and every answer row remain in the comparison. A different model,
-a different context limit, an unrecognized footer or extra answer text fails the check.
-Frame completion and the send, delay and final-answer checks are shared with Prime.
+waits for `ready>`, uses `:ask` and `:cancel` with request IDs and detaches with Ctrl-D. Plain input runs a local cell.
 Each trial seeds a two-model catalog and shares one private folder between `CODEDIVE_HOME` and `CODEDIVE_STATE_DIR`.
 The kit exercises print, live list and stop. Saved journals cannot prove liveness and relay workers do not count as sessions.
 
