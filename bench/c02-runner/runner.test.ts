@@ -73,6 +73,10 @@ function responseEvent(status: string, id: string, input_tokens: number, output_
 const interim = responseEvent("in_progress", "first", 68_000, 7_999);
 const smaller = responseEvent("completed", "first", 1, 1);
 const wrongRoute = responseEvent("completed", "first", 68_000, 8_001);
+const flatError = { type: "error", code: "server_error", message: "busy", param: null, sequence_number: 3 };
+const nestedError = { type: "error", error: { type: "server_error", code: null, message: "busy", param: null }, sequence_number: 3 };
+const errorEvent = "event: error\n" + frame(flatError);
+const overrun = frame(responseEvent("in_progress", "first", 68_000, 8_001));
 type StreamProbe = "responses" | "chat" | "chat-retry" | "responses-json" | "chat-json";
 const streamFaults: [StreamProbe, string, string, number?][] = [
     ["responses", frame(interim) + frame(smaller), "contradictory usage counters"],
@@ -107,7 +111,14 @@ for (const key of ["usage", "\\u0075sage"]) {
     );
 }
 streamFaults.push(
+    ["responses", overrun + errorEvent + frame(smaller), "contradictory usage counters", 250_010],
+    ["responses", "event: error\n" + frame({ ...nestedError, error: { usage: wrongRoute.response.usage } }), envelopeFault, 250_010],
     ["responses", frame(foreignItem) + frame(smaller), envelopeFault, 250_010],
+    ["responses", frame({ type: foreignItem.type, item: { tools: { usage: wrongRoute.response.usage } } }) +
+        frame(smaller), envelopeFault, 250_010],
+    // The header conflicts, but the schema example is not a reported overrun.
+    ["responses", "event: response.failed\n" + frame({ ...completed, response: { ...completed.response,
+        text: { format: { type: "json_schema", schema: { examples: [{ usage: wrongRoute.response.usage }] } } } } }), envelopeFault, 250_000],
     ["responses", "event: response.in_progress\n" + frame(wrongRoute), envelopeFault, 250_010],
     ["responses", "event: response.in_progress\nevent: response.completed\n" + frame(wrongRoute), envelopeFault, 250_010],
 );
@@ -291,6 +302,7 @@ async function expectRejectedEnvelope(route: string, upstream: Response, reason 
         const reply = await post(a.rootUrl + route, { stream });
         expect(await reply.text()).toBe("");
         if (!stream) expect(reply.status).toBe(502);
+        expect((await post(a.childUrl + "/responses")).status).toBe(429);
         const result = await a.finish();
         expect(result.violations).toContain(reason);
         expect(result.providerStoppedByCutoff).toBe(false);
@@ -362,6 +374,46 @@ test("ambiguous usage keeps the worst input rate and a price overflow cannot mas
             await mock.stop(true);
         }
     }
+});
+
+for (const stream of [true, false]) {
+    test("field names in the agent's echoed tools and texts are no foreign bill, stream " + stream, async () => {
+        const properties = { choices: { type: "array" }, usage: { type: "object" } };
+        const echo = { id: "resp_1", tools: [{ type: "function", name: "ask", parameters: { type: "object", properties } }],
+            text: { format: { type: "json_schema", schema: { type: "object", properties } } }, metadata: { usage: "note" } };
+        const done = { ...echo, status: "completed", usage: responseUsage };
+        const mock = upstreamMock(() => stream ? sse({ type: "response.created", response: { ...echo, status: "in_progress", usage: null } },
+            { type: "response.completed", response: done }) : Response.json(done));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            const reply = await post(a.rootUrl + "/responses", { stream });
+            expect(reply.status).toBe(200);
+            expect(await reply.text()).toContain(JSON.stringify(done));
+            const result = await a.finish();
+            expect(result.violations).toEqual([]);
+            expect(result.relay.calls.map(call => call.costMicros)).toEqual([30]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    });
+}
+
+test("only direct Responses configuration fields are echoes and duplicate keys still fail", async () => {
+    for (const key of ["instructions", "metadata", "text", "tool_choice", "tools"]) {
+        const fields = { [key]: { usage: responseUsage } };
+        await expectRejectedEnvelope("/responses", sse({ type: foreignItem.type, item: fields }, completed));
+        await expectRejectedEnvelope("/responses", Response.json({ ...completed.response, output: [fields] }));
+        await expectRejectedEnvelope("/chat/completions", sse({ ...chatBill, ...fields }));
+    }
+    for (const key of ["part", "delta", "output", "tools"]) {
+        await expectRejectedEnvelope("/responses", sse({ type: "response.output_text.delta",
+            [key]: { metadata: { usage: responseUsage } } }, completed));
+    }
+    const raw = '{"metadata":{"usage":"a","\\u0075sage":"b"},"status":"completed","usage":' + JSON.stringify(responseUsage) + '}';
+    await expectRejectedEnvelope("/responses", new Response(raw), duplicateFault);
+    await expectRejectedEnvelope("/responses", eventStream('data: {"type":"response.completed","response":' + raw + '}\n\n'), duplicateFault);
 });
 
 test("structured output rejects nested foreign objects and misplaced usage on both routes", async () => {
@@ -465,6 +517,88 @@ test("Responses rejects Chat envelopes and requires its own matching SSE payload
     ];
     for (const body of badStreams) await expectRejectedEnvelope("/responses", eventStream(body));
     for (const fields of cases) await expectRejectedEnvelope("/responses", Response.json({ ...completed.response, ...fields }));
+});
+
+test("Responses errors reach the client and charge one Rule G reservation before a successful retry", async () => {
+    const created = frame({ type: "response.created", response: { id: "first", status: "queued" } });
+    for (const error of [flatError, nestedError]) for (const tail of ["", "data: [DONE]\n\n"]) {
+        for (const prefix of ["event: error\n", created + frame(interim) + "event: error\n", "event: message\n", "event:\n", ""]) {
+            const expected = prefix + frame(error);
+            let hits = 0;
+            const mock = upstreamMock(async req => {
+                await req.bytes();
+                return ++hits === 1 ? eventStream(expected + tail) : sse(smaller);
+            });
+            const relay = startRelay({ upstream: mock.url.origin, tariff: capRates });
+            try {
+                const a = relay.openAttempt();
+                const body = fullReservation(68_000, false);
+                const first = await post(a.rootUrl + "/responses", body);
+                expect(first.status).toBe(200);
+                expect(await first.text()).toBe(expected);
+                const retry = await post(a.childUrl + "/responses", body);
+                expect(retry.status).toBe(200);
+                expect(await retry.text()).toContain("response.completed");
+                const result = await a.finish();
+                expect(hits).toBe(2);
+                expect(result.violations).toEqual([]);
+                expect(result.relay.calls.map(c => c.estimated ?? false)).toEqual([true, false]);
+                expect(result.relay.calls).toMatchObject([
+                    { scope: "root", inputTokens: 68_000, outputTokens: 8_000, costMicros: 250_000 },
+                    { scope: "child", inputTokens: 1, outputTokens: 1, costMicros: 13 },
+                ]);
+            } finally {
+                await relay.stop();
+                await mock.stop(true);
+            }
+        }
+    }
+});
+
+test("Responses errors reject hidden bills, generation, malformed envelopes and conflicting event names", async () => {
+    for (const value of [
+        { type: "error" }, { ...flatError, error: "busy" }, { ...flatError, error: [] },
+        { type: "error", usage: responseUsage }, { ...flatError, usage: responseUsage }, { ...flatError, usage: null },
+        { type: "error", error: { usage: responseUsage } }, { ...flatError, details: [{ usage: null }] },
+        { type: "error", response: completed.response }, { ...flatError, response: {} },
+        { ...flatError, choices: [] }, { ...flatError, output_index: 0 }, { ...flatError, delta: "sneaky" },
+        { ...nestedError, error: { output_text: "sneaky" } }, { ...flatError, details: [{ delta: "sneaky" }] },
+        { ...nestedError, error: { type: "response.completed" } },
+    ]) await expectRejectedEnvelope("/responses", eventStream("event: error\n" + frame(value)));
+    for (const payload of [
+        "event: response.failed\n" + frame(flatError), "event: response.completed\n" + frame(nestedError),
+        "event: message\n" + errorEvent, frame({ type: "ping", message: "hi" }),
+        errorEvent + frame(smaller), errorEvent + errorEvent, errorEvent + frame({ type: "response.output_text.delta", delta: "late" }),
+        errorEvent + "data: [DONE]\n\n" + frame(smaller), errorEvent + "data: [DONE]\n\ndata: [DONE]\n\n",
+        frame(completed) + errorEvent,
+    ]) await expectRejectedEnvelope("/responses", eventStream(payload));
+    await expectRejectedEnvelope("/responses", Response.json({ ...flatError, ...completed.response }));
+    await expectRejectedEnvelope("/chat/completions", eventStream(errorEvent));
+});
+
+test("Responses errors cannot clear an interim overrun at EOF or DONE", async () => {
+    for (const tail of ["", "data: [DONE]\n\n"]) {
+        let hits = 0;
+        const mock = upstreamMock(async req => {
+            hits++;
+            await req.bytes();
+            return eventStream(overrun + errorEvent + tail);
+        });
+        const relay = startRelay({ upstream: mock.url.origin, tariff: capRates });
+        try {
+            const a = relay.openAttempt();
+            const body = fullReservation(68_000, false);
+            expect(await (await post(a.rootUrl + "/responses", body)).text()).toBe(overrun + errorEvent);
+            expect((await post(a.childUrl + "/responses")).status).toBe(429);
+            expect(hits).toBe(1);
+            const result = await a.finish();
+            expect(result.violations).toEqual(["reservation exceeded"]);
+            expect(result.relay.calls).toMatchObject([{ estimated: true, inputTokens: 68_000, outputTokens: 8_001, costMicros: 250_010 }]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
 });
 
 test("an unbilled Chat error permits a real retry but cannot precede more generation", async () => {
@@ -1414,6 +1548,25 @@ async function pilotCLI(plan: RunConfig, shortDeadline = false) {
     expect(rows.slice(0, 47).every(row => row.observation.outcome === "pass")).toBe(true);
     return { exit, out, err, last: rows[47] };
 }
+
+test("Responses error and billed retry with echoed configuration keep all 48 CLI pilot slots scoreable", async () => {
+    let hits = 0;
+    const echo = { instructions: [{ metadata: { usage: "note" } }], tool_choice: { choices: ["ask"] } };
+    const mock = upstreamMock(() => ++hits === 45 ? eventStream(errorEvent)
+        : sse({ ...completed, response: { ...completed.response, ...echo } }));
+    try {
+        const plan = config("diagnostic", mock.url.origin);
+        setPilotProbe(plan, "retry");
+        const { exit, out } = await pilotCLI(plan);
+        expect(exit).toBe(0);
+        expect(hits).toBe(49);
+        const input = JSON.parse(out);
+        expect(input.observations[44].relay.calls).toMatchObject([{ estimated: true }, { costMicros: 30 }]);
+        expect(measureThresholds(input).pilotComplete).toBe(true);
+    } finally {
+        await mock.stop(true);
+    }
+}, 25_000);
 
 test("slot 48 rejects ambiguous billing, envelope and lifecycle evidence before scoring or retry", async () => {
     for (const [probe, payload, reason, cost] of streamFaults) {

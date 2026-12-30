@@ -118,13 +118,19 @@ function responseShape(value: any) {
         (typeof value.type === "string" && value.type.startsWith("response."));
 }
 
-function* objects(value: any) {
+const echoed = new Set(["instructions", "metadata", "text", "tool_choice", "tools"]);
+
+function* objects(value: any, responseObj?: object) {
     const pending = [value];
     while (pending.length) {
         const part = pending.pop();
         if (!part || typeof part !== "object") continue;
         if (!Array.isArray(part)) yield part;
-        for (const child of Object.values(part)) pending.push(child);
+        for (const [key, child] of Object.entries(part)) {
+            // Only the Response itself echoes request schemas. Output items remain evidence.
+            if (part === responseObj && echoed.has(key)) continue;
+            pending.push(child);
+        }
     }
 }
 
@@ -139,9 +145,16 @@ function compatible(value: any, chat: boolean, stream: boolean, names: string[])
         : "prompt_tokens" in usage || "completion_tokens" in usage || "prompt_tokens_details" in usage || "completion_tokens_details" in usage
     )) return false;
     if (!chat) {
-        if (!stream) return !("response" in value);
-        return typeof value.type === "string" && /^response\.[^\s]+$/.test(value.type) &&
-            (!name || name === "message" || name === value.type);
+        if (!stream) return value.type !== "error" && !("response" in value);
+        if (name && name !== "message" && name !== value.type) return false;
+        if (value.type === "error") {
+            if (value.error != null && !record(value.error)) return false;
+            for (const part of objects(value)) {
+                if (responseShape(part) || hasOutput(part)) return false;
+            }
+            return "code" in value || "message" in value || record(value.error);
+        }
+        return typeof value.type === "string" && /^response\.[^\s]+$/.test(value.type);
     }
     if (name && name !== "message") return false;
     if (!("choices" in value)) {
@@ -172,7 +185,7 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
                 state = "done";
                 return false;
             }
-            if (state !== "billed") throw new Error("unexpected stream end");
+            if (state !== "billed") throw new StreamFault("incompatible stream envelope");
             if (provisional) accept(provisional);
             state = "done";
             return true;
@@ -185,7 +198,7 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
         }
         // Even conflicting event headers can carry a readable overrun.
         const charge = inspect(value, true, names);
-        if (state !== "open") throw new Error("data after terminal event");
+        if (state !== "open") throw new StreamFault("incompatible stream envelope");
         if (chat) {
             if (value.error != null) {
                 state = "unbilled";
@@ -195,6 +208,10 @@ function eventReader(chat: boolean, decode: Decode, inspect: (value: any, stream
             if (value.choices.length) throw new Error("invalid Chat usage chunk");
             provisional = charge;
         } else {
+            if (value.type === "error") {
+                state = "unbilled";
+                return true; // Forward the error, withhold any DONE and charge Rule G at EOF.
+            }
             const kind = value.type.slice("response.".length);
             if (!terminal.includes(kind)) return true;
             if ((kind === "failed" || kind === "incomplete") && !charge) {
@@ -366,8 +383,12 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 catch { costMicros = Number.MAX_SAFE_INTEGER; } // Preserve the fault even on price overflow.
                 account({ inputTokens, outputTokens, costMicros });
             };
-            const reject = (value: any, fault: string): never => {
-                for (const part of objects(value)) auditUsage(part.usage);
+            const evidence = (value: any, stream: boolean) => {
+                const response = stream ? value?.response : value;
+                return objects(value, chat || value?.type === "error" ? undefined : response);
+            };
+            const reject = (value: any, stream: boolean, fault: string): never => {
+                for (const part of evidence(value, stream)) auditUsage(part.usage);
                 throw new StreamFault(fault);
             };
             const decode: Decode = (payload, stream) => {
@@ -376,25 +397,26 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     throw new StreamFault("duplicate JSON member");
                 });
                 const source = chat || !stream ? value : value?.response;
-                for (const part of objects(value)) {
+                for (const part of evidence(value, stream)) {
                     if ((part !== source && "usage" in part) || (chat ? responseShape(part) : chatShape(part))) {
-                        reject(value, "incompatible stream envelope");
+                        reject(value, stream, "incompatible stream envelope");
                     }
                 }
                 return value;
             };
             const inspect = (value: any, stream: boolean, names: string[] = []): RelayCall | undefined => {
+                if (!compatible(value, chat, stream, names)) reject(value, stream, "incompatible stream envelope");
+                if (!chat && value.type === "error") return;
                 const source = chat || !stream ? value : value?.response;
                 let fault;
-                if (!compatible(value, chat, stream, names)) fault = "incompatible stream envelope";
-                else if (!chat && (stream || "status" in value || value.usage != null) && !validStatus(value, stream, seenInProgress)) {
+                if (!chat && (stream || "status" in value || value.usage != null) && !validStatus(value, stream, seenInProgress)) {
                     fault = "contradictory response status";
                 } else if (record(source) && "id" in source) {
                     if (typeof source.id !== "string" || !source.id.trim()) fault = "invalid stream envelope";
                     else if (seenResponseId !== undefined && source.id !== seenResponseId) fault = "contradictory response identity";
                     else seenResponseId = source.id;
                 }
-                if (fault) reject(value, fault);
+                if (fault) reject(value, stream, fault);
                 if (!chat && source?.status === "in_progress") seenInProgress = true;
                 if (source?.usage == null) return;
                 const next = receipt(source.usage, chat, tariff);
