@@ -1,0 +1,975 @@
+//! One function per row of the parity matrix. A check judges from the screen, the provider's log, files and processes.
+use crate::prime::{alive, kill, processes, until, with_role, Product, Role, ENTER, FOLLOW_UP, PRODUCT, QUIT};
+use crate::provider::{cell, say, text_of, Part, Provider, Request};
+use crate::term::Term;
+use serde_json::{json, Value};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// What a check saw: whether it matches the row, in words, and the raw facts.
+type Seen = Result<(bool, String, Value), String>;
+
+type Row = (u32, &'static str, &'static str, fn() -> Seen);
+const ROWS: &[Row] = &[
+    (15, "Python state persists", "A later turn reads a variable that an earlier turn set", row15),
+    (16, "Errors and long output", "A traceback, then the session goes on; 1 MB of output comes back bounded, with its head and its tail", row16),
+    (17, "Long cell moves to the background", "The call returns within 3 s, a second cell runs meanwhile, and the model hears of the end", row17),
+    (19, "Run a shell command", "Exit code 3, both streams in the output, and no shell state in the next call", row19),
+    (20, "Background shell job", "The turn ends; a notice that names the job starts a new request without the user", row20),
+    (21, "Kill a job and its children", "The shell and its child are both dead within 6 s", row21),
+    (23, "Exact edit", "Only the edit with one match, in a file that was read, changes a file", row23),
+    (27, "Start a child", "spawn returns before the child answers; the child is a session of its own with its own process", row27),
+    (28, "Start many", "A repeated name creates no child; a valid list of 10 creates 10, returned in order", row28),
+    (29, "Collect results", "No wait returns at once, wait-any returns with the first, a short wait ends without an error", row29),
+    (30, "Depth limit", "The third level is refused with an error that names the limit; a limit of 3 allows it", row30),
+    (43, "Close the UI while work runs", "The tool runs and the next request arrives with no client open", row43),
+    (44, "Reattach during a turn", "A client that attaches in mid-stream shows the text it missed, then the rest, each part once", row44),
+    (46, "The door dies", "The attached screen reaches the final text, and the next new client attaches to the same session", row46),
+    (47, "The session dies", "It restarts, its queued prompt is answered without the user, and a crash loop ends", row47),
+    (25, "Python state after a reopen", "The variable is back and the model is told that the open socket is missing", row25),
+    (26, "Python process dies", "The tool result is an error and the next cell runs", row26),
+    (33, "Save and resume", "The old text is on screen by id and by path, and the next request has the full history", row33),
+    (45, "Two clients on one session", "Both show the prompt and the same answer", row45),
+    (51, "Stop and shut down", "A stop ends one session only; 15 s after a shutdown with a job and a child running, no process of the product is alive", row51),
+    (57, "Print mode", "Only the answer on stdout, exit code 0, all three inputs in the request, and a non-zero code on a provider error", row57),
+    (66, "Offline and no tracking", "A full turn makes no connection that leaves the machine", row66),
+    (4, "Streaming answer", "Chunk k is on screen before chunk k+3 is sent, and the final text is equal", row4),
+    (5, "Steer and follow up while busy", "Steering reaches the provider before the follow-up, each once", row5),
+    (6, "Stop a turn", "The provider connection closes within 1 s and the next prompt works", row6),
+    (18, "Stop a background cell", "The cell ends within 5 s and earlier variables exist; the model hears when state is lost", row18),
+    (22, "Persistent shell", "The same process runs on after a shutdown, and its output has no gap", row22),
+    (31, "Message to the parent", "A child's message wakes the idle parent", row31),
+    (54, "Retry", "429 heals after about the wait that the server asked for, 400 is asked once, a cut stream gives the final text once", row54),
+];
+
+fn select(rows: &[u32]) -> Result<Vec<&'static Row>, Vec<u32>> {
+    let missing: Vec<_> = rows.iter().copied().filter(|id| !ROWS.iter().any(|r| r.0 == *id)).collect();
+    if !missing.is_empty() { return Err(missing); }
+    Ok(ROWS.iter().filter(|r| rows.is_empty() || rows.contains(&r.0)).collect())
+}
+
+pub fn run(rows: &[u32]) {
+    let selected = select(rows).unwrap_or_else(|missing| {
+        eprintln!("unregistered row IDs: {missing:?}");
+        std::process::exit(2);
+    });
+    for (row, name, expected, check) in selected {
+        let start = Instant::now();
+        let result = check();
+        let failure = crate::common::take_failure();
+        let (verdict, observed, evidence) = match failure.map_or(result, Err) {
+            Ok((true, observed, evidence)) => ("PASS", observed, evidence),
+            Ok((false, observed, evidence)) => ("DIFFERS", observed, evidence),
+            Err(error) => ("DIFFERS", error, Value::Null),
+        };
+        println!("{}", json!({"row": row, "name": name, "product": PRODUCT, "verdict": verdict, "observed": observed, "expected": expected,
+            "evidence": evidence, "seconds": start.elapsed().as_secs_f64()}));
+    }
+}
+
+/// One product installation with its own scripted provider.
+pub struct Trial {
+    pub provider: Provider,
+    pub product: Product,
+}
+
+impl Trial {
+    pub fn new(name: &str, settings: Value) -> Self {
+        let provider = Provider::start();
+        let product = Product::new(name, &provider.url, settings);
+        Self { provider, product }
+    }
+
+    /// Type `text`, wait until the input box shows it, then press `key`.
+    pub fn submit(&self, term: &mut Term, text: &str, key: &[u8]) -> Result<Instant, String> {
+        term.send(self.product.prompt(text).as_bytes());
+        term.see(10.0, text)?;
+        let at = Instant::now();
+        term.send(key);
+        Ok(at)
+    }
+
+    /// Send a prompt that the model answers with one cell. Returns what the model then got back.
+    pub fn cell(&self, term: &mut Term, prompt: &str, code: &str) -> Result<String, String> {
+        self.cell_with(term, prompt, code, json!({})).map(|request| request.tail)
+    }
+
+    fn cell_with(&self, term: &mut Term, prompt: &str, code: &str, more: Value) -> Result<Request, String> {
+        self.provider.on(prompt, vec![Part::Cell(code.into(), more)]);
+        self.provider.on("", vec![say(&format!("{prompt}-answered"))]);
+        self.submit(term, prompt, ENTER)?;
+        term.see(60.0, &format!("{prompt}-answered"))?;
+        self.after(prompt, 1)
+    }
+
+    /// The request that `rule` answered, or the nth one after it in the same conversation.
+    pub fn after(&self, rule: &str, n: usize) -> Result<Request, String> {
+        let log = self.provider.log();
+        let at = log.iter().position(|request| request.rule.as_deref() == Some(rule)).ok_or(format!("{rule} never reached the provider"))?;
+        let same = |request: &&Request| messages(request).iter().any(|message| !matches!(message["role"].as_str(), Some("system" | "assistant")) && text_of(message).contains(rule));
+        log.iter().skip(at).filter(same).nth(n).cloned().ok_or(format!("no request {n} places after {rule}"))
+    }
+
+    /// The id of the one live session that the product lists.
+    pub fn session(&self) -> Result<String, String> {
+        let list = self.product.list();
+        let id = list.first().and_then(|session| session["activeSessionId"].as_str());
+        id.map(Into::into).ok_or(format!("no live session in {}", Value::from(list.clone())))
+    }
+
+    fn only(&self, role: Role) -> Result<i32, String> {
+        match with_role(role.clone()).as_slice() {
+            [one] => Ok(one.pid),
+            many => Err(format!("expected one {role:?} process, found {many:?}")),
+        }
+    }
+}
+
+fn short(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= 900 {
+        return text.into();
+    }
+    let (head, tail): (String, String) = (text.chars().take(450).collect(), text.chars().skip(count - 450).collect());
+    format!("{head} [... {count} characters ...] {tail}")
+}
+
+fn messages(request: &Request) -> &[Value] {
+    request.body["messages"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// A screen without its empty lines.
+fn compact(screen: &str) -> String {
+    screen.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// Signed milliseconds between two moments.
+fn ms(from: Instant, to: Instant) -> i64 {
+    if to >= from { (to - from).as_millis() as i64 } else { -((from - to).as_millis() as i64) }
+}
+
+pub fn pause(seconds: f64) {
+    std::thread::sleep(Duration::from_secs_f64(seconds));
+}
+
+/// The numbers that follow `word` in a cell's output.
+fn numbers(text: &str, word: &str) -> Vec<i32> {
+    let rest = text.split_once(word).map_or("", |(_, rest)| rest);
+    let line = rest.lines().next().unwrap_or("");
+    line.split(|letter: char| !letter.is_ascii_digit()).filter_map(|number| number.parse().ok()).collect()
+}
+
+fn row15() -> Seen {
+    let trial = Trial::new("row15", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let first = trial.cell(&mut chat, "ask15a", "x = 41\nprint('SET')")?;
+    let second = trial.cell(&mut chat, "ask15b", "print(x + 1)")?;
+    Ok((second.trim() == "42", format!("The second turn's cell gave {second:?}"), json!({"first": first, "second": second})))
+}
+
+fn row16() -> Seen {
+    let trial = Trial::new("row16", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let error = trial.cell(&mut chat, "ask16a", "raise ValueError('boom16')")?;
+    let next = trial.cell(&mut chat, "ask16b", "print('ALIVE16')")?;
+    let code = "print('HEAD16')\nprint('\\n'.join('y' * 99 for _ in range(10000)))\nprint('TAIL16')";
+    let long = trial.cell(&mut chat, "ask16c", code)?;
+    let good = error.contains("Traceback") && error.contains("boom16") && next.contains("ALIVE16");
+    let bounded = long.len() < 200_000 && long.contains("HEAD16") && long.contains("TAIL16");
+    Ok((good && bounded, format!("The error came back with its traceback, the next cell ran, and 1,000,014 bytes came back as {} bytes", long.len()),
+        json!({"error": short(&error), "next": next, "long": short(&long)})))
+}
+
+fn row17() -> Seen {
+    let trial = Trial::new("row17", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.cell(&mut chat, "ask17a", "print('WARM')")?;
+    let code = "import asyncio\nawait asyncio.sleep(5)\nprint('LATE17')";
+    trial.provider.on("ask17b", vec![Part::Cell(code.into(), json!({"timeout": 1}))]);
+    trial.provider.on("", vec![cell("print('BESIDE17')")]);
+    trial.provider.on("BESIDE17", vec![say("idle17")]);
+    trial.provider.on("", vec![say("heard17")]);
+    trial.submit(&mut chat, "ask17b", ENTER)?;
+    chat.see(20.0, "idle17")?;
+    let woke = trial.provider.wait(60.0, |log| log.last().is_some_and(|request| request.rule.as_deref() == Some("") && !request.tail.contains("keeps running")));
+    let (asked, returned, beside) = (trial.after("ask17b", 0)?, trial.after("ask17b", 1)?, trial.after("ask17b", 2)?);
+    let cell_sent = *asked.sent.first().ok_or("no recorded cell send")?;
+    let late = trial.after("ask17b", 3);
+    let notice = late.as_ref().map(|request| request.tail.clone()).unwrap_or_default();
+    let facts = json!({"returned_ms": ms(cell_sent, returned.at), "result": returned.tail, "beside_ms": ms(cell_sent, beside.at), "beside": beside.tail,
+        "notice_ms": late.as_ref().map(|request| ms(cell_sent, request.at)).ok(), "notice": notice});
+    let good = ms(cell_sent, returned.at) < 3000 && beside.tail.contains("BESIDE17") && ms(cell_sent, beside.at) < 5000 && woke && !notice.is_empty();
+    let has_output = notice.contains("LATE17");
+    Ok((good, format!("The call returned after {} ms and a second cell ran at {} ms. A new request came by itself at {} ms; it {} the cell's output",
+        facts["returned_ms"], facts["beside_ms"], facts["notice_ms"], if has_output { "holds" } else { "does not hold" }), facts))
+}
+
+fn row19() -> Seen {
+    let trial = Trial::new("row19", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let code = "r = await bash('printf a; printf b >&2; exit 3')\nprint('RESULT', r.exit_code, repr(r.output), r.duration)\nawait bash('export ZZ19=1')\nr = await bash('echo [$ZZ19]')\nprint('NEXT', r.output)";
+    let result = trial.cell(&mut chat, "ask19", code)?;
+    let good = (result.contains("RESULT 3 'ab'") || result.contains("RESULT 3 'ba'")) && result.contains("NEXT []");
+    Ok((good, format!("The cell printed {result:?}"), json!({"result": result})))
+}
+
+fn row20() -> Seen {
+    let trial = Trial::new("row20", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    // The job writes the moment it ends, so the delay of the notice is known.
+    let mut wake = |word: &str, last: &str| -> Result<(i64, String), String> {
+        let stamp = trial.product.project.join(word);
+        let job = format!("sleep 2; date +%s%N > {word}; {last}");
+        trial.provider.on(&format!("ask-{word}"), vec![cell(&format!("h = bash('{job}')\nprint('STARTED')"))]);
+        trial.provider.on("STARTED", vec![say(&format!("over-{word}"))]);
+        trial.provider.on(&job, vec![say(&format!("heard-{word}"))]);
+        trial.submit(&mut chat, &format!("ask-{word}"), ENTER)?;
+        chat.see(30.0, &format!("over-{word}"))?;
+        chat.see(90.0, &format!("heard-{word}")).map_err(|error| format!("{error}\n{:?}", trial.provider.log().last().map(|request| request.tail.clone())))?;
+        let notice = trial.after(&job, 0)?;
+        let done: u128 = std::fs::read_to_string(stamp).unwrap_or_default().trim().parse().map_err(|_| "the job left no time")?;
+        let arrived = std::time::SystemTime::now().checked_sub(notice.at.elapsed()).ok_or("invalid notice time")?;
+        let arrived = arrived.duration_since(std::time::UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
+        let elapsed = i64::try_from(arrived).map_err(|_| "invalid notice")? - i64::try_from(done).map_err(|_| "invalid timestamp")?;
+        Ok((elapsed / 1_000_000, notice.tail))
+    };
+    let (good_ms, good) = wake("good20", "echo DONE")?;
+    let (bad_ms, bad) = wake("bad20", "exit 7")?;
+    Ok((true, format!("With no user action a request that names the command came {good_ms} ms after a job that succeeded, and {bad_ms} ms after a job that failed"),
+        json!({"success_ms": good_ms, "success_notice": good, "failure_ms": bad_ms, "failure_notice": bad})))
+}
+
+fn row21() -> Seen {
+    let trial = Trial::new("row21", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let code = "import asyncio\nh = bash('sleep 300 & echo CHILD $!; sleep 301')\nwhile 'CHILD' not in h.output(): await asyncio.sleep(0.05)\nprint('PIDS', h.pid, h.output())";
+    let result = trial.cell(&mut chat, "ask21a", code)?;
+    let pids = numbers(&result, "PIDS");
+    let before: Vec<_> = pids.iter().map(|pid| alive(*pid)).collect();
+    let start = Instant::now();
+    trial.cell(&mut chat, "ask21b", "h.kill()\nprint('KILLED')")?;
+    let dead = until(6.0, || !pids.iter().any(|pid| alive(*pid)));
+    let good = pids.len() == 2 && before == [true, true] && dead;
+    Ok((good, format!("The shell and its child were alive, and both were gone {} ms after the prompt that killed them", start.elapsed().as_millis()),
+        json!({"result": result, "pids": pids.len(), "alive_before": before, "dead": dead})))
+}
+
+fn row23() -> Seen {
+    let trial = Trial::new("row23", json!({}));
+    let files = [("one.txt", "alpha beta\n"), ("two.txt", "dup dup\n"), ("unread.txt", "never read\n")];
+    for (name, text) in files {
+        std::fs::write(trial.product.project.join(name), text).map_err(|error| error.to_string())?;
+    }
+    let mut chat = trial.product.new_chat()?;
+    let code = "open('one.txt').read(); open('two.txt').read()\nasync def attempt(path, old):\n    try: print(path, old, 'OK', await edit(path=path, old_str=old, new_str='gamma'))\n    except Exception as e: print(path, old, 'REFUSED', type(e).__name__, e)\nawait attempt('one.txt', 'beta')\nawait attempt('one.txt', 'missing')\nawait attempt('two.txt', 'dup')\nawait attempt('unread.txt', 'never')";
+    let result = trial.cell(&mut chat, "ask23", code)?;
+    let now: Vec<String> = files.iter().map(|(name, _)| std::fs::read_to_string(trial.product.project.join(name)).unwrap_or_default()).collect();
+    let good = now == ["alpha gamma\n", "dup dup\n", "never read\n"] && result.matches("REFUSED").count() == 3;
+    Ok((good, format!("One edit worked and {} were refused; the files now hold {now:?}", result.matches("REFUSED").count()), json!({"result": result, "files": now})))
+}
+
+fn row27() -> Seen {
+    let trial = Trial::new("row27", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.provider.on("ask27", vec![cell("h = await rlm.spawn('TASK27 say hello', name='kid27')\nprint('SPAWNED27', h.name)")]);
+    trial.provider.on("SPAWNED27", vec![Part::Sleep(1500), say("parent-over27")]);
+    trial.provider.on("TASK27", vec![Part::Hold("kid27"), say("kid-answer27")]);
+    trial.provider.on("kid27", vec![say("noted27")]);
+    trial.submit(&mut chat, "ask27", ENTER)?;
+    chat.see(30.0, "parent-over27")?;
+    let child = trial.provider.wait_for("TASK27", 20.0).ok_or("the child's task never reached the provider")?;
+    let spawned = trial.provider.with("SPAWNED27").into_iter().next().ok_or("spawn never returned")?;
+    let (sessions, workers) = (trial.product.list().len(), with_role(Role::Session).len());
+    let files = trial.product.session_files().len();
+    trial.provider.release("kid27");
+    chat.see(60.0, "noted27")?;
+    let told = trial.provider.with("kid27").into_iter().next_back().ok_or("missing child notice")?.tail;
+    let parent_end = spawned.ended.map(|(at, _)| at).ok_or("the parent's turn never ended")?;
+    let good = spawned.at < child.at && workers == 2;
+    Ok((good, format!("spawn returned {} ms before the child's first request, which came {} ms after the parent's turn ended. {workers} session processes, {sessions} listed sessions. The parent was told by itself",
+        ms(spawned.at, child.at), ms(parent_end, child.at)),
+        json!({"spawn_before_child_ms": ms(spawned.at, child.at), "child_after_parent_turn_ms": ms(parent_end, child.at), "session_processes": workers,
+            "listed": sessions, "root_session_files": files, "child_prompt": short(&child.tail), "parent_told": short(&told)})))
+}
+
+fn row28() -> Seen {
+    let trial = Trial::new("row28", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let bad = "try:\n    await rlm.spawn_many([{'prompt': 'BAD28', 'name': 'a'}, {'prompt': 'BAD28', 'name': 'b'}, {'prompt': 'BAD28', 'name': 'a'}])\nexcept Exception as e: print('REFUSED28', type(e).__name__, e)\nprint('CHILDREN', len(await rlm.list_subagents()))";
+    let refused = trial.cell(&mut chat, "ask28a", bad)?;
+    let start = Instant::now();
+    let many = "import time\nt = time.time()\nhs = await rlm.spawn_many([{'prompt': f'TASK28-{i}', 'name': f'n{i}'} for i in range(10)])\nprint('NAMES', [h.name for h in hs], 'SECONDS', round(time.time() - t, 2))";
+    for _ in 0..10 {
+        trial.provider.on("TASK28-", vec![say("kid28")]);
+    }
+    let made = trial.cell(&mut chat, "ask28b", many)?;
+    let reached = trial.provider.wait(60.0, |log| log.iter().filter(|request| request.tail.contains("TASK28-")).count() >= 10);
+    let tasks: std::collections::BTreeSet<_> = trial.provider.with("TASK28-").iter().filter_map(|request| numbers(&request.tail, "TASK28-").first().copied()).collect();
+    let names = "['n0', 'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'n9']";
+    let good = refused.contains("REFUSED28") && refused.contains("CHILDREN 0") && trial.provider.with("BAD28").is_empty() && made.contains(names) && reached && tasks.len() == 10;
+    Ok((good, format!("The list with a repeated name was refused with no child. The list of 10 returned in order, and {} tasks reached the provider {} ms after the prompt", tasks.len(), start.elapsed().as_millis()),
+        json!({"refused": refused, "made": made, "tasks": tasks.len(), "session_processes": with_role(Role::Session).len(), "python_processes": with_role(Role::Python).len()})))
+}
+
+fn row29() -> Seen {
+    let trial = Trial::new("row29", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.provider.on("FAST29", vec![Part::Sleep(1000), say("fast-done")]);
+    trial.provider.on("SLOW29", vec![Part::Hold("slow29"), say("slow-done")]);
+    let code = "import time\nasync def show(word, **how):\n    t = time.time()\n    rows = await rlm.collect([a, b], **how)\n    print(word, round(time.time() - t, 2), [(r.session_name, r.status, r.settled, r.answer_text) for r in rows])\na = await rlm.spawn('FAST29', name='fast')\nb = await rlm.spawn('SLOW29', name='slow')\nawait show('NOW')\nawait show('ANY', timeout_ms=20000, wait_any=True)\nawait show('SHORT', timeout_ms=1500)";
+    let result = trial.cell(&mut chat, "ask29", code)?;
+    trial.provider.release("slow29");
+    let seconds = |word: &str| result.split_once(word).and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(-1.0);
+    let (now, any, limited) = (seconds("NOW"), seconds("ANY"), seconds("SHORT"));
+    let line = |word: &str| result.lines().find(|line| line.starts_with(word)).unwrap_or("").to_string();
+    let good = (0.0..0.5).contains(&now) && (0.0..15.0).contains(&any) && line("ANY").contains("True") && line("ANY").contains("False") && (1.4..3.0).contains(&limited);
+    Ok((good, format!("No wait took {now} s, wait-any {any} s with one child settled, and the 1.5 s wait {limited} s without an error"), json!({"result": result})))
+}
+
+fn row30() -> Seen {
+    let chain = |name: &str, settings: Value| -> Result<String, String> {
+        let trial = Trial::new(name, settings);
+        let mut chat = trial.product.new_chat()?;
+        let spawn = |level: u32| cell(&format!("try:\n    h = await rlm.spawn('LEVEL30-{level}', name='level{level}')\n    print('MADE30', {level})\nexcept Exception as e: print('REFUSED30', {level}, e)"));
+        trial.provider.on("ask30", vec![spawn(1)]);
+        for level in 1..=3 {
+            trial.provider.on(&format!("LEVEL30-{level}"), vec![spawn(level + 1)]);
+        }
+        trial.submit(&mut chat, "ask30", ENTER)?;
+        until(60.0, || trial.provider.wait(0.1, |log| log.iter().any(|r| r.tail.contains("REFUSED30")))
+            || crate::prime::interrupted(&chat.text()));
+        let log = trial.provider.log();
+        let lines = log.iter().flat_map(|request| request.tail.lines().filter(|line| line.contains("MADE30") || line.contains("REFUSED30")).map(String::from).collect::<Vec<_>>());
+        Ok(lines.collect::<Vec<_>>().join("; "))
+    };
+    let normal = chain("row30a", json!({}))?;
+    let raised = chain("row30b", json!({"rlmMaxDepth": 3}))?;
+    let good = normal.contains("MADE30 2") && normal.contains("REFUSED30 3") && raised.contains("MADE30 3") && raised.contains("REFUSED30 4");
+    Ok((good, format!("By default: {normal}. With a limit of 3: {raised}"), json!({"default": normal, "limit_3": raised})))
+}
+
+fn row43() -> Seen {
+    let trial = Trial::new("row43", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.provider.on("ask43", vec![say("begun43 "), Part::Hold("hold43"), cell("open('ran43.txt', 'w').write('x')\nprint('RAN43')")]);
+    trial.provider.on("RAN43", vec![say("finished43")]);
+    trial.submit(&mut chat, "ask43", ENTER)?;
+    chat.see(20.0, "begun43")?;
+    chat.send(QUIT);
+    let left = chat.exit(10.0).ok_or("the UI did not quit")?;
+    let clients = with_role(Role::Ui).len();
+    trial.provider.release("hold43");
+    let next = trial.provider.wait_for("RAN43", 20.0);
+    let ran = trial.product.project.join("ran43.txt").exists();
+    let good = clients == 0 && next.is_some() && ran;
+    Ok((good, format!("The UI quit with {left}; {clients} clients were left. The tool ran: {ran}. The next request arrived: {}", next.is_some()), json!({"clients": clients, "tool_ran": ran})))
+}
+
+/// Start a turn whose answer stops in the middle, and return the chat that shows the first half.
+fn half_answer(trial: &Trial, word: &str, gate: &'static str) -> Result<Term, String> {
+    let mut chat = trial.product.new_chat()?;
+    trial.provider.on(&format!("ask{word}"), vec![say(&format!("first-{word} ")), say(&format!("half-{word} ")), Part::Hold(gate), say(&format!("second-{word} ")), say(&format!("end-{word}"))]);
+    trial.submit(&mut chat, &format!("ask{word}"), ENTER)?;
+    chat.see(20.0, &format!("half-{word}"))?;
+    if trial.after(&format!("ask{word}"), 0)?.sent.len() < 2 { return Err("missing initial stream deltas".into()); }
+    Ok(chat)
+}
+
+fn row44() -> Seen {
+    let trial = Trial::new("row44", json!({}));
+    let chat = half_answer(&trial, "44", "hold44")?;
+    drop(chat);
+    let second = trial.product.attach(&trial.session()?)?;
+    second.see(20.0, "ask44")?;
+    pause(3.0);
+    let middle = second.text();
+    trial.provider.release("hold44");
+    let whole = second.see(20.0, "first-44 half-44 second-44 end-44");
+    pause(1.0);
+    let text = second.text();
+    let missed = middle.contains("first-44 half-44");
+    let once = whole.is_ok() && text.matches("first-44").count() == 1 && text.matches("end-44").count() == 1;
+    Ok((missed && once, format!("3 s after the attach, with the stream on hold, the text already sent was on screen: {missed}. When the rest arrived, the whole text was there once: {once}"),
+        json!({"screen_on_hold": compact(&middle), "screen_at_end": compact(&text)})))
+}
+
+fn row46() -> Seen {
+    let trial = Trial::new("row46", json!({}));
+    let chat = half_answer(&trial, "46", "hold46")?;
+    let session = trial.session()?;
+    let (door, worker) = (trial.only(Role::Door)?, trial.only(Role::Session)?);
+    let killed = Instant::now();
+    kill(door);
+    // Does the attached client, or anything else, start a new door?
+    let door_returned = until(5.0, || with_role(Role::Door).iter().any(|process| process.pid != door));
+    trial.provider.release("hold46");
+    let whole = "first-46 half-46 second-46 end-46";
+    chat.see(30.0, whole)?;
+    let first_try = trial.product.attach(&session)?;
+    let at_once = first_try.see(5.0, whole).is_ok();
+    let refusal = first_try.text().lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_string();
+    let mut listed = vec![];
+    let known = until(30.0, || {
+        listed = trial.product.list();
+        !listed.is_empty()
+    });
+    let known_ms = killed.elapsed().as_millis() as u64;
+    let id = trial.session()?;
+    let second = trial.product.attach(&id)?;
+    second.see(30.0, whole)?;
+    let same = with_role(Role::Session).iter().map(|process| process.pid).collect::<Vec<_>>() == [worker];
+    let requests = trial.provider.with("ask46").len();
+    Ok((at_once && same && requests == 1, format!("The attached screen reached the final text. With that client open, a new door started by itself within 5 s: {door_returned}. The next new client attached: {at_once} ({refusal:?}). A second try attached to the same session process: {same}, same id: {}. The provider saw {requests} request", id == session),
+        json!({"door_returned_by_itself": door_returned, "attached_at_once": at_once, "refusal": refusal, "listed": known, "listed_ms": known_ms, "id_before": session, "id_after": id,
+            "same_session_process": same, "requests": requests, "screen": compact(&second.text())})))
+}
+
+/// Kill the session process during a turn and list what the provider gets afterwards without any user action.
+/// Every prompt, answer and cell of one trial contains `name`, so each request can be shown as the list of those texts.
+fn crash(name: &'static str, second: Option<&[u8]>, after_a_cell: bool, client_stays: bool) -> Result<Value, String> {
+    let trial = Trial::new(name, json!({}));
+    let mut chat;
+    if after_a_cell {
+        chat = trial.product.new_chat()?;
+        trial.provider.on(&format!("ask-{name}"), vec![cell(&format!("open('ran', 'a').write('x')\nprint('cell-{name}')"))]);
+        trial.provider.on(&format!("cell-{name}"), vec![say(&format!("half-{name}")), Part::Hold(name)]);
+        trial.submit(&mut chat, &format!("ask-{name}"), ENTER)?;
+        chat.see(20.0, &format!("half-{name}"))?;
+    } else {
+        chat = half_answer(&trial, &format!("-{name}"), name)?;
+    }
+    if let Some(key) = second {
+        trial.submit(&mut chat, &format!("then-{name}"), key)?;
+        pause(1.5);
+    }
+    let chat = client_stays.then_some(chat); // otherwise the client dies here
+    let (before, old) = (trial.provider.log().len(), trial.only(Role::Session)?);
+    let killed = Instant::now();
+    kill(old);
+    let restarted = until(60.0, || with_role(Role::Session).iter().any(|process| process.pid != old));
+    let restart_ms = killed.elapsed().as_millis() as u64;
+    trial.provider.wait(20.0, |log| log.len() > before);
+    pause(8.0);
+    let shown = |request: &Request| -> Vec<String> {
+        let marked = messages(request).iter().filter(|message| message["role"] != "system").map(|message| format!("{}: {}", message["role"].as_str().unwrap_or("?"), message["tool_calls"].get(0).and_then(|v| v["function"]["arguments"].as_str()).map_or(text_of(message), Into::into)));
+        marked.filter(|line| line.contains(name)).collect()
+    };
+    let later: Vec<Value> = trial.provider.log().iter().skip(before).map(|request| json!({"after_kill_ms": ms(killed, request.at), "conversation": shown(request)})).collect();
+    let screen = chat.map(|chat| compact(&chat.text()));
+    Ok(json!({"session_restarted": restarted, "restart_ms": restart_ms, "later_requests": later,
+        "half_answer_still_on_screen": screen.as_ref().map(|text| text.contains(&format!("half-{name}"))), "screen": screen}))
+}
+
+fn row47() -> Seen {
+    let trials = json!({
+        "nothing_queued": crash("47a", None, false, true)?,
+        "follow_up_queued": crash("47b", Some(FOLLOW_UP), false, true)?,
+        "steering_queued": crash("47c", Some(ENTER), false, true)?,
+        "after_a_cell": crash("47d", None, true, true)?,
+        "nothing_queued_no_client": crash("47f", None, false, false)?,
+        "follow_up_queued_no_client": crash("47g", Some(FOLLOW_UP), false, false)?,
+    });
+    // The last message of each later request is the prompt that ran.
+    let ran = |trial: &str| -> Vec<String> {
+        let requests = trials[trial]["later_requests"].as_array().cloned().unwrap_or_default();
+        requests.iter().map(|request| request["conversation"].as_array().and_then(|lines| lines.last()?.as_str()).unwrap_or("nothing").to_string()).collect()
+    };
+    // A session that dies at every start.
+    let trial = Trial::new("row47e", json!({}));
+    let chat = half_answer(&trial, "47e", "hold47e")?;
+    let (mut killed, mut starts, first) = (std::collections::BTreeSet::new(), vec![], Instant::now());
+    let mut last = first;
+    while last.elapsed() < Duration::from_secs(45) && killed.len() < 40 {
+        for process in with_role(Role::Session) {
+            kill(process.pid);
+            if killed.insert(process.pid) {
+                last = Instant::now();
+                starts.push(ms(first, last));
+            }
+        }
+        pause(0.005);
+    }
+    let (restarts, took) = (killed.len().checked_sub(1).ok_or("no session killed")?, ms(first, last));
+    let (stale, listed, before) = (compact(&chat.text()), trial.product.list().len(), trial.provider.log().len());
+    drop(chat);
+    // Can the user go on with this session?
+    let file = trial.product.session_files().pop().ok_or("no session file")?;
+    let again = trial.product.resume(&file.to_string_lossy())?;
+    let opens = again.see(30.0, "ask47e").is_ok();
+    pause(8.0);
+    let sent_again = trial.provider.log().len().checked_sub(before).ok_or("provider log shrank")?;
+    let queued_ran = ran("follow_up_queued") == ["user: then-47b"] && ran("steering_queued") == ["user: then-47c"] && ran("follow_up_queued_no_client") == ["user: then-47g"];
+    let summary = format!("Prompts that ran again by themselves: with nothing queued {:?}; with a follow-up queued {:?}; with steering queued {:?}; after a finished cell {:?}; with no client open {:?} and, with a follow-up queued, {:?}. Killed at every start, the session was restarted {restarts} times in {took} ms, then no more for 45 s; opened by hand after that: {opens}, and its prompt was sent again {sent_again} times",
+        ran("nothing_queued"), ran("follow_up_queued"), ran("steering_queued"), ran("after_a_cell"), ran("nothing_queued_no_client"), ran("follow_up_queued_no_client"));
+    Ok((queued_ran && restarts < 39, summary, json!({"trials": trials, "crash_loop": {"restarts": restarts, "kills_at_ms": starts, "sessions_listed_after": listed, "attached_screen_after": stale, "opens_again": opens,
+        "requests_after_opening": sent_again, "screen_after_opening": compact(&again.text())}})))
+}
+
+fn row25() -> Seen {
+    let trial = Trial::new("row25", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.cell(&mut chat, "ask25a", "import socket\nkept25 = 4100\nsock25 = socket.socket()\nprint('SET')")?;
+    pause(5.0);
+    let file = trial.product.session_files().pop().ok_or("no session file")?;
+    let (session, python) = (trial.only(Role::Session)?, trial.only(Role::Python)?);
+    kill(python);
+    kill(session);
+    drop(chat);
+    until(10.0, || !alive(session) && !alive(python));
+    let before = trial.provider.log().len();
+    let mut chat = trial.product.resume(&file.to_string_lossy())?;
+    chat.see(30.0, "ask25a-answered")?;
+    pause(3.0);
+    let repeated = trial.provider.log().len().checked_sub(before).ok_or("provider log shrank")?;
+    let result = trial.cell(&mut chat, "ask25b", "print('KEPT', globals().get('kept25'), 'SOCK', globals().get('sock25'))")?;
+    // What the model is told about its variables, apart from the output of its own cells.
+    let told: Vec<String> = messages(&trial.after("ask25b", 1)?).iter().filter(|message| message["role"] == "user").map(text_of).filter(|text| text.contains("kept25") || text.contains("sock25")).collect();
+    let named = told.iter().any(|text| text.contains("sock25"));
+    Ok((result.contains("KEPT 4100") && named, format!("The new cell printed {result:?}. The model was told that the socket is gone: {named}. The finished prompt ran again {repeated} times"),
+        json!({"result": result, "told": told, "requests_before_the_next_prompt": repeated})))
+}
+
+fn row26() -> Seen {
+    let trial = Trial::new("row26", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.cell(&mut chat, "ask26a", "before26 = 1\nprint('SET')")?;
+    pause(3.0);
+    let died = trial.cell(&mut chat, "ask26b", "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)")?;
+    let next = trial.cell(&mut chat, "ask26c", "print('ALIVE26', 'before26' in globals())")?;
+    let error = ["error", "died", "exit", "killed", "shut down", "restart"].iter().any(|word| died.to_lowercase().contains(word));
+    Ok((error && next.contains("ALIVE26"), format!("The model got {:?}; the next cell gave {next:?}", short(&died)), json!({"died": died, "next": next})))
+}
+
+fn complete_history(messages: &[Value], prompt: &str) -> bool {
+    let expected = [("user", "ask33a"), ("assistant", "old-answer33"), ("user", "ask33b"),
+                    ("assistant", "ask33b-answered"), ("user", "ask33c")];
+    let Some(end) = expected.iter().position(|entry| *entry == ("user", prompt)) else { return false; };
+    let actual = messages.iter().map(|m| (m["role"].as_str().unwrap_or(""), text_of(m)))
+        .filter(|(role, text)| !matches!(*role, "system" | "developer")
+            && !(*role == "user" && text.starts_with("[harness-digest]\n") && text.trim_end().ends_with("</harness_state>")));
+    actual.eq(expected.into_iter().take(end + 1).map(|(role, text)| (role, text.to_string())))
+}
+
+fn row33() -> Seen {
+    let trial = Trial::new("row33", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.provider.on("ask33a", vec![say("old-answer33")]);
+    trial.submit(&mut chat, "ask33a", ENTER)?;
+    chat.see(20.0, "old-answer33")?;
+    chat.send(QUIT);
+    chat.exit(10.0).ok_or("the UI did not quit")?;
+    trial.product.shutdown()?;
+    let file = trial.product.session_files().pop().ok_or("no session file")?.canonicalize().map_err(|e| e.to_string())?;
+    let id = file.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let mut histories = vec![];
+    if !complete_history(messages(&trial.after("ask33a", 0)?), "ask33a") { return Err("invalid first turn".into()); }
+    for (how, prompt) in [(id, "ask33b"), (file.to_string_lossy().to_string(), "ask33c")] {
+        let mut chat = trial.product.resume(&how)?;
+        chat.see(30.0, "old-answer33")?;
+        trial.provider.on(prompt, vec![say(&format!("{prompt}-answered"))]);
+        trial.submit(&mut chat, prompt, ENTER)?;
+        chat.see(20.0, &format!("{prompt}-answered"))?;
+        histories.push(complete_history(messages(&trial.after(prompt, 0)?), prompt));
+        chat.send(QUIT);
+        chat.exit(10.0).ok_or("resumed UI did not quit")?;
+        trial.product.shutdown()?;
+    }
+    let files = trial.product.session_files().len();
+    if trial.provider.log().len() != 3 { return Err("expected exactly three turns".into()); }
+    Ok((histories == [true, true] && files == 1, format!("Old answer visible on both resumes. Ordered histories by ID and path: {histories:?}. Session files: {files}"), json!({"full_history": histories, "session_files": files})))
+}
+
+fn row45() -> Seen {
+    let trial = Trial::new("row45", json!({}));
+    let mut first = trial.product.new_chat()?;
+    let second = trial.product.attach(&trial.session()?)?;
+    second.see(30.0, crate::prime::READY)?;
+    trial.provider.on("ask45", vec![say("part45 "), Part::Sleep(500), say("answer45")]);
+    trial.submit(&mut first, "ask45", ENTER)?;
+    first.see(20.0, "part45 answer45")?;
+    second.wait(20.0, |text| text.contains("ask45") && text.contains("part45 answer45"))?;
+    let requests = trial.provider.log().len();
+    Ok((requests == 1, format!("Both screens show the prompt and the answer; the provider saw {requests} request"), json!({"requests": requests})))
+}
+
+fn row51() -> Seen {
+    let trial = Trial::new("row51", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    trial.provider.on("TASK51", vec![Part::Hold("never")]);
+    let result = trial.cell(&mut chat, "ask51", "h = bash('sleep 302')\nk = await rlm.spawn('TASK51', name='kid51')\nprint('PID', h.pid)")?;
+    trial.provider.wait_for("TASK51", 20.0).ok_or("the child never asked")?;
+    let job = *numbers(&result, "PID").first().ok_or("no job")?;
+    // A second chat, stopped by its id, must not take the first one or its child with it.
+    let ids = || -> std::collections::BTreeSet<String> { trial.product.list().iter().filter_map(|session| Some(session["activeSessionId"].as_str()?.into())).collect() };
+    let (known, workers) = (ids(), with_role(Role::Session).len());
+    let second = trial.product.new_chat()?;
+    let id = ids().difference(&known).next().cloned().ok_or("the second chat is not listed")?;
+    trial.product.stop(&id)?;
+    let stopped = until(15.0, || ids() == known && with_role(Role::Session).len() == workers);
+    drop(second);
+    let before = processes().iter().filter(|process| process.role != Role::Other).count();
+    let start = Instant::now();
+    let output = trial.product.shutdown()?;
+    let ours = || processes().into_iter().filter(|process| matches!(process.role, Role::Door | Role::Session | Role::Python)).collect::<Vec<_>>();
+    let gone = until(15.0, || ours().is_empty() && !alive(job));
+    let took = start.elapsed().as_millis();
+    // The open client could start the service again.
+    pause(5.0);
+    let back = ours().len();
+    let clients = with_role(Role::Ui).len();
+    Ok((stopped && gone && back == 0, format!("The stopped session ended and the others stayed: {stopped}. {before} processes before the shutdown. Services, sessions, Pythons and jobs were gone after {took} ms: {gone}; 5 s later {back} were running again, and {clients} client was still open"),
+        json!({"stopped_one": stopped, "before": before, "after_5s": ours().iter().map(|process| process.command.clone()).collect::<Vec<_>>(), "job_alive": alive(job), "ms": took as u64,
+            "exit": output.status.code(), "clients_after": clients, "screen": compact(&chat.text())})))
+}
+
+fn rejected_print(bad: &std::process::ExitStatus, requests: &[Request]) -> bool {
+    matches!(bad.code(), Some(code) if code != 0 && code != 124)
+        && matches!(requests, [r] if r.rule.as_deref() == Some("BAD57") && r.failure_status == Some(400)
+            && matches!(r.ended, Some((_, false))))
+}
+
+fn row57() -> Seen {
+    let trial = Trial::new("row57", json!({}));
+    std::fs::write(trial.product.project.join("note.txt"), "FILE57").map_err(|error| error.to_string())?;
+    trial.provider.on("PROMPT57", vec![Part::Hold("hold57"), say("only-answer57")]);
+    let (good, during) = std::thread::scope(|scope| {
+        let run = scope.spawn(|| trial.product.print("PROMPT57", &["@note.txt"], Some("PIPED57")));
+        until(20.0, || run.is_finished() || !trial.provider.with("PROMPT57").is_empty());
+        let during: Vec<String> = processes().iter().filter(|process| process.role != Role::Other).map(|process| format!("{:?}", process.role)).collect();
+        trial.provider.release("hold57");
+        (run.join(), during)
+    });
+    let good = good.map_err(|_| "print worker failed")??;
+    let request = trial.provider.with("PROMPT57").into_iter().next().ok_or(format!("no request; stderr: {}", String::from_utf8_lossy(&good.stderr)))?;
+    let inputs: Vec<bool> = ["PROMPT57", "FILE57", "PIPED57"].iter().map(|word| request.tail.contains(word)).collect();
+    trial.provider.on("BAD57", vec![Part::Fail(400, "")]);
+    let bad = trial.product.print("BAD57", &[], None)?;
+    trial.provider.wait(0.25, |log| log.iter().any(|r| r.rule.as_deref() == Some("BAD57") && r.ended.is_some()));
+    let failures = trial.provider.with("BAD57");
+    // -1 stands for a program that a signal ended.
+    let (out, code, bad_code) = (String::from_utf8_lossy(&good.stdout).to_string(), good.status.code().unwrap_or(-1), bad.status.code().unwrap_or(-1));
+    let left = processes().iter().filter(|process| process.role != Role::Other).count();
+    let pass = out.trim() == "only-answer57" && code == 0 && inputs == [true; 3] && rejected_print(&bad.status, &failures);
+    Ok((pass, format!("stdout was {out:?} with exit code {code}; prompt, file and pipe in the request: {inputs:?}. BAD57 exit code {bad_code}. Processes while it ran: {during:?}; left behind: {left}"),
+        json!({"stdout": out, "stderr": short(&String::from_utf8_lossy(&good.stderr)), "exit": code, "inputs": inputs, "bad_exit": bad_code, "bad_http": failures.first().and_then(|r| r.failure_status),
+            "bad_stderr": short(&String::from_utf8_lossy(&bad.stderr)), "processes_during": during, "processes_left": left})))
+}
+
+/// Whether a traced call names an address on another machine.
+fn leaves_the_machine(call: &str) -> bool {
+    call.contains("sa_family=AF_INET") && !call.contains("inet_addr(\"127.") && !call.contains("\"::1\"")
+}
+
+fn row66() -> Seen {
+    if Command::new("strace").arg("-V").output().is_err() {
+        return Err("missing connection evidence: strace is not installed".into());
+    }
+    let trial = Trial::new("row66", json!({}));
+    let trace = trial.product.root.join("trace");
+    let mut chat = trial.product.traced_chat(&trace)?;
+    chat.see(60.0, crate::prime::READY)?;
+    let result = trial.cell(&mut chat, "ask66", "print((await bash('echo RAN66')).output)")?;
+    chat.send(QUIT);
+    chat.exit(20.0);
+    trial.product.shutdown()?;
+    let trace = std::fs::read_to_string(&trace).map_err(|error| error.to_string())?;
+    let calls: Vec<&str> = trace.lines().filter(|line| line.contains("sa_family=")).collect();
+    let outside: Vec<&&str> = calls.iter().filter(|line| leaves_the_machine(line)).collect();
+    // The provider itself is a connection to loopback, so the trace must hold at least that one.
+    let loopback = calls.iter().filter(|line| line.contains("inet_addr(\"127.")).count();
+    Ok((result.contains("RAN66") && outside.is_empty() && loopback > 0, format!("A full turn with a tool made {} connections: {loopback} to loopback and {} to another machine", calls.len(), outside.len()),
+        json!({"connections": calls.len(), "loopback": loopback, "outside": outside.iter().take(10).collect::<Vec<_>>()})))
+}
+
+/// Consume unchanged lines once and exempt only the product's status row.
+fn exact_answer(before: &str, screen: &str, prompt: &str, whole: &str) -> bool {
+    fn lines<'a>(before: &str, text: &'a str) -> Vec<&'a str> {
+        let status = crate::prime::status_row(before, text);
+        text.lines().map(str::trim).enumerate().filter_map(|(i, s)| (Some(i) != status && !s.is_empty()).then_some(s)).collect()
+    }
+    let (mut old, mut new) = (lines(before, before), lines(before, screen));
+    new.retain(|line| match old.iter().position(|known| known == line) { Some(i) => { old.remove(i); false }, None => true });
+    new == [whole] || (crate::prime::ECHOES_PROMPT_IN_NEW_LINES && new == [prompt, whole])
+}
+
+fn stream_delays(sent: &[Instant], seen: &[Instant]) -> Result<Vec<i64>, String> {
+    // Each pair is a write and its following pause. A word cannot precede the previous pause.
+    if sent.len() != 40 || seen.len() != 20 { return Err("incomplete stream evidence".into()); }
+    let writes = sent.iter().step_by(2);
+    if seen.iter().skip(1).zip(sent.iter().skip(1).step_by(2)).any(|(shown, pause)| shown < pause) {
+        return Err("word appeared before transmission".into());
+    }
+    if seen.iter().zip(writes.clone().skip(3)).any(|(shown, later)| shown >= later) {
+        return Err("a chunk arrived late".into());
+    }
+    Ok(writes.zip(seen).map(|(&sent, &shown)| ms(sent, shown)).collect())
+}
+
+fn row4() -> Seen {
+    let trial = Trial::new("row4", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let before = chat.text();
+    let words: Vec<_> = (0..20).map(|k| format!("w{k:02}")).collect();
+    trial.provider.on("ask4", words.iter().flat_map(|word| [say(&format!("{word} ")), Part::Sleep(200)]).collect());
+    trial.submit(&mut chat, "ask4", ENTER)?;
+    let seen = words.iter().map(|word| chat.see(20.0, word)).collect::<Result<Vec<_>, _>>()?;
+    if !trial.provider.wait(2.0, |log| log.first().is_some_and(|r| r.ended.is_some())) {
+        return Err("stream did not finish".into());
+    }
+    let log = trial.provider.log();
+    let [reply] = log.as_slice() else { return Err("expected one streaming request".into()); };
+    if reply.rule.as_deref() != Some("ask4") || !matches!(reply.ended, Some((_, false))) { return Err("incomplete answer".into()); }
+    let delays = stream_delays(&reply.sent, &seen)?;
+    let whole = words.join(" ");
+    let exact = |screen: &str| exact_answer(&before, screen, "ask4", &whole);
+    let settled = chat.wait(2.0, exact).is_ok(); // Prime may still show Writing after DONE.
+    pause(0.25); // Check again for late output after the first exact frame.
+    let equal = settled && chat.wait(0.0, exact).is_ok();
+    Ok((equal, format!("All chunks arrived in time. Exact final answer: {equal}"), json!({"delays_ms": delays, "exact": equal})))
+}
+
+fn row5() -> Seen {
+    let trial = Trial::new("row5", json!({}));
+    let mut chat = half_answer(&trial, "5", "hold5")?;
+    trial.provider.on("steer5", vec![say("steered5")]);
+    trial.provider.on("follow5", vec![say("followed5")]);
+    trial.submit(&mut chat, "follow5", FOLLOW_UP)?;
+    pause(0.5);
+    trial.submit(&mut chat, "steer5", ENTER)?;
+    pause(0.5);
+    trial.provider.release("hold5");
+    chat.see(30.0, "followed5")?;
+    let tails: Vec<String> = trial.provider.log().iter().map(|request| request.tail.lines().last().unwrap_or("").to_string()).collect();
+    let place = |word: &str| tails.iter().position(|tail| tail.contains(word));
+    let once = |word: &str| tails.iter().filter(|tail| tail.contains(word)).count() == 1;
+    let good = place("steer5") < place("follow5") && place("steer5").is_some() && once("steer5") && once("follow5");
+    Ok((good, format!("The follow-up was typed first. New text per request: {tails:?}"), json!({"requests": tails})))
+}
+
+fn row6() -> Seen {
+    let trial = Trial::new("row6", json!({}));
+    let mut chat = half_answer(&trial, "6", "hold6")?;
+    let pressed = Instant::now();
+    trial.product.stop_turn(&mut chat);
+    let closed = trial.provider.wait(10.0, |log| log.first().is_some_and(|request| request.ended.is_some()));
+    let (at, hung_up) = trial.after("ask6", 0)?.ended.ok_or("the connection stayed open")?;
+    let next = trial.cell(&mut chat, "next6", "print('OK6')")?;
+    let good = closed && hung_up && ms(pressed, at) < 1000 && next.contains("OK6");
+    Ok((good, format!("The product closed the connection {} ms after the key, and the next prompt worked", ms(pressed, at)), json!({"closed_ms": ms(pressed, at), "next": next, "screen": compact(&chat.text())})))
+}
+
+fn row18() -> Seen {
+    let trial = Trial::new("row18", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let id = |text: &str| text.split_once("(cell ").and_then(|(_, rest)| rest.split_once(')')).map(|(id, _)| id.to_string());
+    trial.cell(&mut chat, "ask18a", "import asyncio, time\nkept18 = 7\nprint('SET')")?;
+    pause(3.0);
+    let polite = trial.cell_with(&mut chat, "ask18b", "try: await asyncio.sleep(60)\nfinally: ended18 = time.time()", json!({"timeout": 1}))?.tail;
+    let first = id(&polite).ok_or(format!("no cell id in {polite:?}"))?;
+    let after = trial.cell_with(&mut chat, "ask18c", "print('KEPT', globals().get('kept18'), 'ENDED', time.time() - globals().get('ended18', 0))", json!({"stop_cell": first}))?.tail;
+    let stubborn = "while True:\n    try: time.sleep(1)\n    except KeyboardInterrupt: pass";
+    let rude = trial.cell_with(&mut chat, "ask18d", stubborn, json!({"timeout": 1}))?.tail;
+    let second = id(&rude).ok_or(format!("no cell id in {rude:?}"))?;
+    let start = Instant::now();
+    let lost = trial.cell_with(&mut chat, "ask18e", "print('KEPT', globals().get('kept18'))", json!({"stop_cell": second}))?.tail;
+    let took = start.elapsed().as_millis();
+    let ended: f64 = after.split_once("ENDED").and_then(|(_, rest)| rest.trim().parse().ok()).unwrap_or(f64::MAX);
+    let told = lost.to_lowercase().contains("lost");
+    Ok((after.contains("KEPT 7") && ended < 5.0 && told, format!("A waiting cell ended {ended:.3} s before the next cell ran, and an earlier variable was there. For a cell that ignores the stop, {took} ms later the model was told that state was lost: {told}; the earlier variable was in fact still there: {}", lost.contains("KEPT 7")),
+        json!({"backgrounded": polite, "after_polite": after, "after_stubborn": lost})))
+}
+
+fn row22() -> Seen {
+    let trial = Trial::new("row22", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let result = trial.cell(&mut chat, "ask22a", "h = bash('i=0; while true; do i=$((i+1)); echo TICK $i; sleep 0.5; done', persistent=True)\nprint('PID', h.pid)")?;
+    let pid = *numbers(&result, "PID").first().ok_or("no shell")?;
+    let file = trial.product.session_files().pop().ok_or("no session file")?;
+    drop(chat);
+    trial.product.shutdown()?;
+    let survived = alive(pid);
+    pause(2.0);
+    let mut chat = trial.product.resume(&file.to_string_lossy())?;
+    chat.see(30.0, "ask22a-answered")?;
+    let code = "from rlm import persistent_shells\nhs = persistent_shells()\nticks = [int(l.split()[1]) for l in hs[0].output().splitlines() if l.startswith('TICK')]\nprint('PID', hs[0].pid)\nprint('GAPS', ticks != list(range(1, len(ticks) + 1)), len(ticks))\nhs[0].kill()";
+    let again = trial.cell(&mut chat, "ask22b", code)?;
+    let killed = until(8.0, || !alive(pid));
+    if !killed {
+        kill(pid);
+    }
+    let good = survived && numbers(&again, "PID") == [pid] && again.contains("GAPS False") && killed;
+    Ok((good, format!("The shell was alive after the shutdown: {survived}. The new session's cell printed {again:?}. The kill ended it: {killed}"), json!({"survived": survived, "again": again, "killed": killed})))
+}
+
+fn row31() -> Seen {
+    // A child messages the idle parent and keeps working. The parent's answer to `notice` is "woken31".
+    let ping = |name: &str, settings: Value, notice: &str| -> Result<(Trial, Term, Request, i64), String> {
+        let trial = Trial::new(name, settings);
+        let mut chat = trial.product.new_chat()?;
+        trial.provider.on("ask31", vec![cell("k = await rlm.spawn('TASK31', name='kid31')\nprint('SPAWNED31')")]);
+        trial.provider.on("SPAWNED31", vec![say("idle31")]);
+        trial.provider.on("TASK31", vec![Part::Sleep(1500), cell("print(await agent_message.send('PING31', receiver_role='parent'))")]);
+        trial.provider.on("deliveryStatus", vec![Part::Hold("kid31")]);
+        trial.provider.on(notice, vec![say("woken31")]);
+        trial.submit(&mut chat, "ask31", ENTER)?;
+        chat.see(20.0, "idle31")?;
+        chat.see(60.0, "woken31")?;
+        let (sent, woken) = (trial.after("deliveryStatus", 0)?, trial.after(notice, 0)?);
+        let delay = ms(sent.at, woken.at);
+        Ok((trial, chat, woken, delay))
+    };
+    let (trial, chat, woken, delay) = ping("row31a", json!({}), "PING31")?;
+    drop((chat, trial));
+    // In pull mode the parent gets a short notice; here it does not read the message before a restart.
+    let (trial, chat, short_notice, _) = ping("row31b", json!({"agentInbox": {"mode": "pull"}}), "inbox")?;
+    let file = trial.product.session_files().pop().ok_or("no session file")?;
+    drop(chat);
+    trial.product.shutdown()?;
+    let mut chat = trial.product.resume(&file.to_string_lossy())?;
+    chat.see(30.0, "woken31")?;
+    let unread = trial.cell(&mut chat, "later31", "print('UNREAD', [m.text for m in await rlm.inbox.read()])")?;
+    Ok((unread.contains("PING31"), format!("The child's message woke the idle parent {delay} ms after it was sent, while the child was still working. A message that was not read before a restart was there after it: {}", unread.contains("PING31")),
+        json!({"wake_ms": delay, "text": short(&woken.tail), "short_notice": short_notice.tail, "after_restart": unread})))
+}
+
+fn retry_pair<'a>(requests: &'a [Request], rule: &str) -> Result<(i64, &'a Request), String> {
+    match requests {
+        [a, b] if [a, b].iter().all(|r| r.rule.as_deref() == Some(rule) && !r.sent.is_empty())
+            && a.failure_status == (rule != "cut54").then_some(429) && b.failure_status.is_none()
+            => Ok((ms(a.at, b.at), b)),
+        _ => Err(format!("expected two matching scripted requests for {rule}, saw {}", requests.len())),
+    }
+}
+
+fn row54() -> Seen {
+    let trial = Trial::new("row54", json!({}));
+    let mut chat = trial.product.new_chat()?;
+    let count = |word: &str| trial.provider.with(word).len();
+    trial.provider.on("busy54", vec![Part::Fail(429, "Retry-After: 1\r\n")]);
+    trial.provider.on("busy54", vec![say("healed54")]);
+    trial.submit(&mut chat, "busy54", ENTER)?;
+    chat.see(30.0, "healed54")?;
+    let busy = trial.provider.with("busy54");
+    let (gap, _) = retry_pair(&busy, "busy54")?;
+    // Longer than the product's own first delay (2 s), so ignoring the header would show. Prime spreads every wait by 20 % both ways.
+    trial.provider.on("slow54", vec![Part::Fail(429, "Retry-After: 5\r\n")]);
+    trial.provider.on("slow54", vec![say("later54")]);
+    trial.submit(&mut chat, "slow54", ENTER)?;
+    chat.see(30.0, "later54")?;
+    let slow = trial.provider.with("slow54");
+    let (slow_gap, _) = retry_pair(&slow, "slow54")?;
+    trial.provider.on("cut54", vec![say("lost-half54 "), Part::Cut]);
+    trial.provider.on("cut54", vec![say("whole54")]);
+    trial.submit(&mut chat, "cut54", ENTER)?;
+    chat.see(60.0, "whole54")?;
+    pause(1.0);
+    let (cuts, screen) = (trial.provider.with("cut54"), chat.text());
+    let (cut_gap, retry) = retry_pair(&cuts, "cut54")?;
+    let resent_half = messages(retry).iter().any(|message| text_of(message).contains("lost-half54"));
+    trial.provider.on("bad54", vec![Part::Fail(400, "")]);
+    trial.submit(&mut chat, "bad54", ENTER)?;
+    pause(8.0);
+    let good = gap >= 1000 && (4000..8000).contains(&slow_gap) && !resent_half && screen.matches("whole54").count() == 1 && count("bad54") == 1;
+    Ok((good, format!("429 with a wait of 1 s: {} requests {gap} ms apart; with 5 s: {slow_gap} ms apart. Cut stream: {} requests {cut_gap} ms apart, the text once: {}, the lost half still shown: {}. 400: {} request in 8 s",
+        busy.len(), cuts.len(), screen.matches("whole54").count() == 1, screen.contains("lost-half54"), count("bad54")),
+        json!({"retry_after_1_gap_ms": gap, "retry_after_5_gap_ms": slow_gap, "cut_gap_ms": cut_gap, "lost_half_sent_to_the_model": resent_half, "bad_requests": count("bad54"), "screen": compact(&chat.text())})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_requires_every_requested_row_before_trials() {
+        assert_eq!(select(&[]).unwrap().len(), 29);
+        assert_eq!(select(&[4]).unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), [4]);
+        for rows in [&[1][..], &[1, 4], &[4, 1]] {
+            assert_eq!(select(rows).unwrap_err(), [1]);
+        }
+        assert_eq!(select(&[1, 4, 2]).unwrap_err(), [1, 2]);
+    }
+
+    fn response(rule: &str) -> Request {
+        let at = Instant::now();
+        Request { at, body: Value::Null, rule: Some(rule.into()), tail: rule.into(),
+            sent: vec![at], failure_status: Some(400), ended: Some((at, false)) }
+    }
+
+    #[test]
+    fn row4_rejects_extra_lines_inside_the_model_answer() {
+        let whole = (0..20).map(|k| format!("w{k:02}")).collect::<Vec<_>>().join(" ");
+        let (baseline, frame) = if PRODUCT == "codedive" {
+            ("logo\n\nready>", "logo\nmodel p1 complete\nA\nready>")
+        } else { ("logo\n\n\n← manage 0 (0%)", "logo\nask4\nA\n← manage 110 (0%)") };
+        let accepts = |answer: &str| exact_answer(baseline, &frame.replace('A', answer), "ask4", &whole);
+        assert!(accepts(&whole) && accepts(&format!("  {whole} ")));
+        assert!(exact_answer("logo\n>", &format!("logo\n{whole}\n>"), "ask4", &whole));
+        for wrong in ["ask4\nA", "AWRONG", "A w19", "A\nw19", "A\nWRONG", "A\n\nWRONG", "WRONG\nA", "WRONG\n\nA", "extra A", "A\nA", "A\nask4", "A\n>", "ask4", "",
+            "A\nmodel p complete", "A\nmodel p1 complete", "A\nmodel p2 complete", "A\n← manage 0 (0%)", "A\n← manage WRONG%)"] {
+            assert!(!accepts(&wrong.replace('A', &whole)), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn early_screen_markers_do_not_replace_send_and_retry_evidence() {
+        let now = Instant::now();
+        let sent: Vec<_> = (0..40).map(|k| now + Duration::from_millis(k)).collect();
+        let seen: Vec<_> = sent.iter().step_by(2).copied().collect();
+        assert!(stream_delays(&sent, &seen).is_ok());
+        for count in 0..40 { assert!(stream_delays(&sent[..count], &seen).is_err()); }
+        assert!(stream_delays(&sent, &[now; 20]).is_err());
+        assert!(stream_delays(&sent, &[now + Duration::from_secs(1); 20]).is_err());
+        for rule in ["busy54","slow54","cut54"] {
+            let mut one = response(rule);
+            one.failure_status = (rule != "cut54").then_some(429);
+            assert!(retry_pair(&[], rule).is_err());
+            assert!(retry_pair(std::slice::from_ref(&one), rule).is_err());
+            let mut two = one.clone();
+            two.failure_status = None;
+            assert!(retry_pair(&[one.clone(), two.clone()], rule).is_ok());
+            two.sent.clear();
+            assert!(retry_pair(&[one, two], rule).is_err());
+        }
+    }
+
+    #[test]
+    fn resumed_history_needs_each_role_and_turn_in_order() {
+        let user = |t| json!({"role":"user","content":t});
+        let reply = |t| json!({"role":"assistant","content":[{"text":t}]});
+        let mut log = vec![user("ask33a"),reply("old-answer33"),user("ask33b"),reply("ask33b-answered"),user("ask33c")];
+        assert!(complete_history(&log[..3], "ask33b") && complete_history(&log, "ask33c"));
+        for i in 0..5 {
+            let mut partial = log.clone();
+            partial.remove(i);
+            assert!(!complete_history(&partial, "ask33c"));
+        }
+        log.swap(1, 3);
+        assert!(!complete_history(&log, "ask33c"));
+        log.swap(1, 3);
+        log.drain(2..4);
+        assert!(!complete_history(&log, "ask33c"));
+    }
+
+    #[test]
+    fn print_requires_a_sent_400_and_application_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut log = [response("BAD57")];
+        let status = std::process::ExitStatus::from_raw;
+        assert!(rejected_print(&status(3 << 8), &log));
+        assert!(!rejected_print(&status(9 << 8), &[]));
+        for raw in [0, 124 << 8, 9, 15] { assert!(!rejected_print(&status(raw), &log)); }
+        let [r] = &mut log;
+        r.failure_status = None;
+        assert!(!rejected_print(&status(3 << 8), &log));
+    }
+
+    #[test]
+    fn only_another_machine_counts_as_outside() {
+        let call = |address: &str| super::leaves_the_machine(&format!("12 connect(9, {{{address}}}, 16) = -1 ENETUNREACH"));
+        assert!(call("sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr(\"192.0.2.1\")"));
+        assert!(call("sa_family=AF_INET6, sin6_port=htons(443), inet_pton(AF_INET6, \"2001:db8::1\", &sin6_addr)"));
+        assert!(!call("sa_family=AF_INET, sin_port=htons(80), sin_addr=inet_addr(\"127.0.0.1\")"));
+        assert!(!call("sa_family=AF_INET6, sin6_port=htons(80), inet_pton(AF_INET6, \"::1\", &sin6_addr)"));
+        assert!(!call("sa_family=AF_UNIX, sun_path=\"door.sock\""));
+    }
+}

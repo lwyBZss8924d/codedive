@@ -35,10 +35,14 @@ const runner = join(import.meta.dir, "cli.ts");
 const scorer = join(import.meta.dir, "../c01-scorer/cli.ts");
 for (const dir of ["prime", "codedive", "project/src"]) mkdirSync(join(fixtures, dir), { recursive: true });
 writeFileSync(join(fixtures, "project/src/path.txt"), "fixture");
+// Even a real filename can coincide with the edited prompt.
+for (const name of ["README.md", "pre@vious question", "pre@_vious question", "pre@█vious question"])
+  writeFileSync(join(fixtures, "project", name), "fixture");
 writeFileSync(bundle, brotliDecompressSync(Buffer.from(catalogFixture(), "base64")));
 
 // Compile once so the 1,848 real launches measure a small client without interpreter startup.
 const source = String.raw`#include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <signal.h>
@@ -81,6 +85,16 @@ static int connect_client(int *job) {
     while (connect(fd, (void *)&addr, sizeof addr) != 0) usleep(200);
     assert(read(fd, job, sizeof *job) == sizeof *job);
     return fd;
+}
+
+// Keep the descriptor and peer intact, but prove that the shut direction is unusable.
+static void shutdown_client(int fd) {
+    int how = strstr(fault, "rdwr") ? SHUT_RDWR : strstr(fault, "rd") ? SHUT_RD : SHUT_WR;
+    signal(SIGPIPE, SIG_IGN);
+    assert(shutdown(fd, how) == 0);
+    char byte;
+    if (how != SHUT_WR) assert(read(fd, &byte, 1) == 0);
+    if (how != SHUT_RD) assert(write(fd, "x", 1) == -1 && errno == EPIPE);
 }
 
 static int transfer_fd(int link, int fd) {
@@ -228,6 +242,7 @@ static void daemon_loop(const char *sentinel) {
             assert(kill(job, SIGKILL) == 0 && waitpid(job, NULL, 0) == job);
             start_job(listener);
         }
+        if (FAULT("server-shutdown")) assert(shutdown(fd, SHUT_RD) == 0);
         assert(write(fd, &job, sizeof job) == sizeof job);
         if (IS("cold") && (FAULT("crash") || FAULT("instant"))) {
             usleep(900000);
@@ -248,8 +263,8 @@ int main(int argc, char **argv) {
     delay = atoi(argv[1]);
     fault = argv[2];
     scenario = getenv("C01_SCENARIO");
-    // Cold includes process startup. A shorter delay suffices for warm actions.
-    if (!IS("cold") && delay > 16000) delay = 16000;
+    // Leave room for PTY scheduling on two CPUs while keeping warm actions shorter than cold startup.
+    if (!IS("cold") && delay > 32000) delay = 32000;
     assert(strlen(getenv("C01_SOCKET")) < sizeof addr.sun_path);
     strcpy(addr.sun_path, getenv("C01_SOCKET"));
     if (!getenv("C01_CLIENT")) daemon_loop(argv[3]);
@@ -320,6 +335,9 @@ int main(int argc, char **argv) {
     if (FAULT("crash")) { usleep(300000); return 9; }
     if (FAULT("instant")) return 9;
     if (FAULT("disconnected")) close(fd);
+    int shutdown_test = target && !strncmp(fault, "shutdown-", 9);
+    if (shutdown_test && (IS("cold") || (IS("reconnect") && client) ||
+                          (IS("throughput") && !strstr(fault, "-first")))) shutdown_client(fd);
     assert(access("src/path.txt", R_OK) == 0);
     char text[200];
     const char *ready = "0 (0%)";
@@ -359,13 +377,21 @@ int main(int argc, char **argv) {
         if (delay) usleep(delay);
         frame(ready);
     } else if (IS("tui")) {
-        if (FAULT("previous") || FAULT("previous-near") || FAULT("echo") || FAULT("echo-cursor") || FAULT("echo-middle"))
+        if (FAULT("echo-underscore")) frame("0 (0%)\033[2;1H› pre_vious question");
+        else if (FAULT("old-file")) frame("0 (0%)\033[2;1H› README.md");
+        else if (!strncmp(fault, "echo-up", 7)) frame("0 (0%)\033[3;1H› previous question");
+        else if (FAULT("previous") || FAULT("previous-near") || !strncmp(fault, "echo", 4) ||
+                 FAULT("menu-displaced") || FAULT("menu-ascii") || FAULT("menu-src"))
             frame("0 (0%)\033[2;1H› previous question");
         else if (FAULT("bare-prompt")) frame("0 (0%)\033[2;1H>");
+        else if (FAULT("menu-after-prompt") || FAULT("menu-displaced-bare") || FAULT("menu-file-at") ||
+                 FAULT("bare-at") || FAULT("bare-cursor"))
+            frame("0 (0%)\033[2;1H›");
         else if (FAULT("bare") || FAULT("unrelated-highlight") || FAULT("highlight"))
             frame("0 (0%)\033[2;1Hsrc/");
         else frame(FAULT("stale") || FAULT("deselect") ? "0 (0%)\033[2;1H> src/" : ready);
         expect_keys("@");
+        if (shutdown_test) shutdown_client(fd);
         if (dual) {
             close(fd);
             fd = connect_client(&job);
@@ -385,10 +411,26 @@ int main(int argc, char **argv) {
         else if (FAULT("echo")) fputs("@\033[3;1Hsrc/", stdout);
         else if (FAULT("echo-cursor")) fputs(" @ _\033[3;1Hsrc/", stdout);
         else if (FAULT("echo-middle")) fputs("\033[2;1H› previous@ question\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-decorated")) fputs("\033[2;1H› previous@_ question\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-hidden")) fputs("\033[2;1H› previous_ question\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-down") || FAULT("echo-underscore")) fputs("\033[2;1H\033[Lsrc/\033[3;6H\033[@@", stdout);
+        else if (FAULT("echo-up")) fputs("\033[2;1H\033[M\033[2;6H\033[@@\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-up-cursor")) fputs("\033[2;1H\033[M\033[2;6H\033[2@@_\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-before-insert")) fputs("\033[2;6H\033[2@@_\033[2;1H\033[Lsrc/", stdout);
+        else if (FAULT("echo-scroll")) fputs("\033[36;1H\n\033[1;6H\033[2@@█\033[2;1Hsrc/", stdout);
+        else if (FAULT("bare-at")) fputs("\033[2;1H\033[Lsrc/\033[3;3H@", stdout);
+        else if (FAULT("bare-cursor")) fputs("\033[2;1H\033[Lsrc/\033[3;3H@_", stdout);
+        else if (FAULT("old-file")) fputs("\033[2;1H\033[Lsrc/", stdout);
+        else if (FAULT("unlisted")) fputs("\033[2;1H› absent.md\033[3;1Hsrc/", stdout);
         else if (FAULT("bare-prompt")) fputs(" draft @ _\033[3;1Hsrc/", stdout);
         else if (FAULT("trailing-at")) fputs("\033[2;1H> draft@\033[3;1Hsrc/", stdout);
         else if (FAULT("distant")) fputs("\033[2;1H› README.md\033[33;1Hsrc/\033[34;1H› @", stdout);
-        else if (FAULT("menu")) fputs(CLEAR "\033[25;1H› README.md\033[26;1Hsrc/", stdout);
+        else if (FAULT("menu") || FAULT("menu-after-prompt")) fputs("\033[25;1H› README.md\033[26;1Hsrc/", stdout);
+        else if (FAULT("menu-displaced")) fputs("\033[2;1H\033[3L› README.md\033[3;1Hsrc/\033[5;11H\033[@@", stdout);
+        else if (FAULT("menu-displaced-bare")) fputs("\033[2;1H\033[3L› README.md\033[3;1Hsrc/\033[5;3H@_", stdout);
+        else if (FAULT("menu-ascii")) fputs(CLEAR "\033[2;1H> README.md\033[3;1Hsrc/", stdout);
+        else if (FAULT("menu-src")) fputs("\033[2;1H\033[3L› src/\033[3;1HREADME.md", stdout);
+        else if (FAULT("menu-file-at")) fputs("\033[2;1H\033[3L› pre@vious question\033[3;1Hsrc/\033[5;3H@", stdout);
         else if (FAULT("highlight")) fputs("\033[2;1H› src/", stdout);
         else fputs(CLEAR "\033[2;1H> src/\033[36;1HEnter", stdout);
         if (FAULT("erased")) fputs("\033[2;3H\033[4X", stdout);
@@ -435,6 +477,7 @@ int main(int argc, char **argv) {
                 expect_keys("target zqmark");
                 frame("switch target zqmark");
                 expect_keys("\r");
+                if (shutdown_test) shutdown_client(fd);
                 if (dual) close(fd);
                 if (dual || handoff) fd = connect_client(&job);
                 if (alternate || FAULT("dual-replace")) stable = replace_persistent(stable, queue, &job);
@@ -453,6 +496,7 @@ int main(int argc, char **argv) {
             if (FAULT("sticky") && i) printf(BEGIN "\033[35;1H%s" END, text);
             else frame(text);
             expect_keys("\r");
+            if (!i && shutdown_test && strstr(fault, "-first")) shutdown_client(fd);
             int rotate = dual || (target && !i && FAULT("replace-at-1"));
             if (rotate) close(fd);
             if (rotate || handoff) fd = connect_client(&job);
@@ -494,6 +538,7 @@ int main(int argc, char **argv) {
                 if (FAULT("hidden")) fputs(BEGIN "\033[2;7Hother]\033[2;1H[tail:\033[2K" END, stdout);
                 if (FAULT("mask-key")) printf(BEGIN "\033[1;14H999\033[H\033[X" CLEAR "%s\033[36;1Hclock" END, text);
                 if (FAULT("mask-printable")) printf(BEGIN "\033[1;28H999\033[1;18HX" CLEAR "%s\033[36;1Hclock" END, text);
+                if (FAULT("mask-ich")) printf(BEGIN "\033[1;28H999\033[1;19H\033[@" CLEAR "%s\033[36;1Hclock" END, text);
                 if (FAULT("clock-dup")) fputs(BEGIN "\033[36;1Hclock" END BEGIN "\033[1;14H024" END, stdout);
                 if (FAULT("late") || exiting) usleep(20000);
                 if (FAULT("double")) frame(text);
@@ -665,13 +710,15 @@ test("marker writes use physical columns and follow edits, scrolling and alterna
   expect(paint("\x1b[?1049h")).toEqual([]);
   expect(paint("\x1b[?1049l")).toEqual(pair);
   expect(paint("\x1b[5;1H[tail:other\x1b[2K")).toEqual(["[tail:other"]);
+  expect(paint("\x1b[5;1H[tail:b]\r\x1b[@\x1b[L\x1b[M")).toEqual(["[tail:b]"]);
   screen.write(Buffer.from("\x1b[3;5H\x1b[11X\x1b["));
   expect(() => screen.flush(true)).toThrow("unexpected extra tail");
 });
 
 test("dirty tail survives masks at inherited prefix, key, closing and wide cells", () => {
   for (const [col, mask] of [[18, "X"], [19, "X"], [23, "X"], [31, "X"], [29, "X"],
-                             [18, " "], [19, "\x1b[X"], [17, "界"], [18, "界"]] as const) {
+                             [18, " "], [19, "\x1b[X"], [17, "界"], [18, "界"],
+                             [19, "\x1b[@"], [28, "\x1b[2@"], [19, "\x1b[P"]] as const) {
     const paints: string[][] = [];
     const screen = new TerminalScreen((_, markers) => paints.push(markers));
     const pair = "[session:c01-024][tail:c01-024]";
@@ -716,6 +763,7 @@ for (const [scenario, fault, reason] of [
   ["throughput", "hidden", "unexpected extra tail"],
   ["throughput", "mask-key", "unexpected extra tail"], ["throughput", "cross-input", "unexpected extra tail"],
   ["throughput", "mask-printable", "unexpected extra tail"],
+  ["throughput", "mask-ich", "unexpected extra tail"],
   ["throughput", "final", "unexpected extra tail"], ["throughput", "double", "unexpected extra tail"],
   ["throughput", "split", "unexpected extra tail"], ["throughput", "overprint", "unexpected extra tail"],
   ["throughput", "late", "unexpected extra tail"],
@@ -723,6 +771,11 @@ for (const [scenario, fault, reason] of [
   ["cold", "mismatch", "unexpected extra tail"], ["tui", "multiple", "unexpected extra tail"],
   ["cold", "dead", "missing live daemon attachment"], ["cold", "disconnected", "missing live daemon attachment"],
   ["cold", "unrelated", "missing live daemon attachment"],
+  ["cold", "server-shutdown", "missing live daemon attachment"],
+  ...["shutdown-rd", "shutdown-wr", "shutdown-rdwr"].flatMap(fault => [
+    ...scenarios.map(scenario => [scenario, fault, "missing live daemon attachment"] as const),
+    ["throughput", fault + "-first", "missing live daemon attachment"] as const,
+  ]),
   ["tui", "offline", "missing live daemon attachment"], ["switch", "offline", "missing live daemon attachment"],
   ["throughput", "offline", "missing live daemon attachment"], ["throughput", "one-offline", "missing live daemon attachment"],
   ["throughput", "shared", "missing live daemon attachment"],
@@ -752,6 +805,10 @@ for (const [scenario, fault, reason] of [
     if (fault === "exit12") expect([[reason], ["missing live daemon attachment"]]).toContainEqual(row.issues);
     else expect(row.issues).toEqual([reason]);
     if (scenario === "throughput") expect(row).toHaveProperty("wrong_session_checks_passed", false);
+    if (scenario === "throughput" && fault.startsWith("shutdown-")) {
+      if (fault.endsWith("-first")) expect(row).toHaveProperty("verified_completions_per_client.2", 1);
+      else expect(row).toHaveProperty("verified_completions_per_client", [0, 0, 0, 0]);
+    }
     if (scenario === "throughput" && ["shared", "shared-extra", "late-attach", "one-offline"].includes(fault))
       expect(row).toHaveProperty("verified_completions_per_client", [0, 0, 0, 0]);
     if (scenario === "throughput" && ["offline-25", "replace-at-25", "dual-replace", "alternate"].includes(fault))
@@ -763,19 +820,23 @@ for (const [scenario, fault, reason] of [
   }, 10_000);
 }
 
-for (const mode of ["previous", "previous-near", "distant", "echo", "echo-cursor", "echo-middle", "bare-prompt", "trailing-at"]) {
+for (const mode of ["previous", "previous-near", "distant", "echo", "echo-cursor", "echo-middle",
+                    "echo-decorated", "echo-hidden", "bare-prompt", "trailing-at", "echo-down", "echo-up",
+                    "echo-up-cursor", "echo-before-insert", "echo-scroll", "echo-underscore",
+                    "bare-at", "bare-cursor", "unlisted", "old-file"]) {
   test("a bare src/ and an unrelated selection time out / " + mode, async () => {
     const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 500);
     expect(row).toMatchObject({ status: "timeout", issues: ["timeout"], catalog_cache_hit: true });
   });
 }
 
-test("a new menu or highlighting the existing bare candidate makes it actionable", async () => {
-  for (const mode of ["menu", "highlight"]) {
+for (const mode of ["menu", "highlight", "menu-after-prompt", "menu-displaced", "menu-displaced-bare",
+                    "menu-ascii", "menu-src", "menu-file-at"]) {
+  test("a new menu or highlighting the existing bare candidate makes it actionable / " + mode, async () => {
     const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 3000);
     expect(row).toMatchObject({ status: "pass", issues: [] });
-  }
-});
+  });
+}
 
 test("Prime header repaint can rewrite the selected pair before the next input", async () => {
   const row = await runTrial(config(), "prime", client(0, "header"), "throughput", Bun.nanoseconds(), 5000);
@@ -885,6 +946,7 @@ const failures = [
   ["cold", "fallback", { catalog_refresh_or_fallback: true }],
   ["cold", "unproved", { catalog_cache_hit: false }],
   ["tui", "timeout", { status: "timeout" }],
+  ["tui", "echo-down", { status: "timeout" }],
   ["switch", "switch", { issues: ["wrong switch tail"] }],
   ["reconnect", "lost", { session_integrity_passed: false, issues: ["reconnect discontinuity"] }],
   ["reconnect", "duplicate", { session_integrity_passed: false, issues: ["lost job or duplicate event"] }],
@@ -964,11 +1026,12 @@ for (const [scenario, fault, expected] of failures) {
       expect(scoreObservations(control).status).toBe("scored");
     }
     const bad = structuredClone(control);
+    const timeout = "status" in expected && expected.status === "timeout";
     const row = await runTrial(config(), "prime", client(0, fault), scenario,
-      Bun.nanoseconds(), fault === "timeout" ? 500 : 10_000);
+      Bun.nanoseconds(), timeout ? 500 : 10_000);
     expect(row).toMatchObject({ status: "fail", ...expected });
     if (fault === "wrong") expect(row).toHaveProperty("verified_completions_per_client.1", 2);
-    if (fault === "timeout") expect(row).toMatchObject({ issues: ["timeout"], catalog_cache_hit: true });
+    if (timeout) expect(row).toMatchObject({ issues: ["timeout"], catalog_cache_hit: true });
     bad.blocks[0].arms[1].trials[scenarios.indexOf(scenario)] = row;
     const result = scoreObservations(bad);
     expect(result).toMatchObject({ status: "invalid", reason: "block 1.prime." + scenario + " requires status pass" });

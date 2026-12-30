@@ -221,20 +221,93 @@ fn artifact_path(directory: &Path, kind: &str, pid: u32, start: u64, token: &str
     directory.with_extension(format!("lock.{}-{}-codedive-{}-{}", kind, pid, start, token))
 }
 
-fn clean_abandoned(root: &Path, key: &str) {
+fn hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn owner_record(token: &str, pid: u32, start: u64, session: &str, created: &str) -> String {
+    format!(
+        "{{\"version\":1,\"token\":{},\"pid\":{},\"processStartId\":\"proc:{}\",\"sessionPath\":{},\"createdAt\":{}}}\n",
+        quote(token), pid, start, quote(session), quote(created),
+    )
+}
+
+// Before the first transcript rename the random session ID is never
+// opened again. Only retire our own exact on-disk format. Prime also
+// publishes owner.json but uses a hyphenated UUID and a different layout.
+fn unpublished(agent: &Path, path: &Path, key: &str) -> io::Result<()> {
+    let info = fs::symlink_metadata(path)?;
+    if !info.is_dir() || info.mode() & 0o077 != 0 { return Ok(()); }
+    let mut source = String::new();
+    crate::regular(&path.join("owner.json"))?.take(OWNER_LIMIT + 1).read_to_string(&mut source)?;
+    if source.len() as u64 > OWNER_LIMIT { return Ok(()); }
+    let doc = Document::parse(&source).map_err(|_| damaged())?;
+    let session = doc.root().get("sessionPath").and_then(Value::text).ok_or_else(damaged)?;
+    let transcript = Path::new(&session);
+    let Some(name) = transcript.file_name() else { return Ok(()); };
+    if agent.join("sessions").join(name).to_str() != Some(session.as_str()) ||
+        transcript.extension().and_then(|s| s.to_str()) != Some("jsonl") ||
+        !matches!(fs::symlink_metadata(transcript), Err(e) if e.kind() == ErrorKind::NotFound) ||
+        crate::digest::checksum(&session) != key { return Ok(()); }
+
+    let owner = parse_owner(&source, &session)?;
+    let Some(start) = owner.start else { return Ok(()); };
+    let created = doc.root().get("createdAt").and_then(Value::text).ok_or_else(damaged)?;
+    if owner.pid == 0 || !hex(&owner.token, 32) ||
+        source != owner_record(&owner.token, owner.pid, start, &session, &created) ||
+        live(owner.pid, Some(start))? { return Ok(()); }
+
+    let directory = agent.join("session-leases").join(format!("{}.lock", key));
+    if path != directory && path != artifact_path(&directory, "candidate", owner.pid, start, &owner.token) {
+        return Ok(());
+    }
+    // Never wait for a different writer. Recheck identity, contents and
+    // absence of the transcript under the same guard used by publication.
+    let guard = Guard::acquire(&directory, &session, Duration::ZERO)?;
+    if !same_dir(path, identity(&info)) { return Ok(()); }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if !matches!(entry.file_name().to_str(), Some("owner.json" | "codedive-header.new")) {
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        if !meta.is_file() || meta.nlink() != 1 { return Ok(()); }
+    }
+    let mut checked = String::new();
+    crate::regular(&path.join("owner.json"))?.take(OWNER_LIMIT + 1).read_to_string(&mut checked)?;
+    if source != checked || !matches!(fs::symlink_metadata(transcript),
+        Err(e) if e.kind() == ErrorKind::NotFound) { return Ok(()); }
+    let retired = artifact_path(&directory, "stale", std::process::id(), own_start()?, &crate::nonce()?);
+    guard.check()?;
+    fs::rename(path, &retired)?;
+    drop(guard);
+    drop(Artifact(retired));
+    Ok(())
+}
+
+fn clean_abandoned(agent: &Path, key: &str) {
+    let root = agent.join("session-leases");
     let Ok(entries) = fs::read_dir(root) else { return; };
     let prefix = format!("{}.lock.", key);
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else { continue; };
+        let Some(name) = name.to_str() else { continue; };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            if let Some((other, rest)) = name.split_once(".lock") {
+                if other != key && hex(other, 64) &&
+                    (rest.is_empty() || (rest.starts_with(".candidate-") && rest.contains("-codedive-"))) {
+                    let _ = unpublished(agent, &entry.path(), other);
+                }
+            }
+            continue;
+        };
         let Some(owner) = suffix.strip_prefix("candidate-").or_else(|| suffix.strip_prefix("stale-")) else {
             continue;
         };
         let Some((pid, tag)) = owner.split_once("-codedive-") else { continue; };
         let Some((start, token)) = tag.split_once('-') else { continue; };
         let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>()) else { continue; };
-        if pid != 0 && token.len() == 32
-            && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        if pid != 0 && hex(token, 32)
             && matches!(live(pid, Some(start)), Ok(false))
         {
             drop(Artifact(entry.path()));
@@ -270,10 +343,7 @@ impl Lease {
         let candidate = artifact_path(&directory, "candidate", pid, start, &token);
         private_dir(&candidate)?;
         let candidate = Artifact(candidate);
-        let record = format!(
-            "{{\"version\":1,\"token\":{},\"pid\":{},\"processStartId\":\"proc:{}\",\"sessionPath\":{},\"createdAt\":{}}}\n",
-            quote(&token), pid, start, quote(&session), quote(&crate::stamp()?),
-        );
+        let record = owner_record(&token, pid, start, &session, &crate::stamp()?);
         {
             let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
                 .open(candidate.0.join("owner.json"))?;
@@ -302,7 +372,7 @@ impl Lease {
         drop(old);
         sync_dir(&root)?;
         lease.check()?;
-        clean_abandoned(&root, &key);
+        clean_abandoned(agent, &key);
         Ok(lease)
     }
 

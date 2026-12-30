@@ -147,8 +147,71 @@ try {
     await reject("mixed-json-" + reason, body("application/json",
       JSON.stringify({ choices: [{ message: mixed, finish_reason: reason }] })), /tool/i);
   }
-  console.log("unexpected successes or outputs", refused.length, "of 31");
+  // Legacy function calls can arrive after a visible prefix. No text
+  // commits until every call field in the selected choice has been checked.
+  const legacy = { name: "legacy", arguments: "{}" };
+  const jsonResponse = (message: object, finish_reason: string | null) =>
+    body("application/json", JSON.stringify({ choices: [{ message, finish_reason }] }));
+  for (const reason of ["stop", "length", "end"]) {
+    await reject("legacy-json-" + reason,
+      jsonResponse({ content: "partial answer", function_call: legacy }, reason), /tool/i);
+  }
+  const fragments = event({ function_call: { name:"lega", arguments:"{" } }) +
+    event({ function_call: { name:"cy", arguments:"}" } });
+  for (const reason of ["stop", "length", "end", null]) {
+    const last = reason === null ? "" : finish(reason);
+    const split = fragments.indexOf("function_call") + 5;
+    await reject("legacy-stream-" + reason, headers + chunk(prefix) + chunk(fragments.slice(0, split)) +
+      chunk(fragments.slice(split)) + chunk(event({ function_call:null })) + chunk(last + "data: [DONE]\n"), /tool/i);
+  }
+  for (const value of [{}, false, "", []]) {
+    await reject("legacy-field-" + JSON.stringify(value),
+      jsonResponse({content:"partial answer", function_call:value}, "stop"), /tool/i);
+  }
+  answer(await run(s => { s.end(jsonResponse({content:"answer", function_call:null}, "stop")); }));
+  answer(await run(s => { s.end(headers + ok + chunk(event({function_call:null})) + done); }));
+  // The frame carrying the stop may contain both envelopes, even if
+  // the initial text arrived in an earlier SSE event.
+  const payload = JSON.stringify(mixed.tool_calls);
+  const secondary = [
+    '{"message":{"tool_calls":' + payload + '},"delta":{"content":"partial"}}',
+    '{"delta":{"content":"partial"},"message":{"tool_calls":' + payload + '}}',
+    '{"delta":{"content":"partial","tool_calls":null},"message":{"tool_calls":' + payload + '}}',
+    '{"message":{"tool_calls":' + payload + '},"message":{"content":"partial"}}',
+    '{"delta":{"tool_calls":' + payload + '},"delta":{"content":"partial"}}',
+    '{"delta":{"content":"partial","tool_calls":' + payload + ',"tool_calls":[]}}',
+    '{"message":{"content":"partial","tool\\u005fcalls":' + payload + ',"tool_calls":null}}',
+    '{"message":{"content":"partial"},"delta":{"tool_calls":' + payload + '}}',
+  ];
+  for (const [i, raw] of secondary.entries()) {
+    const choice = '{"choices":[{"index":0,"finish_reason":"stop",' + raw.slice(1) + ']}';
+    await reject("modern-both-json-" + i, body("application/json", choice), /tool/i);
+    await reject("modern-both-sse-" + i, headers + chunk(prefix + "data: " + choice + "\n\n") + done, /tool/i);
+  }
+  const last = { index: 0, message: { role: "assistant", tool_calls: mixed.tool_calls }, finish_reason: "stop", delta: {} };
+  const wire = "data: " + JSON.stringify({ choices: [last] }) + "\n\n";
+  await reject("modern-empty-delta", headers + chunk(prefix) + chunk(wire) + done, /tool/i);
+  for (const harmless of [null, []]) {
+    const row = { delta: { content: "answer" }, message: { tool_calls: harmless }, finish_reason: "stop" };
+    const raw = JSON.stringify({choices:[row, {index:1, message:mixed}]});
+    answer(await run(s => { s.end(body("application/json", raw)); }));
+    answer(await run(s => { s.end(headers + chunk("data: " + raw + "\n\n") + done); }));
+  }
+  console.log("unexpected successes or outputs", refused.length, "of 59, plus 6 empty or null controls");
   assert.deepEqual(refused, []);
+  const normalEnd = event({ content: "answer" }) + finish("end");
+  const normal = [
+    body("application/json", JSON.stringify({ choices: [{ message: { content: "answer" }, finish_reason: "end" }] })),
+    body("text/event-stream", normalEnd + "data: [DONE]\n"),
+    "HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" + normalEnd,
+    headers + chunk(normalEnd) + done,
+    headers + chunk(normalEnd) + chunk(finish("stop")) + done,
+    headers + ok + chunk(finish(null)) + done,
+    // An empty keepalive field is not a terminal event. DONE is.
+    headers + ok + chunk(finish("")) + done,
+  ];
+  for (const reply of normal) answer(await run(s => { s.end(reply); }));
+  console.log("end alias and harmless fields before DONE", normal.length);
   answer(await run(s => { s.end(headers + ok + chunk(finish("stop")) + done); }));
   const largeID = chunk("id: " + "x".repeat(1048000) + "\n" + "\n".repeat(400000));
   const many = chunk(event({ reasoning_text: "." })).repeat(100000);

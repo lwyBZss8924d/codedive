@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+//! One HTTP/1.1 response per connection. Keep read-ahead with the body.
+use std::io::{self, BufReader, Read};
+
+const MAX_HEAD: usize = 32 * 1024;
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
+fn invalid() -> io::Error { io::Error::other("unsupported or invalid event-stream response") }
+
+fn line(input: &mut impl Read, remaining: &mut usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    while *remaining > 0 {
+        input.read_exact(&mut byte)?;
+        *remaining -= 1;
+        match byte[0] {
+            b'\r' if *remaining > 0 => {
+                input.read_exact(&mut byte)?;
+                *remaining -= 1;
+                if byte[0] != b'\n' { return Err(invalid()); }
+                return Ok(bytes);
+            }
+            b'\t' | 32..=126 | 128..=255 => bytes.push(byte[0]),
+            _ => return Err(invalid()),
+        }
+    }
+    Err(invalid())
+}
+
+fn tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn skip_space(mut s: &[u8]) -> &[u8] {
+    while matches!(s.first(), Some(b' ' | b'\t')) { s = &s[1..]; }
+    s
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut s = skip_space(s);
+    while matches!(s.last(), Some(b' ' | b'\t')) { s = &s[..s.len() - 1]; }
+    s
+}
+
+fn field(bytes: &[u8]) -> io::Result<(&str, &[u8])> {
+    let n = bytes.iter().position(|b| *b == b':').ok_or_else(invalid)?;
+    if n == 0 || !bytes[..n].iter().all(|b| tchar(*b)) { return Err(invalid()); }
+    let name = std::str::from_utf8(&bytes[..n]).map_err(|_| invalid())?;
+    Ok((name, trim(&bytes[n + 1..])))
+}
+
+enum Framing { Fixed(usize), Chunked, Eof }
+
+pub struct Response<R: Read> {
+    pub status: u16,
+    fields: Vec<(String, Vec<u8>)>,
+    framing: Framing,
+    reader: BufReader<R>,
+}
+
+fn status_code(bytes: &[u8]) -> io::Result<u16> {
+    let tail = bytes.strip_prefix(b"HTTP/1.1 ").ok_or_else(invalid)?;
+    if tail.len() < 3 || !(b'1'..=b'5').contains(&tail[0]) ||
+        !tail[..3].iter().all(|b| b.is_ascii_digit()) || (tail.len() > 3 && tail[3] != b' ') {
+        return Err(invalid());
+    }
+    Ok(100 * (tail[0] - b'0') as u16 + 10 * (tail[1] - b'0') as u16 + (tail[2] - b'0') as u16)
+}
+
+/// Read the final head for a GET or POST. Informational responses share
+/// the header budget. Protocol switches and ambiguous framing fail closed.
+pub fn read<R: Read>(input: R) -> io::Result<Response<R>> {
+    let mut reader = BufReader::new(input);
+    let mut left = MAX_HEAD;
+    loop {
+        let status = status_code(&line(&mut reader, &mut left)?)?;
+        // An Upgrade header is advisory. Only 101 switches protocols.
+        if status == 101 { return Err(invalid()); }
+        let mut fields = Vec::new();
+        let mut framing = None;
+        let mut content_type = false;
+        loop {
+            let raw = line(&mut reader, &mut left)?;
+            if raw.is_empty() { break; }
+            let (name, value) = field(&raw)?;
+            let name = name.to_ascii_lowercase();
+            match name.as_str() {
+                "content-length" => {
+                    if framing.is_some() || !value.iter().all(|c| c.is_ascii_digit()) { return Err(invalid()); }
+                    let n = std::str::from_utf8(value).map_err(|_| invalid())?
+                        .parse::<usize>().map_err(|_| invalid())?;
+                    if n > MAX_BODY && status != 304 { return Err(invalid()); }
+                    framing = Some(Framing::Fixed(n));
+                }
+                "transfer-encoding" => {
+                    if framing.is_some() || !value.eq_ignore_ascii_case(b"chunked") { return Err(invalid()); }
+                    framing = Some(Framing::Chunked);
+                }
+                "content-type" if content_type => return Err(invalid()),
+                "content-type" => content_type = true,
+                _ => {}
+            }
+            fields.push((name, value.to_vec()));
+        }
+        if (status < 200 || status == 204) && framing.is_some() { return Err(invalid()); }
+        if status < 200 { continue; }
+        let framing = if status == 204 || status == 304 {
+            Framing::Fixed(0)
+        } else {
+            framing.unwrap_or(Framing::Eof)
+        };
+        return Ok(Response { status, fields, framing, reader });
+    }
+}
+
+fn after_token(s: &[u8]) -> io::Result<&[u8]> {
+    let n = s.iter().position(|c| !tchar(*c)).unwrap_or(s.len());
+    if n == 0 { return Err(invalid()); }
+    Ok(&s[n..])
+}
+
+fn after_quoted(mut s: &[u8]) -> io::Result<&[u8]> {
+    // line() already rejected forbidden controls, even in quoted pairs.
+    while !s.is_empty() {
+        match s[0] {
+            b'"' => return Ok(&s[1..]),
+            b'\\' if s.len() >= 2 => s = &s[2..],
+            _ => s = &s[1..],
+        }
+    }
+    Err(invalid())
+}
+
+fn chunk_size(line: &[u8]) -> io::Result<usize> {
+    let end = line.iter().position(|c| !c.is_ascii_hexdigit()).unwrap_or(line.len());
+    let digits = std::str::from_utf8(&line[..end]).map_err(|_| invalid())?;
+    let size = usize::from_str_radix(digits, 16).map_err(|_| invalid())?;
+    let mut rest = &line[end..];
+    while !rest.is_empty() {
+        let name = skip_space(rest).strip_prefix(b";").ok_or_else(invalid)?;
+        rest = after_token(skip_space(name))?;
+        if let Some(value) = skip_space(rest).strip_prefix(b"=") {
+            let value = skip_space(value);
+            rest = match value.strip_prefix(b"\"") {
+                Some(quoted) => after_quoted(quoted)?,
+                None => after_token(value)?,
+            };
+        }
+    }
+    Ok(size)
+}
+
+fn trailers(reader: &mut impl Read) -> io::Result<()> {
+    let mut left = MAX_HEAD;
+    loop {
+        let raw = line(reader, &mut left)?;
+        if raw.is_empty() { return Ok(()); }
+        let (name, _) = field(&raw)?;
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" | "transfer-encoding" | "content-type" | "content-encoding" |
+            "connection" | "trailer" | "host" | "upgrade" => return Err(invalid()),
+            _ => {}
+        }
+    }
+}
+
+fn copy_body(reader: &mut impl Read, mut left: usize, eof: bool,
+    accept: &mut impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let mut bytes = [0u8; 4096];
+    while left > 0 {
+        let n = reader.read(&mut bytes[..left.min(4096)])?;
+        if n == 0 {
+            return if eof { Ok(()) } else { Err(invalid()) };
+        }
+        accept(&bytes[..n])?;
+        left -= n;
+    }
+    if eof && reader.read(&mut [0u8; 1])? != 0 { return Err(invalid()); }
+    Ok(())
+}
+
+impl<R: Read> Response<R> {
+    /// First matching field. Values are octets, including any obs-text.
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        for (key, value) in &self.fields {
+            if key.eq_ignore_ascii_case(name) { return Some(value.as_slice()); }
+        }
+        None
+    }
+
+    /// Consume transfer framing once. Content codings remain the caller's responsibility.
+    pub fn body(mut self, mut accept: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let reader = &mut self.reader;
+        match self.framing {
+            Framing::Fixed(n) => copy_body(reader, n, false, &mut accept),
+            Framing::Eof => copy_body(reader, MAX_BODY, true, &mut accept),
+            Framing::Chunked => {
+                let mut left = MAX_BODY;
+                let mut overhead = 4 * 1024 * 1024;
+                loop {
+                    let mut allowance = overhead.min(8192);
+                    let raw = line(reader, &mut allowance)?;
+                    overhead -= raw.len() + 2;
+                    let n = chunk_size(&raw)?;
+                    if n == 0 { return trailers(reader); }
+                    if n > left { return Err(invalid()); }
+                    left -= n;
+                    copy_body(reader, n, false, &mut accept)?;
+                    let mut crlf = [0u8; 2];
+                    reader.read_exact(&mut crlf)?;
+                    if crlf != *b"\r\n" { return Err(invalid()); }
+                }
+            }
+        }
+    }
+
+    fn check_stream(&self) -> io::Result<()> {
+        if self.status != 200 { return Err(io::Error::other(format!("HTTP {}", self.status))); }
+        if self.header("content-encoding").is_some() { return Err(invalid()); }
+        let mut parts = self.header("content-type").unwrap_or(b"").split(|c| *c == b';');
+        if !trim(parts.next().unwrap_or(b"")).eq_ignore_ascii_case(b"text/event-stream") {
+            return Err(io::Error::other("expected text/event-stream Content-Type"));
+        }
+        for part in parts {
+            let Some(n) = part.iter().position(|b| *b == b'=') else { return Err(invalid()); };
+            let value = trim(&part[n + 1..]);
+            if trim(&part[..n]).eq_ignore_ascii_case(b"charset") &&
+                !value.eq_ignore_ascii_case(b"utf-8") && !value.eq_ignore_ascii_case(b"\"utf-8\"") {
+                return Err(io::Error::other("expected text/event-stream Content-Type"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn events(self, mut emit: impl FnMut(crate::Event) -> io::Result<()>) -> io::Result<()> {
+        self.check_stream()?;
+        let mut decoder = crate::Decoder::new();
+        self.body(|part| {
+            for &byte in part {
+                if let Some(event) = decoder.push(byte).map_err(|_| invalid())? { emit(event)?; }
+            }
+            Ok(())
+        })?;
+        decoder.finish();
+        Ok(())
+    }
+}
+
+/// Compatibility entry point for consumers with their own event decoder.
+pub fn stream(input: &mut impl Read, accept: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    let response = read(input)?;
+    response.check_stream()?;
+    response.body(accept)
+}

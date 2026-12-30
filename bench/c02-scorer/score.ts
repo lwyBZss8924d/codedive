@@ -1,5 +1,7 @@
 // Offline scoring only. The manifest and observations are supplied by the caller.
 import protocol from "./protocol.json";
+import { LIMITS, normalized, policySha256 as tariffDigest, reservation, type Tariff } from "./tariff";
+export { LIMITS } from "./tariff";
 
 export const PROTOCOL = "codedive.harness-metric.v2";
 export const STAGES = ["pilot", "held_out"] as const;
@@ -8,8 +10,6 @@ const CALL_SCOPES = ["root", "child"] as const;
 export const ARMS = ["prime", "off", "on", "prime_high"] as const;
 export const STRATA = ["prime_envs", "harbor"] as const;
 const OUTCOMES = ["pass", "fail", "timeout", "error"] as const;
-const caps = protocol.caps_per_attempt_including_all_descendants;
-export const LIMITS = Object.freeze({ timeMs: caps.timeMs, tokens: caps.tokens, costMicros: caps.costMicros });
 const BOOTSTRAP = { draws: 10_000, seed: 12_345, lowerPercentile: 0.05 } as const;
 
 type Arm = typeof ARMS[number];
@@ -32,9 +32,12 @@ export interface RelayCall {
     inputTokens: number;
     cachedInputTokens: number;
     cacheWriteTokens?: number;
+    /** Provider-reported subset outside the frozen cache-write tariff. */
+    ttl_12h_tokens?: number;
     failed?: boolean;
     httpStatus?: number;
     estimated?: boolean;
+    reservation?: { requestBytes: number; outputLimit: number; tariff: Tariff };
     /** Includes any billed reasoning subset. */
     outputTokens: number;
     costMicros: number;
@@ -146,6 +149,9 @@ function readRelay(
     const calls = arrayAt(relay.calls, `${path}.calls`).map((entry, index): RelayCall => {
         const callPath = `${path}.calls[${index}]`;
         const raw = objectAt(entry, callPath);
+        if (raw.ttl_12h_tokens !== undefined && numberAt(raw.ttl_12h_tokens, `${callPath}.ttl_12h_tokens`, true) > 0) {
+            throw new Error(`${callPath} unpriced ttl_12h_tokens`);
+        }
         const callId = idAt(raw.callId, `${callPath}.callId`);
         if (usedCallIds.has(callId)) throw new Error(`${callPath} repeats a relay call ID`);
         usedCallIds.add(callId);
@@ -178,16 +184,27 @@ function readRelay(
             call.failed = true;
         }
         if (raw.estimated) {
-            if (outcome !== "timeout" || !call.inputTokens || !call.outputTokens ||
-                call.cachedInputTokens || call.cacheWriteTokens) throw new Error(`${callPath} invalid timeout estimate`);
+            const proof = objectAt(raw.reservation, `${callPath}.reservation`);
+            const requestBytes = numberAt(proof.requestBytes, "requestBytes", true);
+            const outputLimit = numberAt(proof.outputLimit, "outputLimit", true);
+            const tariff = normalized(proof.tariff as Tariff);
+            if (tariffDigest(tariff) !== policySha256) throw new Error(`${callPath} reservation policy mismatch`);
+            const { input, cost } = reservation(tariff, requestBytes, outputLimit);
+            if (!cost || call.inputTokens !== input || call.outputTokens !== outputLimit ||
+                call.costMicros !== cost || call.cachedInputTokens || call.cacheWriteTokens) {
+                throw new Error(`${callPath} estimate differs from the full reservation`);
+            }
             call.estimated = true;
+            call.reservation = { requestBytes, outputLimit, tariff };
+        } else if (raw.reservation !== undefined) {
+            throw new Error(`${callPath} unexpected reservation proof`);
         }
         billedTokens += BigInt(call.inputTokens) + BigInt(call.outputTokens);
         costMicros += BigInt(call.costMicros);
         return call;
     });
     if (outcome === "pass" && !calls.some(call =>
-        call.scope === "root" && (call.inputTokens > 0 || call.outputTokens > 0),
+        call.scope === "root" && !call.estimated && (call.inputTokens > 0 || call.outputTokens > 0),
     )) {
         throw new Error(`${path} passing attempt requires a root relay call with billed tokens`);
     }
@@ -283,7 +300,8 @@ function readRows(input: unknown) {
         };
         // A controller timeout carries a cutoff. Other failures need an
         // explicit controller observation to distinguish lag from more work.
-        const cleanupOnly = outcome === "timeout" || (outcome !== "pass" && postCutoffWork === false);
+        const cleanupOnly = outcome === "timeout" || (outcome !== "pass" && postCutoffWork === false &&
+            !observation.relay.calls.some(call => call.estimated));
         const breaches = BUDGET_FIELDS.filter(field => field === "timeMs"
             ? postCutoffWork === true || (!cleanupOnly && observation.timeMs > LIMITS.timeMs)
             : observation[field] > LIMITS[field]);
