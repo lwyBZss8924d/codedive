@@ -43,16 +43,18 @@ For repeated use, create a private `~/.codedive` directory and put these two fil
 }
 ```
 
-`CODEDIVE_HOME` selects a different absolute configuration directory. For compatibility, the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` and falls back to `~/.prime/agent` when the Codedive directory is absent. The first explicit directory wins. Use a dedicated configuration for Codedive to keep provider choices separate.
+`CODEDIVE_HOME` selects a different absolute directory for configuration and sessions. `CODEDIVE_STATE_DIR` is a compatibility alias used when `CODEDIVE_HOME` is unset. Without either setting the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` for provider configuration and falls back to `~/.prime/agent` if the default Codedive directory has no provider files. Use a dedicated configuration for Codedive to keep provider choices separate.
 
 ```sh
 codedive --offline --provider local --thinking high \
   --system-prompt 'Answer briefly.' -p 'What are the build dependencies?' @MODULE.bazel
 ```
 
-* For a trusted local server that requires authentication, inject a credential into the process and pass `--api-key-env NAME`. A literal `--api-key` may appear in shell history or process listings. The optional profile field `apiKey` is a literal value. Shell commands in this field are unsupported. An explicit `--base-url` never inherits a profile's key.
-* Input order is piped text, file contents and prompt words. Type `@@name` for a literal `@name`. Piped text cannot select a file. Regular files with PNG, JPEG, GIF or WebP signatures become image blocks. Other files are decoded as UTF-8 with replacement for invalid sequences.
-* A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. A token-limited answer includes a warning. A failed turn or thinking without an answer exits nonzero. Use the exit status when piping the result to another command.
+* For a trusted local server that requires authentication, inject a credential into the process and pass `--api-key-env NAME`. A literal `--api-key` may appear in shell history or process listings. The optional profile field `apiKey` names an environment variable. Without such a variable, the value itself is the key. Shell commands in this field are unsupported. An explicit `--base-url` never inherits a profile's key.
+* Input order is piped text, file contents and prompt words. The client trims piped text and stops waiting when a pipe stays silent for 250 ms. For slower commands, set `PI_STDIN_TIMEOUT_MS` to at most 30000. Type `@@name` for a literal `@name`. Piped text cannot select a file. Regular files with PNG, JPEG, GIF or WebP signatures become image blocks. Other files are decoded as UTF-8 with replacement for invalid sequences.
+* A zero stdin timeout skips piped input. An explicit `@file` follows symbolic links to regular files. The server receives the absolute attachment name. Check the target and path before sharing a file.
+* Use literal `test`, `dummy` or `unused` only as placeholder profile keys. These words stay visible in prompts and answers. Credentials read from the environment stay protected regardless of length.
+* A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. It buffers streamed text until completion. A token-limited answer includes a warning. Filtered answers and provider failures exit nonzero without printing partial text. Use the exit status when piping the result to another command.
 
 ## Continue a conversation
 
