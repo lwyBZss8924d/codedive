@@ -1,0 +1,158 @@
+#![dialect(Rust)]
+
+use std::cmp::Ordering;
+
+/// Maximum number of paths returned by one picker request.
+pub const MAX_RESULTS: usize = 128;
+
+// Small snapshots need only a compact scan. Larger ones get 32 bytes of
+// filtering data per path, independent of the number of distinct trigrams.
+const MIN_SUMMARY_PATHS: usize = 4096;
+const SUMMARY_WORDS: usize = 4;
+
+#[derive(PartialEq)]
+struct IndexedPath {
+    path: String,
+    basename_start: usize,
+    depth: usize,
+    hidden: bool,
+}
+
+/// An index for the @ file picker over a supplied snapshot of repo paths.
+/// A separate filesystem owner provides the paths and resolves a selection.
+pub struct FilePicker {
+    paths: Vec<IndexedPath>,
+    summaries: Vec<TrigramSummary>,
+}
+
+impl FilePicker {
+    /// Build a snapshot from relative, normalized UTF-8 paths. Skip empty,
+    /// absolute, traversal and other noncanonical inputs. Preserve spelling
+    /// and one trailing slash on directory candidates.
+    pub fn new(paths: &[&str]) -> Self {
+        let mut indexed = Vec::new();
+        for &path in paths {
+            let body = without_directory_suffix(path);
+            let mut depth = 0;
+            let mut hidden = false;
+            if path.as_bytes().contains(&0) || body.split('/').any(|component| {
+                depth += 1;
+                hidden |= component.starts_with('.');
+                component.is_empty() || component == "." || component == ".."
+            }) {
+                continue;
+            }
+            let basename_start = body.rfind('/').map_or(0, |slash| slash + 1);
+            indexed.push(IndexedPath { path: path.to_string(), basename_start, depth, hidden });
+        }
+        indexed.sort_unstable_by(|left, right| {
+            let visibility = left.hidden.cmp(&right.hidden);
+            if visibility != Ordering::Equal { return visibility; }
+            let depth = left.depth.cmp(&right.depth);
+            if depth != Ordering::Equal { return depth; }
+            let length = left.path.len().cmp(&right.path.len());
+            if length != Ordering::Equal { return length; }
+            left.path.as_str().cmp(right.path.as_str())
+        });
+        indexed.dedup();
+        let summaries = if indexed.len() >= MIN_SUMMARY_PATHS {
+            indexed.iter().map(|file| TrigramSummary::new(file.path.as_bytes())).collect()
+        } else {
+            Vec::new()
+        };
+        Self { paths: indexed, summaries }
+    }
+
+    /// Search for the text after @. Exact paths come first, then exact
+    /// basenames, basename prefixes and other path substrings. Within each
+    /// group, prefer visible, shallower and shorter paths, then byte order.
+    /// Queries must include a dot component to see hidden paths.
+    /// ASCII search is case-insensitive. Non-ASCII bytes match literally.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<&str> {
+        let limit = limit.min(MAX_RESULTS);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let query = query.strip_prefix("./").unwrap_or(query);
+        let show_hidden = query.split('/').any(|component| component.starts_with('.'));
+        if query.is_empty() {
+            return self.paths.iter().filter(|file| show_hidden || !file.hidden)
+                .take(limit).map(|file| file.path.as_str()).collect();
+        }
+        let needle = query.as_bytes();
+        let wanted = if needle.len() >= 3 && !self.summaries.is_empty() {
+            Some(TrigramSummary::new(needle))
+        } else {
+            None
+        };
+        let mut matches = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for (index, file) in self.paths.iter().enumerate() {
+            if !show_hidden && file.hidden {
+                continue;
+            }
+            if let Some(required) = &wanted {
+                if !self.summaries[index].contains(required) {
+                    continue;
+                }
+            }
+            let Some(rank) = match_rank(file, needle) else { continue; };
+            if matches[rank].len() < limit {
+                matches[rank].push(file.path.as_str());
+            }
+            if matches[0].len() == limit {
+                break;
+            }
+        }
+        matches.into_iter().flatten().take(limit).collect()
+    }
+}
+
+struct TrigramSummary([u64; SUMMARY_WORDS]);
+
+impl TrigramSummary {
+    fn new(bytes: &[u8]) -> Self {
+        let mut words = [0u64; SUMMARY_WORDS];
+        for gram in bytes.windows(3) {
+            let key = (gram[0].to_ascii_lowercase() as u32) << 16
+                | (gram[1].to_ascii_lowercase() as u32) << 8
+                | gram[2].to_ascii_lowercase() as u32;
+            // Multiplicative hashing maps any byte trigram into 256 bits.
+            let bit = (key.wrapping_mul(0x9e37_79b1) >> 24) as usize;
+            words[bit / 64] |= 1u64 << (bit % 64);
+        }
+        Self(words)
+    }
+
+    /// A missing bit rules out a match. A positive result can be a collision
+    /// or a set of non-adjacent trigrams, so the full path is still checked.
+    fn contains(&self, required: &Self) -> bool {
+        (0..SUMMARY_WORDS).all(|word| self.0[word] & required.0[word] == required.0[word])
+    }
+}
+
+fn without_directory_suffix(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
+}
+
+fn match_rank(file: &IndexedPath, needle: &[u8]) -> Option<usize> {
+    let full = file.path.as_bytes();
+    if needle.len() > full.len() {
+        return None;
+    }
+    let body = without_directory_suffix(file.path.as_str()).as_bytes();
+    let basename = &body[file.basename_start..];
+    if full.eq_ignore_ascii_case(needle) || body.eq_ignore_ascii_case(needle) {
+        Some(0)
+    } else if basename.eq_ignore_ascii_case(needle) {
+        Some(1)
+    } else if basename.len() >= needle.len() && basename[..needle.len()].eq_ignore_ascii_case(needle) {
+        Some(2)
+    } else if full.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle)) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;
