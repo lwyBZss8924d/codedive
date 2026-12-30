@@ -1,0 +1,489 @@
+#![dialect(Rust)]
+
+//! Which rows a summary replaces, the requests for it, and the row that comes out.
+
+use super::branch::{Branch, Item, Live, Part, assemble, calls, compaction, current, field, live, measured, part, restates, said};
+use super::spent::Spent;
+use super::{Room, Settings, context_tokens, limit, text, text_tokens};
+use codedive_json::{Kind, Value, quote};
+use codedive_message::{Role, SessionRow, StopReason};
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// With less room than this no summary is worth its request, in tokens.
+const LEAST: u64 = 2_048;
+/// More than the words around a summary in the next request, in tokens.
+const FRAME: u64 = 250;
+/// More than the marks around the conversation in a summary request, in tokens.
+const TAGS: u64 = 20;
+/// The names and the characters that the two file lists may have.
+const FILES: usize = 200;
+const FILE_CHARS: usize = 6_000;
+/// How much of the newest answer the summary request shows, in characters.
+const ANCHOR: usize = 2_000;
+
+/// The names of the two requests.
+const CHAT: &str = "summary of the chat";
+const TURN: &str = "summary of the running turn";
+
+/// Why a chat stays as it is.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    AlreadyCompacted,
+    TooShort,
+    /// The parts that no summary can replace need more tokens than the next request may have.
+    TooLarge { tokens: u64, limit: u64 },
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyCompacted => f.write_str("The chat is compacted already"),
+            Self::TooShort => f.write_str("The chat is too short to compact. Try again when it has grown"),
+            Self::TooLarge { tokens, limit } => write!(
+                f,
+                "The system prompt, the tools and the last message alone need about {tokens} tokens, and the limit is {limit}. Use a model with a larger context window or a shorter prompt"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Why an answer or a whole plan is of no use. Nothing has changed in the chat then.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The chat went another way since the plan was made. Make a new plan.
+    Changed,
+    /// This request has no good answer. It can be sent again.
+    NoSummary { request: &'static str, reason: String },
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Changed => f.write_str("The chat has changed while its summary was written"),
+            Self::NoSummary { request, reason } => write!(f, "The {request} failed: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// A request for a summary: one user message, no tools, and as little thinking as possible.
+pub struct Request {
+    pub system: &'static str,
+    pub text: String,
+    /// The largest answer to ask for, in tokens.
+    pub max_output: u64,
+    /// The context window that a model needs for this request.
+    pub tokens: u64,
+    name: &'static str,
+    /// The largest summary that the next request of the chat has room for.
+    most: u64,
+    shorter: bool,
+    summary: Option<String>,
+}
+
+pub struct Plan {
+    /// The size of the next request without a compaction.
+    pub tokens_before: u64,
+    requests: Vec<Request>,
+    leaf: String,
+    first_kept: Option<String>,
+    instructions: Option<String>,
+    /// The `details` of the row, and the same names as text for the model.
+    details: String,
+    files: String,
+    replaced: usize,
+    left_out: usize,
+    shortened: bool,
+    spent: Spent,
+}
+
+/// What a compaction adds to the session file and shows to the user.
+pub struct Compaction {
+    pub row: SessionRow,
+    pub notice: String,
+}
+
+/// One row of the branch, as the search for the cut sees it.
+struct Line<'a> {
+    part: Option<Part<'a>>,
+    /// Its share of the next request, in tokens.
+    weight: u64,
+    /// Whether the chat can be cut in front of this row.
+    cut: bool,
+}
+
+fn lines<'a>(rows: &'a [SessionRow], live: &Live) -> Vec<Line<'a>> {
+    let (order, _) = current(rows, live);
+    let mut lines: Vec<Line<'a>> = Vec::new();
+    for &at in &live.rows {
+        let part = part(&rows[at]);
+        let sent = part.as_ref().filter(|p| p.sent() && order.binary_search(&at).is_ok());
+        let weight = sent.map_or(0, |p| p.weight());
+        let cut = sent.is_some_and(|p| p.role != Role::ToolResult);
+        lines.push(Line { part, weight, cut });
+    }
+    // A result stays on the same side as its call.
+    let mut open = Vec::new();
+    let mut whole = 0;
+    for i in 0..lines.len() {
+        let Some(part) = &lines[i].part else { continue };
+        if part.role == Role::Assistant {
+            open = calls(part.body);
+            whole = i + 1;
+        } else if part.role == Role::ToolResult {
+            let id = field(part.body, "toolCallId");
+            if open.iter().any(|(call, _)| Some(call) == id.as_ref()) {
+                for line in &mut lines[whole..i] {
+                    line.cut = false;
+                }
+                whole = i;
+            }
+        }
+    }
+    lines
+}
+
+/// Plans the compaction of the branch that ends in `leaf`, or in the last row.
+/// `forced` is for a user who asks for it, and for a request that the provider refused as too
+/// long. Then a result above the limit is good enough, if it fits into the window.
+pub fn plan(rows: &[SessionRow], leaf: Option<&str>, room: &Room, settings: &Settings, instructions: Option<&str>, forced: bool) -> Result<Plan, Refusal> {
+    let live = live(rows, leaf);
+    let Some(&tip) = live.rows.last() else { return Err(Refusal::TooShort) };
+    if live.summary == Some(tip) {
+        return Err(Refusal::AlreadyCompacted);
+    }
+    let lines = lines(rows, &live);
+    let count = lines.len();
+    // The tokens of the kept rows, for every place where they can begin.
+    let mut kept = vec![0u64; count + 1];
+    for i in (0..count).rev() {
+        kept[i] = kept[i + 1] + lines[i].weight;
+    }
+    let old = live.summary.map(|at| rows[at].value());
+    let summary = old.and_then(|row| field(row, "summary")).unwrap_or_default();
+
+    // The provider's count shows how far the estimates are off for this chat. A token is no
+    // shorter than a byte, and the estimates count four bytes for one.
+    let counted = (0..count).rev().find_map(|i| Some((i, measured(&rows[live.rows[i]])?)));
+    let after_summary = counted.filter(|(i, _)| Some(live.rows[*i]) > live.summary);
+    let scale = after_summary.map_or(1.0, |(i, tokens)| {
+        let estimate = room.overhead.saturating_add(text_tokens(&summary) + kept[0] - kept[i + 1]);
+        (tokens as f64 / estimate.max(1) as f64).clamp(1.0, 4.0)
+    });
+    let real = |estimate: u64| (estimate as f64 * scale) as u64;
+
+    // A prompt without an answer has to stay.
+    let is = |line: &Line<'_>, role: Role| line.part.as_ref().is_some_and(|p| p.role == role && p.sent());
+    let prompt = lines.iter().rposition(|line| is(line, Role::User));
+    let answer = lines.iter().rposition(|line| is(line, Role::Assistant));
+    let prompt = if prompt > answer { prompt } else { None };
+    // A fresh summary must consume at least one visible message. In particular, a
+    // previous checkpoint followed only by the active prompt cannot be compacted.
+    let first = lines.iter().position(|line| line.weight > 0).ok_or(Refusal::TooShort)?;
+    let cuts = || (first + 1..count).filter(|&i| lines[i].cut && prompt.is_none_or(|p| i <= p));
+
+    // Prime's cut: the newest messages stay that have keep_recent_tokens together.
+    let mut sum = 0u64;
+    let reach = (0..count).rev().find(|&i| {
+        let message = lines[i].part.as_ref().filter(|p| !p.own);
+        sum = sum.saturating_add(message.map_or(0, |p| p.tokens(false)));
+        message.is_some() && sum >= settings.keep_recent_tokens
+    });
+    let wanted = match reach {
+        Some(reach) => cuts().find(|&i| i >= reach).or(cuts().last()),
+        None => cuts().rfind(|&i| is(&lines[i], Role::User)).or_else(|| cuts().last()),
+    };
+    let Some(wanted) = wanted else { return Err(Refusal::TooShort) };
+
+    let answer_room = if room.max_output == 0 { u64::MAX } else { room.max_output };
+    let full = [settings.reserve_tokens.saturating_mul(4) / 5, settings.reserve_tokens / 2]
+        .map(|budget| budget.min(answer_room).max(1));
+    // From Prime's cut on, the first place that leaves room for a summary and for the messages
+    // to come. Returns the place, and the room behind it.
+    let choose = |goal: u64| {
+        let space = goal.checked_sub(real(room.overhead.saturating_add(FRAME)));
+        let space = space.filter(|space| *space >= LEAST)?;
+        let good = space / 2;
+        let (mut cut, most) = match cuts().find(|&i| i >= wanted && real(kept[i]) <= good) {
+            Some(cut) => (cut, good),
+            // Better a short summary than none of the messages.
+            None => match cuts().last().filter(|&i| real(kept[i]) <= space - LEAST) {
+                Some(cut) => (cut, space - LEAST),
+                None if prompt.is_none() => (count, 0),
+                None => return None,
+            },
+        };
+        let bare = |i: usize| match rows[live.rows[i]].kind().as_deref() {
+            Some("message" | "compaction") => false,
+            _ => true,
+        };
+        while cut > first + 1 && bare(cut - 1) && real(kept[cut - 1]) <= most {
+            cut -= 1;
+        }
+        Some((cut, space - real(kept[cut])))
+    };
+    let tokens = context_tokens(rows, leaf, room.overhead);
+    let fits = room.window.saturating_sub(room.max_output.max(LEAST));
+    let limit = limit(room, settings);
+    let chosen = match room.window {
+        0 => choose(u64::MAX / 4),
+        _ => choose(limit).or_else(|| if forced || tokens > fits { choose(fits) } else { None }),
+    };
+    let Some((cut, mut left)) = chosen else {
+        let least = prompt.map_or(0, |_| kept[cuts().last().unwrap_or(count)]);
+        let limit = if forced || tokens > fits { fits } else { limit };
+        let tokens = real(room.overhead.saturating_add(FRAME + least)).saturating_add(LEAST);
+        return Err(Refusal::TooLarge { tokens, limit });
+    };
+
+    let boundary = live.rows.get(cut).copied().unwrap_or(rows.len());
+    if !super::session::advances(live.rows[first], boundary, rows.len()) {
+        return Err(Refusal::TooShort);
+    }
+
+    // If the cut is inside a turn, the beginning of this turn gets a summary of its own.
+    let begins = |line: &Line<'_>| {
+        let starts = |p: &Part<'_>| p.own || matches!(p.role, Role::User | Role::BashExecution);
+        line.cut && line.part.as_ref().is_some_and(starts)
+    };
+    let next = lines[cut..].iter().find(|line| line.part.is_some());
+    let mut turn = match next {
+        Some(line) if !begins(line) => lines[..cut].iter().rposition(begins).unwrap_or(cut),
+        _ => cut,
+    };
+    let part_of = |from: usize, to: usize| {
+        let order = live.rows[from..to].iter().copied().filter(|&at| restates(&rows[at]).is_none());
+        assemble(rows, &order.collect::<Vec<_>>())
+    };
+    let previous = text::without_files(&summary);
+    let previous = Some(previous).filter(|text| !text.is_empty());
+    let instructions = instructions.map(str::trim).filter(|text| !text.is_empty());
+    let mut history = part_of(0, turn);
+    // The request for the turn holds neither the old summary nor the user's instructions.
+    let alone = history.is_empty() && (previous.is_some() || instructions.is_some());
+    if alone || left / 2 < full[0].saturating_add(full[1]) {
+        turn = cut;
+        history = part_of(0, cut);
+    }
+    let prefix = part_of(turn, cut);
+    if history.is_empty() && prefix.is_empty() {
+        return Err(Refusal::TooShort);
+    }
+
+    let summarized = lines[..cut].iter().filter_map(|line| line.part.as_ref());
+    let (details, files) = file_lists(old, summarized, FILE_CHARS.min(left as usize / 2));
+    left = left.saturating_sub(text_tokens(&files));
+    let answers = lines[cut..].iter().rev().filter_map(|line| line.part.as_ref());
+    let anchor = answers.filter(|p| p.role == Role::Assistant).map(|p| said(p.body).join("\n"));
+    let anchor = anchor.map(|text| text.trim().to_string()).find(|text| !text.is_empty()).map(|text| {
+        let long = text.chars().count().saturating_sub(ANCHOR);
+        text.chars().skip(long).collect::<String>()
+    });
+
+    let mut plan = Plan {
+        tokens_before: tokens,
+        requests: Vec::new(),
+        leaf: rows[tip].id().unwrap_or_default(),
+        first_kept: live.rows.get(cut).and_then(|&at| rows[at].id()),
+        instructions: instructions.map(str::to_string),
+        details,
+        files,
+        replaced: lines[..cut].iter().filter(|line| line.part.is_some()).count(),
+        left_out: 0,
+        shortened: false,
+        spent: Spent::default(),
+    };
+    let most = if history.is_empty() || prefix.is_empty() { left } else { left / 2 };
+    let mut add = |name: &'static str, items: &[Item<'_>], task: String, full: u64| {
+        let max_output = full.min(left / 2);
+        let fixed = real(text_tokens(text::SYSTEM) + text_tokens(&task) + TAGS);
+        let free = room.window.saturating_sub(max_output).saturating_sub(fixed);
+        // A tenth stays free, because an estimate can be wrong.
+        let bytes = if room.window == 0 { usize::MAX } else { (free as f64 / scale * 3.6) as usize };
+        let (talk, left_out, shortened) = text::conversation(items, bytes);
+        let text = format!("<conversation>\n{talk}\n</conversation>\n\n{task}");
+        plan.left_out += left_out;
+        plan.shortened |= shortened;
+        plan.requests.push(Request {
+            system: text::SYSTEM,
+            max_output,
+            tokens: real((text::SYSTEM.len() + text.len()).div_ceil(4) as u64) + max_output,
+            text,
+            name,
+            most,
+            shorter: false,
+            summary: None,
+        });
+    };
+    if !history.is_empty() || previous.is_some() {
+        let task = text::instructions(previous.as_deref(), anchor.as_deref(), instructions);
+        add(CHAT, &history, task, full[0]);
+    }
+    if !prefix.is_empty() {
+        add(TURN, &prefix, text::PREFIX.to_string(), full[1]);
+    }
+    if let Some(req) = plan.requests.iter().find(|r| room.window > 0 && r.tokens > room.window) {
+        return Err(Refusal::TooLarge { tokens: req.tokens, limit: room.window });
+    }
+    Ok(plan)
+}
+
+/// The names of the changed files, as the `details` of the row and as text for the model.
+fn file_lists<'a>(old: Option<Value<'_>>, parts: impl Iterator<Item = &'a Part<'a>>, most: usize) -> (String, String) {
+    let mut lists = [BTreeSet::new(), BTreeSet::new()];
+    let old = old.filter(|row| row.get("fromHook").and_then(|v| v.boolean()) != Some(true));
+    let details = old.and_then(|row| row.get("details"));
+    for (list, key) in lists.iter_mut().zip(["readFiles", "modifiedFiles"]) {
+        let names = details.and_then(|details| details.get(key)).filter(|v| v.kind() == Kind::Array);
+        list.extend(names.into_iter().flat_map(|names| names.items()).filter_map(|name| name.text()));
+    }
+    let [mut read, mut modified] = lists;
+    for part in parts {
+        let python = matches!(field(part.body, "toolName").as_deref(), Some("python_repl" | "python" | "ipython"));
+        if part.role == Role::ToolResult && python {
+            let diffs = part.body.get("details").and_then(|v| v.get("diffs"));
+            let diffs = diffs.filter(|v| v.kind() == Kind::Array);
+            modified.extend(diffs.into_iter().flat_map(|v| v.items()).filter_map(|diff| field(diff, "path")));
+        } else if part.role == Role::Assistant {
+            let edits = part.body.get("content").into_iter().flat_map(|v| v.items());
+            let edits = edits.filter(|block| field(*block, "name").as_deref() == Some("edit"));
+            modified.extend(edits.filter_map(|block| field(block.get("arguments")?, "path")));
+        }
+    }
+    modified.remove("");
+    read.retain(|name| !modified.contains(name));
+    let mut room = most;
+    let mut fit = |names: BTreeSet<String>| {
+        let names = names.into_iter().take(FILES).take_while(|name| {
+            let size = name.chars().count() + 1;
+            let fits = size <= room;
+            room = if fits { room - size } else { 0 };
+            fits
+        });
+        names.collect::<Vec<_>>()
+    };
+    // The files that were only read give way first.
+    let modified = fit(modified);
+    let read = fit(read);
+    let json = |names: &[String]| names.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
+    let details = format!(r#"{{"readFiles":[{}],"modifiedFiles":[{}]}}"#, json(&read), json(&modified));
+    (details, text::files("read-files", &read) + &text::files("modified-files", &modified))
+}
+
+impl Plan {
+    /// One or two requests. They do not depend on each other.
+    pub fn requests(&self) -> &[Request] {
+        &self.requests
+    }
+
+    /// Takes the answer to a request. False means that the answer was too long: the request
+    /// asks for a shorter one now and has to be sent once more.
+    pub fn answer(&mut self, request: usize, answer: &SessionRow) -> Result<bool, Failure> {
+        self.spent.add(answer);
+        let Some(request) = self.requests.get_mut(request) else {
+            return Err(Failure::NoSummary { request: "summary", reason: "there is no such request".into() });
+        };
+        let message = answer.message().filter(|m| m.role() == Some(Role::Assistant));
+        let stop = message.and_then(|m| m.stop_reason());
+        let summary = message.map(|m| said(m.value()).join("\n")).unwrap_or_default();
+        let reason = match stop {
+            Some(StopReason::Stop) if summary.trim().is_empty() => "the answer is empty".to_string(),
+            Some(StopReason::Stop) if text_tokens(&summary) <= request.most => {
+                request.summary = Some(summary);
+                return Ok(true);
+            }
+            Some(StopReason::Stop | StopReason::Length) if !request.shorter => {
+                request.shorter = true;
+                request.text.push_str(text::SHORTER);
+                return Ok(false);
+            }
+            Some(StopReason::Stop | StopReason::Length) => {
+                "the answer is too long, and the shorter one is too long as well".to_string()
+            }
+            Some(StopReason::ToolUse) => "the model called a tool instead".to_string(),
+            _ => {
+                let error = message.and_then(|m| m.error_message());
+                error.unwrap_or_else(|| "the request was stopped or had an error".to_string())
+            }
+        };
+        Err(Failure::NoSummary { request: request.name, reason })
+    }
+
+    /// The row to append behind `leaf`, or behind the last row. Rows that were added while the
+    /// summary was written stay in the chat.
+    pub fn finish(&self, rows: &[SessionRow], leaf: Option<&str>, id: &str, timestamp: &str) -> Result<Compaction, Failure> {
+        if id.is_empty() || rows.iter().any(|row| row.id().as_deref() == Some(id)) {
+            return Err(Failure::Changed);
+        }
+        let mut parent = None;
+        let mut newer = None;
+        let mut found = false;
+        for at in Branch::new(rows, leaf) {
+            let row = rows[at].id().unwrap_or_default();
+            parent = parent.or(Some(row.clone()));
+            found = row == self.leaf;
+            if found || compaction(&rows[at]).is_some() {
+                break;
+            }
+            newer = Some(row);
+        }
+        let Some(parent) = parent.filter(|_| found) else { return Err(Failure::Changed) };
+        let mut summary = String::new();
+        for request in &self.requests {
+            let Some(text) = &request.summary else {
+                return Err(Failure::NoSummary { request: request.name, reason: "there is no answer yet".into() });
+            };
+            if request.name == TURN {
+                summary.push_str(if summary.is_empty() { "Nothing happened before this turn." } else { "" });
+                summary.push_str("\n\n---\n\n**Turn Context (split turn):**\n\n");
+            }
+            summary.push_str(text);
+        }
+        summary.push_str(&self.files);
+        // A row that names itself as the first kept row keeps nothing.
+        let first = self.first_kept.clone().or(newer).unwrap_or_else(|| id.to_string());
+        let mut row = format!(
+            r#"{{"type":"compaction","id":{},"parentId":{},"timestamp":{},"summary":{},"firstKeptEntryId":{},"tokensBefore":{},"details":{},"fromHook":false"#,
+            quote(id),
+            quote(&parent),
+            quote(timestamp),
+            quote(&summary),
+            quote(&first),
+            self.tokens_before,
+            self.details
+        );
+        if let Some(text) = &self.instructions {
+            row.push_str(&format!(r#","customInstructions":{}"#, quote(text)));
+        }
+        if let Some(digest) = super::branch::checkpoint_digest(rows, leaf, &first) {
+            row.push_str(&format!(r#","harnessDigest":{}"#, quote(&digest)));
+        }
+        if let Some(usage) = self.spent.json() {
+            row.push_str(&format!(r#","usage":{usage}"#));
+        }
+        row.push('}');
+        let row = SessionRow::parse(&row).map_err(|_| Failure::Changed)?;
+        Ok(Compaction { row, notice: self.notice() })
+    }
+
+    fn notice(&self) -> String {
+        let mut line = format!("A summary has replaced the older part of the chat ({} messages). The session file still holds all of it.", self.replaced);
+        if self.shortened {
+            line.push_str(" Long messages were shortened for the summary, because the model has no room for more.");
+        }
+        if self.left_out > 0 {
+            line.push_str(&format!(" The {} oldest messages did not fit, and the summary does not cover them.", self.left_out));
+        }
+        line
+    }
+
+    /// The row for the bill of the chat, if a plan is given up after its requests were sent.
+    /// None if no provider has reported anything.
+    pub fn cost_row(&self, provider: &str, model: &str, id: &str, parent: Option<&str>, timestamp: &str) -> Option<SessionRow> {
+        self.spent.row("compaction_discarded", provider, model, id, parent, timestamp)
+    }
+}

@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+
+//! Side questions: the chat so far and one more question, which leaves no trace in the chat.
+
+use super::branch::{Item, Messages, build, calls, failed, messages, no_result, said, user};
+use super::spent::Spent;
+use codedive_json::quote;
+use codedive_message::{Message, Role, SessionRow};
+
+const INSTRUCTION: &str = "This is a side question. The user typed it with `/btw` while the main work goes on, and this thread is a temporary copy of the main conversation. Tools, `python_repl` included, are switched off here: every call returns an error. Use nothing but the conversation above for your answer. More side questions can follow. The main session never gets to see this thread, so do not plan or begin any of its work here.";
+
+const BLOCKED: &str = "Tools are switched off in this side thread. Use the conversation above for your answer.";
+
+/// A model that goes on calling tools gets no more requests than this.
+const REQUESTS: u32 = 3;
+
+/// An answered question of the same side thread. The caller keeps it for the next one.
+pub struct Exchange {
+    pub question: String,
+    pub answer: String,
+}
+
+/// What follows from an answer.
+pub enum Reply {
+    /// The answer. It is empty if the model said nothing.
+    Done(String),
+    /// The model called a tool instead. Send the messages again, there are more now.
+    Again,
+    /// The request failed for this reason. The same messages can be sent again.
+    Failed(String),
+}
+
+pub struct SideQuestion {
+    messages: Messages<'static>,
+    requests: u32,
+    said: String,
+    pub(super) spent: Spent,
+}
+
+fn ask<'a>(question: &str, first: bool) -> Option<Item<'a>> {
+    let instruction = if first { format!("{INSTRUCTION}\n\n") } else { String::new() };
+    user(&format!("<side_question>\n{instruction}{question}\n</side_question>"))
+}
+
+impl SideQuestion {
+    pub fn new(rows: &[SessionRow], leaf: Option<&str>, earlier: &[Exchange], question: &str) -> Self {
+        let mut messages = messages(rows, leaf).snapshot();
+        for (i, turn) in earlier.iter().enumerate() {
+            messages.items.extend(ask(&turn.question, i == 0));
+            messages.items.extend(build(&format!(
+                r#""role":"assistant","content":[{{"type":"text","text":{}}}],"stopReason":"stop""#,
+                quote(&turn.answer)
+            )));
+        }
+        messages.items.extend(ask(question, earlier.is_empty()));
+        Self { messages, requests: 0, said: String::new(), spent: Spent::default() }
+    }
+
+    /// The messages to send, with the system prompt, the model and the tools of the chat.
+    pub fn list(&self) -> Vec<Message<'_>> {
+        self.messages.list()
+    }
+
+    pub fn answer(&mut self, answer: &SessionRow) -> Reply {
+        self.spent.add(answer);
+        let assistant = answer.message().filter(|m| m.role() == Some(Role::Assistant));
+        let Some(body) = assistant.map(|m| m.value()).filter(|body| !failed(*body)) else {
+            let reason = answer.message().and_then(|m| m.error_message());
+            return Reply::Failed(reason.unwrap_or_else(|| "The side question got no answer".into()));
+        };
+        let text = said(body).concat();
+        let calls = calls(body);
+        if calls.is_empty() {
+            return Reply::Done(text);
+        }
+        if !text.is_empty() {
+            self.said = text;
+        }
+        self.requests += 1;
+        if self.requests >= REQUESTS {
+            return Reply::Done(self.said.clone());
+        }
+        self.messages.items.extend(SessionRow::parse(answer.raw()).ok().map(Item::Built));
+        for (id, name) in calls {
+            self.messages.items.extend(no_result(&id, &name, BLOCKED));
+        }
+        Reply::Again
+    }
+
+    /// The only row of a side question for the session file: what all its requests have used.
+    /// None if no provider has reported anything.
+    pub fn cost_row(&self, provider: &str, model: &str, id: &str, parent: Option<&str>, timestamp: &str) -> Option<SessionRow> {
+        self.spent.row("side_question", provider, model, id, parent, timestamp)
+    }
+}

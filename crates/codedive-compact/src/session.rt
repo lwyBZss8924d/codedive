@@ -1,0 +1,252 @@
+#![dialect(Rust)]
+
+use super::{Exchange, Failure, Refusal, Reply, Request, Room, Settings, SideQuestion};
+use super::{context_tokens, is_due, messages, plan};
+use codedive_message::{Message, SessionRow, StopReason};
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+/// The durable log and the current, memory-only side thread.
+pub struct Session {
+    rows: Vec<SessionRow>,
+    side: Vec<Exchange>,
+    generation: u64,
+    busy: bool,
+}
+
+impl Session {
+    pub fn new(rows: Vec<SessionRow>) -> Self {
+        Self { rows, side: Vec::new(), generation: 0, busy: false }
+    }
+
+    pub fn rows(&self) -> &[SessionRow] {
+        &self.rows
+    }
+
+    /// Mirror a row after the session writer has durably appended it.
+    pub fn appended(&mut self, row: SessionRow)
+        ensures { specs.appended self.old.rows row self.new.rows }
+        ensures { specs.unchanged self.old.side self.new.side }
+    {
+        self.rows.push(row);
+    }
+
+    /// The only write on completion of a side stream. No writer is in scope.
+    fn remember(&mut self, turn: Exchange)
+        ensures { specs.unchanged self.old.rows self.new.rows }
+        ensures { specs.appended self.old.side turn self.new.side }
+    {
+        self.side.push(turn);
+    }
+
+    /// A late reply from a closed thread cannot enter the next one.
+    pub fn close_side(&mut self)
+        ensures { specs.unchanged self.old.rows self.new.rows }
+    {
+        self.generation = self.generation.wrapping_add(1);
+        self.busy = false;
+        self.side.clear();
+    }
+}
+
+#[total]
+pub(super) fn advances(old: usize, next: usize, end: usize) -> bool
+    ensures { result ≡ true → specs.advances old next end }
+    ensures { old < next → next ≤ end → result ≡ true }
+{
+    old < next && next <= end
+}
+
+#[total]
+fn recover(used: &mut bool, overflow: bool) -> bool
+    ensures { specs.once used.old overflow result used.new }
+{
+    if *used || !overflow {
+        return false;
+    }
+    *used = true;
+    true
+}
+
+/// The caller supplies the selected provider and the single append-only JSONL writer.
+pub trait TurnIo {
+    fn summarize(&mut self, request: &Request) -> SessionRow;
+    fn request(&mut self, context: &[Message<'_>]) -> Result<SessionRow, (u16, String)>;
+    fn stamp(&mut self) -> (String, String);
+    fn append(&mut self, line: &str) -> Result<(), String>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Command,
+    SideBusy,
+    Refused(Refusal),
+    Summary(Failure),
+    Write(String),
+    Provider(u16, String),
+}
+
+fn argument<'a>(line: &'a str, verb: &str) -> Result<&'a str, Error> {
+    let tail = line.trim().strip_prefix(verb).ok_or(Error::Command)?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return Err(Error::Command);
+    }
+    Ok(tail.trim())
+}
+
+/// Distinguish a context error from unrelated bad requests, including rate limits.
+pub fn overflow(status: u16, reason: &str) -> bool {
+    if status == 413 {
+        return true;
+    }
+    if status != 400 && status != 0 {
+        return false;
+    }
+    let text = reason.to_ascii_lowercase().replace('_', " ").replace('-', " ");
+    if text.contains("rate limit") || text.contains("too many requests") {
+        return false;
+    }
+    (status == 400 && text.trim().is_empty()) || [
+        "context length exceeded", "context window exceeded", "exceeds the context window",
+        "maximum context length", "prompt is too long", "input is too long", "too many tokens",
+        "token limit exceeded", "reduce the length of the messages", "context window exceeds limit",
+        "exceeded model token limit", "combined input and output tokens", "400 (no body)",
+    ].iter().any(|phrase| text.contains(*phrase))
+        || (text.contains("input token count") && text.contains("exceeds the maximum"))
+}
+
+fn checkpoint(
+    session: &Mutex<Session>, room: &Room, settings: &Settings, io: &mut impl TurnIo,
+    focus: Option<&str>, forced: bool,
+) -> Result<String, Error> {
+    let mut job = {
+        let guard = session.lock().unwrap();
+        plan(&guard.rows, None, room, settings, focus, forced).map_err(Error::Refused)?
+    };
+    for i in 0..job.requests().len() {
+        let answer = io.summarize(&job.requests()[i]);
+        if !job.answer(i, &answer).map_err(Error::Summary)? {
+            let shorter = io.summarize(&job.requests()[i]);
+            job.answer(i, &shorter).map_err(Error::Summary)?;
+        }
+    }
+    let (id, time) = io.stamp();
+    let mut guard = session.lock().unwrap();
+    let done = job.finish(&guard.rows, None, &id, &time).map_err(Error::Summary)?;
+    io.append(&format!("{}\n", done.row.raw())).map_err(Error::Write)?;
+    guard.appended(done.row);
+    Ok(done.notice)
+}
+
+/// Handle /compact even if threshold compaction is off.
+pub fn compact(
+    session: &Mutex<Session>, line: &str, room: &Room, settings: &Settings, io: &mut impl TurnIo,
+) -> Result<String, Error> {
+    checkpoint(session, room, settings, io, Some(argument(line, "/compact")?), true)
+}
+
+/// The pending user prompt is already in the log. Never insert it or a provider error
+/// again. The caller commits the returned assistant row through its normal path.
+pub fn turn(
+    session: &Mutex<Session>, room: &Room, settings: &Settings, io: &mut impl TurnIo,
+) -> Result<SessionRow, Error> {
+    let tokens = context_tokens(session.lock().unwrap().rows(), None, room.overhead);
+    if is_due(tokens, room, settings) {
+        match checkpoint(session, room, settings, io, None, false) {
+            Ok(_) | Err(Error::Refused(Refusal::TooShort | Refusal::AlreadyCompacted)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let mut used = false;
+    loop {
+        // No session lock across a provider call. A side stream can start at any time.
+        let snapshot = messages(session.lock().unwrap().rows(), None).snapshot();
+        let (status, reason) = match io.request(&snapshot.list()) {
+            Ok(answer) => {
+                let Some(msg) = answer.message().filter(|m| m.stop_reason() == Some(StopReason::Error))
+                    else { return Ok(answer) };
+                let diagnostic = msg.value().get("diagnostics").into_iter().flat_map(|v| v.items())
+                    .find(|d| super::field(*d, "type").as_deref() == Some("provider_stream_failure"));
+                let status = diagnostic.and_then(|d| d.get("details")?.get("status")?.unsigned())
+                    .and_then(|n| u16::try_from(n).ok()).unwrap_or(0);
+                (status, msg.error_message().unwrap_or_default())
+            }
+            Err(error) => error,
+        };
+        if !recover(&mut used, settings.enabled && overflow(status, &reason)) {
+            return Err(Error::Provider(status, reason));
+        }
+        checkpoint(session, room, settings, io, None, true)?;
+    }
+}
+
+/// A side transport sends text deltas as they arrive, then returns the final assistant row.
+pub trait SideProvider: Send + 'static {
+    fn stream(&mut self, context: &[Message<'_>], deltas: &Sender<String>) -> SessionRow;
+}
+
+pub struct SideStream {
+    pub deltas: Receiver<String>,
+    worker: JoinHandle<SideCompletion>,
+}
+
+pub struct SideCompletion {
+    pub answer: Result<String, String>,
+    spent: super::spent::Spent,
+}
+
+impl SideCompletion {
+    /// Usage only, including rejected tools and failed answers. No conversation text.
+    pub fn cost_row(&self, provider: &str, model: &str, id: &str, parent: Option<&str>, timestamp: &str) -> Option<SessionRow> {
+        self.spent.row("side_question", provider, model, id, parent, timestamp)
+    }
+}
+
+impl SideStream {
+    /// Join outside the session lock. A failed stream leaves no exchange to remember.
+    pub fn join(self) -> Result<String, String> {
+        self.join_with_usage()?.answer
+    }
+
+    /// A provider error is in `answer` so the caller can still account for the stream.
+    pub fn join_with_usage(self) -> Result<SideCompletion, String> {
+        self.worker.join().map_err(|_| "Side stream stopped".to_string())
+    }
+}
+
+pub fn btw(session: &Arc<Mutex<Session>>, line: &str, mut provider: impl SideProvider) -> Result<SideStream, Error> {
+    let question = argument(line, "/btw")?.to_string();
+    if question.is_empty() {
+        return Err(Error::Command);
+    }
+    let (mut run, generation) = {
+        let mut guard = session.lock().unwrap();
+        if guard.busy {
+            return Err(Error::SideBusy);
+        }
+        guard.busy = true;
+        (SideQuestion::new(&guard.rows, None, &guard.side, &question), guard.generation)
+    };
+    let owner = session.clone();
+    let (tx, deltas) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let result = loop {
+            let row = provider.stream(&run.list(), &tx);
+            match run.answer(&row) {
+                Reply::Again => continue,
+                Reply::Done(answer) => break Ok(answer),
+                Reply::Failed(error) => break Err(error),
+            }
+        };
+        let mut guard = owner.lock().unwrap();
+        if guard.generation == generation {
+            guard.busy = false;
+            if let Ok(answer) = &result {
+                guard.remember(Exchange { question, answer: answer.clone() });
+            }
+        }
+        SideCompletion { answer: result, spent: run.spent }
+    });
+    Ok(SideStream { deltas, worker })
+}
