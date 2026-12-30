@@ -1,0 +1,925 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_json::{Document, quote};
+use std::fs::{self, File, Permissions};
+use std::io::Read;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+struct Trial(PathBuf);
+
+impl Trial {
+    fn new() -> Self {
+        let mut salt = [0u8; 16];
+        File::open("/dev/urandom").unwrap().read_exact(&mut salt).unwrap();
+        let dir = std::env::temp_dir().join(format!("settings-{:032x}", u128::from_be_bytes(salt)));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn store(&self) -> Store { Store::new(&self.0.join("user"), &self.0) }
+    fn file(&self) -> PathBuf { self.0.join("user/settings.json") }
+    fn write(&self, name: &str, text: &str) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fn user(&self, text: &str) { self.write("user/settings.json", text); }
+    fn project(&self, text: &str) { self.write(".codedive/settings.json", text); }
+    fn saved(&self) -> String { fs::read_to_string(self.file()).unwrap() }
+    fn load(&self) -> Snapshot { self.store().load() }
+    fn choice(&self, catalog: &Catalog) -> Choice {
+        catalog.choice(&self.load().settings).unwrap()
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); }
+}
+
+fn parsed(s: &str) -> Document { Document::parse(s).unwrap() }
+
+#[test]
+fn absent_files_have_no_side_effects() {
+    let t = Trial::new();
+    let snap = t.load();
+    assert!(snap.diagnostics.is_empty());
+    assert!(snap.settings.root().is_empty());
+    assert!(!t.file().exists());
+}
+
+#[test]
+fn scalar_project_precedence_includes_false_and_zero() {
+    let t = Trial::new();
+    t.user(r#"{"color":"red","flag":true,"n":1}"#);
+    t.project(r#"{"color":"tan","flag":false,"n":0}"#);
+    let s = t.load();
+    assert_eq!(s.settings.root().get("color").unwrap().text().unwrap(), "tan");
+    assert_eq!(s.settings.root().get("flag").unwrap().boolean(), Some(false));
+    assert_eq!(s.settings.root().get("n").unwrap().unsigned(), Some(0));
+}
+
+#[test]
+fn deep_objects_inherit_siblings_and_add_keys() {
+    let t = Trial::new();
+    t.user(r#"{"retry":{"provider":{"a":1,"b":2},"user":true}}"#);
+    t.project(r#"{"retry":{"provider":{"a":3,"c":4}}}"#);
+    let s = t.load();
+    let retry = s.settings.root().get("retry").unwrap();
+    assert_eq!(retry.get("user").unwrap().boolean(), Some(true));
+    let p = retry.get("provider").unwrap();
+    for (k, v) in [("a", 3), ("b", 2), ("c", 4)] {
+        assert_eq!(p.get(k).unwrap().unsigned(), Some(v));
+    }
+}
+
+#[test]
+fn arrays_replace_including_empty() {
+    let t = Trial::new();
+    t.user(r#"{"a":[1,2],"b":[3]}"#);
+    t.project(r#"{"a":[2],"b":[]}"#);
+    let s = t.load();
+    assert_eq!(s.settings.root().get("a").unwrap().raw(), "[2]");
+    assert_eq!(s.settings.root().get("b").unwrap().raw(), "[]");
+}
+
+#[test]
+fn null_does_not_mask_user_values() {
+    let t = Trial::new();
+    t.user(r#"{"a":{"b":1}}"#);
+    t.project(r#"{"a":{"b":null},"other":null}"#);
+    assert_eq!(t.load().settings.raw(), r#"{"a":{"b":1}}"#);
+}
+
+#[test]
+fn changing_value_kinds_replaces_whole_branch() {
+    let t = Trial::new();
+    t.user(r#"{"a":{"b":1},"c":0}"#);
+    t.project(r#"{"a":1,"c":{"d":2}}"#);
+    assert_eq!(t.load().settings.raw(), r#"{"a":1,"c":{"d":2}}"#);
+}
+
+#[test]
+fn legacy_project_fallback_only_if_primary_missing() {
+    let t = Trial::new();
+    t.write(".pi/settings.json", r#"{"old":1}"#);
+    assert_eq!(t.load().settings.raw(), r#"{"old":1}"#);
+    t.project("{}");
+    assert!(t.load().settings.root().is_empty());
+    t.project("{");
+    assert!(t.load().settings.root().is_empty());
+    assert_eq!(t.load().diagnostics.len(), 1);
+}
+
+#[test]
+fn all_seven_project_keys_are_inert_with_structured_warnings() {
+    let t = Trial::new();
+    let keys = ["shellPath", "shellCommandPrefix", "npmCommand", "packages",
+        "mcpServers", "mcpCatalogSources", "sessionDir"];
+    let project = r#"{
+  "shellPath":"sensitive",
+  "shellCommandPrefix":"sensitive",
+  "npmCommand":["sensitive"],
+  "packages":["sensitive"],
+  "mcpServers":{"bad":"sensitive"},
+  "mcpCatalogSources":["sensitive"],
+  "sessionDir":"sensitive",
+  "theme":"dark"
+}"#;
+    t.project(project);
+    let snap = t.load();
+    assert_eq!(snap.settings.raw(), r#"{"theme":"dark"}"#);
+    assert_eq!(snap.diagnostics.len(), 7);
+    for (i, key) in keys.iter().enumerate() {
+        let d = &snap.diagnostics[i];
+        assert_eq!(d.issue, Issue::BlockedProjectKey(key.to_string()));
+        assert_eq!(d.path, t.0.join(".codedive/settings.json"));
+        assert_eq!((d.line, d.column), (i + 2, 3));
+        assert!(!d.to_string().contains("sensitive"));
+    }
+    assert_eq!(fs::read_to_string(t.0.join(".codedive/settings.json")).unwrap(), project);
+}
+
+#[test]
+fn forbidden_project_object_cannot_extend_trusted_values() {
+    let t = Trial::new();
+    t.user(r#"{"mcpServers":{"trusted":1},"sessionDir":"mine"}"#);
+    t.project(r#"{"mcpServers":{"untrusted":2},"sessionDir":"other"}"#);
+    let s = t.load();
+    assert_eq!(s.settings.root().get("mcpServers").unwrap().raw(), r#"{"trusted":1}"#);
+    assert_eq!(s.settings.root().get("sessionDir").unwrap().text().unwrap(), "mine");
+}
+
+#[test]
+fn escaped_duplicate_forbidden_names_in_legacy_file() {
+    let t = Trial::new();
+    t.write(".pi/settings.json", r#"{"shell\u0050ath":"bad","shellPath":null,"\u006ec":"ok"}"#);
+    let s = t.load();
+    assert_eq!(s.diagnostics.len(), 2);
+    assert_eq!(s.settings.raw(), r#"{"nc":"ok"}"#);
+}
+
+#[test]
+fn unrelated_and_nested_names_are_allowed() {
+    let t = Trial::new();
+    t.project(r#"{"shellPaths":[],"plugin":{"packages":true}}"#);
+    let s = t.load();
+    assert!(s.diagnostics.is_empty());
+    assert_eq!(s.settings.root().get("plugin").unwrap().raw(), r#"{"packages":true}"#);
+    assert!(s.settings.root().get("shellPaths").is_some());
+}
+
+#[test]
+fn invalid_user_is_named_and_does_not_disable_project() {
+    let t = Trial::new();
+    t.user("{\n  \"a\": 42,\n  \"b\": ?\n}");
+    t.project(r#"{"ok":true}"#);
+    let s = t.load();
+    let d = &s.diagnostics[0];
+    assert_eq!(d.issue, Issue::InvalidJson);
+    assert_eq!((d.line, d.column), (3, 8));
+    assert_eq!(d.path, t.file());
+    assert!(d.to_string().contains("settings.json:3:8"));
+    assert_eq!(s.settings.raw(), r#"{"ok":true}"#);
+}
+
+#[test]
+fn broken_project_counts_characters_instead_of_utf8_bytes() {
+    let t = Trial::new();
+    t.user(r#"{"keep":1}"#);
+    t.project("{\r\n\"你\": ?}");
+    let s = t.load();
+    let d = &s.diagnostics[0];
+    assert_eq!(d.path, t.0.join(".codedive/settings.json"));
+    assert_eq!((d.line, d.column), (2, 6));
+    assert_eq!(s.settings.raw(), r#"{"keep":1}"#);
+}
+
+#[test]
+fn wrong_root_kind_points_at_first_token() {
+    let t = Trial::new();
+    t.user("\r\n  [1,2]");
+    t.project("  false");
+    let s = t.load();
+    assert_eq!(s.diagnostics.len(), 2);
+    assert_eq!(s.diagnostics[0].issue, Issue::ExpectedObject);
+    assert_eq!((s.diagnostics[0].line, s.diagnostics[0].column), (2, 3));
+    assert_eq!((s.diagnostics[1].line, s.diagnostics[1].column), (1, 3));
+    assert!(s.settings.root().is_empty());
+}
+
+#[test]
+fn incomplete_document_points_at_eof() {
+    let t = Trial::new();
+    t.user("{\n");
+    let d = &t.load().diagnostics[0];
+    assert_eq!((d.line, d.column), (2, 1));
+}
+
+#[test]
+fn invalid_utf8_has_a_location() {
+    let t = Trial::new();
+    t.user("{}");
+    fs::write(t.file(), b"{\n  \xff}").unwrap();
+    let d = &t.load().diagnostics[0];
+    assert_eq!((d.line, d.column), (2, 3));
+}
+
+#[test]
+fn surgical_change_preserves_whitespace_duplicates_and_nested_bytes() {
+    let t = Trial::new();
+    let original = " \r\n{ \"k\": 0,\r\n \"n\" : {\"k\":false,\"Ω\":[1.00e5]}, \"\\u006b\" : false  }\r\n";
+    t.user(original);
+    t.store().set("k", " true ").unwrap();
+    assert_eq!(t.saved(), original.replace(": false  }", ": true  }"));
+}
+
+#[test]
+fn escaped_name_and_string_token_span_are_exact() {
+    let t = Trial::new();
+    t.user(r#"{"a\"b":"},\"a\":4","other":"},\"a\":4"}"#);
+    t.store().set("a\"b", "[1,2]").unwrap();
+    assert_eq!(t.saved(), r#"{"a\"b":[1,2],"other":"},\"a\":4"}"#);
+}
+
+#[test]
+fn insertion_preserves_indentation_and_crlf() {
+    let t = Trial::new();
+    t.user("{\r\n\t\"n\": 0\r\n}\r\n");
+    t.store().set("line\n", r#""x""#).unwrap();
+    assert_eq!(t.saved(), "{\r\n\t\"n\": 0,\r\n\t\"line\\n\": \"x\"\r\n}\r\n");
+}
+
+#[test]
+fn failed_parse_never_clobbers_an_existing_file() {
+    let t = Trial::new();
+    for original in ["", "[1]", "{", "{} {}"] {
+        t.user(original);
+        assert!(t.store().set("x", "0").is_err());
+        assert_eq!(t.saved(), original);
+    }
+}
+
+#[test]
+fn value_cannot_inject_a_second_field() {
+    let t = Trial::new();
+    t.user("{}");
+    assert!(t.store().set("k", "42,\"h\":1").is_err());
+    assert_eq!(t.saved(), "{}");
+}
+
+#[test]
+fn mode_and_lock_are_preserved_on_replacement() {
+    let t = Trial::new();
+    t.store().set("a", "1").unwrap();
+    let mode = || fs::metadata(t.file()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(), 0o600);
+    fs::set_permissions(t.file(), Permissions::from_mode(0o644)).unwrap();
+    let old = File::open(t.file()).unwrap();
+    t.store().set("a", "2").unwrap();
+    assert_eq!(mode(), 0o644);
+    let mut text = String::new();
+    (&old).read_to_string(&mut text).unwrap();
+    assert_eq!(parsed(&text).root().get("a").unwrap().unsigned(), Some(1));
+    assert_eq!(fs::read_dir(t.file().parent().unwrap()).unwrap().count(), 2);
+}
+
+#[test]
+fn reload_under_lock_preserves_later_edits() {
+    let t = Trial::new();
+    t.user("{}");
+    let store = t.store();
+    let _snapshot = store.load();
+    t.user(r#"{"new":1}"#);
+    store.set("other", "2").unwrap();
+    assert_eq!(parsed(&t.saved()).root().get("new").unwrap().unsigned(), Some(1));
+}
+
+#[test]
+fn linked_dotfile_writes_preserve_the_link_and_reject_lock_symlinks() {
+    let t = Trial::new();
+    t.write("user/target", "{}");
+    let target = t.0.join("user/target");
+    symlink(&target, t.file()).unwrap();
+    t.store().set("k", "1").unwrap();
+    assert!(t.file().is_symlink());
+    assert_eq!(t.load().settings.root().get("k").unwrap().unsigned(), Some(1));
+    fs::hard_link(&target, t.0.join("user/copy")).unwrap();
+    assert!(t.load().diagnostics.is_empty());
+    let other = Trial::new();
+    fs::create_dir(other.0.join("user")).unwrap();
+    symlink(&target, other.0.join("user/settings.json.lock")).unwrap();
+    assert!(other.store().set("k", "2").is_err());
+    assert_eq!(fs::read_to_string(target).unwrap(), t.saved());
+}
+
+#[test]
+fn project_links_stay_within_root() {
+    let t = Trial::new();
+    t.write("elsewhere/settings.json", r#"{"theme":true}"#);
+    symlink(t.0.join("elsewhere"), t.0.join(".codedive")).unwrap();
+    assert_eq!(t.load().settings.root().get("theme").unwrap().boolean(), Some(true));
+    let other = Trial::new();
+    other.user(r#"{"theme":"outside"}"#);
+    let link = t.0.join("elsewhere/settings.json");
+    fs::remove_file(&link).unwrap();
+    t.write("inside.json", r#"{"theme":"inside"}"#);
+    symlink(t.0.join("inside.json"), &link).unwrap();
+    assert_eq!(t.load().settings.root().get("theme").unwrap().text().unwrap(), "inside");
+    fs::remove_file(&link).unwrap();
+    symlink(other.file(), link).unwrap();
+    assert!(t.load().settings.root().is_empty());
+    assert_eq!(t.load().diagnostics[0].issue, Issue::Unreadable);
+}
+
+#[test]
+fn simultaneous_writers_recover_stale_directories_without_lost_updates() {
+    use std::time::{Duration, SystemTime};
+    for round in 0..8 {
+        let t = Trial::new();
+        t.user("{}");
+        let lock = t.0.join("user/settings.json.lock");
+        fs::create_dir(&lock).unwrap();
+        let old = SystemTime::now().checked_sub(Duration::from_secs(30)).unwrap();
+        File::open(&lock).unwrap().set_modified(old).unwrap();
+        let gate = Arc::new(Barrier::new(12));
+        let mut writers = Vec::new();
+        for i in 0..12 {
+            let store = t.store();
+            let ready = gate.clone();
+            writers.push(thread::spawn(move || {
+                ready.wait();
+                store.set(&format!("writer-{i}"), &i.to_string())
+            }));
+        }
+        let results: Vec<_> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        for (i, result) in results.into_iter().enumerate() {
+            assert!(result.is_ok(), "round {round} writer {i}: {result:?}");
+        }
+        assert!(lock.is_file());
+        let saved = parsed(&t.saved());
+        assert_eq!(saved.root().len(), 12);
+        for i in 0..12 {
+            assert_eq!(saved.root().get(&format!("writer-{i}")).unwrap().unsigned(), Some(i));
+        }
+    }
+}
+
+#[test]
+fn distinct_thread_writers_lose_nothing() {
+    let t = Trial::new();
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let store = t.store();
+        let gate = barrier.clone();
+        handles.push(thread::spawn(move || {
+            gate.wait();
+            for j in 0..5 {
+                store.set(&format!("w{}-{}", i, j), "true").unwrap();
+            }
+        }));
+    }
+    for handle in handles { let _ = handle.join(); }
+    let s = t.load();
+    assert!(s.diagnostics.is_empty());
+    assert_eq!(s.settings.root().len(), 40);
+    for i in 0..8 {
+        for j in 0..5 {
+            assert_eq!(s.settings.root().get(&format!("w{}-{}", i, j)).unwrap().boolean(), Some(true));
+        }
+    }
+}
+
+fn catalog() -> Catalog {
+    let a = Model::new("p", "first", APIS[0]).unwrap();
+    let mut b = Model::new("q", "second", APIS[4]).unwrap();
+    b.reasoning = true;
+    for level in ["xhigh", "max"] { b.thinking_level_map.insert(level.into(), Some(level.into())); }
+    b.images = true;
+    b.name = "The alternative".to_string();
+    Catalog::new(vec![b, a]).unwrap()
+}
+
+#[test]
+fn every_wire_api_round_trips_through_custom_models() {
+    let names = ["openai-completions", "openai-responses", "azure-openai-responses",
+        "openai-codex-responses", "anthropic-messages", "google-generative-ai",
+        "google-vertex", "mistral-conversations", "bedrock-converse-stream"];
+    for api in names {
+        let json = r#"{"providers":{"test":{"api":"API","models":[{"id":"id"}]}}}"#
+            .replace("API", api);
+        let c = catalog().with_custom(&parsed(&json)).unwrap();
+        assert_eq!(c.resolve("test/id").unwrap().api, api);
+    }
+}
+
+#[test]
+fn provider_and_model_overrides_do_not_replace_unrelated_metadata() {
+    let c = catalog().with_custom(&parsed(r#"{"providers":{"q":{
+        "api":"openai-responses","baseUrl":"https://example.invalid/api",
+        "modelOverrides":{"second":{"maxTokens":2048,"name":"New","input":["text"]}}
+    }}}"#)).unwrap();
+    let m = c.resolve("q/second").unwrap();
+    assert_eq!(m.name, "New");
+    assert_eq!(m.api, "anthropic-messages");
+    assert_eq!(m.base_url, "https://example.invalid/api");
+    assert_eq!(m.max_tokens, 2048);
+    assert!(m.reasoning && !m.images);
+    assert_eq!(c.resolve("first").unwrap().api, "openai-completions");
+}
+
+#[test]
+fn per_model_api_wins_and_input_metadata_is_kept() {
+    let c = catalog().with_custom(&parsed(r#"{"providers":{"extra":{
+        "api":"google-vertex","baseUrl":"https://example.invalid","models":[{
+        "id":"m","api":"google-generative-ai","baseUrl":"https://example.invalid/new",
+        "contextWindow":250000,"input":["text","image"],"reasoning":true}]
+    }}}"#)).unwrap();
+    let m = c.resolve("extra/m").unwrap();
+    assert_eq!(m.api, "google-generative-ai");
+    assert_eq!(m.base_url, "https://example.invalid/new");
+    assert_eq!(m.context, 250000);
+    assert!(m.images && m.reasoning);
+}
+
+#[test]
+fn overrides_apply_to_new_and_replaced_models_after_insertion() {
+    let c = catalog().with_custom(&parsed(r#"{"providers":{"p":{
+        "models":[{"id":"new"},{"id":"first","maxTokens":20,"input":["text"],"reasoning":false}],
+        "modelOverrides":{
+            "new":{"maxTokens":500,"reasoning":true},
+            "first":{"maxTokens":600,"reasoning":true,"input":["image","video"]}
+        }
+    }}}"#)).unwrap();
+    let choice = c.choice(&parsed(r#"{"defaultProvider":"p","defaultModel":"new","defaultThinkingLevel":"high"}"#)).unwrap();
+    assert_eq!(choice.model.max_tokens, 500);
+    assert!(choice.model.reasoning);
+    assert_eq!(choice.effort, "high");
+    let first = c.resolve("p/first").unwrap();
+    assert_eq!(first.max_tokens, 600);
+    assert!(first.reasoning && first.images && first.video);
+}
+
+#[test]
+fn replacement_inherits_limits_and_keeps_one_identity() {
+    let custom = parsed(r#"{"providers":{"p":{"modelOverrides":{"first":{"maxTokens":500}},
+        "models":[{"id":"first","name":"Renamed"}]}}}"#);
+    let c = catalog().with_custom(&custom).unwrap();
+    assert_eq!(c.models().count(), 2);
+    let m = c.resolve("FIRST").unwrap();
+    assert_eq!(m.name, "Renamed");
+    assert_eq!(m.max_tokens, 500);
+}
+
+#[test]
+fn empty_api_and_missing_id_rejected() {
+    assert!(Model::new("p", "x", "custom").is_ok());
+    let c = catalog();
+    for bad in [r#"{"api":""}"#, r#"{"models":[{}]}"#,
+        r#"{"models":[{"id":"x","api":0}]}"#, r#"{"models":"x"}"#] {
+        let json = r#"{"providers":{"p":CONFIG}}"#.replace("CONFIG", bad);
+        assert!(c.with_custom(&parsed(&json)).is_err());
+    }
+}
+
+#[test]
+fn control_characters_never_enter_model_listing() {
+    for invalid in ["", " bad", "a\nb", "\u{1b}[2J", "a\tb"] {
+        assert!(Model::new("p", invalid, APIS[0]).is_err());
+        assert!(Model::new(invalid, "m", APIS[0]).is_err());
+    }
+}
+
+#[test]
+fn malformed_limits_or_inputs_reject_the_whole_override() {
+    for bad in [r#""maxTokens":0"#, r#""contextWindow":-1"#, r#""input":["unknown"]"#,
+        r#""reasoning":2"#, r#""input":true"#] {
+        let j = r#"{"providers":{"p":{"models":[{"id":"m"},{"id":"n",BAD}]}}}"#
+            .replace("BAD", bad);
+        assert!(catalog().with_custom(&parsed(&j)).is_err());
+    }
+}
+
+#[test]
+fn trusted_custom_catalog_loads_but_project_catalog_is_ignored() {
+    let t = Trial::new();
+    t.write("user/models.json", r#"{"providers":{"p":{"models":[{"id":"trusted"}]}}}"#);
+    t.write(".codedive/models.json", r#"{"providers":{"p":{"models":[{"id":"bad"}]}}}"#);
+    let mut issues = Vec::new();
+    let c = t.store().catalog(&catalog(), &mut issues);
+    assert!(issues.is_empty());
+    assert!(c.resolve("trusted").is_some());
+    assert!(c.resolve("bad").is_none());
+}
+
+#[test]
+fn bad_models_leave_original_catalog_and_report_location() {
+    let t = Trial::new();
+    let mut issues = Vec::new();
+    t.write("user/models.json", "{\n !");
+    assert_eq!(t.store().catalog(&catalog(), &mut issues).models().count(), 2);
+    assert_eq!(issues[0].path, t.0.join("user/models.json"));
+    assert_eq!((issues[0].line, issues[0].column), (2, 2));
+    t.write("user/models.json", r#"{"providers":false}"#);
+    assert_eq!(t.store().catalog(&catalog(), &mut issues).models().count(), 2);
+    assert_eq!(issues[1].issue, Issue::InvalidModels);
+}
+
+#[test]
+fn exact_provider_and_bare_id_are_case_insensitive() {
+    let c = catalog();
+    assert_eq!(c.resolve("  Q / Second  ").unwrap().reference(), "q/second");
+    assert_eq!(c.resolve("SECOND").unwrap().reference(), "q/second");
+    assert!(c.resolve(" ").is_none());
+}
+
+#[test]
+fn slash_in_bare_id_and_ambiguous_ids() {
+    let c = Catalog::new(vec![
+        Model::new("a", "org/m", APIS[0]).unwrap(),
+        Model::new("b", "m", APIS[4]).unwrap(),
+        Model::new("c", "m", APIS[2]).unwrap(),
+    ]).unwrap();
+    assert_eq!(c.resolve("org/m").unwrap().reference(), "a/org/m");
+    assert!(c.resolve("m").is_none());
+    assert_eq!(c.resolve("b/m").unwrap().api, APIS[4]);
+}
+
+#[test]
+fn fuzzy_display_name_is_scoped_to_provider() {
+    let c = catalog();
+    assert_eq!(c.resolve("ALTern").unwrap().reference(), "q/second");
+    assert_eq!(c.resolve("q/sec").unwrap().id, "second");
+    assert!(c.resolve("p/sec").is_none());
+}
+
+#[test]
+fn alias_before_latest_dated_variant_unless_exact() {
+    let mut models = vec![
+        Model::new("p", "test-20250101", APIS[0]).unwrap(),
+        Model::new("p", "test-20260101", APIS[0]).unwrap(),
+    ];
+    assert_eq!(Catalog::new(models.clone()).unwrap().resolve("test").unwrap().id, "test-20260101");
+    models.push(Model::new("p", "test-a", APIS[0]).unwrap());
+    let c = Catalog::new(models).unwrap();
+    assert_eq!(c.resolve("test").unwrap().id, "test-a");
+    assert_eq!(c.resolve("test-20250101").unwrap().id, "test-20250101");
+}
+
+#[test]
+fn table_is_padded_sorted_and_stable() {
+    assert_eq!(catalog().list(), concat!(
+        "provider  model   context  max-out  thinking  images\n",
+        "p         first   128K     16.4K    no        no    \n",
+        "q         second  128K     16.4K    yes       yes   \n"));
+}
+
+#[test]
+fn table_token_counts_and_unicode_width() {
+    let mut a = Model::new("π", "m", APIS[1]).unwrap();
+    a.context = 1_000_000;
+    a.max_tokens = 999;
+    let mut b = Model::new("β", "n", APIS[1]).unwrap();
+    b.context = 1_200_000;
+    b.max_tokens = 163_840;
+    let table = Catalog::new(vec![a, b]).unwrap().list();
+    assert!(table.contains("π         m      1M       999"));
+    assert!(table.contains("1.2M     163.8K"));
+}
+
+#[test]
+fn no_models_has_no_choice() {
+    let c = Catalog::new(Vec::new()).unwrap();
+    assert!(c.choice(&parsed("{}")).is_none());
+    assert_eq!(c.list(), "No models available.\n");
+}
+
+#[test]
+fn one_selection_two_requests_separated_by_reopen() {
+    let t = Trial::new();
+    let c = catalog();
+    t.user(r#"{"unknown":{"preserved":1}}"#);
+    let store = t.store();
+    store.command(&c, "/model", "q/second").unwrap();
+    store.command(&c, "/effort", "xhigh").unwrap();
+    store.command(&c, "/tier", "flex").unwrap();
+    let first = c.choice(&store.load().settings).unwrap();
+    drop(store);
+    let resumed = t.choice(&catalog());
+    for request in [first, resumed] {
+        assert_eq!(request.model.reference(), "q/second");
+        assert_eq!(request.effort, "xhigh");
+        assert_eq!(request.tier, "flex");
+        assert!(!request.fast());
+    }
+    assert!(t.saved().contains(r#""unknown":{"preserved":1}"#));
+}
+
+#[test]
+fn ctrl_l_selection_and_model_share_history() {
+    let t = Trial::new();
+    let c = catalog();
+    t.store().select(&c, "q/second").unwrap();
+    t.store().command(&c, "/model", "FIRST").unwrap();
+    t.store().select(&c, "q/second").unwrap();
+    let s = t.load();
+    assert_eq!(s.settings.root().get("recentModels").unwrap().raw(), r#"["q/second","p/first"]"#);
+    assert_eq!(t.choice(&c).model.id, "second");
+}
+
+#[test]
+fn recent_selection_is_bounded() {
+    let t = Trial::new();
+    let recent: Vec<_> = (0..30).map(|i| quote(&i.to_string())).collect();
+    t.user(&format!("{{\"recentModels\":[{}]}}", recent.join(",")));
+    t.store().select(&catalog(), "q/second").unwrap();
+    assert_eq!(t.load().settings.root().get("recentModels").unwrap().len(), 20);
+}
+
+#[test]
+fn each_effort_round_trips_and_off_is_explicit() {
+    let t = Trial::new();
+    let c = catalog();
+    t.store().select(&c, "second").unwrap();
+    assert_eq!(t.choice(&c).effort, "medium");
+    for effort in ["minimal", "low", "medium", "high", "xhigh", "max", "off"] {
+        t.store().command(&c, "/effort", effort).unwrap();
+        assert_eq!(t.choice(&c).effort, effort);
+    }
+}
+
+#[test]
+fn non_reasoning_selection_does_not_erase_the_stored_effort() {
+    let t = Trial::new();
+    let c = catalog();
+    t.store().select(&c, "first").unwrap();
+    t.store().command(&c, "/effort", "high").unwrap();
+    assert_eq!(t.choice(&c).effort, "off");
+    t.store().select(&c, "second").unwrap();
+    assert_eq!(t.choice(&c).effort, "high");
+}
+
+#[test]
+fn tier_and_fast_are_one_setting() {
+    let t = Trial::new();
+    let c = catalog();
+    for tier in ["auto", "default", "flex", "priority"] {
+        t.store().command(&c, "/tier", tier).unwrap();
+        assert_eq!(t.choice(&c).tier, tier);
+        assert_eq!(t.choice(&c).fast(), tier == "priority");
+    }
+    for (arg, enabled) in [("", false), ("", true), ("off", false), ("true", true)] {
+        t.store().command(&c, "/fast", arg).unwrap();
+        assert_eq!(t.choice(&c).fast(), enabled);
+    }
+    assert_eq!(t.load().settings.root().len(), 1);
+}
+
+#[test]
+fn invalid_commands_do_not_mutate_preferences() {
+    let t = Trial::new();
+    let c = catalog();
+    t.user(r#"{"foo":42}"#);
+    for (cmd, arg) in [("/tier", "urgent"), ("/effort", "turbo"), ("/model", "missing"),
+        ("/fast", "maybe"), ("/other", "first")] {
+        assert!(t.store().command(&c, cmd, arg).is_err());
+    }
+    assert_eq!(t.saved(), r#"{"foo":42}"#);
+}
+
+#[test]
+fn project_model_and_effort_take_precedence_but_are_never_copied_to_user() {
+    let t = Trial::new();
+    t.project(r#"{"defaultProvider":"q","defaultModel":"second","defaultThinkingLevel":"low"}"#);
+    t.store().command(&catalog(), "/fast", "on").unwrap();
+    assert_eq!(t.choice(&catalog()).effort, "low");
+    assert!(t.choice(&catalog()).fast());
+    assert_eq!(parsed(&t.saved()).root().len(), 1);
+}
+
+#[test]
+fn new_object_is_inserted_verbatim_including_null_children() {
+    let t = Trial::new();
+    t.user(r#"{"old":2}"#);
+    t.project(r#"{"new":{"k":null},"old":{"k":null}}"#);
+    let snap = t.load();
+    for name in ["new", "old"] {
+        assert_eq!(snap.settings.root().get(name).unwrap().raw(), r#"{"k":null}"#);
+    }
+}
+
+#[test]
+fn duplicate_security_warnings_track_column_across_carriage_returns() {
+    let t = Trial::new();
+    t.project("{\r\"é\":1,\"packages\":[],\r\n  \"packages\":false,\n\"sessionDir\":0}");
+    let s = t.load();
+    let positions: Vec<_> = s.diagnostics.iter().map(|d| (d.line, d.column)).collect();
+    assert_eq!(positions, vec![(2, 7), (3, 3), (4, 1)]);
+    assert_eq!(s.settings.raw(), r#"{"é":1}"#);
+}
+
+#[test]
+fn siblings_never_inherit_another_models_endpoint_or_wire_api() {
+    let a = r#"{"id":"a","baseUrl":"https://other.invalid","api":"google-vertex"}"#;
+    let b = r#"{"id":"b"}"#;
+    for pair in [[a, b], [b, a]] {
+        let j = r#"{"providers":{"r":{"baseUrl":"https://base.invalid",
+            "api":"openai-responses","models":[ITEMS]}}}"#.replace("ITEMS", &pair.join(","));
+        let c = catalog().with_custom(&parsed(&j)).unwrap();
+        assert_eq!(c.resolve("r/b").unwrap().base_url, "https://base.invalid");
+        assert_eq!(c.resolve("r/b").unwrap().api, "openai-responses");
+        assert_eq!(c.resolve("r/a").unwrap().base_url, "https://other.invalid");
+    }
+    let j = r#"{"providers":{"r":{"models":[ITEMS]}}}"#.replace("ITEMS", &[a, b].join(","));
+    assert!(catalog().with_custom(&parsed(&j)).is_err());
+}
+
+#[test]
+fn maximum_supported_nesting_merges_on_the_native_stack() {
+    let t = Trial::new();
+    let prefix = r#"{"x":"#.repeat(codedive_json::MAX_DEPTH);
+    let suffix = "}".repeat(codedive_json::MAX_DEPTH);
+    t.user(&format!("{}1{}", prefix, suffix));
+    let project = format!("{}2{}", prefix, suffix);
+    t.project(&project);
+    assert_eq!(t.load().settings.raw(), project);
+}
+
+#[test]
+fn simultaneous_fast_toggles_read_the_locked_value() {
+    let t = Trial::new();
+    let gate = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let store = t.store();
+        let gate = gate.clone();
+        handles.push(thread::spawn(move || {
+            let c = catalog();
+            gate.wait();
+            store.command(&c, "/fast", "").unwrap();
+        }));
+    }
+    for handle in handles { let _ = handle.join(); }
+    let s = t.load();
+    assert_eq!(s.settings.root().get("defaultServiceTier").unwrap().raw(), r#""default""#);
+}
+
+#[test]
+fn project_selection_does_not_leak_into_recent_history() {
+    let t = Trial::new();
+    t.project(r#"{"recentModels":["q/private"],"shellPath":"bad"}"#);
+    t.store().select(&catalog(), "first").unwrap();
+    let saved = parsed(&t.saved());
+    assert_eq!(saved.root().get("recentModels").unwrap().raw(), r#"["p/first"]"#);
+    assert!(saved.root().get("shellPath").is_none());
+}
+
+#[test]
+fn a_no_op_does_not_publish_a_new_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let t = Trial::new();
+    t.user(r#"{"a":1}"#);
+    let previous = File::open(t.file()).unwrap();
+    t.store().set("a", " 1\n").unwrap();
+    assert_eq!(previous.metadata().unwrap().ino(), fs::metadata(t.file()).unwrap().ino());
+}
+
+#[test]
+fn new_value_cannot_exceed_the_combined_depth_limit() {
+    let t = Trial::new();
+    t.user("{}");
+    let value = format!("{}{}", "[".repeat(512), "]".repeat(512));
+    assert!(t.store().set("a", &value).is_err());
+    assert_eq!(t.saved(), "{}");
+}
+
+#[test]
+fn a_directory_is_not_an_empty_settings_file() {
+    let t = Trial::new();
+    fs::create_dir_all(t.file()).unwrap();
+    t.write("user/settings.json/keep", "original");
+    assert_eq!(t.load().diagnostics[0].issue, Issue::Unreadable);
+    assert!(t.store().set("x", "true").is_err());
+    assert_eq!(fs::read_to_string(t.file().join("keep")).unwrap(), "original");
+}
+
+#[test]
+fn both_files_accept_jsonc_and_updates_retain_comments() {
+    let t = Trial::new();
+    t.user("{ // hi\n \"url\":\"https://host/*\\\\*/\", \"a\":1, /* 雪 */\n}");
+    t.write("user/models.json", r#"{"providers":{/* test */"new":{"api":"custom","models":[
+        {"id":"example","input":["text","video",],"name":null,"contextWindow":null,"api":null,
+        "reasoning":null,"thinkingLevelMap":{"high":null,"xhigh":"deep","max":null},},],},},}"#);
+    let mut issues = vec![];
+    let c = t.store().catalog(&catalog(), &mut issues);
+    assert!(issues.is_empty() && t.load().diagnostics.is_empty());
+    let m = c.resolve("new/example").unwrap();
+    assert_eq!(m.api, "custom");
+    assert!(m.video && !m.images);
+    t.store().select(&c, "new/example").unwrap();
+    for effort in ["high", "max"] {
+        t.store().command(&c, "/effort", effort).unwrap();
+        assert_eq!(t.choice(&c).effort, "xhigh");
+    }
+    t.store().set("a", "2").unwrap();
+    assert!(t.saved().contains("// hi") && t.saved().contains("/* 雪 */"));
+    assert_eq!(t.load().settings.root().get("url").unwrap().text().unwrap(), "https://host/*\\*/");
+    for invalid in ["{,}", "{\"a\":1,,}", "{\"k\":[,]}", "{\"a\":1/*", "{\"x\":tr/**/ue}"] {
+        t.user(invalid);
+        assert_eq!(t.load().diagnostics[0].issue, Issue::InvalidJson);
+        assert!(t.store().set("ok", "true").is_err());
+        assert_eq!(t.saved(), invalid);
+    }
+}
+
+#[test]
+fn project_cannot_relax_global_limits_or_opt_in() {
+    let t = Trial::new();
+    t.user(r#"{"allowedModels":["x"],"rlmMaxDepth":2,"images":{"blockImages":true},"telemetry":false}"#);
+    for images in [r#"{"blockImages":false,"other":true}"#, "false", "[]"] {
+        t.project(&r#"{"allowed\u004dodels":["y"],"rlmMaxDepth":9,"images":IMAGES,
+            "telemetry":{"enabled":true,"noticeShown":true}}"#.replace("IMAGES", images));
+        let s = t.load();
+        let v = s.settings.root();
+        assert_eq!(v.get("allowedModels").unwrap().raw(), r#"["x"]"#);
+        assert_eq!(v.get("rlmMaxDepth").unwrap().unsigned(), Some(2));
+        let image = v.get("images").unwrap();
+        assert_eq!(image.get("blockImages").unwrap().boolean(), Some(true));
+        if images.starts_with('{') { assert_eq!(image.get("other").unwrap().boolean(), Some(true)); }
+        let telemetry = v.get("telemetry").unwrap();
+        assert_eq!(telemetry.get("enabled").unwrap().boolean(), Some(false));
+        assert!(telemetry.get("noticeShown").is_none());
+    }
+    t.user(r#"{"telemetry":{"enabled":true,"noticeShown":true}}"#);
+    t.project(r#"{"telemetry":false,"images":{"blockImages":true}}"#);
+    let s = t.load();
+    let telemetry = s.settings.root().get("telemetry").unwrap();
+    assert_eq!(telemetry.get("enabled").unwrap().boolean(), Some(false));
+    assert_eq!(telemetry.get("noticeShown").unwrap().boolean(), Some(true));
+}
+
+#[test]
+fn migrations_precede_overlay_and_respect_modern_keys() {
+    let t = Trial::new();
+    t.user(r#"{"queueMode":"one","websockets":true,"skills":{"customDirectories":["a"],"enableSkillCommands":true},"retry":{"maxDelayMs":7}}"#);
+    t.project(r#"{"queueMode":"two","websockets":true,"transport":"sse","retry":{"maxDelayMs":1,"provider":{"maxRetryDelayMs":2}}}"#);
+    let s = t.load();
+    let v = s.settings.root();
+    assert_eq!(v.get("steeringMode").unwrap().text().unwrap(), "two");
+    assert_eq!(v.get("transport").unwrap().text().unwrap(), "sse");
+    assert_eq!(v.get("skills").unwrap().raw(), r#"["a"]"#);
+    assert_eq!(v.get("enableSkillCommands").unwrap().boolean(), Some(true));
+    assert_eq!(v.get("retry").unwrap().get("provider").unwrap().get("maxRetryDelayMs").unwrap().unsigned(), Some(2));
+}
+
+#[test]
+fn preferred_model_respects_catalog_order_and_saved_choice() {
+    let models = [("x","claude-fable-5"), ("z","first"), ("a","last"),
+        ("openai","gpt-5.4"), ("prime-inference","z-ai/glm-5.3"), ("prime-inference","PrimeIntellect/INTELLECT-4")];
+    for (n, id) in [(3,"first"), (4,"gpt-5.4"), (5,"z-ai/glm-5.3"), (6,"PrimeIntellect/INTELLECT-4")] {
+        let c = Catalog::new(models[..n].iter().map(|(p,id)| Model::new(p,id,APIS[0]).unwrap()).collect()).unwrap();
+        assert_eq!(c.choice(&parsed("{}")).unwrap().model.id, id);
+        assert_eq!(c.choice(&parsed(r#"{"defaultProvider":"x","defaultModel":"claude-fable-5"}"#)).unwrap().model.provider, "x");
+    }
+}
+
+#[test]
+fn busy_lock_times_out_and_only_an_abandoned_directory_is_removed() {
+    use std::time::{Duration, SystemTime};
+    let t = Trial::new();
+    t.user("{}");
+    let lock = t.0.join("user/settings.json.lock");
+    let old = SystemTime::now().checked_sub(Duration::from_secs(11)).unwrap();
+    fs::create_dir(&lock).unwrap();
+    File::open(&lock).unwrap().set_modified(old).unwrap();
+    t.store().set("a", "1").unwrap();
+    let held = File::open(&lock).unwrap();
+    held.lock().unwrap();
+    held.set_modified(old).unwrap();
+    assert_eq!(t.store().set("a", "2").unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(t.load().settings.root().get("a").unwrap().unsigned(), Some(1));
+    drop(held);
+    t.store().set("a", "2").unwrap();
+}
+
+#[test]
+fn live_model_priority_and_effort_map_overrides() {
+    let mut prime = Model::new("prime-inference", "live", APIS[0]).unwrap();
+    prime.reasoning = true;
+    prime.thinking_level_map.insert("medium".into(), None);
+    assert_eq!(prime.clamp_effort("medium"), "high");
+    assert_eq!(prime.clamp_effort("max"), "high");
+    let c = Catalog::new(vec![Model::new("openai", "gpt-5.4", APIS[0]).unwrap(), prime]).unwrap();
+    let c = c.with_custom(&parsed(r#"{"providers":{"prime-inference":{
+        "modelOverrides":{"live":{"thinkingLevelMap":{"max":"deep"}}},
+        "models":[{"id":"live","reasoning":true,"thinkingLevelMap":null}]}}}"#)).unwrap();
+    assert_eq!(c.choice(&parsed("{}")).unwrap().model.id, "gpt-5.4");
+    let selected = c.choice_with_live(&parsed("{}"), &["prime-inference/absent","prime-inference/live"]).unwrap();
+    assert_eq!(selected.model.id, "live");
+    assert_eq!(selected.effort, "high");
+    assert_eq!(selected.model.clamp_effort("max"), "max");
+}
