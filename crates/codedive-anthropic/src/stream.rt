@@ -10,6 +10,7 @@ use super::{
 };
 use codedive_json::{Kind, Value};
 use codedive_message::SessionRow;
+use std::collections::BTreeSet;
 
 const EVENTS: [&str; 7] = [
     "message_start",
@@ -35,6 +36,14 @@ pub enum Delta {
     Done,
 }
 
+struct Open {
+    // The provider's number. Skipped blocks use up numbers too.
+    at: u64,
+    block: Block,
+    high: Option<(&'static str, u16)>,
+    stopped: bool,
+}
+
 pub struct Stream<'a> {
     decoder: Decoder<'a>,
     line: Vec<u8>,
@@ -42,10 +51,9 @@ pub struct Stream<'a> {
     event: Option<String>,
     data: String,
     message: Option<MessageState>,
-    active: Option<Block>,
-    // The provider's number of the active block. Skipped blocks use up numbers too.
-    at: Option<u64>,
-    high: Option<(&'static str, u16)>,
+    // In the order of their start. llama.cpp stops all of its blocks at the end.
+    open: Vec<Open>,
+    started: BTreeSet<u64>,
     reason: Option<String>,
     completed: Option<SessionRow>,
     failure: Option<Error>,
@@ -60,9 +68,8 @@ impl<'a> Stream<'a> {
             event: None,
             data: String::new(),
             message: None,
-            active: None,
-            at: None,
-            high: None,
+            open: Vec::new(),
+            started: BTreeSet::new(),
             reason: None,
             completed: None,
             failure: None,
@@ -149,7 +156,7 @@ impl<'a> Stream<'a> {
         }
 
         if kind == "message_stop" {
-            if self.active.is_some() {
+            if !self.open.is_empty() {
                 return Err(Error::Invalid("unfinished block"));
             }
             let reason = self.reason.as_deref().ok_or(Error::Invalid("early message_stop"))?;
@@ -160,18 +167,19 @@ impl<'a> Stream<'a> {
             return Ok(());
         }
         let message = self.message.as_mut().ok_or(Error::Invalid("missing message_start"))?;
-        let index = message.blocks.len();
         let at = v.get("index").and_then(|n| n.unsigned());
-        if kind.starts_with("content_block_") {
-            let same = kind == "content_block_start" || at == self.at;
-            if self.reason.is_some() || at.is_none() || !same {
-                return Err(Error::Invalid("block index or order"));
-            }
+        let known = self.open.iter().position(|open| Some(open.at) == at && !open.stopped);
+        if self.reason.is_some() && kind.starts_with("content_block_") {
+            return Err(Error::Invalid("block after stop reason"));
         }
+        // The place in the final row, where skipped blocks are missing.
+        let before = &self.open[..known.unwrap_or(self.open.len())];
+        let index = message.blocks.len() + before.iter().filter(|open| !matches!(open.block, Block::Skipped)).count();
         match kind.as_str() {
             "content_block_start" => {
-                if self.active.is_some() {
-                    return Err(Error::Invalid("overlapping blocks"));
+                let at = at.ok_or(Error::Invalid("block index or order"))?;
+                if !self.started.insert(at) {
+                    return Err(Error::Invalid("duplicate block index"));
                 }
                 let block = self.decoder.block(object(v, "content_block")?, &envelope, true)?;
                 match &block {
@@ -183,37 +191,42 @@ impl<'a> Stream<'a> {
                         }
                     }
                     Block::Redacted(data) => out.push(Delta::Redacted(index, data.clone())),
-                    Block::Tool { id, label, initial, .. } => {
+                    Block::Tool { id, label, .. } => {
                         out.push(Delta::ToolStart { index, id: id.clone(), name: label.clone() });
-                        if !initial.is_empty() {
-                            out.push(Delta::InputJson(index, initial.clone()));
-                        }
                     }
                     Block::Skipped => {}
                 }
-                self.active = Some(block);
-                self.at = at;
+                self.open.push(Open { at, block, high: None, stopped: false });
             }
             "content_block_delta" => {
-                let block = self.active.as_mut().ok_or(Error::Invalid("delta without block"))?;
-                if let Block::Tool { damaged, .. } = block {
+                let open = known.and_then(|n| self.open.get_mut(n)).ok_or(Error::Invalid("delta without block"))?;
+                let delta = append(&mut open.block, index, object(v, "delta")?, &mut open.high)?;
+                if let Block::Tool { damaged, .. } = &mut open.block {
                     *damaged |= envelope.recovered();
                 }
-                out.extend(append(block, index, object(v, "delta")?, &mut self.high)?);
+                out.extend(delta);
             }
             "content_block_stop" => {
-                if self.high.is_some() {
+                let open = known.and_then(|n| self.open.get_mut(n)).ok_or(Error::Invalid("stop without block"))?;
+                if open.high.is_some() {
                     return Err(Error::Invalid("unfinished UTF-16 pair"));
                 }
-                let block = self.active.take().ok_or(Error::Invalid("stop without block"))?;
-                let skipped = matches!(block, Block::Skipped);
-                message.add(block)?;
-                if !skipped {
+                open.stopped = true;
+                // Only now do we know that no argument delta replaced the start value.
+                if let Block::Tool { initial, .. } = &open.block {
+                    if !initial.is_empty() {
+                        out.push(Delta::InputJson(index, initial.clone()));
+                    }
+                }
+                if !matches!(open.block, Block::Skipped) {
                     out.push(Delta::BlockStop(index));
+                }
+                while self.open.first().is_some_and(|open| open.stopped) {
+                    message.add(self.open.remove(0).block)?;
                 }
             }
             "message_delta" => {
-                if self.active.is_some() {
+                if !self.open.is_empty() {
                     return Err(Error::Invalid("unfinished block"));
                 }
                 let delta = object(v, "delta")?;
@@ -308,8 +321,13 @@ fn append(
             sig.push_str(&part);
             Ok(Some(Delta::Signature(index, part)))
         }
-        (Block::Tool { partial, .. }, "input_json_delta") => {
+        (Block::Tool { initial, partial, damaged, .. }, "input_json_delta") => {
             let part = fragment(value, "partial_json", high)?;
+            // Keep the original evidence from a malformed start, even if a valid delta follows.
+            if *damaged && !initial.is_empty() {
+                return Ok(None);
+            }
+            initial.clear();
             partial.push_str(&part);
             Ok(Some(Delta::InputJson(index, part)))
         }

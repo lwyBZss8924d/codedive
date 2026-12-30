@@ -488,6 +488,75 @@ fn new_empty_and_extra_parts_do_not_cost_the_answer() {
     assert_eq!(m.value().get("usageKnown").unwrap().boolean(), Some(false));
 }
 
+/// llama.cpp starts a call without input, leaves every block open and stops all of them at the end.
+fn side_by_side() -> String {
+    let (mut wire, mut stops) = (String::new(), String::new());
+    for event in RECORDED.split_inclusive("\n\n") {
+        if event.starts_with("event: content_block_stop") {
+            stops.push_str(event);
+        } else {
+            if event.starts_with("event: message_delta") {
+                wire.push_str(&stops);
+            }
+            wire.push_str(event);
+        }
+    }
+    wire.replace(r#","input":{}"#, "")
+}
+
+#[test]
+fn blocks_can_stay_open_side_by_side() {
+    let expected = run(RECORDED.as_bytes()).unwrap();
+    let wire = side_by_side();
+    let half = |part: &str| wire.find(part).unwrap();
+    let (first, second) = (half("event: content_block_stop"), half("event: message_delta"));
+    let mut backwards: Vec<&str> = wire[first..second].split_inclusive("\n\n").collect();
+    backwards.reverse();
+    let low = "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\udf31\"}}\n\n";
+    for wire in [
+        wire.clone(),
+        format!("{}{}{}", &wire[..first], backwards.concat(), &wire[second..]),
+        // One character in two halves, with a piece of the call between them.
+        format!("{}{}{}", wire[..first].replace("🌱", r#"\ud83c"#), low, &wire[first..]),
+    ] {
+        assert_eq!(run(wire.as_bytes()).unwrap().raw(), expected.raw());
+    }
+    let target = model();
+    let events = Decoder::new(&target, 1).stream().push(wire.as_bytes()).unwrap();
+    assert!(events.iter().any(|event| matches!(event, Delta::InputJson(3, _))));
+    assert!(events.contains(&Delta::BlockStop(3)));
+    let twice = wire.replace(r#""index":1,"content_block":"#, r#""index":0,"content_block":"#);
+    assert!(run(twice.as_bytes()).is_err());
+    let reused = RECORDED.replace(r#""index":1"#, r#""index":0"#);
+    assert!(run(reused.as_bytes()).is_err());
+}
+
+#[test]
+fn the_deltas_of_a_call_replace_the_input_of_its_start() {
+    let expected = run(RECORDED.as_bytes()).unwrap();
+    for start in [r#""input":null"#, r#""input":"""#, r#""input":{"other":1}"#] {
+        let target = model();
+        let mut stream = Decoder::new(&target, 123).stream();
+        let events = stream.push(RECORDED.replace(r#""input":{}"#, start).as_bytes()).unwrap();
+        let mut emitted = String::new();
+        for event in events {
+            if let Delta::InputJson(3, part) = event { emitted.push_str(&part); }
+        }
+        assert_eq!(emitted, arguments(&expected, 3).raw());
+        assert_eq!(stream.finish().unwrap().raw(), expected.raw());
+        let cut = input_event("", "max_tokens").replace(r#""input":{}"#, start);
+        assert_invalid(&run(cut.as_bytes()).unwrap(), "", &StopReason::Length);
+        let bad = input_event("{}", "tool_use").replace(r#""input":{}"#, start)
+            .replace(r#""partial_json":"{}""#, "\"partial_json\":\"\t{}\"");
+        assert_invalid(&run(bad.as_bytes()).unwrap(), "\t{}", &StopReason::ToolUse);
+    }
+    let wire = side_by_side();
+    let delta = wire.find("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3").unwrap();
+    let rest = delta + wire[delta..].find("\n\n").unwrap() + 2;
+    let row = run(format!("{}{}", &wire[..delta], &wire[rest..]).as_bytes()).unwrap();
+    assert_eq!(arguments(&row, 3).raw(), "{}");
+}
+
 #[test]
 fn truncated_and_empty_streams_cannot_publish_a_message() {
     for end in [0, 23, RECORDED.find("event: message_stop").unwrap()] {

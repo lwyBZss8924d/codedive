@@ -35,13 +35,16 @@ The codec refuses the token of a personal Claude plan. The provider allows it
 
 The stream reader skips event, block and delta types it does not know, as the
 [streaming guide](https://platform.claude.com/docs/en/build-with-claude/streaming)
-asks. Nothing after `message_stop` changes the answer.
+asks. Nothing after `message_stop` changes the answer. Concurrent blocks from
+llama.cpp keep their start order even when they close in reverse order.
 
 Tool input must be one complete JSON object. The decoder parses accumulated
 argument text strictly. For malformed input the call's only argument is
 `INVALID_JSON`, containing the original text. Never run a marked call. Send the
 text back in an error result. A final call cut off before its first argument
-has an empty marker string. A completed argumentless call uses `{}`.
+has an empty marker string. A completed argumentless call uses `{}`. A streamed
+call may omit its initial input. Argument deltas replace a valid initial input.
+If no deltas arrive, the decoder emits that input just before the block closes.
 
 For compatibility, the decoder can still recover text from an envelope with
 stray backslashes or raw control characters. It marks every tool call in a
