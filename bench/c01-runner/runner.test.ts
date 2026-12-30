@@ -35,6 +35,9 @@ const runner = join(import.meta.dir, "cli.ts");
 const scorer = join(import.meta.dir, "../c01-scorer/cli.ts");
 for (const dir of ["prime", "codedive", "project/src"]) mkdirSync(join(fixtures, dir), { recursive: true });
 writeFileSync(join(fixtures, "project/src/path.txt"), "fixture");
+// Even a real filename can coincide with the edited prompt.
+for (const name of ["README.md", "pre@vious question", "pre@_vious question", "pre@█vious question"])
+  writeFileSync(join(fixtures, "project", name), "fixture");
 writeFileSync(bundle, brotliDecompressSync(Buffer.from(catalogFixture(), "base64")));
 
 // Compile once so the 1,848 real launches measure a small client without interpreter startup.
@@ -260,8 +263,8 @@ int main(int argc, char **argv) {
     delay = atoi(argv[1]);
     fault = argv[2];
     scenario = getenv("C01_SCENARIO");
-    // Cold includes process startup. A shorter delay suffices for warm actions.
-    if (!IS("cold") && delay > 16000) delay = 16000;
+    // Leave room for PTY scheduling on two CPUs while keeping warm actions shorter than cold startup.
+    if (!IS("cold") && delay > 32000) delay = 32000;
     assert(strlen(getenv("C01_SOCKET")) < sizeof addr.sun_path);
     strcpy(addr.sun_path, getenv("C01_SOCKET"));
     if (!getenv("C01_CLIENT")) daemon_loop(argv[3]);
@@ -374,10 +377,16 @@ int main(int argc, char **argv) {
         if (delay) usleep(delay);
         frame(ready);
     } else if (IS("tui")) {
-        if (FAULT("previous") || FAULT("previous-near") || !strncmp(fault, "echo", 4))
+        if (FAULT("echo-underscore")) frame("0 (0%)\033[2;1H› pre_vious question");
+        else if (FAULT("old-file")) frame("0 (0%)\033[2;1H› README.md");
+        else if (!strncmp(fault, "echo-up", 7)) frame("0 (0%)\033[3;1H› previous question");
+        else if (FAULT("previous") || FAULT("previous-near") || !strncmp(fault, "echo", 4) ||
+                 FAULT("menu-displaced") || FAULT("menu-ascii") || FAULT("menu-src"))
             frame("0 (0%)\033[2;1H› previous question");
         else if (FAULT("bare-prompt")) frame("0 (0%)\033[2;1H>");
-        else if (FAULT("menu-after-prompt")) frame("0 (0%)\033[2;1H›");
+        else if (FAULT("menu-after-prompt") || FAULT("menu-displaced-bare") || FAULT("menu-file-at") ||
+                 FAULT("bare-at") || FAULT("bare-cursor"))
+            frame("0 (0%)\033[2;1H›");
         else if (FAULT("bare") || FAULT("unrelated-highlight") || FAULT("highlight"))
             frame("0 (0%)\033[2;1Hsrc/");
         else frame(FAULT("stale") || FAULT("deselect") ? "0 (0%)\033[2;1H> src/" : ready);
@@ -404,10 +413,24 @@ int main(int argc, char **argv) {
         else if (FAULT("echo-middle")) fputs("\033[2;1H› previous@ question\033[3;1Hsrc/", stdout);
         else if (FAULT("echo-decorated")) fputs("\033[2;1H› previous@_ question\033[3;1Hsrc/", stdout);
         else if (FAULT("echo-hidden")) fputs("\033[2;1H› previous_ question\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-down") || FAULT("echo-underscore")) fputs("\033[2;1H\033[Lsrc/\033[3;6H\033[@@", stdout);
+        else if (FAULT("echo-up")) fputs("\033[2;1H\033[M\033[2;6H\033[@@\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-up-cursor")) fputs("\033[2;1H\033[M\033[2;6H\033[2@@_\033[3;1Hsrc/", stdout);
+        else if (FAULT("echo-before-insert")) fputs("\033[2;6H\033[2@@_\033[2;1H\033[Lsrc/", stdout);
+        else if (FAULT("echo-scroll")) fputs("\033[36;1H\n\033[1;6H\033[2@@█\033[2;1Hsrc/", stdout);
+        else if (FAULT("bare-at")) fputs("\033[2;1H\033[Lsrc/\033[3;3H@", stdout);
+        else if (FAULT("bare-cursor")) fputs("\033[2;1H\033[Lsrc/\033[3;3H@_", stdout);
+        else if (FAULT("old-file")) fputs("\033[2;1H\033[Lsrc/", stdout);
+        else if (FAULT("unlisted")) fputs("\033[2;1H› absent.md\033[3;1Hsrc/", stdout);
         else if (FAULT("bare-prompt")) fputs(" draft @ _\033[3;1Hsrc/", stdout);
         else if (FAULT("trailing-at")) fputs("\033[2;1H> draft@\033[3;1Hsrc/", stdout);
         else if (FAULT("distant")) fputs("\033[2;1H› README.md\033[33;1Hsrc/\033[34;1H› @", stdout);
         else if (FAULT("menu") || FAULT("menu-after-prompt")) fputs("\033[25;1H› README.md\033[26;1Hsrc/", stdout);
+        else if (FAULT("menu-displaced")) fputs("\033[2;1H\033[3L› README.md\033[3;1Hsrc/\033[5;11H\033[@@", stdout);
+        else if (FAULT("menu-displaced-bare")) fputs("\033[2;1H\033[3L› README.md\033[3;1Hsrc/\033[5;3H@_", stdout);
+        else if (FAULT("menu-ascii")) fputs(CLEAR "\033[2;1H> README.md\033[3;1Hsrc/", stdout);
+        else if (FAULT("menu-src")) fputs("\033[2;1H\033[3L› src/\033[3;1HREADME.md", stdout);
+        else if (FAULT("menu-file-at")) fputs("\033[2;1H\033[3L› pre@vious question\033[3;1Hsrc/\033[5;3H@", stdout);
         else if (FAULT("highlight")) fputs("\033[2;1H› src/", stdout);
         else fputs(CLEAR "\033[2;1H> src/\033[36;1HEnter", stdout);
         if (FAULT("erased")) fputs("\033[2;3H\033[4X", stdout);
@@ -798,19 +821,22 @@ for (const [scenario, fault, reason] of [
 }
 
 for (const mode of ["previous", "previous-near", "distant", "echo", "echo-cursor", "echo-middle",
-                    "echo-decorated", "echo-hidden", "bare-prompt", "trailing-at"]) {
+                    "echo-decorated", "echo-hidden", "bare-prompt", "trailing-at", "echo-down", "echo-up",
+                    "echo-up-cursor", "echo-before-insert", "echo-scroll", "echo-underscore",
+                    "bare-at", "bare-cursor", "unlisted", "old-file"]) {
   test("a bare src/ and an unrelated selection time out / " + mode, async () => {
     const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 500);
     expect(row).toMatchObject({ status: "timeout", issues: ["timeout"], catalog_cache_hit: true });
   });
 }
 
-test("a new menu or highlighting the existing bare candidate makes it actionable", async () => {
-  for (const mode of ["menu", "highlight", "menu-after-prompt"]) {
+for (const mode of ["menu", "highlight", "menu-after-prompt", "menu-displaced", "menu-displaced-bare",
+                    "menu-ascii", "menu-src", "menu-file-at"]) {
+  test("a new menu or highlighting the existing bare candidate makes it actionable / " + mode, async () => {
     const row = await runTrial(config(), "prime", client(0, mode), "tui", Bun.nanoseconds(), 3000);
     expect(row).toMatchObject({ status: "pass", issues: [] });
-  }
-});
+  });
+}
 
 test("Prime header repaint can rewrite the selected pair before the next input", async () => {
   const row = await runTrial(config(), "prime", client(0, "header"), "throughput", Bun.nanoseconds(), 5000);
@@ -920,6 +946,7 @@ const failures = [
   ["cold", "fallback", { catalog_refresh_or_fallback: true }],
   ["cold", "unproved", { catalog_cache_hit: false }],
   ["tui", "timeout", { status: "timeout" }],
+  ["tui", "echo-down", { status: "timeout" }],
   ["switch", "switch", { issues: ["wrong switch tail"] }],
   ["reconnect", "lost", { session_integrity_passed: false, issues: ["reconnect discontinuity"] }],
   ["reconnect", "duplicate", { session_integrity_passed: false, issues: ["lost job or duplicate event"] }],
@@ -999,11 +1026,12 @@ for (const [scenario, fault, expected] of failures) {
       expect(scoreObservations(control).status).toBe("scored");
     }
     const bad = structuredClone(control);
+    const timeout = "status" in expected && expected.status === "timeout";
     const row = await runTrial(config(), "prime", client(0, fault), scenario,
-      Bun.nanoseconds(), fault === "timeout" ? 500 : 10_000);
+      Bun.nanoseconds(), timeout ? 500 : 10_000);
     expect(row).toMatchObject({ status: "fail", ...expected });
     if (fault === "wrong") expect(row).toHaveProperty("verified_completions_per_client.1", 2);
-    if (fault === "timeout") expect(row).toMatchObject({ issues: ["timeout"], catalog_cache_hit: true });
+    if (timeout) expect(row).toMatchObject({ issues: ["timeout"], catalog_cache_hit: true });
     bad.blocks[0].arms[1].trials[scenarios.indexOf(scenario)] = row;
     const result = scoreObservations(bad);
     expect(result).toMatchObject({ status: "invalid", reason: "block 1.prime." + scenario + " requires status pass" });

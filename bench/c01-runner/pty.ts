@@ -770,6 +770,20 @@ function single(frame: string, marker: string) {
   if (frame.split(marker).length !== 2) throw new TrialError("missing or duplicate marker");
 }
 
+// A picker can move the prompt and reuse its row. Compare the text on either side
+// of the insertion, including terminals that paint a cursor over or after the @.
+function promptEcho(item: string, prompts: Set<string>) {
+  if (prompts.has(item)) return true;
+  for (const edit of item.matchAll(/@(?:[ \t]?[_▮\u2580-\u259f])?|[_▮\u2580-\u259f]/g)) {
+    const left = item.slice(0, edit.index);
+    const right = item.slice(edit.index + edit[0].length);
+    if (prompts.has((left + right).trim())) return true;
+    // The character after @ might already have been part of the prompt.
+    if (edit[0].length > 1 && prompts.has((left + item.slice(edit.index + 1)).trim())) return true;
+  }
+  return false;
+}
+
 function eventIds(frame: string) {
   const events = [...frame.matchAll(/\[event:([^\]]+)\]/g)].map(m => m[1]);
   if (!events.length || new Set(events).size !== events.length) throw new TrialError("lost job or duplicate event");
@@ -830,6 +844,8 @@ export async function drive(
   const issues: string[] = [];
   let elapsed: number | undefined;
   try {
+    const paths = scenario === "tui" ? readdirSync(cwd, { withFileTypes: true })
+      .map(entry => entry.name + (entry.isDirectory() ? "/" : "")) : [];
     let daemon: Bun.Subprocess | undefined;
     const live = () => {
       if (daemon && (daemon.exitCode !== null || daemon.signalCode)) throw new TrialError("daemon exited");
@@ -921,22 +937,22 @@ export async function drive(
         attached = verifyAttachments([screen]);
         const selected = /^[>›][ \t]*src\/$/m;
         const before = screen.text();
-        const beforeLines = before.split("\n");
-        const previous = new Set(beforeLines);
-        const alreadySelected = selected.test(before);
+        const prompts = new Set([...before.matchAll(/^[>›][ \t]*(.*)$/gm)].map(match => match[1]));
+        const candidates = new Set(paths.filter(path => !promptEcho(path, prompts)));
+        const alreadySelected = prompts.has("src/");
+        const alreadyListed = /^src\/$/m.test(before);
         started = now();
         await screen.send("@");
         await screen.wait(frame => {
           if (alreadySelected) return false;
           if (selected.test(frame)) return true;
-          if (previous.has("src/")) return false;
+          if (alreadyListed) return false;
           let listed = false, highlighted = false;
-          for (const [i, row] of frame.split("\n").entries()) {
+          for (const row of frame.split("\n")) {
             if (!row) listed = highlighted = false;
             if (row === "src/") listed = true;
-            // An edited prompt stays on its own row. A separate picker can use the same glyph.
-            if (/^[>›][ \t]+(?!@)\S/.test(row) && !/^[>›]/.test(beforeLines[i]) &&
-                !previous.has(row) && !/@(?:$|[_\s])/.test(row)) highlighted = true;
+            const item = /^[>›][ \t]+(?!@)(\S.*)$/.exec(row)?.[1];
+            if (item && candidates.has(item)) highlighted = true;
             if (listed && highlighted) return true;
           }
           return false;
