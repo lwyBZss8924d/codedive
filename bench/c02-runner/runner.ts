@@ -1,7 +1,7 @@
 import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
-import { closeSync, constants, fsyncSync, openSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fsyncSync, openSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { env } from "node:process";
 import { ARMS, LIMITS, validatePartialRun, validateRunManifest, type Observation, type RunManifest, type ScoreInput } from "../c02-scorer/score";
 import { cohortSha256, manifestSha256, measureThresholds, preflightHeldOut, type HeldOutEvidence } from "../c02-scorer/check";
@@ -112,21 +112,41 @@ async function readExport(path: string) {
     return readFile(path);
 }
 
+function resolveCommand(cmd: string[]): [string, ...string[]] {
+    if (!Array.isArray(cmd) || !cmd[0] || !cmd.every(arg => typeof arg === "string" && !arg.includes("\0"))) {
+        throw new Error("invalid arm command");
+    }
+    const executable = cmd[0].includes("/") ? cmd[0] : Bun.which(cmd[0]);
+    if (!executable) throw new Error("missing phase executable");
+    const path = realpathSync(executable);
+    if (!statSync(path).isFile()) throw new Error("invalid phase executable");
+    accessSync(path, constants.X_OK);
+    return [path, ...cmd.slice(1)];
+}
+
 function executionPlan(command: Command, options: Controller) {
     if (!command || typeof command !== "object") throw new Error("invalid arm command");
     const { run, prepare = options.prepare, verify = options.verify } = Array.isArray(command) ? { run: command } : command;
     if (run === undefined) throw new Error("missing run command");
-    for (const cmd of [run, prepare, verify]) {
-        if (cmd === undefined) continue;
-        if (!Array.isArray(cmd) || !cmd[0] || !cmd.every(arg => typeof arg === "string" && !arg.includes("\0"))) {
-            throw new Error("invalid arm command");
-        }
-    }
     const { graceMs = protocol.controller.graceMs, prepareTimeoutMs = protocol.controller.prepareTimeoutMs,
         verifyTimeoutMs = protocol.controller.verifyTimeoutMs } = options;
     if (![graceMs, prepareTimeoutMs, verifyTimeoutMs].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 2_147_483_647)
         || !prepareTimeoutMs || !verifyTimeoutMs) throw new Error("invalid phase timeout or grace");
-    return { run, prepare, verify, graceMs, prepareTimeoutMs, verifyTimeoutMs };
+    return { run: resolveCommand(run), prepare: prepare === undefined ? undefined : resolveCommand(prepare),
+        verify: verify === undefined ? undefined : resolveCommand(verify), graceMs, prepareTimeoutMs, verifyTimeoutMs };
+}
+
+type Plan = ReturnType<typeof executionPlan>;
+
+async function executableDigests(plans: Plan[]) {
+    const digests = new Map<string, string>();
+    for (const { prepare, run, verify } of plans) for (const cmd of [prepare, run, verify]) {
+        if (!cmd || digests.has(cmd[0])) continue;
+        const hash = new Bun.CryptoHasher("sha256");
+        for await (const chunk of Bun.file(cmd[0]).stream()) hash.update(chunk);
+        digests.set(cmd[0], hash.digest("hex"));
+    }
+    return [...digests];
 }
 
 // Shorter deadlines are for exercising the controller in isolation. Matrix runs always use LIMITS.
@@ -135,15 +155,16 @@ export async function runAttempt(relay: Relay, slot: Slot, command: Command, tim
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > LIMITS.timeMs) {
         throw new Error("invalid controller timeout");
     }
-    const plan = executionPlan(command, options);
+    return runPlannedAttempt(relay, slot, executionPlan(command, options), timeoutMs);
+}
+
+async function runPlannedAttempt(relay: Relay, slot: Slot, plan: Plan, timeoutMs: number) {
     const cwd = await mkdtemp(join(tmpdir(), "c02-"));
     try {
         const args: Record<string, string> = { ...slot, seed: String(slot.seed) };
         function expand(argv: string[]) {
-            const cmd = argv.map(arg => arg.replace(/^\{(\w+)\}$/, (token, key) =>
+            return argv.map(arg => arg.replace(/^\{(\w+)\}$/, (token, key) =>
                 Object.hasOwn(args, key) ? args[key]! : token));
-            if (cmd[0]!.startsWith(".")) cmd[0] = resolve(cmd[0]!);
-            return cmd;
         }
         async function phase(cmd: string[], limitMs: number) {
             const begin = performance.now();
@@ -249,11 +270,12 @@ export async function runMatrix(config: RunConfig, evidence?: HeldOutEvidence, r
     }
     const observations: Observation[] = [];
     const receipts: Attempt["audit"][] = [];
-    const binding = sha256(JSON.stringify(["codedive.resume.v1", manifestSha256(manifest), cohort, plans,
-        settings.upstream, settings.drainMs ?? protocol.controller.drainMs, mockConcurrency,
-        evidence?.trustedBudgetApprovalSha256, evidence?.trustedPrimaryRunSha256]));
+    let binding: string | undefined;
     if (resumeJournal !== undefined) {
         if (typeof resumeJournal !== "string" || !resumeJournal.trim()) throw new Error("invalid resume journal path");
+        binding = sha256(JSON.stringify(["codedive.resume.v2", manifestSha256(manifest), cohort, plans,
+            await executableDigests(plans), settings.upstream, settings.drainMs ?? protocol.controller.drainMs,
+            mockConcurrency, evidence?.trustedBudgetApprovalSha256, evidence?.trustedPrimaryRunSha256]));
         const bytes = await readExport(resumeJournal);
         if (bytes?.length) {
             const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -299,7 +321,7 @@ export async function runMatrix(config: RunConfig, evidence?: HeldOutEvidence, r
                     const index = next++;
                     if (observations[index]) continue;
                     const slot = slots[index]!;
-                    const attempt = await runAttempt(relay, slot, commands[slot.arm], LIMITS.timeMs, options);
+                    const attempt = await runPlannedAttempt(relay, slot, plans[ARMS.indexOf(slot.arm)]!, LIMITS.timeMs);
                     // A terminal violation must block resume instead of becoming a paid retry.
                     if (journal !== undefined) {
                         const digest = sha256(JSON.stringify([binding, index, attempt.observation, attempt.audit]));

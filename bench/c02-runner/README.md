@@ -115,6 +115,14 @@ duplicate slot, corrupted entry or recorded violation blocks continuation.
 The final stdout includes both restored and new rows. The callback and
 stderr report only newly executed attempts plus the CLI's final summary.
 
+Before restoring even a complete journal, the runner resolves every arm's
+effective prepare, run and verify executable. The checksum includes each
+canonical path and the SHA-256 of its file bytes. Moving to a different
+executable or replacing one in place blocks resume. Journals created before
+this binding cannot be resumed. Keep executables fixed during a run and
+freeze interpreter arguments such as script files and dependencies separately.
+Only the executable itself is hashed by file content.
+
 Use one writer and a trusted journal of at most 64 MiB. The checksum detects
 accidental changes. It cannot authenticate the writer or detect deletion of a
 complete tail. Reconcile any in-flight calls with the provider before restart.
@@ -145,9 +153,12 @@ Setup or grading timeouts are errors. These phase durations are audited
 separately. When the grader supplies the verdict, the agent may omit
 `outcome` but must still export its trajectory and digest.
 
-Commands run without a shell. A relative
-executable starting with a dot resolves from the launch directory. Whole
-arguments may be replaced with `{stage}`, `{runId}`, `{environmentId}`,
+Commands run without a shell. Give a fixed executable name in the first
+position. Relative paths containing a slash resolve from the launch directory
+and bare names use PATH. The runner launches the canonical executable
+from the isolated workspace. If a tool selects behavior by symlink name,
+use an explicit subcommand or wrapper. Subsequent whole arguments may be replaced
+with `{stage}`, `{runId}`, `{environmentId}`,
 `{stratum}`, `{taskId}`, `{seed}`, `{arm}`, `{attemptId}`, `{rootUrl}` or
 `{childUrl}`. The adapter gets PATH, isolated HOME and TMPDIR, plus
 `CODEDIVE_ATTEMPT_ID`, `OPENAI_BASE_URL` and `CODEDIVE_CHILD_BASE_URL`.
@@ -171,7 +182,11 @@ Exit zero after exporting the verifier result. Standard streams are discarded.
   `subagent_trajectory_ref` and matching `source_call_id`. A child may start
   at or after its dispatch step. Every step must fall in the controller window.
   Each observation result must be an object with text content or child
-  references. A deterministic dispatch (`llm_call_count: 0`) requires tool
+  references. Only agent steps may include model name, reasoning effort or
+  content, tool calls, metrics or LLM call counts. User and system steps may
+  carry observations. Use objects for `extra` and `metrics`, nonnegative
+  integer token counts, cached counts within prompt totals and nonnegative
+  finite costs. A deterministic dispatch (`llm_call_count: 0`) requires tool
   calls and excludes LLM metrics and reasoning content.
 * `result.json` contains `outcome` (`pass`, `fail` or `error`) and
   `trajectorySha256`, the lowercase SHA-256 of the exact trajectory file bytes,
@@ -187,7 +202,10 @@ The relay binds `127.0.0.1:0`. Clients POST JSON to
 `/attempt/<id>/<scope>/v1/responses`. Plain `/v1` routes accept
 `x-codedive-attempt-id` and `x-codedive-call-scope` (`root` or `child`).
 Only the relay supplies upstream authorization. It requests final chat SSE
-usage. Successful Responses JSON must report `completed`, `incomplete`, `failed` or
+usage. The Chat stream must end with one empty-choices usage chunk followed
+by `[DONE]`. Every SSE event needs a terminating blank line. Truncated data
+or generation after billing invalidates the stream.
+Successful Responses JSON must report `completed`, `incomplete`, `failed` or
 `cancelled`. A terminal Responses SSE event must match the embedded status.
 Interim counters cannot release reservations. Any reported reasoning count
 must be a nonnegative integer no larger than total output.
@@ -219,6 +237,8 @@ On a controller timeout, already admitted calls can drain for `relay.drainMs`
 (default 120,000) from cutoff, with no more output sent to the agent.
 If transport is lost or the window expires without a terminal bill, the
 relay charges the entire reservation once with `estimated: true`.
+A malformed terminal event immediately disqualifies the run even if the
+provider keeps the connection open through the drain window.
 An open provider call at any non-timeout cutoff is aborted and disqualifies
 the run. A downstream disconnect alone does not cancel metering.
 The audit records elapsed milliseconds through confirmed

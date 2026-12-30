@@ -32,7 +32,7 @@ static int request(const char *base, int chat, int stream) {
     return fd;
 }
 
-static void receive(int fd, int stream) {
+static int receive(int fd, int stream, int probe) {
     char buf[4096];
     size_t n = 0;
     for (;;) {
@@ -49,7 +49,10 @@ static void receive(int fd, int stream) {
     }
     close(fd);
     buf[n] = 0;
+    // Probe adapters claim success even on bad streams so only relay checks can block credit.
+    if (probe) return strstr(buf, "invalid-user") != NULL;
     CHECK(!strncmp(buf, "HTTP/1.1 200 ", 13) && strstr(buf, "usage") && (!stream || strstr(buf, "[DONE]")));
+    return 0;
 }
 
 static void save(const char *name, const char *text) {
@@ -74,12 +77,14 @@ int main(int argc, char **argv) {
     CHECK(!strncmp(argv[4], "pilot-", 6) || !strncmp(argv[4], "held_out-", 9));
     int prime = !strcmp(argv[1], "prime"), high = !strcmp(argv[1], "prime_high");
     int on = !strcmp(argv[1], "on");
-    receive(request(getenv("OPENAI_BASE_URL"), prime || high, high), high);
+    int chat = !strcmp(argv[1], "chat"), probe = chat || !strcmp(argv[1], "responses");
+    int root = request(getenv("OPENAI_BASE_URL"), prime || high || chat, high || probe);
+    int invalid_user = receive(root, high || probe, probe);
     if (on) {
         int left = request(getenv("CODEDIVE_CHILD_BASE_URL"), 0, 1);
         int right = request(getenv("CODEDIVE_CHILD_BASE_URL"), 0, 1);
-        receive(left, 1);
-        receive(right, 1);
+        receive(left, 1, 0);
+        receive(right, 1, 0);
     }
 
     struct timeval now;
@@ -97,8 +102,11 @@ int main(int argc, char **argv) {
     if (on) snprintf(children, sizeof children, ",\"subagent_trajectories\":["
         "{%s,\"trajectory_id\":\"left\",\"steps\":[{%s}]},{%s,\"trajectory_id\":\"right\",\"steps\":[{%s}]}]",
         header, step, header, step);
-    int len = snprintf(doc, sizeof doc, "{%s,\"session_id\":\"%s\",\"trajectory_id\":\"root\",\"steps\":[{%s%s}]%s}",
-                       header, getenv("CODEDIVE_ATTEMPT_ID"), step, on ? fork : "", children);
+    char user[192] = "";
+    if (invalid_user) snprintf(user, sizeof user, ",{\"step_id\":2,\"source\":\"user\",\"message\":\"mock\","
+        "\"timestamp\":\"%s.%03ldZ\",\"metrics\":{\"prompt_tokens\":1}}", time, (long)now.tv_usec / 1000);
+    int len = snprintf(doc, sizeof doc, "{%s,\"session_id\":\"%s\",\"trajectory_id\":\"root\",\"steps\":[{%s%s}%s]%s}",
+                       header, getenv("CODEDIVE_ATTEMPT_ID"), step, on ? fork : "", user, children);
     CHECK(len > 0 && (size_t)len < sizeof doc);
     unsigned char digest[32];
     CHECK(SHA256((const unsigned char *)doc, len, digest));

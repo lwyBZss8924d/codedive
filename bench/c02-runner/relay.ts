@@ -106,31 +106,44 @@ const terminal = ["completed", "incomplete", "failed", "cancelled"];
 function eventReader(chat: boolean, accept: (value: any, eventType?: string) => void) {
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "";
-    let ended = false;
+    let state: "open" | "billed" | "done" = "open";
     return (chunk?: Uint8Array) => {
         buffer += decoder.decode(chunk, { stream: chunk !== undefined });
         const events = buffer.split(/\r?\n\r?\n/);
-        buffer = chunk ? events.pop()! : "";
+        buffer = events.pop()!;
         for (const event of events) {
             const lines = event.split(/\r?\n/);
+            const names = lines.filter(line => line.startsWith("event:")).map(line => line.slice(6).trim());
+            const name = names[0];
+            if (names.some(other => other !== name)) throw new Error("conflicting SSE event names");
             const data = lines.filter(line => line.startsWith("data:"))
                 .map(line => line.slice(5).trimStart()).join("\n");
+            if (!chat && terminal.some(status => name === "response." + status) && (!data || data === "[DONE]")) {
+                throw new Error("empty terminal event");
+            }
             if (!data) continue;
             if (data === "[DONE]") {
-                ended = true;
+                if (state !== "billed") throw new Error("unexpected stream end");
+                state = "done";
                 continue;
             }
-            if (ended) throw new Error("data after terminal event");
+            if (state !== "open") throw new Error("data after terminal event");
             const value = JSON.parse(data);
-            const name = lines.find(line => line.startsWith("event:"))?.slice(6).trim();
-            if (!chat && name && value.type !== undefined && name !== value.type) throw new Error("conflicting SSE event");
-            const type = value.type ?? name;
-            // Interim counters are not a final bill and cannot release headroom.
-            if (chat && !value.choices?.length) accept(value);
-            if (!chat && terminal.some(status => type === "response." + status)) {
+            if (chat) {
+                if (value.usage == null) continue;
+                if (!Array.isArray(value.choices) || value.choices.length) throw new Error("invalid Chat usage chunk");
+                accept(value);
+            } else {
+                if (name && value.type !== undefined && name !== value.type) throw new Error("conflicting SSE event");
+                const type = value.type ?? name;
+                // Interim counters cannot release headroom.
+                if (!terminal.some(status => type === "response." + status)) continue;
                 accept(value.response, type);
-                ended = true;
             }
+            state = "billed";
+        }
+        if (chunk === undefined && (buffer.trim() || (chat && state !== "done"))) {
+            throw new Error("incomplete provider stream");
         }
     };
 }
@@ -240,7 +253,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     throw new Error("unsettled provider response");
                 }
                 const usage = event.usage;
-                if (usage == null) return;
+                if (usage == null) throw new Error("missing terminal usage");
                 if (bill) throw new Error("ambiguous usage");
                 bill = { scope, callId, ...receipt(usage, chat, tariff) };
             };
@@ -296,7 +309,8 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     return new Response(bytes, { status: response.status,
                         headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" } });
                 }
-                if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
+                const mediaType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+                if (mediaType !== "text/event-stream") {
                     const bytes = await response.bytes();
                     receiving = false;
                     accept(JSON.parse(new TextDecoder().decode(bytes)));
@@ -323,6 +337,8 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                             read();
                             finish(true);
                         } catch {
+                            // Chat usage is provisional until the stream ends without further generation.
+                            if (chat && !receiving) bill = undefined;
                             failed("incomplete provider stream");
                             abort.abort();
                         } finally {

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env } from "node:process";
@@ -34,9 +34,124 @@ function post(url: string, body = {}, headers = {}) {
 }
 
 function sse(...events: unknown[]) {
-    return new Response(events.map(e => "data: " + JSON.stringify(e) + "\n\n").join("") + "data: [DONE]\n\n",
-        { headers: { "content-type": "text/event-stream" } });
+    return eventStream(events.map(e => "data: " + JSON.stringify(e) + "\n\n").join("") + "data: [DONE]\n\n");
 }
+
+function eventStream(body: string | ReadableStream) {
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
+const chatBill = { choices: [], usage: { prompt_tokens: 9, completion_tokens: 0 } };
+const generation = { choices: [{ delta: { content: "late" } }], usage: null };
+const completed = { type: "response.completed", response: { status: "completed", usage: responseUsage } };
+
+test.concurrent("Chat SSE requires a final empty-choices usage chunk before DONE", async () => {
+    for (const [valid, events] of [
+        [true, [generation, { choices: [], usage: chatUsage }]],
+        [false, [chatBill, generation]], [false, [chatBill, chatBill]],
+        [false, [chatBill, { choices: [{}] }]], [false, [{ usage: chatUsage }]],
+        [false, [{ ...generation, usage: chatUsage }]], [false, [generation]],
+    ] as const) {
+        const mock = upstreamMock(() => sse(...events));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            await (await post(a.rootUrl + "/chat/completions", { stream: true })).text();
+            if (!valid) expect((await post(a.childUrl + "/responses")).status).toBe(429);
+            const result = await a.finish();
+            expect(result.providerStoppedByCutoff).toBe(valid);
+            expect(result.relay.calls).toHaveLength(valid ? 1 : 0);
+            expect(result.violations.includes("incomplete provider stream")).toBe(!valid);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("EOF discards unterminated Chat and Responses SSE data", async () => {
+    for (const chat of [false, true]) for (const suffix of ["", "\n", "\r\n", "\r\n\r"]) {
+        const mock = upstreamMock(() => eventStream(": heartbeat\r\n\r\ndata: " +
+            JSON.stringify(chat ? chatBill : completed) + suffix));
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            await (await post(a.rootUrl + (chat ? "/chat/completions" : "/responses"), { stream: true })).text();
+            const result = await a.finish();
+            expect(result.violations).toContain("incomplete provider stream");
+            expect(result.providerStoppedByCutoff).toBe(false);
+            expect(result.relay.calls).toEqual([]);
+        } finally {
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+});
+
+test.concurrent("a Chat bill stays provisional across network reads and a split CRLF delimiter", async () => {
+    const release = Promise.withResolvers<void>();
+    const mock = upstreamMock(() => eventStream(new ReadableStream({
+        async start(controller) {
+            controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify(chatBill) + "\r\n\r\n: waiting\r\n\r"));
+            await release.promise;
+            controller.enqueue(new TextEncoder().encode("\ndata: " + JSON.stringify(generation) + "\n\ndata: [DONE]\n\n"));
+            controller.close();
+        },
+    })));
+    const relay = startRelay({ upstream: mock.url.origin, tariff });
+    try {
+        const a = relay.openAttempt();
+        const reader = (await post(a.rootUrl + "/chat/completions", { stream: true })).body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain("usage");
+        release.resolve();
+        const result = await a.finish();
+        expect(result.violations).toContain("incomplete provider stream");
+        expect(result.relay.calls).toEqual([]);
+        await reader.cancel();
+    } finally {
+        release.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+});
+
+test.concurrent("held-open malformed terminal events cannot turn into timeout estimates", async () => {
+    for (const frame of [
+        ...["completed", "incomplete", "failed", "cancelled"].map(status =>
+            "data: " + JSON.stringify({ type: "response." + status, response: { status } })),
+        'event: response.completed\ndata: {"response":{"status":"completed","usage":null}}',
+        'event: response.in_progress\nevent: response.completed\ndata: {"response":{"status":"completed"}}',
+        "event: response.failed\ndata:", "event: response.incomplete\ndata: [DONE]",
+        "data: " + JSON.stringify({ ...completed, response: { status: "completed", usage: {} } }),
+        "data: " + JSON.stringify({ ...completed, response: { ...completed.response, status: "queued" } }),
+        "event: response.cancelled\ndata: " + JSON.stringify(completed),
+    ]) {
+        const release = Promise.withResolvers<void>();
+        const mock = upstreamMock(() => eventStream(new ReadableStream({
+            async start(controller) {
+                controller.enqueue(new TextEncoder().encode(": ready\n\n"));
+                await release.promise;
+                controller.enqueue(new TextEncoder().encode(frame + "\n\n"));
+            },
+        })));
+        const relay = startRelay({ upstream: mock.url.origin, tariff, drainMs: 1_000 });
+        try {
+            const a = relay.openAttempt();
+            const reader = (await post(a.rootUrl + "/responses", { stream: true })).body!.getReader();
+            await reader.read();
+            a.cutoff(true);
+            release.resolve();
+            const result = await a.finish();
+            expect(result.violations).toContain("incomplete provider stream");
+            expect(result.relay.calls).toEqual([]);
+            await reader.cancel();
+        } finally {
+            release.resolve();
+            await relay.stop();
+            await mock.stop(true);
+        }
+    }
+}, 15_000);
 
 test.concurrent("only consistent terminal Responses evidence releases a full reservation", async () => {
     for (const stream of [false, true]) {
@@ -441,28 +556,48 @@ test.concurrent("an open provider stream at adapter exit cannot earn cleanup-onl
     }
 }, 10_000);
 
-test.concurrent("duplicate SSE billing withholds CLI output and exits 2", async () => {
-    const mock = upstreamMock(req => {
-        const event = req.url.endsWith("completions") ? { choices: [], usage: chatUsage }
-            : { type: "response.completed", response: { status: "completed", usage: responseUsage } };
-        return sse(event, event);
-    });
-    const dir = await mkdtemp(join(tmpdir(), "c02-duplicate-"));
-    try {
-        const file = join(dir, "plan.json");
-        await Bun.write(file, JSON.stringify(config("diagnostic", mock.url.origin)));
-        const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file], { stdout: "pipe", stderr: "pipe" });
-        const [exit, out, err] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
-        expect(out).toBe("");
-        expect(exit).toBe(2);
-        expect(err).toContain("Run refused or incomplete");
-        expect(err).toContain("incomplete provider stream");
-        expect(err).not.toContain("Unhandled");
-    } finally {
-        await mock.stop(true);
-        await rm(dir, { recursive: true, force: true });
+test.concurrent("CLI withholds all 48 pilot slots on invalid ATIF, duplicate billing, truncated SSE or late generation", async () => {
+    for (const [route, fault] of [
+        ["responses", "invalid-user"], ["responses", "duplicate"], ["responses", "truncated"],
+        ["chat", "truncated"], ["chat", "generation"],
+    ] as const) {
+        let calls = 0;
+        const mock = upstreamMock(() => {
+            const event = route === "chat" ? { choices: [], usage: chatUsage } : completed;
+            if (++calls < 48) return sse(event);
+            if (fault === "invalid-user") return sse({ ...event, id: fault });
+            if (fault === "duplicate") return sse(event, event);
+            if (fault === "generation") return sse(chatBill, generation);
+            return eventStream("data: " + JSON.stringify(event));
+        });
+        const dir = await mkdtemp(join(tmpdir(), "c02-refusal-"));
+        try {
+            const file = join(dir, "plan.json");
+            const plan = config("diagnostic", mock.url.origin);
+            for (const arm of ARMS) plan.commands[arm] = [join(buildDir, "adapter"), route, "1", "{stratum}", "{taskId}"];
+            await Bun.write(file, JSON.stringify(plan));
+            const cli = Bun.spawn([process.execPath, join(import.meta.dir, "cli.ts"), file], { stdout: "pipe", stderr: "pipe" });
+            const [exit, out, err] = await Promise.all([cli.exited, new Response(cli.stdout).text(), new Response(cli.stderr).text()]);
+            expect(calls).toBe(48);
+            expect(out).toBe("");
+            expect(exit).toBe(2);
+            expect(err).toContain("Run refused or incomplete");
+            expect(err).not.toContain("Unhandled");
+            const rows = err.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+            expect(rows).toHaveLength(48);
+            expect(rows.slice(0, 47).every(row => row.observation.outcome === "pass")).toBe(true);
+            expect(rows[47].observation.outcome).toBe("error");
+            expect(rows[47].observation.postCutoffWork).toBeUndefined();
+            expect(rows[47].audit.exitCode).toBe(0);
+            if (fault !== "invalid-user") expect(rows[47].audit.trajectory.steps).toBe(1);
+            expect(rows[47].audit.violations).toContain(fault === "invalid-user"
+                ? "invalid trajectory or adapter result" : "incomplete provider stream");
+        } finally {
+            await mock.stop(true);
+            await rm(dir, { recursive: true, force: true });
+        }
     }
-});
+}, 45_000);
 
 test.concurrent("verified late fail and error retain their outcomes and only receipt lag is exempt", async () => {
     const mock = upstreamMock();
@@ -649,6 +784,68 @@ test.concurrent("ATIF text results and deterministic dispatch must be structural
     }
 });
 
+test.concurrent("ATIF checks source-specific fields, optional objects and metrics throughout the tree", () => {
+    const now = Date.now();
+    const attemptId = crypto.randomUUID();
+    const step = { step_id: 1, timestamp: new Date(now).toISOString(), source: "agent", message: "" };
+    const child = { schema_version: "ATIF-v1.8", agent: { name: "mock", version: "1", extra: {} },
+        trajectory_id: "child", steps: [step] };
+    const reference = { trajectory_id: "child", session_id: attemptId, subagent_type: "worker", extra: {} };
+    const result = { content: "ok", source_call_id: "fork", subagent_trajectory_ref: [reference], extra: {} };
+    const agent = { ...step, step_id: 2, model_name: "mock", reasoning_content: "", reasoning_effort: 0.5,
+        metrics: { prompt_tokens: 3, completion_tokens: 2, cached_tokens: 3, cost_usd: 0.001,
+            prompt_token_ids: [1, 2, 3], completion_token_ids: [1, 2], logprobs: [-2, -1], extra: {} },
+        tool_calls: [{ tool_call_id: "fork", function_name: "spawn", arguments: {}, extra: {} }],
+        observation: { results: [result], extra: {} }, extra: {} };
+    const user = { ...step, source: "user", observation: { results: [{ content: "event" }] } };
+    const root = { ...child, trajectory_id: "root", session_id: attemptId, steps: [user, agent],
+        final_metrics: { total_steps: 2, total_cost_usd: 0.001 }, extra: {}, subagent_trajectories: [child] };
+    function verify(change: object) {
+        const bytes = JSON.stringify({ ...root, ...change });
+        return verifyTrajectory(bytes, { startedAtMs: now, cutoffMs: now, attemptId, requireChild: true, contentSha256: sha256(bytes) });
+    }
+    const invalid = (change: object) => expect(() => verify(change)).toThrow();
+    const badStep = (change: object) => invalid({ steps: [user, { ...agent, ...change }] });
+    const badResult = (change: object) => badStep({ observation: { results: [{ ...result, ...change }] } });
+    for (const source of ["user", "system"]) {
+        const event = { ...user, source };
+        expect(verify({ steps: [{ ...event, metrics: null, extra: null }, agent] }).steps).toBe(3);
+        for (const field of [{ metrics: {} }, { model_name: "" }, { reasoning_content: "" },
+            { reasoning_effort: "low" }, { tool_calls: [] }, { llm_call_count: 1 }]) {
+            invalid({ steps: [{ ...event, ...field }, agent] });
+        }
+    }
+    for (const extra of [17, [], "text", false]) {
+        invalid({ extra });
+        invalid({ agent: { ...child.agent, extra } });
+        invalid({ subagent_trajectories: [{ ...child, extra }] });
+        badStep({ extra });
+        badStep({ tool_calls: [{ ...agent.tool_calls[0], extra }] });
+        badStep({ observation: { ...agent.observation, extra } });
+        badResult({ extra });
+        badResult({ subagent_trajectory_ref: [{ ...reference, extra }] });
+    }
+    for (const field of [{ model_name: 1 }, { reasoning_content: {} }, { reasoning_effort: [] },
+        { is_copied_context: 1 }, { metrics: 42 }, { metrics: [] }, { metrics: { extra: 17 } }]) badStep(field);
+    for (const field of ["prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd"]) {
+        for (const value of [-1, false, "1", {}, ...(field === "cost_usd" ? [] : [1.5, 2 ** 53])]) {
+            badStep({ metrics: { ...agent.metrics, [field]: value } });
+        }
+    }
+    for (const metrics of [{ prompt_tokens: 1, cached_tokens: 2 }, { prompt_token_ids: [-1] },
+        { completion_token_ids: [1.5] }, { logprobs: ["0"] }, { unknown_tokens: 1 }]) badStep({ metrics });
+    invalid({ final_metrics: { total_cost_usd: -1 } });
+    invalid({ agent: { ...child.agent, tool_definitions: [42] } });
+    for (const ref of [null, [], 42, {}, { trajectory_id: " " }, { ...reference, session_id: 1 },
+        { ...reference, subagent_type: [] }, { ...reference, trajectory_path: "elsewhere" }]) {
+        badResult({ subagent_trajectory_ref: [ref] });
+    }
+    for (const refs of [[], {}, 42]) {
+        invalid({ steps: [user, { ...agent, observation: { results: [
+            { content: "text", subagent_trajectory_ref: refs }, result] } }] });
+    }
+});
+
 test.concurrent("preflight rejects wrong cohort, tariff drift, absent evidence and forged approval before dispatch", async () => {
     const mock = upstreamMock();
     try {
@@ -808,6 +1005,34 @@ test.concurrent("a silent provider at the actual controller deadline consumes th
         expect(audit.providerStoppedByCutoff).toBe(false);
         expect(audit.cleanupLagMs).toBeGreaterThanOrEqual(65);
         expect(relay.violations.size).toBe(0);
+    } finally {
+        release.resolve();
+        await relay.stop();
+        await mock.stop(true);
+    }
+}, 10_000);
+
+test.concurrent("a malformed terminal during controller drain makes the timeout an error", async () => {
+    const release = Promise.withResolvers<void>();
+    const mock = upstreamMock(() => new Response(new ReadableStream({
+        async start(controller) {
+            controller.enqueue(new TextEncoder().encode(": active\n\n"));
+            await release.promise;
+            controller.enqueue(new TextEncoder().encode('data: {"type":"response.completed","response":{"status":"completed"}}\n\n'));
+        },
+    }), { headers: { "content-type": "Text/Event-Stream; charset=utf-8" } }));
+    const relay = startRelay({ upstream: mock.url.origin, tariff, drainMs: 1_000 });
+    try {
+        const controlled = { ...relay, openAttempt(deadline?: number) {
+            const meter = relay.openAttempt(deadline);
+            return { ...meter, finish() { release.resolve(); return meter.finish(); } };
+        } };
+        const cmd = [join(buildDir, "adapter"), "responses", "1", "harbor", "pilot-0"];
+        const { observation, audit } = await runAttempt(controlled, slot, cmd, 1_500, { graceMs: 100 });
+        expect(audit.cutoff).toBe(true);
+        expect(audit.violations).toContain("incomplete provider stream");
+        expect(observation.outcome).toBe("error");
+        expect(observation.relay.calls).toEqual([]);
     } finally {
         release.resolve();
         await relay.stop();
@@ -1026,6 +1251,93 @@ test.concurrent("resume skips durable slots including provider failures and reje
         const [exit, output] = await Promise.all([cli.exited, new Response(cli.stdout).text()]);
         expect(exit).toBe(0);
         expect(JSON.parse(output)).toEqual(input);
+        expect(calls).toBe(48);
+    } finally {
+        await mock.stop(true);
+        await rm(dir, { recursive: true, force: true });
+    }
+}, 30_000);
+
+test.concurrent("resume pins launch-relative adapters, executable bytes, PATH and every phase before restore", async () => {
+    let calls = 0;
+    const mock = upstreamMock(() => {
+        calls++;
+        return Response.json({ usage: chatUsage });
+    });
+    const dir = await mkdtemp(join(tmpdir(), "c02-launch-"));
+    try {
+        const a = await mkdtemp(join(dir, "a-"));
+        const b = await mkdtemp(join(dir, "b-"));
+        const journal = join(dir, "slots.jsonl");
+        const file = join(dir, "config.json");
+        const adapter = join(a, "adapter");
+        const setup = join(a, "setup");
+        const grader = join(dir, "grade");
+        async function executable(path: string, body: string) {
+            await Bun.write(path, "#!" + Bun.which("sh") + "\n" + body + "\n");
+            await chmod(path, 0o700);
+        }
+        const fail = 'exec "$1" prime 0 "$2" "$3"';
+        const pass = 'exec "$1" prime 1 "$2" "$3"';
+        await executable(adapter, fail);
+        await executable(join(b, "adapter"), pass);
+        await executable(setup, "exit 0");
+        await copyFile(setup, join(b, "setup"));
+        await symlink(setup, grader);
+        const plan = config("diagnostic", mock.url.origin);
+        plan.prepare = ["setup"];
+        const run = ["./adapter", join(buildDir, "adapter"), "{stratum}", "{taskId}"];
+        for (const arm of ARMS) plan.commands[arm] = run;
+        plan.commands.prime_high = { run, verify: ["../grade"] };
+        await Bun.write(file, JSON.stringify(plan));
+        async function launch(cwd: string, path = a, interrupt = false) {
+            const args = interrupt ? ["-e", `
+                import { runMatrix } from ${JSON.stringify(join(import.meta.dir, "runner.ts"))};
+                const config = await Bun.file(process.argv[1]).json();
+                config.resumeJournal = process.argv[2];
+                let rows = 0;
+                try {
+                    await runMatrix(config, undefined, () => { if (++rows === 3) throw new Error("stop"); });
+                } catch (e) { if (e.message !== "stop") throw e; }
+            `, file, journal] : [join(import.meta.dir, "cli.ts"), "--resume", journal, file];
+            const child = Bun.spawn([process.execPath, ...args], { cwd, env: { PATH: path + ":" + env.PATH },
+                stdout: "pipe", stderr: "pipe" });
+            const [exit, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(),
+                new Response(child.stderr).text()]);
+            return { exit, out, err };
+        }
+        expect(await launch(a, a, true)).toEqual({ exit: 0, out: "", err: "" });
+        const partial = await Bun.file(journal).text();
+        expect(partial.trim().split("\n").map(line => JSON.parse(line).observation.outcome)).toEqual(["fail", "fail", "fail"]);
+        expect(partial).not.toContain(dir);
+        async function refused(cwd: string, path = a) {
+            const response = await launch(cwd, path);
+            expect(response.exit).toBe(2);
+            expect(response.out).toBe("");
+            expect(response.err).toContain("Run refused");
+            expect(calls).toBe(3);
+            expect(await Bun.file(journal).text()).toBe(partial);
+        }
+        await refused(b);
+        await copyFile(adapter, join(b, "adapter"));
+        await refused(b); // Identical bytes in another directory.
+        await executable(adapter, pass);
+        await refused(a);
+        await executable(adapter, fail);
+        await refused(a, b); // Only the shared setup executable changes.
+        await unlink(grader);
+        await symlink(join(b, "setup"), grader);
+        await refused(a); // Only one arm's verify symlink changes.
+        await unlink(grader);
+        await refused(a);
+        await symlink(setup, grader);
+        await chmod(adapter, 0o600);
+        await refused(a);
+        await chmod(adapter, 0o700);
+        expect((await launch(a)).exit).toBe(0);
+        expect(calls).toBe(48);
+        await executable(setup, "exit 1");
+        expect((await launch(a)).exit).toBe(2); // A complete journal is checked too.
         expect(calls).toBe(48);
     } finally {
         await mock.stop(true);
