@@ -126,7 +126,7 @@ try {
   assert(readFileSync(cappedPath).subarray(0, prefix.length).equals(prefix), "limited write damaged earlier records");
   assert.deepEqual(savedAnswers(cappedPath, true), [prior[1]], "limited write counted a saved answer");
   await good(limited, "Fresh prompt after the file limit", "Recovered intact",
-    { flags: ["--resume", realpathSync(cappedPath)], history: prior });
+    { flags: ["--resume", realpathSync(cappedPath)], history: [...prior, user("Answer too large to save")] });
   assert(readFileSync(cappedPath).subarray(0, prefix.length).equals(prefix));
   assert.deepEqual(savedAnswers(cappedPath), [prior[1], assistant("Recovered intact")]);
 

@@ -66,7 +66,7 @@ codedive --offline --continue -p 'Which requirement affects the build machine?'
 Use `--continue` to open the most recently modified chat for the current project. Without a match it starts a new chat. Use `--resume ID` or `--resume PATH` for a specific transcript in the same sessions directory. Its header must identify the same project path.
 
 * The private directory is `$CODEDIVE_HOME` or `~/.codedive`. Its `sessions/` folder contains one version 3 JSONL file per chat. The filename without `.jsonl` is the ID. The directory must be private to the user. Provider configuration inherited from another client does not change the storage directory.
-* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. Only completed pairs from the most recent 256 rows are sent to the provider. Older rows remain in the file. An unfinished prompt is never sent automatically on restart.
+* Transcripts can include prompts, file contents, images, answers, thinking text and provider errors. Use a trusted local filesystem. Keep private data out of version control. The whole chat is sent with each new prompt. A prompt stays in the chat if its answer failed, and the failed answer is left out. Nothing is sent without a new prompt.
 * Writers coordinate through a Prime-compatible owner record under `session-leases/`. Mutual exclusion requires a shared canonical filename, lease directory and Linux PID namespace, with all writers observing the same protocol. Do not open a live transcript from a separate container or machine.
 * The writer syncs completed records and repairs a torn final line on reopen. A broken link or a damaged middle row produces a warning. Inspect the original file before relying on incomplete history. A full disk can leave the answer available only on standard output. Save that output and check the transcript before making another request.
 
@@ -93,6 +93,7 @@ bun crates/codedive-cli/probe/session.ts "$bin"
 bun crates/codedive-cli/probe/lease.ts "$bin" --extended
 bun crates/codedive-cli/probe/recovery.ts "$bin" --extended
 bun crates/codedive-cli/probe/durability.ts "$bin"
+bun crates/codedive-cli/probe/context.ts "$bin" --extended
 ```
 
 To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.
