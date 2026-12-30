@@ -5,14 +5,15 @@ use codedive_json::{Document, Value};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind { Quota, RateLimit, Server, Timeout, Rejected, Unknown }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
+    pub detail: String,
     pub kind: FailureKind,
     pub retry_after_ms: Option<u64>,
 }
 
 impl Failure {
-    pub fn retryable(self) -> bool {
+    pub fn retryable(&self) -> bool {
         matches!(self.kind, FailureKind::RateLimit | FailureKind::Server | FailureKind::Timeout)
     }
 
@@ -20,7 +21,10 @@ impl Failure {
         let kind = if self.kind == FailureKind::Quota || other.kind == FailureKind::Unknown {
             self.kind
         } else { other.kind };
-        Self { kind, retry_after_ms: self.retry_after_ms.max(other.retry_after_ms) }
+        let detail = if self.detail.is_empty() { other.detail }
+            else if other.detail.is_empty() || self.detail == other.detail { self.detail }
+            else { format!("{} {}", self.detail, other.detail) };
+        Self { kind, detail, retry_after_ms: self.retry_after_ms.max(other.retry_after_ms) }
     }
 }
 
@@ -66,13 +70,37 @@ pub fn retry_after_ms(headers: &[(&str, &str)], now_ms: u64) -> Option<u64> {
 }
 
 pub fn http_failure(status: u16, headers: &[(&str, &str)], body: &[u8], now_ms: u64) -> Failure {
+    http(status, headers, body, now_ms, "")
+}
+
+fn clean(raw: &str, key: &str) -> String {
+    let mut text = raw.replace(|c: char| c.is_control(), " ");
+    if !key.is_empty() { text = text.replace(key, "[REDACTED]"); }
+    let mut out = String::new();
+    let mut secret = false;
+    for word in text.split_whitespace() {
+        if !out.is_empty() { out.push(' '); }
+        let lower = word.to_ascii_lowercase();
+        if secret || lower.contains("sk-") || lower.contains("api_key=") || lower.contains("api-key=") {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(word);
+        }
+        secret = matches!(lower.as_str(), "bearer" | "api-key:" | "x-api-key:" | "api_key:");
+        if out.len() >= 2048 { break; }
+    }
+    out.chars().take(2048).collect()
+}
+
+pub(super) fn http(status: u16, headers: &[(&str, &str)], body: &[u8], now_ms: u64, key: &str) -> Failure {
     let doc = Document::parse_bytes(body).ok();
-    let mut failure = classify(status as u64, doc.as_ref().map(Document::root), now_ms);
+    let mut failure = classify(status as u64, doc.as_ref().map(Document::root), now_ms, key);
+    if doc.is_none() { failure.detail = clean(&String::from_utf8_lossy(body), key); }
     failure.retry_after_ms = failure.retry_after_ms.max(retry_after_ms(headers, now_ms));
     failure
 }
 
-pub(super) fn classify(status: u64, event: Option<Value<'_>>, now_ms: u64) -> Failure {
+pub(super) fn classify(status: u64, event: Option<Value<'_>>, now_ms: u64, key: &str) -> Failure {
     use FailureKind::*;
     let mut kind = match status {
         429 => RateLimit,
@@ -81,9 +109,13 @@ pub(super) fn classify(status: u64, event: Option<Value<'_>>, now_ms: u64) -> Fa
         400..=499 => Rejected,
         _ => Unknown,
     };
+    let mut detail = String::new();
     let mut retry_after_ms = None;
     if let Some(value) = event {
         let err = value.get("error").unwrap_or(value);
+        let message = err.text().or_else(|| ["message", "detail", "error_description", "code"].iter()
+            .find_map(|k| err.get(k).or_else(|| value.get(k)).and_then(|v| v.text())));
+        if let Some(s) = message { detail = clean(&s, key); }
         for obj in [value, err] {
             for key in ["code", "type"] {
                 let Some(code) = obj.get(key).and_then(|n| n.text()) else { continue; };
@@ -105,5 +137,5 @@ pub(super) fn classify(status: u64, event: Option<Value<'_>>, now_ms: u64) -> Fa
             }
         }
     }
-    Failure { kind, retry_after_ms }
+    Failure { kind, detail, retry_after_ms }
 }

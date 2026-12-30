@@ -232,7 +232,12 @@ fn user_blocks_preserve_text_and_images() {
     assert_eq!(root_text(content.at(1).unwrap(), "image_url"), "data:image/png;base64,AA==");
     assert!(root_text(content.at(2).unwrap(), "text").contains("omitted"));
     m.images = false;
-    assert!(!body(&m, &[raw]).raw().contains("image_url"));
+    let omitted = body(&m, &[raw,
+        r#"{"role":"assistant","content":[{"type":"toolCall","id":"i","name":"t","arguments":{}}]}"#,
+        r#"{"role":"toolResult","toolCallId":"i","content":[{"type":"image","mimeType":"image/png","data":"AA=="}]}"#]);
+    assert!(!omitted.raw().contains("image_url"));
+    assert!(omitted.raw().contains("(image omitted: model does not support images)"));
+    assert!(omitted.raw().contains("(tool image omitted: model does not support images)"));
 }
 
 #[test]
@@ -270,7 +275,8 @@ fn tool_ids_remain_paired_after_sanitization_collisions() {
 fn same_route_signatures_cannot_inject_unrelated_items() {
     for sig in [r#"{"type":"function_call"}"#, r#"{"type":"message","type":"reasoning"}"#, "{} , {}"] {
         let msg = row(&format!(r#"{{"role":"assistant","model":"gpt-5","api":"openai-responses","provider":"fixture","content":[{{"type":"thinking","thinking":"x","thinkingSignature":{}}}]}}"#, quote(sig)));
-        assert!(request(&model(Api::OpenAI), &[msg.message().unwrap()], &opts(), "x").is_err());
+        let req = request(&model(Api::OpenAI), &[msg.message().unwrap()], &opts(), "x").unwrap().body;
+        assert!(req.root().get("input").unwrap().is_empty());
     }
 }
 
@@ -353,8 +359,11 @@ fn arguments_done_emits_only_remaining_suffix() {
 fn invalid_tool_json_and_non_objects_cannot_be_executed() {
     for raw in ["", "{", "[1]", "null", "42", "{} trailing"] {
         let done = format!(r#"{{"type":"response.function_call_arguments.done","arguments":{}}}"#, quote(raw));
-        assert!(events(Api::Azure, &[FUNCTION, &done, FINISH]).is_err());
+        let (r, _) = events(Api::Azure, &[FUNCTION, &done, FINISH]).unwrap();
+        assert!(r.row.raw().contains(&format!(r#""INVALID_JSON":{}"#, quote(raw))));
     }
+    let (bad, _) = events(Api::Codex, &[FUNCTION, r#"{"type":"response.function_call_arguments.delta","delta":"{"}"#, FINISH]).unwrap();
+    assert!(bad.row.raw().contains(r#""INVALID_JSON":"{""#));
     assert!(events(Api::Codex, &[FUNCTION, r#"{"type":"response.function_call_arguments.delta","delta":"{}"}"#, FINISH]).is_err());
 }
 
@@ -362,7 +371,6 @@ fn invalid_tool_json_and_non_objects_cannot_be_executed() {
 fn interleaved_id_mismatch_and_duplicate_completion_fail() {
     for bad in [
         r#"{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc_a","delta":"{}"}"#,
-        r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_b","type":"function_call","arguments":"{}"}}"#,
         r#"{"type":"response.output_text.delta","output_index":0,"delta":"oops"}"#,
     ] {
         assert!(events(Api::Codex, &[FUNCTION, bad, FINISH]).is_err());
@@ -409,7 +417,7 @@ fn terminal_snapshot_without_deltas_produces_the_same_json_row() {
 #[test]
 fn stream_drop_and_unterminated_sse_are_retryable() {
     let m = model(Api::OpenAI);
-    for raw in ["", "data: [DONE]\n\n", "data: {\"type\":\"response.completed\"}\n",
+    for raw in ["", "data: [DONE]\n\n", "data: {\"type\":\"keepalive\"}\n",
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"] {
         let mut stream = Decoder::new(&m, 0).stream();
         stream.push(raw.as_bytes()).unwrap();
@@ -474,6 +482,11 @@ fn incomplete_turns_cannot_authorize_tools() {
         assert_eq!(msg.stop_reason_raw().as_deref(), Some(reason));
         let Content::Blocks(blocks) = msg.content().unwrap() else { panic!("missing"); };
         assert!(blocks.is_empty());
+        let done = r#"{"type":"response.function_call_arguments.done","arguments":"{}"}"#;
+        let (full, _) = events(Api::OpenAI, &[FUNCTION, done, &end]).unwrap();
+        assert_eq!(full.stop, expected);
+        assert_eq!(full.row.message().unwrap().stop_reason(), Some(StopReason::Length));
+        assert!(full.row.raw().contains(r#""arguments":{}"#));
     }
 }
 
@@ -482,7 +495,7 @@ fn stream_error_followed_by_failed_retains_usage_on_all_routes() {
     let error = r#"{"type":"error","code":"server_error","message":"sensitive"}"#;
     for api in APIS {
         let m = model(api);
-        let mut s = Decoder::new(&m, 1).stream();
+        let mut s = Decoder::new(&m, 1).with_key("sensitive").stream();
         let wire = format!("event: error\ndata: {}\n\nevent: response.failed\ndata: {}\n\n", error, FAIL);
         let mut deltas = Vec::new();
         for b in wire.bytes() { deltas.extend(s.push(&[b]).unwrap()); }
@@ -506,7 +519,7 @@ fn standalone_nested_error_and_quota_precedence() {
     for api in APIS {
         for slice in [&[error][..], &[error, FAIL][..]] {
             let (r, _) = events(api, slice).unwrap();
-            assert_eq!(r.failure.unwrap().kind, FailureKind::Quota);
+            assert_eq!(r.failure.as_ref().unwrap().kind, FailureKind::Quota);
             assert!(!r.failure.unwrap().retryable());
             assert_eq!(r.stop, Stop::Error);
         }
@@ -531,7 +544,6 @@ fn corrupt_usage_and_impossible_totals_are_never_coerced() {
         r#"{"input_tokens":1.5,"output_tokens":1}"#,
         r#"{"input_tokens":2,"output_tokens":1,"input_tokens_details":{"cached_tokens":1,"cache_write_tokens":2}}"#,
         r#"{"input_tokens":3,"output_tokens":1,"output_tokens_details":{"reasoning_tokens":2}}"#,
-        r#"{"input_tokens":3,"output_tokens":1,"total_tokens":5}"#,
         r#"{"input_tokens":18446744073709551615,"output_tokens":1}"#,
         r#"{"input_tokens":3,"output_tokens":1,"cache_write_tokens":2,"input_tokens_details":{"cache_write_tokens":0}}"#,
     ] {
@@ -672,5 +684,90 @@ fn a_parseable_unfinished_function_is_never_an_executable_call() {
         assert_eq!(failed.stop, Stop::Error);
         assert_eq!(failed.usage.unwrap().output_tokens, 50);
         assert!(!failed.row.raw().contains("toolCall"));
+    }
+}
+
+#[test]
+fn terminal_frames_keep_diagnostics_and_skip_extensions() {
+    for api in APIS {
+        let m = model(api);
+        let req = request(&m, &[], &opts(), "fixture-marker").unwrap();
+        for tail in ["", "\n", "\n\ndata: [DONE]\n\ndata: [DONE]\n\nevent: keepalive\ndata: ok\n\n"] {
+            let mut s = req.decoder(1).stream();
+            s.event("keepalive", "tick").unwrap();
+            let wire = format!("data: {}{}", r#"{"type":"response.failed","response":{"error":{"message":"exceeds the context window: fixture-marker"}}}"#, tail);
+            for b in wire.bytes() { s.push(&[b]).unwrap(); }
+            let r = s.finish().unwrap();
+            assert!(r.row.message().unwrap().error_message().unwrap().contains("exceeds the context window"));
+            assert!(!r.row.raw().contains("fixture-marker"));
+        }
+    }
+}
+
+#[test]
+fn reordered_final_output_corrects_deltas_by_id() {
+    for api in APIS {
+        let (r, _) = events(api, &[
+            r#"{"type":"response.output_text.delta","output_index":0,"item_id":"a","delta":"draft"}"#,
+            r#"{"type":"response.output_text.delta","output_index":1,"item_id":"b","delta":"second"}"#,
+            r#"{"type":"keepalive"}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"message","id":"b","content":[{"type":"output_text","text":"second"}]},{"type":"message","id":"a","phase":"commentary","status":"incomplete","content":[{"type":"output_text","text":"first"},{"type":"future"}]},{"type":"mcp_call"},{"type":"local_shell_call"},{"type":"custom_tool_call"},{"type":"compaction"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":9,"input_tokens_details":{"cached_tokens":null}}}}"#,
+        ]).unwrap();
+        assert_eq!(r.usage.unwrap().total_tokens, 9);
+        let msg = r.row.message().unwrap();
+        let Content::Blocks(blocks) = msg.content().unwrap() else { panic!() };
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.at(0).unwrap().text().as_deref(), Some("first"));
+        assert_eq!(blocks.at(1).unwrap().text().as_deref(), Some("second"));
+        let m = model(api);
+        let replay = request(&m, &[msg], &opts(), "x").unwrap();
+        let first = replay.body.root().get("input").unwrap().at(0).unwrap();
+        assert_eq!(string(first, "phase").unwrap(), "commentary");
+        assert_eq!(string(first, "status").unwrap(), "incomplete");
+    }
+}
+
+#[test]
+fn rotated_call_on_filtered_turn_replays_with_exact_bad_arguments() {
+    for api in APIS {
+        for raw in [" {\"a\":1,\n}", "{\"bad\":\"\\q\"}", "{\"a\":\"a\nb\"}", " {\"a\":01}", "{", "[1]"] {
+            let item = format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{{"type":"function_call","id":"fc_new","call_id":"new","name":"multi_tool_use.parallel","arguments":{}}}}}"#, quote(raw));
+            let (r, _) = events(api, &[FUNCTION, &item,
+                r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":null}}}"#,
+                "[DONE]", "[DONE]", r#"{"type":"keepalive"}"#]).unwrap();
+            let msg = r.row.message().unwrap();
+            assert_eq!(msg.stop_reason(), Some(StopReason::Length));
+            assert_eq!(msg.stop_reason_raw().as_deref(), Some("content_filter"));
+            assert!(r.row.raw().contains(r#""usageKnown":false"#));
+            let Content::Blocks(blocks) = msg.content().unwrap() else { panic!() };
+            let call = blocks.at(0).unwrap().tool_call().unwrap();
+            assert_eq!(call.id().as_deref(), Some("new|fc_new"));
+            assert_eq!(string(call.arguments().unwrap(), "INVALID_JSON").unwrap(), raw);
+            assert!(request(&model(api), &[msg], &opts(), "x").unwrap().body.raw().contains("multi_tool_use.parallel"));
+        }
+    }
+}
+
+#[test]
+fn nonreasoning_models_and_disabled_effort_omit_extra_fields() {
+    for api in APIS {
+        let mut m = model(api);
+        m.reasoning = false;
+        assert!(body(&m, &[]).root().get("include").is_none());
+        m.reasoning = true;
+        let req = request(&m, &[], &Options { effort: Some("none"), ..opts() }, "x").unwrap();
+        assert!(req.body.root().get("reasoning").unwrap().get("summary").is_none());
+        let tier = optional(req.body.root(), "service_tier").unwrap();
+        assert_eq!(tier.as_deref(), if api == Api::Azure { None } else { Some("default") });
+        let custom = Options { service_tier: Some("priority"), effort: Some("none"), summary: Some("concise"), ..opts() };
+        let d = request(&m, &[], &custom, "fixture-marker").unwrap();
+        assert_eq!(d.body.raw().contains("priority"), api != Api::Azure);
+        assert!(d.body.raw().contains("concise"));
+        let err = d.http_failure(400, &[], br#"{"error":{"message":"fixture-marker exceeds the context window"}}"#, 0);
+        assert_eq!(err.detail, "[REDACTED] exceeds the context window");
+        let r = d.decoder(0).decode(br#"{"status":"failed","error":{"message":"fixture-marker exceeds the context window"}}"#).unwrap();
+        assert_eq!(r.row.message().unwrap().error_message().unwrap(), err.detail);
+        m.provider = "github-copilot".to_string();
+        assert!(!request(&m, &[], &custom, "fixture").unwrap().body.raw().contains("service_tier"));
     }
 }

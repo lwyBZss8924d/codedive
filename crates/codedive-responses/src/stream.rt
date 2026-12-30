@@ -2,7 +2,7 @@
 
 //! Frame SSE independently of read boundaries and assemble indexed output items.
 
-use super::{Api, Decoder, Error, Reply, document, name, object, optional, response::Assembly, string, token};
+use super::{Api, Decoder, Error, Reply, document, name, object, optional, response::Assembly, string};
 use codedive_json::{Kind, Value, quote};
 
 const EVENT_LIMIT: usize = 16 * 1024 * 1024;
@@ -42,7 +42,7 @@ struct Part {
 #[derive(Default)]
 pub(super) struct Item {
     kind: String,
-    id: Option<String>,
+    pub id: Option<String>,
     pub call_id: Option<String>,
     tool: Option<String>,
     unfinished_tool: bool,
@@ -55,13 +55,21 @@ pub(super) struct Item {
 
 fn bind(slot: &mut Option<String>, value: Value<'_>, key: &'static str) -> Result<(), Error> {
     if let Some(next) = optional(value, key)? {
-        if next.is_empty() || slot.as_ref().is_some_and(|old| *old != next) { return Err(Error::Invalid(key)); }
+        if next.trim().is_empty() { return Err(Error::Invalid(key)); }
         *slot = Some(next);
     }
     Ok(())
 }
 
+pub(super) fn supported(value: Value<'_>) -> Result<bool, Error> {
+    Ok(matches!(name(value, "type")?.as_str(), "function_call" | "reasoning" | "message"))
+}
+
 impl Item {
+    pub fn has_call(&self) -> bool {
+        self.call_id.is_some() && self.tool.is_some() && self.parts.first().is_some_and(|p| p.done || !p.data.is_empty())
+    }
+
     pub fn is_tool(&self) -> bool { self.kind == "function_call" }
 
     fn expect(&mut self, kind: &str) -> Result<(), Error> {
@@ -99,6 +107,11 @@ impl Item {
                 current.done |= done;
                 return Ok(());
             }
+            if done && (current.done || !text.starts_with(&current.data)) {
+                current.data = text;
+                current.done = true;
+                return Ok(());
+            }
             text.strip_prefix(&current.data).ok_or(Error::Invalid("inconsistent snapshot"))?.to_string()
         } else { text };
         if current.done && !delta.is_empty() { return Err(Error::Invalid("completed part")); }
@@ -132,7 +145,7 @@ impl Item {
             "reasoning_text" => Field::Reasoning,
             "output_text" => Field::Text,
             "refusal" => Field::Refusal,
-            _ => return Err(Error::Invalid("content part")),
+            _ => return Ok(()),
         };
         let key = if field == Field::Refusal { "refusal" } else { "text" };
         self.update(index, field, position, optional(value, key)?.unwrap_or_default(), true, done, out)
@@ -167,7 +180,7 @@ impl Item {
                         }
                     }
                     signature.push('}');
-                    if !self.closed { self.signature = Some(signature); }
+                    self.signature = Some(signature);
                 }
             }
             "function_call" => {
@@ -187,8 +200,7 @@ impl Item {
                 }
             }
             // Provider-managed items have no executable common tool call.
-            "web_search_call" | "file_search_call" | "code_interpreter_call" | "image_generation_call" => {}
-            _ => return Err(Error::Invalid("output item")),
+            _ => return Ok(()),
         }
         if done && !self.closed {
             self.closed = true;
@@ -202,7 +214,7 @@ impl Item {
         parts.join("\n\n")
     }
 
-    pub fn block(mut self) -> Result<Option<String>, Error> {
+    pub fn block(mut self, limited: bool) -> Result<Option<String>, Error> {
         self.parts.sort_by_key(|p| p.index);
         match self.kind.as_str() {
             "message" | "reasoning" => {
@@ -223,15 +235,18 @@ impl Item {
                 Ok(Some(block))
             }
             "function_call" => {
-                if self.unfinished_tool { return Err(Error::Invalid("unfinished function call")); }
-                let tool = self.tool.as_deref().filter(|s| token(s)).ok_or(Error::Invalid("tool name"))?;
+                if self.unfinished_tool && !limited { return Err(Error::Invalid("unfinished function call")); }
+                let tool = self.tool.as_deref().filter(|s| !s.trim().is_empty()).ok_or(Error::Invalid("tool name"))?;
                 let part = self.parts.first().ok_or(Error::Invalid("arguments"))?;
-                if !self.closed && !part.done { return Err(Error::Truncated); }
-                let args = document(&part.data)?;
-                if args.root().kind() != Kind::Object { return Err(Error::Invalid("arguments")); }
-                // Literal line feeds can occur only in whitespace of validated JSON.
+                let args = match document(&part.data) {
+                    Ok(doc) if doc.root().kind() == Kind::Object => {
+                        if !limited && !self.closed && !part.done { return Err(Error::Truncated); }
+                        doc.root().raw().replace(['\r', '\n'], " ")
+                    }
+                    _ => format!(r#"{{"INVALID_JSON":{}}}"#, quote(&part.data)),
+                };
                 Ok(Some(format!(r#"{{"type":"toolCall","id":{},"name":{},"arguments":{}}}"#,
-                    quote(&self.key()?), quote(tool), args.root().raw().replace('\n', " "))))
+                    quote(&self.key()?), quote(tool), args)))
             }
             _ => Ok(None),
         }
@@ -331,12 +346,15 @@ impl<'a> Stream<'a> {
 
     fn dispatch(&mut self, label: &str, data: &str, out: &mut Vec<Delta>) -> Result<(), Error> {
         if data.trim().is_empty() { return Ok(()); }
-        if self.ended { return Err(Error::Invalid("data after DONE")); }
         if data.trim() == "[DONE]" { self.ended = true; return Ok(()); }
         if data.len() > EVENT_LIMIT { return Err(Error::Invalid("SSE event length")); }
+        if !matches!(label, "" | "message" | "error") && !label.starts_with("response.") { return Ok(()); }
         let doc = document(data)?;
         let event = doc.root();
         let kind = name(event, "type")?;
+        if kind != "error" && !kind.starts_with("response.") { return Ok(()); }
+        if matches!(kind.as_str(), "response.keepalive" | "response.ping") { return Ok(()); }
+        if self.ended { return Err(Error::Invalid("data after DONE")); }
         if !label.is_empty() && label != "message" && label != kind { return Err(Error::Invalid("SSE event type")); }
         if self.terminal || (self.failing && kind != "response.failed") { return Err(Error::Invalid("event after stop")); }
         match kind.as_str() {
@@ -354,7 +372,7 @@ impl<'a> Stream<'a> {
                 if kind == "response.created" { out.push(Delta::Start); }
             }
             "error" => {
-                self.state.failed(event, self.decoder.timestamp)?;
+                self.state.failed(event, self.decoder)?;
                 self.failing = true;
                 out.push(Delta::Error);
             }
@@ -371,7 +389,7 @@ impl<'a> Stream<'a> {
                 }
                     else if reported.as_deref().is_some_and(|s| s != suffix) { return Err(Error::Invalid("response status")); }
                     else { suffix };
-                self.state.complete(response, status, self.decoder.timestamp, out)?;
+                self.state.complete(response, status, self.decoder, out)?;
                 self.terminal = true;
                 out.push(Delta::Done);
             }
@@ -381,6 +399,8 @@ impl<'a> Stream<'a> {
     }
 
     fn fragment(&mut self, event: Value<'_>, kind: &str, out: &mut Vec<Delta>) -> Result<(), Error> {
+        if matches!(kind, "response.output_item.added" | "response.output_item.done")
+            && !supported(object(event, "item")?)? { return Ok(()); }
         let explicit = index(event, "output_index")?;
         let added = kind == "response.output_item.added";
         let snapshot = added || kind == "response.output_item.done";
@@ -425,12 +445,15 @@ impl<'a> Stream<'a> {
                 let part = item.position(event, kind.contains("summary"), !done)?;
                 return item.part(i, part, object(event, "part")?, done, out);
             }
-            _ if kind.starts_with("response.") || kind == "ping" || self.decoder.model.api == Api::Codex => return Ok(()),
-            _ => return Err(Error::Invalid("event type")),
+            _ => return Ok(()),
         };
         let item = self.state.items.entry(i).or_default();
         if item.closed { return Err(Error::Invalid("closed item")); }
         bind(&mut item.id, event, "item_id")?;
+        if field == Field::Arguments {
+            bind(&mut item.call_id, event, "call_id")?;
+            bind(&mut item.tool, event, "name")?;
+        }
         let part = item.position(event, field == Field::Summary, false)?;
         let key = match field {
             _ if !done => "delta",
@@ -442,10 +465,11 @@ impl<'a> Stream<'a> {
         item.update(i, field, part, string(event, key)?, done, done, out)
     }
 
-    pub fn finish(self) -> Result<Reply, Error> {
+    pub fn finish(mut self) -> Result<Reply, Error> {
         if let Some(error) = self.fault { return Err(error); }
+        if !self.sse.line.is_empty() { self.line(&mut Vec::new())?; }
+        if !self.sse.data.is_empty() { self.line(&mut Vec::new())?; }
         if !self.terminal && !self.failing { return Err(Error::Truncated); }
-        if !self.sse.line.is_empty() || !self.sse.data.is_empty() { return Err(Error::Truncated); }
         self.state.reply(self.decoder)
     }
 }

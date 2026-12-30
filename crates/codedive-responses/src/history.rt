@@ -70,7 +70,8 @@ fn content(msg: Message<'_>, model: &Model, tool: bool) -> Result<String, Error>
             }
             let text = match block.kind() {
                 BlockKind::Text => block.text().ok_or(Error::Invalid("text"))?,
-                BlockKind::Image => "(see attached image)".to_string(),
+                BlockKind::Image if tool => "(tool image omitted: model does not support images)".to_string(),
+                BlockKind::Image => "(image omitted: model does not support images)".to_string(),
                 BlockKind::Video => "(video omitted: this provider does not support video input)".to_string(),
                 _ => block.value().raw().to_string(),
             };
@@ -85,7 +86,7 @@ fn content(msg: Message<'_>, model: &Model, tool: bool) -> Result<String, Error>
     Ok(format!("[{}]", parts.join(",")))
 }
 
-fn assistant(text: &str, signature: Option<String>, used: &mut BTreeSet<String>, index: usize) -> String {
+fn assistant(text: &str, signature: Option<String>, same_route: bool, used: &mut BTreeSet<String>, index: usize) -> String {
     let mut id = format!("msg_{}", index);
     let mut status = "completed".to_string();
     let mut phase = String::new();
@@ -94,12 +95,13 @@ fn assistant(text: &str, signature: Option<String>, used: &mut BTreeSet<String>,
         if let Ok(doc) = document(&s) {
             let v = doc.root();
             if v.get("v").and_then(|n| n.unsigned()) == Some(1) {
-                if let Ok(value) = name(v, "id") { id = value; }
+                if same_route { if let Ok(value) = name(v, "id") { id = value; } }
                 if let Ok(p) = string(v, "phase") {
                     if matches!(p.as_str(), "commentary" | "final_answer") {
                         phase = format!(r#","phase":{}"#, quote(&p));
                     }
                 }
+                if string(v, "status").as_deref() == Ok("incomplete") { status = "incomplete".to_string(); }
                 if let Some(parts) = v.get("content").filter(|p| p.kind() == Kind::Array && !p.is_empty()) {
                     let mut joined = String::new();
                     let valid = parts.items().all(|part| {
@@ -110,13 +112,12 @@ fn assistant(text: &str, signature: Option<String>, used: &mut BTreeSet<String>,
                         };
                         if let Ok(value) = string(part, key) { joined.push_str(&value); true } else { false }
                     });
-                    if valid && joined == text {
+                    if same_route && valid && joined == text {
                         content = parts.raw().to_string();
-                        if string(v, "status").as_deref() == Ok("incomplete") { status = "incomplete".to_string(); }
                     }
                 }
             }
-        } else if token(&s) { id = s; }
+        } else if same_route && token(&s) { id = s; }
     }
     if id.len() > 64 { id = format!("msg_{}", short_id(&id)); }
     let id = unique(id, "msg", used);
@@ -169,29 +170,28 @@ pub(super) fn append(items: &mut Vec<String>, model: &Model, history: &[Message<
                 BlockKind::Thinking => {
                     if same_model {
                         if let Some(raw) = block.thinking_signature() {
-                            let doc = document(&raw)?;
+                            let Ok(doc) = document(&raw) else { continue; };
                             let item = doc.root();
-                            if string(item, "type")? != "reasoning" || item.members().filter(|(k, _)| k == "type").count() != 1 {
-                                return Err(Error::Invalid("reasoning signature"));
+                            if string(item, "type").as_deref() != Ok("reasoning") || item.members().filter(|(k, _)| k == "type").count() != 1 {
+                                continue;
                             }
                             // Preserve the original token, including order, escapes, whitespace and future fields.
                             items.push(item.raw().to_string());
                         }
                     } else if block.redacted() != Some(true) {
                         if let Some(text) = block.thinking().filter(|s| !s.trim().is_empty()) {
-                            items.push(assistant(&text, None, &mut item_ids, index));
+                            items.push(assistant(&text, None, false, &mut item_ids, index));
                         }
                     }
                 }
                 BlockKind::Text => {
                     let text = block.text().ok_or(Error::Invalid("assistant text"))?;
-                    let sig = if same_route { block.text_signature() } else { None };
-                    items.push(assistant(&text, sig, &mut item_ids, index));
+                    let sig = block.text_signature();
+                    items.push(assistant(&text, sig, same_route, &mut item_ids, index));
                 }
                 BlockKind::ToolCall => {
                     let call = block.tool_call().ok_or(Error::Invalid("toolCall"))?;
                     let Some(tool) = call.name().filter(|s| !s.trim().is_empty()) else { continue; };
-                    if !token(&tool) { return Err(Error::Invalid("tool name")); }
                     let original = call.id().ok_or(Error::Invalid("tool id"))?;
                     let (raw_id, item_id) = original.split_once('|').unwrap_or((&original, ""));
                     let preferred = if same_model && token(raw_id) { raw_id.to_string() } else { normalized(raw_id) };

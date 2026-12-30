@@ -24,7 +24,9 @@ Pass `request(&model, &history, &options, credential)` the active history in
 order, plus an optional system prompt and a JSON array of tools with `name`,
 `parameters`, optional `description` and `strict`. Send `method`, `path`,
 `headers` and `body.raw().as_bytes()`. Keep headers and bodies out of logs.
-Requests set `store: false` and request encrypted reasoning. The prompt cache
+Requests set `store: false` and request encrypted reasoning on reasoning models.
+OpenAI and Codex default to the standard service tier. Set `Options::service_tier`
+to override it. Azure and GitHub Copilot omit this field. The prompt cache
 key defaults to the supplied session ID. Codex always streams over SSE,
 omits `max_output_tokens` and requires `account_id`. It sends guidance in
 `instructions` or as developer input for GPT-6.2 and later.
@@ -37,12 +39,15 @@ omits `max_output_tokens` and requires `account_id`. It sends guidance in
   `event(name, data)` instead. Each event supports up to 16 MiB of data.
 * Deltas use provider output indices. Display text and thinking as they
   arrive. Buffer tool input for display only. Execute calls from the final
-  row only after `Stop::ToolUse` and application tool validation.
+  row only after `Stop::ToolUse` and application tool validation. Reject
+  `INVALID_JSON` arguments. Length-limited calls are retained for diagnostics.
 * Continue reading after `Delta::Error`. A following `response.failed` can
   supply final usage. A bare `[DONE]` cannot complete a truncated turn.
   `Error::retryable()` distinguishes interrupted input from protocol errors.
-  For provider failures, check `Reply::failure` or `http_failure` and honor
-  `retry_after_ms`. The caller controls retry limits and side effects.
+  For provider failures, check `Reply::failure` or `request.http_failure` and honor
+  `retry_after_ms`. These request methods scrub the credential from diagnostics.
+  Standalone decoders need `with_key` for exact matching. Free `http_failure`
+  only knows common credential patterns. Treat provider text as untrusted.
 * `Reply::usage` keeps provider totals. In the common row, input excludes
   cache reads and writes. Reasoning is a subset of output. Prices are unknown.
 * Keep the original rows. On the same provider, API and model, reasoning
