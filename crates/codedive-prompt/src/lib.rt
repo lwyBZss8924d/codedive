@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+
+//! Build one system message for inspection and for the next provider call.
+mod config;
+mod files;
+
+use codedive_json::quote;
+use std::path::Path;
+pub use config::{Options, settings_dir, today};
+
+pub const MAX_FILE_BYTES: usize = 1024 * 1024;
+pub const MAX_CONTEXT_BYTES: usize = 4 * MAX_FILE_BYTES;
+pub const MAX_PROMPT_BYTES: usize = 8 * MAX_FILE_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    MissingArgument, UnknownArgument, InvalidDirectory, InvalidDate, InvalidName, PromptTooLarge,
+}
+
+/// Each part is a byte range of the assembled prompt, excluding its leading separator.
+#[derive(Debug)]
+pub struct Part {
+    pub role: &'static str,
+    pub source: String,
+    pub start: usize,
+    pub bytes: usize,
+    pub chars: usize,
+}
+
+pub struct Skipped {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// No Debug implementation. The prompt can contain private project information.
+#[derive(Default)]
+pub struct Prompt {
+    text: String,
+    pub parts: Vec<Part>,
+    pub skipped: Vec<Skipped>,
+    pub cached_prefix_len: usize,
+}
+
+impl Prompt {
+    pub fn text(&self) -> &str { &self.text }
+
+    /// For chat transports. Providers with a separate system field use text() directly.
+    pub fn system_message_json(&self) -> String {
+        format!(r#"{{"role":"system","content":{}}}"#, quote(&self.text))
+    }
+
+    fn add(&mut self, role: &'static str, source: &str, text: &str, sep: &str) -> Result<(), Error> {
+        let start = self.text.len() + sep.len();
+        if start + text.len() > MAX_PROMPT_BYTES { return Err(Error::PromptTooLarge); }
+        self.text.push_str(sep);
+        self.text.push_str(text);
+        self.parts.push(Part { role, source: source.to_string(), start, bytes: text.len(), chars: text.chars().count() });
+        Ok(())
+    }
+
+    fn skip(&mut self, path: &Path, reason: &'static str) {
+        self.skipped.push(Skipped { path: path.display().to_string(), reason });
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    name.split('.').all(|part| !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+}
+
+fn core(functions: &[&str]) -> Result<String, Error> {
+    let mut text = String::from("You are Codedive, a coding assistant. Inspect the project before making changes. \
+        Preserve unrelated work, verify the result and report any checks you could not complete.");
+    if functions.is_empty() {
+        text.push_str("\nNo host functions are available.");
+    } else {
+        text.push_str("\nUse only these registered host functions.");
+        let mut seen = std::collections::BTreeSet::new();
+        for &name in functions {
+            if !valid_name(name) { return Err(Error::InvalidName); }
+            if seen.insert(name) {
+                if text.len() + name.len() + 5 > MAX_PROMPT_BYTES { return Err(Error::PromptTooLarge); }
+                text.push_str(&format!("\n- `{name}`"));
+            }
+        }
+    }
+    Ok(text)
+}
+
+/// Build once per session. Supply feature sections as ordered (source, text) pairs.
+pub fn build_prompt(options: &Options, functions: &[&str], sections: &[(&str, &str)]) -> Result<Prompt, Error> {
+    if !config::valid_date(&options.date) { return Err(Error::InvalidDate); }
+    let cwd = options.cwd.canonicalize().map_err(|_| Error::InvalidDirectory)?;
+    if !cwd.is_dir() { return Err(Error::InvalidDirectory); }
+    let mut prompt = Prompt::default();
+    let sources = prompt.sources(options, &cwd)?;
+    if let Some(custom) = sources.core.filter(|v| !v.text.is_empty()) {
+        prompt.add("custom", &custom.source, &custom.text, "")?;
+    } else {
+        prompt.add("core", "registered functions", &core(functions)?, "")?;
+    }
+    prompt.cached_prefix_len = prompt.text.len();
+    if !options.no_context_files {
+        prompt.context(&cwd, options.settings_dir.as_deref())?;
+    }
+    for &(name, text) in sections {
+        if !valid_name(name) { return Err(Error::InvalidName); }
+        if !text.is_empty() { prompt.add("extension", name, text, "\n\n")?; }
+    }
+    let environment = format!("Current date: {}\nWorking directory: {}", options.date, cwd.display());
+    prompt.add("environment", "date and cwd", &environment, "\n\n")?;
+    // Repeated values are joined with blank lines, including empty paragraphs.
+    if sources.append.len() > 1 || sources.append.first().is_some_and(|p| !p.text.is_empty()) {
+        for part in sources.append {
+            prompt.add("appended-prompt", &part.source, &part.text, "\n\n")?;
+        }
+    }
+    Ok(prompt)
+}
+
+/// The exact message follows the breakdown, with no added line terminator.
+pub fn render_prompt_inspection(prompt: &Prompt) -> String {
+    let mut output = String::from("# Codedive system prompt\n");
+    for part in &prompt.parts {
+        output.push_str(&format!("\n{}  {}  {} bytes  {} chars", part.role, quote(&part.source), part.bytes, part.chars));
+    }
+    for warning in &prompt.skipped {
+        output.push_str(&format!("\nSkipped {} ({})", quote(&warning.path), warning.reason));
+    }
+    output.push_str(&format!("\n\nCached prefix {} bytes of {} bytes\n\n", prompt.cached_prefix_len, prompt.text.len()));
+    output.push_str(prompt.text());
+    output
+}
+
+pub fn render_prompt_json(prompt: &Prompt) -> String {
+    let mut output = String::from(r#"{"segments":["#);
+    for (i, part) in prompt.parts.iter().enumerate() {
+        if i != 0 { output.push(','); }
+        let kind = if i == 0 { "static" } else { "dynamic" };
+        output.push_str(&format!(
+            r#"{{"name":{},"kind":"{kind}","source":{},"start":{},"bytes":{},"chars":{}}}"#,
+            quote(part.role), quote(&part.source), part.start, part.bytes, part.chars));
+    }
+    output.push_str(r#"],"skipped":["#);
+    for (i, warning) in prompt.skipped.iter().enumerate() {
+        if i != 0 { output.push(','); }
+        output.push_str(&format!(r#"{{"path":{},"reason":{}}}"#, quote(&warning.path), quote(warning.reason)));
+    }
+    output.push_str(&format!(r#"],"cachedPrefixLen":{},"prompt":{}}}"#, prompt.cached_prefix_len, quote(prompt.text())));
+    output
+}
+
+/// Session-free command adapter. Pass exactly the same inputs as for a turn.
+pub fn prompt_command(options: &Options, functions: &[&str], sections: &[(&str, &str)]) -> Result<String, Error> {
+    let prompt = build_prompt(options, functions, sections)?;
+    Ok(if options.json { render_prompt_json(&prompt) } else { render_prompt_inspection(&prompt) })
+}
+
+#[cfg(test)]
+mod tests;

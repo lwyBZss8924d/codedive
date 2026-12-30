@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+
+use crate::{Error, MAX_FILE_BYTES, MAX_CONTEXT_BYTES, Options, Prompt};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub(super) struct Piece {
+    pub source: String,
+    pub text: String,
+}
+
+impl Piece {
+    pub fn new(source: &str, text: String) -> Self { Self { source: source.to_string(), text } }
+}
+
+pub(super) struct Sources {
+    pub core: Option<Piece>,
+    pub append: Vec<Piece>,
+}
+
+enum Loaded {
+    Missing,
+    Skipped,
+    Text(String),
+}
+
+fn read(path: &Path, limit: usize, explicit: bool) -> Result<Loaded, &'static str> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound && !path.is_symlink() => return Ok(Loaded::Missing),
+        Err(_) => return Err("unreadable"),
+    };
+    // Only explicit prompt arguments may wait on a FIFO (including shell process substitution).
+    let allowed = |m: &fs::Metadata| m.is_file() || (explicit && m.mode() & 0o170000 == 0o010000);
+    if !allowed(&meta) { return Err("not a regular file"); }
+    let mut open = OpenOptions::new();
+    if !explicit {
+        // O_NONBLOCK also covers a discovered file replaced by a FIFO before open.
+        open.custom_flags(if std::env::consts::OS == "macos" { 0x04 } else { 0o4000 });
+    }
+    let file = open.read(true).open(path).map_err(|_| "unreadable")?;
+    let meta = file.metadata().map_err(|_| "unreadable")?;
+    if !allowed(&meta) { return Err("not a regular file"); }
+    if meta.len() > limit as u64 { return Err("size limit"); }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| "unreadable")?;
+    if bytes.len() > limit { return Err("size limit"); }
+    let text = String::from_utf8(bytes).map_err(|_| "invalid UTF-8")?;
+    Ok(Loaded::Text(text))
+}
+
+impl Prompt {
+    fn load(&mut self, path: &Path, limit: usize, explicit: bool) -> Loaded {
+        match read(path, limit, explicit) {
+            Ok(value) => value,
+            Err(reason) => {
+                self.skip(path, reason);
+                Loaded::Skipped
+            }
+        }
+    }
+
+    fn discover(&mut self, dirs: &[PathBuf], name: &str) -> Option<Piece> {
+        for dir in dirs.iter().rev() {
+            let path = dir.join(name);
+            if !path.exists() { continue; }
+            match self.load(&path, MAX_FILE_BYTES, false) {
+                Loaded::Missing => continue,
+                Loaded::Text(text) => return Some(Piece::new(&path.display().to_string(), text)),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn explicit(&mut self, cwd: &Path, flag: &str, input: &str) -> Option<Piece> {
+        // A literal prompt can exceed a path component limit or contain many lines.
+        let path = cwd.join(input);
+        if input.is_empty() || !path.exists() {
+            return Some(Piece::new(flag, input.to_string()));
+        }
+        match self.load(&path, MAX_FILE_BYTES, true) {
+            Loaded::Text(text) => Some(Piece::new(&path.display().to_string(), text)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sources(&mut self, options: &Options, cwd: &Path) -> Result<Sources, Error> {
+        let mut dirs = Vec::new();
+        if let Some(dir) = &options.settings_dir { dirs.push(dir.clone()); }
+        dirs.push(cwd.join(".codedive/agent"));
+        let core = match &options.system_prompt {
+            Some(value) => self.explicit(cwd, "--system-prompt", value),
+            None => self.discover(&dirs, "SYSTEM.md"),
+        };
+        let mut append = Vec::new();
+        if !options.append_system_prompt.is_empty() {
+            let mut total = 0;
+            for value in &options.append_system_prompt {
+                if let Some(part) = self.explicit(cwd, "--append-system-prompt", value) {
+                    total += part.text.len() + 2;
+                    if total > crate::MAX_PROMPT_BYTES { return Err(Error::PromptTooLarge); }
+                    append.push(part);
+                }
+            }
+        } else if let Some(part) = self.discover(&dirs, "APPEND_SYSTEM.md") {
+            append.push(part);
+        }
+        Ok(Sources { core, append })
+    }
+
+    pub(super) fn context(&mut self, cwd: &Path, settings: Option<&Path>) -> Result<(), Error> {
+        let mut first = true;
+        let mut remaining = MAX_CONTEXT_BYTES;
+        let ancestors: Vec<_> = cwd.ancestors().collect();
+        let project = ancestors.into_iter().rev().filter(|dir| Some(*dir) != settings);
+        for dir in settings.into_iter().chain(project) {
+            for name in ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] {
+                let path = dir.join(name);
+                match self.load(&path, remaining.min(MAX_FILE_BYTES), false) {
+                    Loaded::Missing => continue,
+                    Loaded::Skipped => break,
+                    Loaded::Text(body) => {
+                        remaining -= body.len();
+                        let source = path.display().to_string();
+                        if first {
+                            self.add("project-context", "discovery",
+                                "# Project Context\n\nProject-specific instructions and guidelines:", "\n\n")?;
+                        }
+                        let sep = if first { "\n\n" } else { "\n" };
+                        self.add("context-file", &source, &format!("## {source}\n\n{body}"), sep)?;
+                        first = false;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
