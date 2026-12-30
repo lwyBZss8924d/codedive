@@ -1,0 +1,153 @@
+//! Keyword-capable, single-use awaitables for host functions. Calling an
+//! edit helper only constructs the request. Awaiting it performs the edit.
+
+use crate::bridge::{current, dispatch, future, unwrap};
+use crate::python::{self, Method, Py, Raw, Result, keywords, raise};
+use std::os::unix::fs::MetadataExt;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static OWNER: AtomicU32 = AtomicU32::new(0);
+static REPORTING: AtomicBool = AtomicBool::new(false);
+
+fn positional(name: &str) -> &'static [&'static [u8]] {
+    match name {
+        "read" => &[b"path\0", b"offset\0", b"limit\0", b"max_bytes\0"],
+        "edit" => &[b"path\0", b"old_str\0", b"new_str\0"],
+        "apply_patch" => &[b"patch\0"],
+        "echo" => &[b"text\0"],
+        "read_file" => &[b"path\0"],
+        _ => &[],
+    }
+}
+
+fn prepare(owner: Raw, args: Raw, kwargs: Raw) -> Result<Py> {
+    let binding = Py::borrow(owner)?;
+    let name = binding.arg(1)?;
+    let args = Py::borrow(args)?;
+    let fields = positional(name.unicode()?);
+    let count = args.argc()?;
+    if count > fields.len() { return raise(b"TypeError\0", "too many positional arguments"); }
+    let data = Py::builtin(b"dict\0")?.call(&[])?;
+    if !kwargs.is_null() {
+        data.invoke(b"update\0", &[&Py::borrow(kwargs)?])?;
+        if data.get(b"type\0").is_ok() || data.get(b"INVALID_JSON\0").is_ok() {
+            return raise(b"TypeError\0", "invalid tool argument");
+        }
+    }
+    for (i, &key) in fields.iter().take(count).enumerate() {
+        if data.get(key).is_ok() { return raise(b"TypeError\0", "duplicate tool argument"); }
+        data.insert(key, &args.arg(i)?)?;
+    }
+    if let Ok(value) = data.get(b"path\0") {
+        let path = Py::import(b"os\0")?.invoke(b"fspath\0", &[&value])?;
+        data.insert(b"path\0", &path)?;
+    }
+    data.insert(b"type\0", &name)?;
+    pending(&binding.arg(0)?, &data, "named")
+}
+
+pub fn pending(class: &Py, data: &Py, style: &str) -> Result<Py> {
+    let call = class.call(&[])?;
+    call.set(b"style\0", &Py::string(style)?)?;
+    call.set(b"data\0", data)?;
+    Ok(call)
+}
+
+extern "C" fn construct(owner: Raw, args: Raw, kwargs: Raw) -> Raw {
+    prepare(owner, args, kwargs).map_or(null_mut(), Py::give)
+}
+
+fn invoke(owner: Raw, args: Raw) -> Result<Py> {
+    let call = Py::borrow(args)?.arg(0)?;
+    let data = call.attr(b"data\0")?;
+    let none = Py::builtin(b"None\0")?;
+    if data.0 == none.0 { return raise(b"RuntimeError\0", "tool call already awaited"); }
+    call.set(b"data\0", &none)?;
+    let style = call.attr(b"style\0")?;
+    let response = dispatch(&current(owner)?, &data)?;
+    if style.unicode()? == "raw" { return future(response)?.invoke(b"__await__\0", &[]); }
+    let name = data.get(b"type\0")?;
+    let request = name.unicode()?;
+    let answer = unwrap(request, response)?;
+    if style.unicode()? == "typed" { return future(answer)?.invoke(b"__await__\0", &[]); }
+    let value = match request {
+        "read_file" | "echo" => answer.get(b"text\0")?,
+        "list_files" => answer.get(b"files\0")?,
+        _ => answer,
+    };
+    future(value)?.invoke(b"__await__\0", &[])
+}
+
+extern "C" fn wait(owner: Raw, args: Raw) -> Raw {
+    invoke(owner, args).map_or(null_mut(), Py::give)
+}
+
+// A successful open is the read boundary. Pass only a descriptor and
+// identity, synchronously, while the file is still held by this thread.
+// The host verifies the descriptor and records a full-file fingerprint.
+fn report(context: &Py, file: &Py) -> Result<()> {
+    if file.invoke(b"readable\0", &[])?.integer()? == 0 { return Ok(()); }
+    let descriptor = file.invoke(b"fileno\0", &[])?.integer()?;
+    if descriptor <= 3 { return Ok(()); }
+    let fd = format!("/proc/self/fd/{}", descriptor);
+    let Ok(info) = std::fs::metadata(&fd) else { return Ok(()); };
+    if !info.is_file() || info.nlink() != 1 { return Ok(()); }
+    let id = current(context.0)?;
+    let packet = Py::builtin(b"dict\0")?.call(&[])?;
+    packet.insert(b"type\0", &Py::string("codedive.read_open")?)?;
+    packet.insert(b"fd\0", &Py::number(descriptor)?)?;
+    packet.insert(b"ino\0", &Py::builtin(b"int\0")?.call(&[&Py::string(&info.ino().to_string())?])?)?;
+    dispatch(&id, &packet)?;
+    Ok(())
+}
+
+fn forward(owner: Raw, args: Raw, kwargs: Raw) -> Result<Py> {
+    let binding = Py::borrow(owner)?;
+    let context = binding.arg(0)?;
+    let file = binding.arg(1)?.forward(args, kwargs)?;
+    if std::process::id() == OWNER.load(Ordering::Relaxed) &&
+        !REPORTING.swap(true, Ordering::Acquire) {
+        let result = report(&context, &file);
+        REPORTING.store(false, Ordering::Release);
+        // A file outside the workspace is still usable by ordinary Python.
+        // It never grants an edit through the controller.
+        if result.is_err() { unsafe { python::PyErr_Clear(); } }
+    }
+    Ok(file)
+}
+
+extern "C" fn open(owner: Raw, args: Raw, kwargs: Raw) -> Raw {
+    forward(owner, args, kwargs).map_or(null_mut(), Py::give)
+}
+
+pub fn install(globals: &Py, rlm: &Py, context: &Py, names: &str) -> Result<Py> {
+    let fields = Py::builtin(b"dict\0")?.call(&[])?;
+    fields.insert(b"__module__\0", &Py::string("rlm")?)?;
+    let method = Method::permanent(b"__await__\0", wait, 1).bind(context)?.method()?;
+    fields.insert(b"__await__\0", &method)?;
+    let cls = Py::builtin(b"type\0")?.call(&[&Py::string("ToolCall")?, &Py::tuple(&[])?, &fields])?;
+    for (name, key) in [("echo", b"echo\0".as_slice()), ("read_file", b"read_file\0"),
+                        ("list_files", b"list_files\0"), ("read", b"read\0"),
+                        ("edit", b"edit\0"), ("apply_patch", b"apply_patch\0")] {
+        if !names.split(',').any(|value| value == name) { continue; }
+        let binding = Py::tuple(&[&cls, &Py::string(name)?])?;
+        let mut function = keywords(key, construct, &binding)?;
+        if name == "apply_patch" {
+            let wrapper = Py::import(b"functools\0")?.invoke(b"partial\0", &[&function])?;
+            wrapper.set(b"run\0", &function)?;
+            function = wrapper;
+        }
+        globals.insert(key, &function)?;
+        rlm.set(key, &function)?;
+    }
+    if names.split(',').any(|v| v == "edit") && names.split(',').any(|v| v == "read") {
+        OWNER.store(std::process::id(), Ordering::Relaxed);
+        for name in [b"builtins\0".as_slice(), b"io\0"] {
+            let module = Py::import(name)?;
+            let binding = Py::tuple(&[context, &module.attr(b"open\0")?])?;
+            module.set(b"open\0", &keywords(b"open\0", open, &binding)?)?;
+        }
+    }
+    Ok(cls)
+}

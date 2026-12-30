@@ -14,7 +14,7 @@ library="$HOME/.local/lib/codedive/cells-311"
 bash crates/codedive-sys/cpython/build.sh "$RATTLE_ROOT/rattle" "$headers" "$library"
 ```
 
-The build refuses an existing destination. Use the actual absolute paths of the interpreter executable and extension directory in your private `settings.json`, replacing the example values. The `library` path must contain only the resulting `sitecustomize.cpython-311-x86_64-linux-gnu.so`. Use a real directory without a colon. Keep the file and directory protected from group and other writes. Never put the extension in a global site directory or your shell's `PYTHONPATH`.
+The build refuses an existing destination. Use the actual absolute paths of the interpreter executable and extension directory in your private `settings.json`, replacing the example values. Keep the generated directory intact. It contains `sitecustomize.cpython-311-x86_64-linux-gnu.so` and a `child/rlm.cpython-311-x86_64-linux-gnu.so` hard link to the same image. Both names must refer to the same inode. Use a real directory without a colon. Keep the file and directory protected from group and other writes. Never put the extension in a global site directory or your shell's `PYTHONPATH`.
 
 ```json
 {
@@ -34,7 +34,7 @@ Start a fresh chat. The model can now request `python_repl` with a single `code`
 {"type":"cell","action":"execute","code":"(await rlm.host_request('echo', {'text':'received'}))['text']"}
 ```
 
-The interpreter receives `-P -s -B -X codedive-cell=3`. These [interpreter flags](https://docs.python.org/3.11/using/cmdline.html) suppress unsafe path prepending, the user site and bytecode cache writes. The controller sets `PYTHONPATH` only for loading the extension and the extension removes it from the environment before serving cells. Ordinary site initialization still runs. Select a Python environment you control.
+The interpreter receives `-P -s -B -X codedive-cell=3`. These [interpreter flags](https://docs.python.org/3.11/using/cmdline.html) suppress unsafe path prepending, the user site and bytecode cache writes. The controller replaces any inherited `PYTHONPATH` with the extension directory. Before serving a cell the extension replaces that path with only its `child` directory. Child interpreters receive `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`. The configured interpreter's directory comes first on the interpreter's executable search path. Ordinary site initialization still runs. Select a Python environment you control.
 
 A trailing expression produces its `repr` unless the value is `None`. The name `_` holds the last non-None value. The native interface offers `rlm.host_request(name, payload)` and `rlm.host_request_sync(name, payload)` for the same authorized host functions. Callbacks are serialized and can block the interpreter until the host replies. An interrupt or controller loss releases a waiting callback. The CLI accepts one foreground cell at a time. A blocking cell can delay other Python tasks. The extension labels Python output by cell. Raw file-descriptor bytes and unowned thread output have no cell ID and stay out of the next tool observation.
 
@@ -42,7 +42,33 @@ If you also enable [shell commands](shell.md) and allow all three shell function
 
 A model result keeps 65,536 Unicode characters across the streams, result and error. For long output the first 49,152 and last 16,384 surround a marker with the omitted UTF-8 byte count. The interpreter caps the representation and error fields separately before transport at 1,048,576 characters. Large representations can consume memory before truncation. Traceback source lines come from a bounded cache. A failed cell can have changed variables and files. An interpreter crash ends the outstanding request and the session asks its supervisor to stop shell jobs started by that interpreter. Direct shell jobs remain separate. The next operation gets a fresh namespace. Only saved conversation events survive a restart. The native runner does not yet save Python variables to disk.
 
-To disable Python, remove the `cell` entry and start a fresh session. After any existing sessions have stopped, remove just the generated extension and its empty directory. Keep user-installed Python intact.
+To disable Python, remove the `cell` entry and start a fresh session. After any existing sessions have stopped, remove both generated links and their empty directories. Keep user-installed Python intact.
+
+## Enable file tools
+
+File editing is off by default. To enable it for a trusted project, set `tools.allowEdit` in the private `settings.json` and start a fresh session. Keep the directory at mode 0700 and the file at 0600. Preserve any existing limits and denied functions. Configuration applies to all projects using this state directory. Use a dedicated state directory when granting access to one project.
+
+```json
+{
+  "tools": {
+    "allowEdit": true
+  }
+}
+```
+
+The model can now call `read`, `edit` and `apply_patch` directly. If you also enable Python, it can await the same functions in a cell. A missing interpreter leaves the direct tools available. Both routes share the session's [read ledger and patch rules](../crates/codedive-edit/README.md). The CLI additionally checks paths within the project and rejects parent traversal, home expansion and linked files. Work in a trusted, stable directory. Use OS isolation for untrusted workspaces and code. These checks cannot lock the entire directory tree against concurrent replacement.
+
+| Call inside a cell | Result |
+| --- | --- |
+| `await read("notes.txt", offset=1, limit=10)` | Numbered lines. A successful slice records the state of the whole file. |
+| `await edit("notes.txt", "old", "new")` | Replaces one match after a read. A stale, missing or ambiguous match fails. |
+| `await apply_patch(patch)` | Checks every part before writing. Each replacement is atomic. A crash can leave a partially applied multi-file patch. |
+
+A successful `read_file` also counts if the bytes still match. In the native interpreter, `open` and `io.open` notify the session when they return a readable regular file. This includes `Path.read_text()`. The session checks the open descriptor in procfs before recording the file identity and contents. Write-only, linked and out-of-workspace paths do not grant an edit. Direct system calls, separate programs and shell reads do not update this record. After a restart, read the file again. A read guard prevents accidental stale edits through these tools. Python and shell code can still modify files directly.
+
+Python exposes enabled names as globals and through `rlm`. The file helpers return strings. Constructing a call leaves files alone until you await it. A second await of the same object fails. `apply_patch.run(patch)` is also available. Successful edits and patches return a short confirmation to Python and send numbered changes to connected displays. Direct model calls include the numbered changes in the tool result. A long preview may be cut. Check the file before retrying any interrupted operation.
+
+The typed asynchronous `rlm.host_request` returns the result value when awaited. Its synchronous counterpart runs immediately. `rlm.repl.host_request` and `rlm.repl.host_request_sync` return the entire reply. A new Python 3.11 process launched by a cell can import `rlm` and use the immutable `rlm.BashResult(exit_code, output, duration)` record. Its `running` attribute is false. You can copy, pickle and unpickle trusted values across those processes. Never load an untrusted pickle. A subprocess has no control connection to the session, so asking it to invoke host functions raises an error.
 
 ## Test the native runner
 
@@ -53,9 +79,10 @@ bin="$PWD/bazel-bin/crates/codedive-cli/codedive"
 bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" --extended
 bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" --shell
 bun crates/codedive-sys/cpython/probe/cell-print.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
 ```
 
-The session probe checks 520 retained variables, interrupts, host callbacks and death while a descendant holds the channel. Extended mode also waits for 1,000 short-lived processes and checks retirement of a child that ignores interrupts. Shell mode checks 200 command results, kills a supervised job and checks cleanup when the interpreter dies. The print probe checks lazy startup, operation without an interpreter, bounded output, errors and transcript replay against a synthetic provider.
+The functions probe exercises direct and cell edits, a failed and a successful two-file patch, permission checks, missing Python and a model-visible interpreter restart. The session probe checks 520 retained variables, interrupts, host callbacks and death while a descendant holds the channel. Extended mode also waits for 1,000 short-lived processes and checks retirement of a child that ignores interrupts. Shell mode checks 200 command results, kills a supervised job and checks cleanup when the interpreter dies. The print probe checks lazy startup, operation without an interpreter, bounded output, errors and transcript replay against a synthetic provider.
 
 ## Configure a custom cell program
 

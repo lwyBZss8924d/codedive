@@ -5,7 +5,8 @@ use crate::protocol;
 use crate::python::{self, Method, Py, Raw, Result, raise};
 use codedive_json::{Document, Kind};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+static OWNER: AtomicU32 = AtomicU32::new(0);
 
 const MAX_DATA: usize = 16 * 1024 * 1024;
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -25,6 +26,9 @@ fn encode(payload: &Py) -> Result<String> {
 }
 
 pub fn current(owner: Raw) -> Result<String> {
+    if OWNER.load(Ordering::Relaxed) != std::process::id() {
+        return raise(b"RuntimeError\0", "host callbacks belong to the original interpreter");
+    }
     let context = Py::borrow(owner)?;
     let id = context.invoke(b"get\0", &[&Py::string("")?])?;
     if id.unicode()?.is_empty() { return raise(b"RuntimeError\0", "no active cell"); }
@@ -90,8 +94,8 @@ fn typed(owner: Raw, arguments: Raw, wait: bool) -> Result<Py> {
         }
     }
     data.insert(b"type\0", &kind)?;
-    let result = unwrap(kind.unicode()?, dispatch(&current(owner)?, &data)?)?;
-    if wait { future(result) } else { Ok(result) }
+    if wait { return crate::functions::pending(&Py::borrow(owner)?, &data, "typed"); }
+    unwrap(kind.unicode()?, dispatch(&current(owner)?, &data)?)
 }
 
 extern "C" fn host(owner: Raw, args: Raw) -> Raw {
@@ -103,7 +107,12 @@ extern "C" fn synchronous(owner: Raw, args: Raw) -> Raw {
 }
 
 extern "C" fn literal(owner: Raw, data: Raw) -> Raw {
-    let request = || dispatch(&current(owner)?, &Py::borrow(data)?).and_then(future);
+    let request = || crate::functions::pending(&Py::borrow(owner)?, &Py::borrow(data)?, "raw");
+    request().map_or(null_mut(), Py::give)
+}
+
+extern "C" fn literal_sync(owner: Raw, data: Raw) -> Raw {
+    let request = || dispatch(&current(owner)?, &Py::borrow(data)?);
     request().map_or(null_mut(), Py::give)
 }
 
@@ -111,16 +120,45 @@ extern "C" fn show(owner: Raw, data: Raw) -> Raw {
     emit(owner, data).map_or(null_mut(), Py::give)
 }
 
+// A fresh subprocess can read and construct result values without
+// inheriting the interpreter's socket or session authority.
+extern "C" fn offline(_: Raw, _: Raw) -> Raw {
+    raise(b"RuntimeError\0", "no active Codedive session in this interpreter").map_or(null_mut(), Py::give)
+}
+
+fn result_type(rlm: &Py) -> Result<()> {
+    let result = Py::import(b"collections\0")?.invoke(b"namedtuple\0",
+        &[&Py::string("BashResult")?, &Py::string("exit_code output duration")?])?;
+    result.set(b"__module__\0", &Py::string("rlm")?)?;
+    result.set(b"running\0", &Py::builtin(b"False\0")?)?;
+    rlm.set(b"BashResult\0", &result)
+}
+
+pub fn standalone(rlm: &Py) -> Result<()> {
+    result_type(rlm)?;
+    for key in [b"host_request\0".as_slice(), b"host_request_sync\0"] {
+        let func = Method::permanent(key, offline, 1).bind(&Py::builtin(b"None\0")?)?;
+        rlm.set(key, &func)?;
+    }
+    Ok(())
+}
+
 pub fn install(globals: &Py, context: &Py) -> Result<()> {
     let rlm = Py::module(b"rlm\0")?;
+    result_type(&rlm)?;
     let repl = Py::module(b"rlm.repl\0")?;
     rlm.set(b"__path__\0", &Py::list()?)?;
     rlm.set(b"repl\0", &repl)?;
-    rlm.set(b"host_request\0", &Method::permanent(b"host_request\0", host, 1).bind(context)?)?;
-    rlm.set(b"host_request_sync\0", &Method::permanent(b"host_request_sync\0", synchronous, 1).bind(context)?)?;
-    repl.set(b"host_request\0", &Method::permanent(b"host_request\0", literal, 8).bind(context)?)?;
-    repl.set(b"emit\0", &Method::permanent(b"emit\0", show, 8).bind(context)?)?;
+    OWNER.store(std::process::id(), Ordering::Relaxed);
     let options = Py::borrow(unsafe { crate::PySys_GetXOptions() })?;
+    let names = options.get(b"codedive-functions\0").ok();
+    let list = match &names { Some(text) => text.unicode()?, None => "" };
+    let pending = crate::functions::install(globals, &rlm, context, list)?;
+    rlm.set(b"host_request\0", &Method::permanent(b"host_request\0", host, 1).bind(&pending)?)?;
+    rlm.set(b"host_request_sync\0", &Method::permanent(b"host_request_sync\0", synchronous, 1).bind(context)?)?;
+    repl.set(b"host_request\0", &Method::permanent(b"host_request\0", literal, 8).bind(&pending)?)?;
+    repl.set(b"host_request_sync\0", &Method::permanent(b"host_request_sync\0", literal_sync, 8).bind(context)?)?;
+    repl.set(b"emit\0", &Method::permanent(b"emit\0", show, 8).bind(context)?)?;
     if let Ok(value) = options.get(b"codedive-bash\0") {
         if value.unicode()? == "1" { crate::bash::install(globals, &rlm, context)?; }
     }

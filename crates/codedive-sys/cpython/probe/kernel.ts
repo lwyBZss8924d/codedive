@@ -14,7 +14,12 @@ assert(process.platform === "linux" && process.arch === "x64" && supplied && int
 process.umask(0o077);
 const binary = realpathSync(supplied), python = realpathSync(interpreter), library = realpathSync(pluginDir);
 const extension = "sitecustomize.cpython-311-x86_64-linux-gnu.so", plugin = join(library, extension);
-assert.deepEqual(readdirSync(library), [extension], "plugin directory must contain only the native extension");
+const childFolder = join(library, "child"), childName = "rlm.cpython-311-x86_64-linux-gnu.so";
+assert.deepEqual(readdirSync(library).sort(), ["child", extension]);
+assert.deepEqual(readdirSync(childFolder), [childName]);
+assert(lstatSync(join(childFolder, childName)).isFile());
+assert.equal(statSync(plugin).dev, statSync(join(childFolder, childName)).dev);
+assert.equal(statSync(plugin).ino, statSync(join(childFolder, childName)).ino);
 assert(lstatSync(plugin).isFile(), "native plugin must be a regular file");
 const root = realpathSync(mkdtempSync("/tmp/cd-kernel-")), home = join(root, "state"), cwd = join(root, "project");
 const foreign = join(root, "foreign"), faults: unknown[] = [];
@@ -22,7 +27,7 @@ const markerKeys = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEDIVE_TEST_PROVID
 
 type Data = { event: string; text?: string; pid?: number; ename?: string; evalue?: string;
   status?: string; reason?: string; names?: string[]; traceback?: string[] };
-type Frame = { type: string; id?: string; pid?: number; turn?: number; seq?: number; data?: Data };
+type Frame = { type: string; text?: string; id?: string; pid?: number; turn?: number; seq?: number; data?: Data };
 
 async function bound<T>(task: Promise<T>, label: string, ms = 5000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -158,7 +163,7 @@ let host: ReturnType<typeof launch> | undefined, peer: ReturnType<typeof connect
 let complete = false;
 try {
   for (const dir of [home, cwd, foreign]) mkdirSync(dir, { mode: 0o700 });
-  writeFileSync(join(home, "settings.json"), JSON.stringify({ tools: { allowShell: shell }, cell: { python, library, deny: ["list_files"] } }), { mode: 0o600 });
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ tools: { allowShell: shell, allowEdit: extended }, cell: { python, library, deny: ["list_files"] } }), { mode: 0o600 });
   writeFileSync(join(foreign, "codedive_fixture_foreign.py"), "# synthetic module outside the project\n");
   host = launch();
   const ready = await bound(firstLine(host.stdout), "owned session readiness");
@@ -245,6 +250,16 @@ try {
   assert.equal(seen.events.filter(row => row.event === "stdout").map(row => row.text).join(""), "later output\n");
   assert(!JSON.stringify(seen).includes("earlier"));
   if (extended) {
+    writeFileSync(join(cwd, "sample.txt"), "first\nsecond\n");
+    const mark = peer.frames.length;
+    await run("with open('sample.txt', encoding='utf-8') as file:\n    assert file.read().endswith('second\\n')\n" +
+      "edited = await edit('sample.txt', 'second', 'changed')");
+    const notice = await wait("numbered edit preview", () => peer!.frames.slice(mark).find(r => r.type === "fileDiff"));
+    assert(notice.text?.includes("-2 second\n+2 changed"));
+    assert.equal(readFileSync(join(cwd, "sample.txt"), "utf8"), "first\nchanged\n");
+    await run("await edit('sample.txt', 'absent', 'no change')", "error");
+    assert.equal(peer.frames.slice(mark).filter(r => r.type === "fileDiff").length, 1);
+    console.log("PASS numbered file preview, no replay or preview on refusal");
     // Every child immediately execs a separate program. A multithreaded
     // fork child must not reenter the extension before exec.
     const spawn = await peer.request("execute", "import os\ncompleted = 0\nfor attempt in range(1000):\n" +
@@ -257,8 +272,29 @@ try {
   const environment = await run("import os, sys, importlib.util\n" +
     "(sys.version_info[:2] == (3, 11), os.getcwd() == " + JSON.stringify(cwd) + ", " + JSON.stringify(foreign) + " in sys.path" +
     ', importlib.util.find_spec("codedive_fixture_foreign") is not None, any(k in os.environ for k in ' +
-    JSON.stringify([...markerKeys, "PYTHONPATH"]) + "))");
-  assert.equal(result(environment.events), "(True, True, False, False, False)");
+    JSON.stringify(markerKeys) + "), os.environ.get('PYTHONPATH') == " + JSON.stringify(childFolder) + ")");
+  assert.equal(result(environment.events), "(True, True, False, False, False, True)");
+  const childScript = [
+    "import copy, os, pickle, rlm, sys",
+    "assert os.path.samefile(rlm.__file__, " + JSON.stringify(join(childFolder, childName)) + ")",
+    "assert 'sitecustomize' not in sys.modules",
+    "assert not os.path.exists('/proc/self/fd/3')",
+    "value = pickle.loads(sys.stdin.buffer.read())",
+    "assert type(value) is rlm.BashResult and value == copy.deepcopy(value)",
+    "assert value.exit_code == 3 and value.output == 'child-value' and not value.running",
+    "try: rlm.host_request_sync('echo', {'text':'outside'})",
+    "except RuntimeError as e: assert 'no active' in str(e)",
+    "else: raise AssertionError('child obtained session access')",
+    "print('OK')",
+  ].join("\n");
+  const childImport = await run("import subprocess, pickle, shutil, rlm\n" +
+    (shell ? "value = await bash('printf child-value; exit 3')\n" : "value = rlm.BashResult(3, 'child-value', 0.1)\n") +
+    "exe = shutil.which('python') or sys.executable\n" +
+    "assert os.path.samefile(exe, sys.executable)\n" +
+    "child = subprocess.run([exe, '-c', " + JSON.stringify(childScript) +
+    "], input=pickle.dumps(value), capture_output=True, timeout=5)\n" +
+    "assert child.returncode == 0, child.stderr\nchild.stdout.decode().strip()");
+  assert.equal(result(childImport.events), "'OK'");
   assert.equal(result((await run("os.getpid()")).events), String(previous.kernel.pid));
 
   await run("import signal\nsignal.signal(signal.SIGINT, signal.SIG_IGN)");
