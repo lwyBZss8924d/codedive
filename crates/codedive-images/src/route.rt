@@ -39,10 +39,22 @@ impl Model {
 
 /// Supply settings layers after host trust checks. A project override may explicitly clear the setting.
 pub fn image_setting(user: &str, project: &str) -> Result<Option<String>> {
+    Ok(image_settings(user, project)?.0)
+}
+
+/// Project settings may restrict image use further, never clear a user block.
+pub fn image_settings(user: &str, project: &str) -> Result<(Option<String>, bool)> {
     let mut setting = None;
+    let mut blocked = false;
     for input in [user, project] {
         let doc = Document::parse(input).map_err(|_| "Invalid model settings JSON".to_string())?;
         object(doc.root())?;
+        if let Some(images) = doc.root().get("images") {
+            object(images)?;
+            if let Some(flag) = images.get("blockImages") {
+                blocked |= flag.boolean().ok_or("Set images.blockImages to true or false")?;
+            }
+        }
         if let Some(v) = doc.root().get("imageModel") {
             setting = match v.kind() {
                 Kind::Null => None,
@@ -51,35 +63,46 @@ pub fn image_setting(user: &str, project: &str) -> Result<Option<String>> {
             };
         }
     }
-    Ok(setting)
+    Ok((setting, blocked))
 }
 
 pub struct Router<'a> {
     pub active: &'a Model,
     pub available: &'a [Model],
     pub image_model: Option<&'a str>,
+    pub block_images: bool,
 }
 
 impl<'a> Router<'a> {
-    fn fallback(&self) -> Option<&'a Model> {
-        let key = self.image_model?.trim();
+    fn fallback(&self, name: &str) -> Result<&'a Model> {
+        let key = name.trim();
+        let unusable = |reason: &str| format!(
+            "ImageModelUnusable. Configured imageModel {} {reason}. Update settings.json or use /model and resend.",
+            crate::quote(key));
         let mut exact = self.available.iter().filter(|m| format!("{}/{}", m.provider, m.id).eq_ignore_ascii_case(key));
         let model = if let Some(first) = exact.next() {
-            if exact.next().is_some() { return None; }
+            if exact.next().is_some() { return Err(unusable("is ambiguous")); }
             first
         } else {
             let mut bare = self.available.iter().filter(|m| m.id.eq_ignore_ascii_case(key));
-            let first = bare.next()?;
-            if bare.next().is_some() { return None; }
+            let first = bare.next().ok_or_else(|| unusable("was not found"))?;
+            if bare.next().is_some() { return Err(unusable("is ambiguous")); }
             first
         };
-        if model.supports_images && model.configured { Some(model) } else { None }
+        if !model.supports_images { return Err(unusable("does not accept image input")); }
+        if !model.configured { return Err(unusable("has no configured credentials")); }
+        Ok(model)
     }
 
     pub fn select(&self, has_images: bool) -> Result<&'a Model> {
         let native = self.active.supports_images;
-        let alternate = if has_images && !native { self.fallback() } else { None };
-        if !codedive_images_policy::permitted(!has_images, native, alternate.is_some()) {
+        let alternate = if has_images && !self.block_images && !native {
+            self.image_model.map(|key| self.fallback(key)).transpose()?
+        } else { None };
+        if !codedive_images_policy::permitted(!has_images, native, alternate.is_some(), self.block_images) {
+            if self.block_images {
+                return Err("Image input is disabled by images.blockImages. Remove the attachments and resend.".to_string());
+            }
             return Err(format!("Model {}/{} does not accept image input. Use /model or set imageModel to a configured vision provider/model-id in settings.json and resend.",
                 self.active.provider, self.active.id));
         }

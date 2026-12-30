@@ -9,11 +9,12 @@ model catalog, settings trust decisions and session file.
 ```rust
 let workspace = Workspace::new(project_dir)?;
 let turn = workspace.prompt("Describe @shot.png")?;
-let reference = image_setting(user_settings, project_settings)?;
+let (reference, block_images) = image_settings(user_settings, project_settings)?;
 let router = Router {
     active: selected,
     available: models,
     image_model: reference.as_deref(),
+    block_images,
 };
 let mut session = Session::resume(saved_jsonl)?;
 let reply = session.send(&router, &turn, stamp, |model, messages| {
@@ -24,8 +25,12 @@ session.save(&mut output)?;
 
 - `Workspace::prompt` keeps the text and finds image paths in order. Quote
   paths with spaces as `@"screen capture.png"` or escape the spaces.
-  The workspace bounds both relative and absolute paths. Parent traversal,
-  symlinks, Git internals and nonregular files are refused.
+  The workspace supplies the base for relative paths. Absolute paths,
+  `~/`, parent paths and symlinks may name regular files outside it.
+  Directories are skipped in prompts. Devices, pipes and Git metadata are
+  refused. A 12-byte prefix identifies supported formats regardless of name.
+  Text such as `@notes.png` stays available for the text file expander.
+  Explicit image requests still require a valid image.
 - Register `Turn::attach_image` as the cell or direct `attach_image` handler.
   It accepts a JSON path string, a data URI string, `{"path":"shot.png"}`,
   `{"dataUri":"data:image/png;base64,…"}` or Base64 in `data` with an optional
@@ -37,8 +42,8 @@ session.save(&mut output)?;
   and enforce the supplied deadlines. No command comes from prompt text.
 
 The validator checks signatures, dimensions and container framing, including
-PNG chunk CRCs, JPEG frame and scan markers, GIF sub-blocks and WebP frame
-sizes. It does not decompress pixels. The default limits are 36 million
+PNG chunk CRCs, JPEG scan lengths and table selectors, GIF sub-blocks
+and VP8 keyframe tags. JPEG and GIF metadata after the end marker is retained. It does not decompress pixels. The default limits are 36 million
 pixels and 3,375,000 bytes per image (4,500,000 padded Base64 characters).
 A turn holds up to 16 images and 18,000,000 encoded characters. Oversized
 inputs fail without resizing or re-encoding the image.
@@ -49,7 +54,10 @@ inputs fail without resizing or re-encoding the image.
 The host supplies credential availability separately. For fresh attachments
 the active vision model wins. Otherwise `imageModel` must resolve to one
 configured vision model using a qualified provider/model ID or a unique
-bare ID. A refusal leaves the session and provider untouched.
+bare ID. An unusable configured reference reports `ImageModelUnusable`
+with the reference and reason. A refusal leaves the session and provider untouched.
+A user or project `images.blockImages` setting blocks fresh attachments before
+routing and substitutes text for historical images on subsequent requests.
 
 `Stamp` carries an entry ID, ISO timestamp and Unix milliseconds. A permitted
 send appends the user row before invoking the provider. Use `append_row`
@@ -66,7 +74,7 @@ vision-capable request can use all images on that branch.
 
 Run `bazel build //crates/codedive-images:codedive_images` and
 `bazel test //crates/codedive-images:images_test` with the pinned toolchain.
-The AnTT contract in `policy` proves the dispatch predicate over the three
-Boolean inputs, including refusal when a turn has images and neither route
+The AnTT contract in `policy` proves the dispatch predicate over four
+Boolean inputs, including refusal when images are blocked or neither route
 can serve them. Tests exercise the metadata used to compute these inputs,
 byte-level validation, clipboard adapters and save/resume behavior.

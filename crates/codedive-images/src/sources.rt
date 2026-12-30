@@ -17,38 +17,48 @@ impl Workspace {
         Ok(Self { root: path })
     }
 
-    fn read(&self, name: &str) -> Result<Image> {
-        if name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control) ||
-            name.split('/').any(|p| p == ".." || p.eq_ignore_ascii_case(".git")) {
-            return Err("Use a regular image inside the workspace".to_string());
+    fn read(&self, name: &str, sniff: bool) -> Result<Option<Image>> {
+        if name.is_empty() || name.len() > 4096 || name.chars().any(char::is_control) {
+            return Err("Use a regular image file".to_string());
         }
-        let path = self.root.join(name);
-        let relative = path.strip_prefix(&self.root).map_err(|_| "Image is outside the workspace")?;
-        let mut checked = self.root.clone();
-        for part in relative.iter() {
-            checked.push(part);
-            let metadata = fs::symlink_metadata(&checked).map_err(|_| "Image path is missing or unreadable")?;
-            if metadata.is_symlink() { return Err("Use a file inside the workspace instead of a symlink".to_string()); }
+        let path = if let Some(tail) = name.strip_prefix("~/") {
+            PathBuf::from(std::env::var_os("HOME").ok_or("Cannot resolve home directory")?).join(tail)
+        } else { self.root.join(name) };
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if sniff && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Image path is missing or unreadable".to_string()),
+        };
+        if path.iter().any(|p| p.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git"))) {
+            return Err("Cannot attach Git metadata".to_string());
         }
         let before = fs::metadata(&path).map_err(|_| "Cannot read image metadata")?;
+        if sniff && before.is_dir() { return Ok(None); }
         if !before.is_file() { return Err("Expected a regular image file".to_string()); }
-        if before.len() > MAX_BYTES as u64 { return Err(format!("Image exceeds {MAX_BYTES} bytes")); }
-        let file = File::open(&path).map_err(|_| "Cannot open image file")?;
+        let mut file = File::open(&path).map_err(|_| "Cannot open image file")?;
         let current = file.metadata().map_err(|_| "Cannot check open image file")?;
-        if !current.is_file() || before.dev() != current.dev() || before.ino() != current.ino() ||
-            path.canonicalize().map_err(|_| "Cannot confirm image path")? != checked {
+        if !current.is_file() || before.dev() != current.dev() || before.ino() != current.ino() {
             return Err("Image path changed during open".to_string());
         }
-        let mut bytes = Vec::with_capacity(before.len() as usize);
-        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|_| "Cannot read image bytes")?;
-        Image::from_bytes(&bytes)
+        let mut bytes = Vec::new();
+        if sniff {
+            (&mut file).take(12).read_to_end(&mut bytes).map_err(|_| "Cannot read image signature")?;
+            if crate::inspect::signature(&bytes).is_none() { return Ok(None); }
+        }
+        if current.len() > MAX_BYTES as u64 { return Err(format!("Image exceeds {MAX_BYTES} bytes")); }
+        file.take((MAX_BYTES + 1 - bytes.len()) as u64).read_to_end(&mut bytes).map_err(|_| "Cannot read image bytes")?;
+        Image::from_bytes(&bytes).map(Some)
     }
 
-    pub fn load(&self, name: &str) -> Result<Image> {
-        self.read(name).map_err(|reason| {
+    fn attachment(&self, name: &str, sniff: bool) -> Result<Option<Image>> {
+        self.read(name, sniff).map_err(|reason| {
             let label: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
             format!("Cannot attach {label}. {reason}")
         })
+    }
+
+    pub fn load(&self, name: &str) -> Result<Image> {
+        self.attachment(name, false)?.ok_or_else(|| "Expected an image file".to_string())
     }
 
     /// Leave prompt text intact. Non-image references belong to the ordinary file expander.
@@ -75,11 +85,9 @@ impl Workspace {
             }
             boundary = false;
             let name = if quote.is_none() { path.trim_end_matches('.') } else { path.as_str() };
-            let extension = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
-            if matches!(extension.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp")) {
-                if !closed { return Err("Close the quoted image path".to_string()); }
-                turn.attach(self.load(name)?)?;
-            }
+            if name.is_empty() { continue; }
+            if !closed { return Err("Close the quoted image path".to_string()); }
+            if let Some(image) = self.attachment(name, true)? { turn.attach(image)?; }
         }
         Ok(turn)
     }

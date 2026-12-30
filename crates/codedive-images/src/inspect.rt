@@ -12,18 +12,22 @@ pub struct Info {
 
 type Size = (u32, u32);
 
+pub(super) fn signature(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") { Some("image/png") }
+    else if data.starts_with(b"\xff\xd8\xff") { Some("image/jpeg") }
+    else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") { Some("image/gif") }
+    else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") { Some("image/webp") }
+    else { None }
+}
+
 pub fn inspect(data: &[u8]) -> Result<Info> {
     if data.len() > MAX_BYTES { return Err(format!("Image exceeds {MAX_BYTES} bytes. Use a smaller file.")); }
-    let (mime, frame) = if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ("image/png", png(&data[8..]))
-    } else if data.starts_with(b"\xff\xd8\xff") {
-        ("image/jpeg", jpeg(&data[2..]))
-    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        ("image/gif", gif(&data[6..]))
-    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
-        ("image/webp", webp(data))
-    } else {
-        return Err("Invalid image signature. Expected a PNG, JPEG, GIF or WebP file.".to_string());
+    let mime = signature(data).ok_or("Invalid image signature. Expected a PNG, JPEG, GIF or WebP file.")?;
+    let frame = match mime {
+        "image/png" => png(&data[8..]),
+        "image/jpeg" => jpeg(&data[2..]),
+        "image/gif" => gif(&data[6..]),
+        _ => webp(data),
     };
     let (width, height) = frame.ok_or_else(|| format!("Invalid or truncated {mime} structure. Re-export the image."))?;
     if width == 0 || height == 0 || width as u64 * height as u64 > 36_000_000 {
@@ -114,6 +118,7 @@ fn jpeg(mut data: &[u8]) -> Option<Size> {
     let mut pixels = false;
     let mut components = [false; 256];
     let mut count = 0;
+    let mut frame = 0;
     loop {
         if scan {
             let n = data.iter().position(|b| *b == 0xff)?;
@@ -125,7 +130,7 @@ fn jpeg(mut data: &[u8]) -> Option<Size> {
         let marker = take(&mut data, 1)?[0];
         match marker {
             0x00 | 0xd0..=0xd7 if scan => { pixels |= marker == 0; continue; }
-            0xd9 if pixels && data.is_empty() => return size,
+            0xd9 if pixels => return size,
             0xc0..=0xcf | 0xda..=0xfe => (),
             _ => return None,
         }
@@ -138,6 +143,7 @@ fn jpeg(mut data: &[u8]) -> Option<Size> {
                     b[5] == 0 || b.len() != 6 + 3 * b[5] as usize { return None; }
                 if marker == 0xc0 && b[0] != 8 { return None; }
                 count = b[5];
+                frame = marker;
                 for component in b[6..].chunks_exact(3) {
                     let id = component[0] as usize;
                     if components[id] || !(1..=4).contains(&(component[1] >> 4))
@@ -148,13 +154,20 @@ fn jpeg(mut data: &[u8]) -> Option<Size> {
             }
             0xda => {
                 if size.is_none() || b.is_empty() || b[0] == 0 || b[0] > count || b[0] > 4
-                    || b.len() != 4 + 2 * b[0] as usize {
+                    || len != 6 + 2 * b[0] as usize {
                     return None;
                 }
                 let mut ids = [false; 256];
                 for channel in b[1..b.len()-3].chunks_exact(2) {
                     let id = channel[0] as usize;
-                    if ids[id] || !components[id] { return None; }
+                    let (dc, ac) = (channel[1] >> 4, channel[1] & 15);
+                    let max = if frame == 0xc0 { 1 } else { 3 };
+                    if ids[id] || !components[id] || dc > max || ac > max { return None; }
+                    if frame & 3 == 3 && ac != 0 { return None; }
+                    if frame & 3 == 2 {
+                        let dc_scan = b[b.len()-3] == 0;
+                        if (dc_scan && ac != 0) || (!dc_scan && (dc != 0 || b[0] != 1)) { return None; }
+                    }
                     ids[id] = true;
                 }
                 scan = true;
@@ -177,7 +190,7 @@ fn gif(mut data: &[u8]) -> Option<Size> {
     let mut frame = false;
     loop {
         match take(&mut data, 1)?[0] {
-            0x3b if frame && data.is_empty() => return Some((w, h)),
+            0x3b if frame => return Some((w, h)),
             0x21 => { take(&mut data, 1)?; }
             0x2c => {
                 let desc = take(&mut data, 9)?;
@@ -208,8 +221,12 @@ fn riff_chunk<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
 
 fn frame_size(tag: &[u8], b: &[u8]) -> Option<Size> {
     match tag {
-        b"VP8 " if b.len() > 10 && b[0] & 1 == 0 && b[3..6] == [0x9d, 1, 0x2a] => {
-            if (le24(b) >> 5) as usize > b.len() - 10 { return None; }
+        b"VP8 " if b.len() > 10 && b[3..6] == [0x9d, 1, 0x2a] => {
+            let tag = le24(b);
+            let version = (tag >> 1) & 7;
+            let partition = (tag >> 5) as usize;
+            if tag & 1 != 0 || version > 3 || tag & 16 == 0 ||
+                partition == 0 || partition >= b.len() - 10 { return None; }
             Some((le16(&b[6..]) & 0x3fff, le16(&b[8..]) & 0x3fff))
         }
         b"VP8L" if b.len() > 5 && b[0] == 0x2f && b[4] & 0xe0 == 0 => {

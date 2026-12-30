@@ -66,14 +66,14 @@ fn truncated_at_every_byte() {
 }
 
 #[test]
-fn rejects_junk_and_trailing_bytes() {
+fn allows_trailing_metadata_only_after_a_complete_jpeg_or_gif() {
     for bytes in [b"hello".as_slice(), b"GIF87a", b"\xff\xd8\xff\xd9", b"RIFF\xff\xff\xff\xffWEBP", b"\x89PNG\r\n\x1a\n"] {
         assert!(inspect(bytes).is_err());
     }
     for sample in [PNG, JPEG, GIF, VP8, VP8L, VP8X] {
         let mut bytes = decode(sample).unwrap();
-        bytes.push(0);
-        assert!(inspect(&bytes).is_err());
+        bytes.extend_from_slice(b"\0XMP metadata");
+        assert_eq!(inspect(&bytes).is_ok(), sample == JPEG || sample == GIF);
     }
 }
 
@@ -241,11 +241,18 @@ fn email_and_non_image_references_are_not_read() {
 }
 
 #[test]
-fn fake_png_names_file_and_reason() {
+fn prompt_sniffs_contents_and_explicit_image_load_stays_strict() {
     let f = Folder::new("fake");
     fs::write(f.0.join("shot.png"), b"ordinary text").unwrap();
-    let e = f.workspace().prompt("@shot.png").err().unwrap();
-    assert!(e.contains("shot.png") && e.contains("signature"));
+    f.write("clipboard_blob", PNG);
+    f.write("renamed.txt", JPEG);
+    let text = "@shot.png @clipboard_blob @renamed.txt";
+    let turn = f.workspace().prompt(text).unwrap();
+    assert_eq!(turn.text, text);
+    assert_eq!(turn.images().len(), 2);
+    assert_eq!(turn.images()[0].encoded(), PNG);
+    assert_eq!(turn.images()[1].encoded(), JPEG);
+    assert!(f.workspace().load("shot.png").err().unwrap().contains("signature"));
 }
 
 #[test]
@@ -264,19 +271,23 @@ fn oversized_file_is_refused() {
 }
 
 #[test]
-fn paths_cannot_escape_workspace() {
-    let outside = Folder::new("outside");
+fn paths_follow_regular_files_through_parents_links_and_absolute_names() {
     let f = Folder::new("bounds");
-    outside.write("secret.png", PNG);
-    let path = outside.0.join("secret.png");
-    let workspace = f.workspace();
-    assert!(workspace.load(path.to_str().unwrap()).is_err());
-    assert!(workspace.load("../secret.png").is_err());
-    symlink(&path, f.0.join("alias.png")).unwrap();
-    symlink(&outside.0, f.0.join("link")).unwrap();
-    for path in ["alias.png", "link/secret.png", ".git/shot.png"] {
-        assert!(workspace.load(path).is_err());
+    f.write("outside", PNG);
+    let dir = f.0.join("project");
+    fs::create_dir(&dir).unwrap();
+    let workspace = Workspace::new(&dir).unwrap();
+    let file = f.0.join("outside");
+    symlink(&file, dir.join("alias")).unwrap();
+    symlink(&f.0, dir.join("link")).unwrap();
+    for path in ["alias", "link/outside", "../outside", file.to_str().unwrap()] {
+        assert_eq!(workspace.load(path).unwrap().encoded(), PNG);
+        let text = format!("@\"{path}\"");
+        assert_eq!(workspace.prompt(&text).unwrap().images()[0].encoded(), PNG);
     }
+    assert!(workspace.load(".").is_err());
+    assert!(workspace.load("/dev/null").is_err());
+    assert!(workspace.prompt("@/dev/null").is_err());
 }
 
 #[test]
@@ -326,7 +337,8 @@ fn png_split_zlib_header_must_be_valid() {
 #[test]
 fn jpeg_sampling_and_scan_selectors() {
     let bytes = decode(JPEG).unwrap();
-    for (marker, offset, value) in [(0xc0,4,9), (0xc0,11,0), (0xda,5,99)] {
+    for (marker, offset, value) in [(0xc0,4,9), (0xc0,11,0), (0xda,5,99), (0xda,4,0), (0xda,4,5),
+        (0xda,3,6), (0xda,6,0x04), (0xda,6,0x40), (0xda,6,0x02)] {
         let start = bytes.windows(2).position(|v| v == [255, marker]).unwrap();
         let mut damaged = bytes.clone();
         damaged[start + offset] = value;
@@ -453,12 +465,14 @@ fn attached() -> Turn {
 }
 
 #[test]
-fn policy_all_eight_cases() {
+fn policy_all_sixteen_cases() {
     for text in [false, true] {
         for active in [false, true] {
             for fallback in [false, true] {
-                assert_eq!(codedive_images_policy::permitted(text, active, fallback),
-                    text || active || fallback);
+                for blocked in [false, true] {
+                    assert_eq!(codedive_images_policy::permitted(text, active, fallback, blocked),
+                        text || (!blocked && (active || fallback)));
+                }
             }
         }
     }
@@ -493,7 +507,7 @@ fn project_image_model_overrides_user_value() {
 #[test]
 fn native_model_wins_before_fallback_lookup() {
     let active = model("a", "v", true);
-    let router = Router { active: &active, available: &[], image_model: Some("missing") };
+    let router = Router { block_images: false, active: &active, available: &[], image_model: Some("missing") };
     assert_eq!(router.select(true).unwrap(), &active);
     assert_eq!(router.select(false).unwrap(), &active);
 }
@@ -503,7 +517,7 @@ fn qualified_or_unique_bare_id_routes_only_image_turns() {
     let active = model("main", "text", false);
     let choices = [model("other", "vision", true)];
     for name in ["ViSiOn", " Other/VISION "] {
-        let router = Router { active: &active, available: &choices, image_model: Some(name) };
+        let router = Router { block_images: false, active: &active, available: &choices, image_model: Some(name) };
         assert_eq!(router.select(true).unwrap(), &choices[0]);
         assert_eq!(router.select(false).unwrap(), &active);
     }
@@ -513,7 +527,7 @@ fn qualified_or_unique_bare_id_routes_only_image_turns() {
 fn ambiguous_bare_model_requires_provider() {
     let active = model("main", "text", false);
     let choices = [model("a", "v", true), model("b", "v", true)];
-    let mut router = Router { active: &active, available: &choices, image_model: Some("v") };
+    let mut router = Router { block_images: false, active: &active, available: &choices, image_model: Some("v") };
     assert!(router.select(true).is_err());
     router.image_model = Some("b/v");
     assert_eq!(router.select(true).unwrap(), &choices[1]);
@@ -529,12 +543,20 @@ fn refusal_keeps_provider_log_and_session_unchanged() {
     let mut log = Vec::new();
     let turn = attached();
     for setting in [None, Some("a/blind"), Some("missing"), Some("a/vision")] {
-        let router = Router { active: &active, image_model: setting, available: &choices };
+        let router = Router { block_images: false, active: &active, image_model: setting, available: &choices };
         let error = session.send(&router, &turn, stamp("one"), |model, _| {
             log.push(model.id.clone());
             Ok(())
         }).unwrap_err();
         assert!(error.contains("imageModel") && error.contains("/model"));
+        if let Some(key) = setting {
+            let reason = match key {
+                "a/blind" => "does not accept image input",
+                "a/vision" => "credentials",
+                _ => "not found",
+            };
+            assert!(error.contains("ImageModelUnusable") && error.contains(key) && error.contains(reason));
+        } else { assert!(!error.contains("ImageModelUnusable")); }
         assert_eq!(session.messages(), "[]");
         assert!(log.is_empty());
     }
@@ -544,7 +566,7 @@ fn refusal_keeps_provider_log_and_session_unchanged() {
 fn fallback_reverts_and_history_is_retained() {
     let active = model("main", "text", false);
     let choices = [model("other", "vision", true)];
-    let router = Router { active: &active, available: &choices, image_model: Some("other/vision") };
+    let router = Router { block_images: false, active: &active, available: &choices, image_model: Some("other/vision") };
     let mut s = Session::default();
     let mut log = Vec::new();
     for (id, turn) in [("1", attached()), ("2", Turn::new("hello")), ("3", attached())] {
@@ -575,7 +597,7 @@ fn row12_file_request_save_delete_and_resume() {
     let original = decode(PNG).unwrap();
     fs::write(f.0.join("shot.png"), &original).unwrap();
     let vision = model("a", "v", true);
-    let router = Router { active: &vision, image_model: None, available: &[] };
+    let router = Router { block_images: false, active: &vision, image_model: None, available: &[] };
     let turn = f.workspace().prompt("@shot.png\nWhat do you see?").unwrap();
     let mut history = Session::default();
     history.send(&router, &turn, stamp("u1"), |target, request| {
@@ -621,7 +643,7 @@ fn row12_refusal_then_configured_reroute_same_file() {
     let active = Model::from_metadata("a", r#"{"id":"chat","input":["text"]}"#, true).unwrap();
     let choices = [Model::from_metadata("b", r#"{"id":"sight","input":["text","image"]}"#, true).unwrap()];
     let mut session = Session::default();
-    let mut router = Router { active: &active, available: &choices, image_model: None };
+    let mut router = Router { block_images: false, active: &active, available: &choices, image_model: None };
     let mut log = Vec::new();
     let mut send = |m: &Model, body: &str| {
         log.push(m.provider.clone());
@@ -646,7 +668,7 @@ fn all_source_types_survive_resume_in_order() {
     t.attach_image(&w, &quote(&format!("data:image/jpeg;base64,{JPEG}"))).unwrap();
     t.attach(Image::from_bytes(&decode(VP8L).unwrap()).unwrap()).unwrap();
     let active = model("a", "v", true);
-    let r = Router { active: &active, available: &[], image_model: None };
+    let r = Router { block_images: false, active: &active, available: &[], image_model: None };
     let mut s = Session::default();
     s.send(&r, &t, stamp("first"), |_, _| Ok(())).unwrap();
     let mut saved = Vec::new();
@@ -666,7 +688,7 @@ fn tool_result_image_survives_text_only_model_switch() {
     let part = attached().images()[0].part();
     let mut session = Session::resume(&recorded("toolResult", &part)).unwrap();
     let active = model("a", "text", false);
-    let mut router = Router { active: &active, available: &[], image_model: None };
+    let mut router = Router { block_images: false, active: &active, available: &[], image_model: None };
     session.send(&router, &Turn::new("continue"), stamp("one"), |_, history| {
         assert!(history.contains("tool image omitted") && !history.contains(PNG));
         Ok(())
@@ -722,4 +744,71 @@ fn invalid_parent_or_duplicate_id_preserves_session() {
         assert!(s.append_row(raw).is_err());
         assert_eq!(s.messages(), before);
     }
+}
+
+#[test]
+fn bad_scan_table_and_vp8_tag_never_reach_dispatch_tools_or_replay() {
+    let f = Folder::new("header");
+    let active = model("b", "eye", true);
+    let router = Router { block_images: false, active: &active, available: &[], image_model: None };
+    let workspace = f.workspace();
+    for (sample, name, offset, value, mime) in [
+        (JPEG, "header.jpg", 272, 0x80, "image/jpeg"),
+        (VP8, "header.webp", 20, 0x78, "image/webp"),
+    ] {
+        let mut bytes = decode(sample).unwrap();
+        assert_eq!(inspect(&bytes).unwrap().mime, mime);
+        bytes[offset] = value;
+        fs::write(f.0.join(name), &bytes).unwrap();
+        let mut session = Session::default();
+        let mut sent = false;
+        let result = workspace.prompt(&format!("@{name}")).and_then(|t| {
+            session.send(&router, &t, stamp("one"), |_, _| { sent = true; Ok(()) })
+        });
+        assert!(!sent && session.messages() == "[]");
+        let error = result.unwrap_err();
+        assert!(error.contains(name) && error.contains(mime));
+        let mut turn = Turn::default();
+        assert!(turn.attach_image(&workspace, &quote(name)).is_err());
+        assert!(turn.images().is_empty());
+        let part = format!(r#"{{"type":"image","data":"{}","mimeType":"{mime}"}}"#, base64::encode(&bytes));
+        assert!(Session::resume(&recorded("user", &part)).is_err());
+    }
+}
+
+#[test]
+fn refuses_hidden_interframe_reserved_version_and_bad_partitions() {
+    for tag in [0x0160u16, 0x0171, 0x0178, 0x017e, 0x0010, 0xfff0] {
+        let mut b = decode(VP8).unwrap();
+        b[20..22].copy_from_slice(&tag.to_le_bytes());
+        assert!(inspect(&b).is_err());
+    }
+}
+
+#[test]
+fn image_block_precedes_routing_and_redacts_replay_without_erasing_history() {
+    let user = r#"{"images":{"blockImages":true}}"#;
+    let project = r#"{"images":{"blockImages":false},"imageModel":"b/eye"}"#;
+    let (reference, block_images) = image_settings(user, project).unwrap();
+    assert!(block_images);
+    assert!(image_settings("{}", user).unwrap().1);
+    assert!(image_settings("{}", r#"{"images":{"blockImages":1}}"#).is_err());
+    let vision = model("b", "eye", true);
+    let text = model("a", "text", false);
+    let choices = [model("b", "eye", true)];
+    let turn = attached();
+    let mut s = Session::resume(&recorded("user", &turn.images()[0].part())).unwrap();
+    let before = s.messages();
+    for active in [&text, &vision] {
+        let r = Router { active, available: &choices, image_model: reference.as_deref(), block_images };
+        let error = s.send(&r, &turn, stamp("no"), |_, _| -> Result<()> { panic!("blocked") }).unwrap_err();
+        assert!(error.contains("images.blockImages"));
+        assert_eq!(s.messages(), before);
+    }
+    let r = Router { active: &vision, available: &[], image_model: None, block_images };
+    s.send(&r, &Turn::new("text"), stamp("new"), |_, history| {
+        assert!(!history.contains(PNG));
+        Ok(())
+    }).unwrap();
+    assert!(s.messages().contains(PNG));
 }
