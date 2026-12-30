@@ -1,0 +1,235 @@
+#![dialect(Rust)]
+
+//! Drive from one session event loop. Time is monotonic milliseconds at the request write.
+mod store;
+use cells_policy::{Stop, disclose_lost, promote, save, seconds, stop};
+pub use cells_policy::{TOTAL, VARIABLE, fits};
+pub use store::decode_snapshot;
+use store::{Ledger, Store};
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+
+pub type Namespace = BTreeMap<String,Option<Vec<u8>>>;
+
+pub enum Change {
+    Set(String,Vec<u8>),
+    Unserializable(String),
+    Delete(String),
+}
+
+/// The worker adapter confirms restart only after retiring the old kernel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Control { Interrupt(u64), Restart }
+
+#[derive(Clone)]
+pub struct Notice {
+    pub id: u64,
+    pub cell: u64,
+    pub content: String,
+}
+
+impl Notice {
+    pub fn message(&self) -> String {
+        format!(r#"{{"role":"user","noticeId":{},"cellId":{},"content":{}}}"#,
+            self.id,self.cell,codedive_json::quote(&self.content))
+    }
+}
+
+struct Cell {
+    start: u64,
+    limit: u64,
+    interrupted: Option<u64>,
+}
+
+pub struct Supervisor {
+    store: Store,
+    state: Ledger,
+    active: BTreeMap<u64,Cell>,
+    foreground: Option<u64>,
+    vars: Namespace,
+    dirty: Option<u64>,
+    failed: bool,
+}
+
+fn bad(s: &'static str) -> io::Error { io::Error::new(ErrorKind::InvalidData,s) }
+
+fn completion(id: u64, elapsed: u64, status: &str, output: &str) -> String {
+    let mut start = output.len().saturating_sub(2000);
+    while !output.is_char_boundary(start) { start += 1; }
+    let text = output[start..].replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
+    format!(r#"<harness_notice kind="cell_completed" cellId="{}" status="{}" durationMs="{}">{}</harness_notice>"#,
+        id,status,elapsed,text)
+}
+
+impl Supervisor {
+    /// Reopening assumes the previous worker is gone. It never re-executes an interrupted cell.
+    pub fn open(directory: &Path) -> io::Result<Self> {
+        let store = Store::open(directory)?;
+        let mut state = store.load()?;
+        let mut changed = false;
+        let vars = match store.restore(&state) {
+            Ok(vars) => vars,
+            Err(e) if matches!(e.kind(),ErrorKind::InvalidData | ErrorKind::UnexpectedEof | ErrorKind::NotFound) => {
+                state.notice(0,"Damaged snapshot. Starting with empty variables.".to_string())?;
+                state.slot = 0;
+                state.checksum = 0;
+                changed = true;
+                Namespace::new()
+            }
+            Err(e) => return Err(e),
+        };
+        for id in std::mem::take(&mut state.background) {
+            state.notice(id,completion(id,0,"interrupted","Session ended before completion. Unsaved state may be lost."))?;
+            changed = true;
+        }
+        if changed { store.commit(&state)?; }
+        Ok(Self {store,state,active:BTreeMap::new(),foreground:None,vars,dirty:None,failed:false})
+    }
+
+    fn ready(&self) -> io::Result<()> {
+        if self.failed { return Err(io::Error::other("reopen session after uncertain write")); }
+        Ok(())
+    }
+
+    fn commit(&mut self, next: Ledger) -> io::Result<()> {
+        self.ready()?;
+        self.failed = true;
+        self.store.commit(&next)?;
+        self.state = next;
+        self.failed = false;
+        Ok(())
+    }
+
+    pub fn variables(&self) -> &Namespace { &self.vars }
+    pub fn foreground(&self) -> Option<u64> { self.foreground }
+    pub fn background(&self) -> &[u64] { &self.state.background }
+    pub fn pending(&self) -> &[Notice] { &self.state.pending }
+
+    /// The message sink must durably accept this ID before acknowledgment.
+    pub fn ack(&mut self, id: u64) -> io::Result<bool> {
+        self.ready()?;
+        let Some(i) = self.state.pending.iter().position(|n| n.id==id) else { return Ok(false); };
+        let mut next = self.state.clone();
+        next.pending.remove(i);
+        self.commit(next)?;
+        Ok(true)
+    }
+
+    pub fn promote_due(&mut self, now: u64) -> io::Result<Option<u64>> {
+        self.ready()?;
+        let Some(id) = self.foreground else { return Ok(None); };
+        let cell = self.active.get(&id).ok_or_else(|| bad("foreground missing"))?;
+        if !promote(true,now.saturating_sub(cell.start),cell.limit) { return Ok(None); }
+        let mut next = self.state.clone();
+        next.background.push(id);
+        self.commit(next)?;
+        self.foreground = None;
+        Ok(Some(id))
+    }
+
+    /// Reserve a durable request number. Pass this number to the worker unchanged.
+    pub fn start(&mut self, now: u64, timeout_s: u64) -> io::Result<u64> {
+        self.promote_due(now)?;
+        if self.foreground.is_some() { return Err(io::Error::other("foreground busy")); }
+        let mut next = self.state.clone();
+        let id = next.allocate()?;
+        self.commit(next)?;
+        self.active.insert(id,Cell {start:now,limit:seconds(timeout_s),interrupted:None});
+        self.foreground = Some(id);
+        Ok(id)
+    }
+
+    /// Apply serialized variable deltas only for a live ID. Return true for a detached completion.
+    pub fn finish(&mut self, id: u64, now: u64, ok: bool, output: &str, changes: Vec<Change>) -> io::Result<bool> {
+        self.ready()?;
+        let cell = self.active.get(&id).ok_or_else(|| bad("stale cell"))?;
+        let elapsed = now.saturating_sub(cell.start);
+        let background = self.foreground!=Some(id) || promote(true,elapsed,cell.limit);
+        let status = if cell.interrupted.is_some() && !ok { "stopped" } else if ok { "ok" } else { "error" };
+        for change in &changes {
+            let name = match change { Change::Set(k,_) | Change::Delete(k) | Change::Unserializable(k) => k };
+            if name.is_empty() || name.contains('\0') { return Err(bad("invalid variable name")); }
+        }
+        if background {
+            let mut next = self.state.clone();
+            next.background.retain(|n| *n!=id);
+            next.notice(id,completion(id,elapsed,status,output))?;
+            self.commit(next)?;
+        }
+        if ok || !changes.is_empty() { self.dirty=Some(now); }
+        for change in changes {
+            match change {
+                Change::Set(name,data) => { self.vars.insert(name,Some(data)); }
+                Change::Unserializable(name) => { self.vars.insert(name,None); }
+                Change::Delete(name) => { self.vars.remove(&name); }
+            }
+        }
+        if self.foreground==Some(id) { self.foreground=None; }
+        self.active.remove(&id);
+        Ok(background)
+    }
+
+    pub fn stop_cell(&mut self, id: u64, now: u64, mut send: impl FnMut(Control) -> io::Result<()>) -> io::Result<()> {
+        self.promote_due(now)?;
+        let cell = self.active.get_mut(&id).ok_or_else(|| bad("no such cell"))?;
+        match stop(self.state.background.contains(&id),cell.interrupted.is_some(),0) {
+            Stop::Interrupt => {
+                send(Control::Interrupt(id))?;
+                cell.interrupted = Some(now);
+                Ok(())
+            }
+            Stop::Wait => Ok(()),
+            _ => Err(bad("stop_cell needs a background cell")),
+        }
+    }
+
+    /// Call on timer expiry and after worker events. A settled interrupt cannot retire another cell.
+    pub fn tick(&mut self, now: u64, mut send: impl FnMut(Control) -> io::Result<()>) -> io::Result<()> {
+        self.promote_due(now)?;
+        for (&id,cell) in &self.active {
+            let Some(sent) = cell.interrupted else { continue; };
+            let outcome = stop(self.state.background.contains(&id),true,now.saturating_sub(sent));
+            if outcome==Stop::Restart {
+                let mut next = self.state.clone();
+                for (&other,c) in &self.active {
+                    let output = if disclose_lost(outcome) { "Kernel restarted. Variables lost." } else { "" };
+                    next.notice(other,completion(other,now.saturating_sub(c.start),"restarted",output))?;
+                }
+                next.slot=0;
+                next.checksum=0;
+                next.background.clear();
+                send(Control::Restart)?;
+                self.commit(next)?;
+                self.vars.clear();
+                self.active.clear();
+                self.foreground=None;
+                self.dirty=None;
+                return Ok(());
+            }
+        }
+        self.flush(now,false)
+    }
+
+    fn flush(&mut self, now: u64, ending: bool) -> io::Result<()> {
+        self.ready()?;
+        let elapsed = now.saturating_sub(self.dirty.unwrap_or(now));
+        if !save(self.dirty.is_some(), self.active.is_empty(),ending,elapsed) { return Ok(()); }
+        let mut next = self.state.clone();
+        let skipped = self.store.snapshot(&mut next,&self.vars)?;
+        if !skipped.is_empty() { next.notice(0,format!("Unsaved variables: {}",skipped.join(", ")))?; }
+        self.commit(next)?;
+        self.dirty=None;
+        Ok(())
+    }
+
+    /// The surviving worker calls this on owner EOF or graceful shutdown after quiescing execution.
+    pub fn session_ended(mut self) -> io::Result<()> {
+        self.ready()?;
+        self.active.clear();
+        self.flush(0,true)
+    }
+}
+
+#[cfg(test)]
+mod tests;

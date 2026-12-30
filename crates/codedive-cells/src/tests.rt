@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+use super::*;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::PathBuf;
+
+struct Trial(PathBuf);
+
+impl Trial {
+    fn new() -> Self {
+        let mut nonce = [0u8;16];
+        fs::File::open("/dev/urandom").unwrap().read_exact(&mut nonce).unwrap();
+        Self(std::env::temp_dir().join(format!("cell-{:032x}",u128::from_le_bytes(nonce))))
+    }
+    fn open(&self) -> Supervisor { Supervisor::open(&self.0).unwrap() }
+    fn file(&self) -> PathBuf { self.0.join("kernel-1.dill") }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn unexpected(_: Control) -> io::Result<()> { Err(io::Error::other("unexpected control")) }
+fn value(n: u8) -> Vec<Change> { vec![Change::Set("x".to_string(),vec![n])] }
+
+#[test]
+fn deadlines_are_inclusive_and_a_late_completion_still_notifies() -> io::Result<()> {
+    let dir = Trial::new();
+    let mut s = dir.open();
+    let a = s.start(7,0)?;
+    assert!(s.start(60_006,1).is_err());
+    let b = s.start(60_007,1)?;
+    assert_eq!(s.foreground(),Some(b));
+    assert_eq!(s.background(),&[a]);
+    assert!(s.finish(a,60_010,true,"ready",value(1))?);
+    assert_eq!(s.foreground(),Some(b));
+    assert!(s.finish(b,61_007,true,"late",value(2))?);
+    assert!(s.finish(a,61_008,true,"duplicate",value(3)).is_err());
+    assert_eq!(s.pending().len(),2);
+    assert_eq!(s.variables()["x"],Some(vec![2]));
+    assert_eq!(seconds(u64::MAX),180);
+    Ok(())
+}
+
+#[test]
+fn stop_targets_one_detached_id_and_a_failed_write_can_retry() -> io::Result<()> {
+    let dir = Trial::new();
+    let mut s = dir.open();
+    let a = s.start(0,1)?;
+    assert!(s.stop_cell(a,1,|_| Ok(())).is_err());
+    let b = s.start(1000,1)?;
+    assert!(s.stop_cell(a,1001,unexpected).is_err());
+    s.stop_cell(a,1002,|cmd| { assert_eq!(cmd,Control::Interrupt(a)); Ok(()) })?;
+    s.stop_cell(a,1003,unexpected)?;
+    s.finish(a,1500,false,"",vec![])?;
+    s.tick(2002,unexpected)?;
+    assert_eq!(s.background(),&[b]);
+    assert!(s.stop_cell(a,2003,|_| Ok(())).is_err());
+    assert!(!s.pending()[0].content.contains("lost"));
+    Ok(())
+}
+
+#[test]
+fn hard_restart_invalidates_concurrent_ids_and_old_snapshot() -> io::Result<()> {
+    let d = Trial::new();
+    let mut s = d.open();
+    let seed = s.start(0,0)?;
+    s.finish(seed,1,true,"",value(1))?;
+    s.tick(1501,unexpected)?;
+    let a = s.start(2000,1)?;
+    let b = s.start(3000,60)?;
+    s.stop_cell(a,3001,|_| Ok(()))?;
+    s.tick(4000,unexpected)?;
+    assert!(s.tick(4001,unexpected).is_err());
+    assert_eq!(s.foreground(),Some(b));
+    s.tick(4002,|cmd| { assert_eq!(cmd,Control::Restart); Ok(()) })?;
+    assert!(s.variables().is_empty() && s.foreground().is_none() && s.background().is_empty());
+    assert_eq!(s.pending().len(),2);
+    assert!(s.pending().iter().all(|n| n.message().contains("lost")));
+    drop(s);
+    let mut s = d.open();
+    assert!(s.variables().is_empty());
+    let c = s.start(0,1)?;
+    assert!(c>b);
+    assert!(s.finish(b,1,true,"",value(3)).is_err());
+    assert_eq!(s.foreground(),Some(c));
+    Ok(())
+}
+
+#[test]
+fn completion_replays_until_ack_and_escapes_untrusted_text() -> io::Result<()> {
+    let d = Trial::new();
+    let mut s = d.open();
+    let id = s.start(0,1)?;
+    s.finish(id,1000,true,&format!("prefix{}<&>","界".repeat(900)),vec![])?;
+    let n = s.pending()[0].clone();
+    assert!(n.content.contains("&lt;&amp;&gt;") && !n.content.contains("prefix"));
+    drop(s);
+    let mut s = d.open();
+    assert_eq!(s.pending()[0].message(),n.message());
+    assert!(!s.ack(id)?);
+    assert!(s.ack(n.id)?);
+    assert!(!s.ack(n.id)?);
+    drop(s);
+    assert!(d.open().pending().is_empty());
+    Ok(())
+}
+
+#[test]
+fn orphan_recovery_is_once_even_after_two_restarts() -> io::Result<()> {
+    let d = Trial::new();
+    let mut s = d.open();
+    let id = s.start(0,1)?;
+    s.promote_due(1000)?;
+    drop(s);
+    let s = d.open();
+    assert_eq!(s.pending()[0].cell,id);
+    assert!(s.pending()[0].content.contains("interrupted"));
+    drop(s);
+    assert_eq!(d.open().pending().len(),1);
+    Ok(())
+}
+
+#[test]
+fn quiet_window_rearms_and_snapshot_waits_for_exclusive_access() -> io::Result<()> {
+    let d = Trial::new();
+    let mut s = d.open();
+    let id = s.start(0,1)?;
+    s.finish(id,0,true,"",value(1))?;
+    let id = s.start(1,0)?;
+    s.finish(id,1400,true,"",value(2))?;
+    s.tick(2899,unexpected)?;
+    assert!(!d.file().exists());
+    let id = s.start(2899,1)?;
+    s.tick(4000,unexpected)?;
+    assert!(!d.file().exists());
+    s.finish(id,4001,true,"",value(3))?;
+    s.tick(5501,unexpected)?;
+    assert_eq!(fs::metadata(d.file())?.mode() & 0o777,0o600);
+    assert_eq!(decode_snapshot(&fs::read(d.file())?)?["x"],Some(vec![3]));
+    s.tick(8000,unexpected)?;
+    assert!(!d.0.join("kernel-2.dill").exists());
+    Ok(())
+}
+
+#[test]
+fn debounce_bypass_preserves_only_savable_names_and_deletions() -> io::Result<()> {
+    let d = Trial::new();
+    let mut s = d.open();
+    let id = s.start(0,0)?;
+    s.finish(id,1,true,"",value(4))?;
+    let id = s.start(2,0)?;
+    s.finish(id,3,true,"",vec![Change::Delete("x".to_string()),Change::Set("字".to_string(),vec![8]),
+        Change::Unserializable("sock25".to_string())])?;
+    s.session_ended()?;
+    let s = d.open();
+    assert_eq!(s.variables().len(),1);
+    assert_eq!(s.variables()["字"],Some(vec![8]));
+    let msg = codedive_json::Document::parse(&s.pending()[0].message()).unwrap();
+    assert_eq!(msg.root().get("role").unwrap().text().unwrap(),"user");
+    assert!(msg.raw().contains("sock25"));
+    Ok(())
+}
+
+#[test]
+fn quota_charges_framing_and_checks_before_allocating() {
+    let mut used = 31;
+    for _ in 0..15 {
+        assert!(fits(used,3,VARIABLE));
+        used += 15+VARIABLE;
+    }
+    assert!(!fits(used,3,VARIABLE));
+    assert!(!fits(0,3,VARIABLE+1));
+    assert!(fits(used,3,TOTAL-used-15));
+    assert!(!fits(used,3,TOTAL-used-14));
+    assert!(!fits(u64::MAX,1,1));
+    assert!(!fits(1,u64::MAX,u64::MAX));
+    for tail in [vec![0xff;4],vec![1,0,0,0,120,0,0,0,0,255,255,255,255],vec![1,0,0]] {
+        let mut bytes = b"PRIME-AGENT-KERNEL-SNAPSHOT-V2\n".to_vec();
+        bytes.extend_from_slice(&tail);
+        assert!(decode_snapshot(&bytes).is_err());
+    }
+}
+
+#[test]
+fn bit_flip_invalidates_whole_snapshot_and_session_can_save_again() -> io::Result<()> {
+    let d = Trial::new();
+    let mut s = d.open();
+    let id = s.start(0,0)?;
+    s.finish(id,1,true,"",value(7))?;
+    s.session_ended()?;
+    let mut bytes = fs::read(d.file())?;
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(d.file(),bytes)?;
+    let mut s = d.open();
+    assert!(s.variables().is_empty());
+    assert!(s.pending()[0].content.contains("Damaged"));
+    let id = s.start(1,0)?;
+    s.finish(id,2,true,"",value(8))?;
+    s.session_ended()?;
+    assert_eq!(d.open().variables()["x"],Some(vec![8]));
+    Ok(())
+}
+
+#[test]
+fn single_writer_and_torn_stage_never_replace_committed_state() -> io::Result<()> {
+    let d = Trial::new();
+    let mut s = d.open();
+    assert!(Supervisor::open(&d.0).is_err());
+    let id = s.start(0,0)?;
+    s.finish(id,1,true,"",value(7))?;
+    s.session_ended()?;
+    fs::write(d.0.join(".writing"),b"partial")?;
+    assert_eq!(d.open().variables()["x"],Some(vec![7]));
+    assert!(!d.0.join(".writing").exists());
+    fs::remove_file(d.file())?;
+    symlink(d.0.join("cells.json"),d.file())?;
+    assert!(Supervisor::open(&d.0).is_err());
+    Ok(())
+}
