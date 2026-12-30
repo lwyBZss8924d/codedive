@@ -261,6 +261,61 @@ pub(crate) fn subreaper() -> io::Result<()> {
     syscall_zero(unsafe { prctl_ulong(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) })
 }
 
+/// Only the single-threaded command monitor blocks SIGCHLD. Spawn sets
+/// an empty child mask. A wakeup is a hint: multiple exits can coalesce.
+pub(super) fn child_notifications() -> Option<std::fs::File> {
+    unsafe extern "C" {
+        fn sigprocmask(how: c_int, set: *const u64, old: *mut u64) -> c_int;
+        fn signalfd(fd: c_int, mask: *const u64, flags: c_int) -> c_int;
+    }
+    let mut set = [0u64; 16];
+    set[0] = 1 << (SIGCHLD - 1);
+    if unsafe { sigprocmask(0, set.as_ptr(), ptr::null_mut()) } != 0 { return None; }
+    let fd = unsafe { signalfd(-1, set.as_ptr(), O_NONBLOCK | 0x80000) };
+    if fd < 0 { return None; }
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Inspect before waiting. Never consume the group leader here. An exact
+/// wait below cannot race another waiter in the dedicated monitor. Bound
+/// each pass so a stream of new children cannot delay cancellation.
+pub(super) fn reap_adopted(leader: i32) -> io::Result<bool> {
+    validate_pid(leader)?;
+    for _ in 0..64 {
+        let mut info = [0u64; 16];
+        let rc = unsafe { waitid(0, 0, info.as_mut_ptr().cast::<c_void>(), WEXITED | WNOHANG | WNOWAIT) };
+        if rc != 0 {
+            let error = last_error();
+            if error.raw_os_error() == Some(EINTR) { continue; }
+            return Err(error);
+        }
+        let pid = (info[SIGINFO_PID_WORD] & 0xffff_ffff) as i32;
+        if pid == 0 || pid == leader { return Ok(false); }
+        reap(pid)?;
+    }
+    Ok(true)
+}
+
+/// A dead, deliberately unreaped leader may hide other statuses behind
+/// its own in P_ALL. Before escalation collect already dead children by
+/// exact PID. Only this monitor can reap them. A procfs entry never
+/// authorizes a signal and never substitutes for an actual wait.
+pub(super) fn before_escalation(leader: i32) -> io::Result<()> {
+    let path = format!("/proc/self/task/{}/children", std::process::id());
+    if let Ok(children) = std::fs::read_to_string(path) {
+        for part in children.split_ascii_whitespace() {
+            let Ok(pid) = part.parse::<i32>() else { continue; };
+            if pid <= 1 || pid == leader { continue; }
+            match reap(pid) {
+                Ok(_) => {}
+                Err(error) if error.raw_os_error() == Some(ECHILD) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_pid(pid: i32) -> io::Result<()> {
     if pid > 1 { Ok(()) } else { Err(invalid("expected an owned child PID greater than one")) }
 }

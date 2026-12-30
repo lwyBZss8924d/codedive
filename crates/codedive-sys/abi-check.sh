@@ -11,6 +11,7 @@ set -euo pipefail
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -87,6 +88,9 @@ _Static_assert(SIG_BLOCK == 0 && sizeof(sigset_t) == 128 &&
                sizeof(struct timespec) == 16 && offsetof(struct timespec, tv_nsec) == 8,
                "test TERM target ABI");
 MATCH(sigprocmask, int (*)(int, const sigset_t *, sigset_t *));
+_Static_assert(SFD_NONBLOCK == O_NONBLOCK && SFD_CLOEXEC == 0x80000 &&
+               sizeof(struct signalfd_siginfo) == 128, "child notifications");
+MATCH(signalfd, int (*)(int, const sigset_t *, int));
 MATCH(sigtimedwait, int (*)(const sigset_t *, siginfo_t *, const struct timespec *));
 MATCH(waitpid, pid_t (*)(pid_t, int *, int));
 MATCH(fcntl, int (*)(int, int, ...));

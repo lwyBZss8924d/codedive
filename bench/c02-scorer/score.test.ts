@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, type ManifestTask, type Observation, type ScoreInput } from "./score";
+import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, validatePartialRun, type ManifestTask, type Observation, type ScoreInput } from "./score";
+import { policySha256 } from "./tariff";
+import protocol from "./protocol.json";
 
 const environmentId = "synthetic-environment";
-const relayPolicySha256 = "a".repeat(64);
+const tariff = { model: "fixture", maxInputTokens: 100, inputMicrosPerMillion: 200_000,
+    cachedMicrosPerMillion: 100_000, cacheWriteMicrosPerMillion: 250_000, outputMicrosPerMillion: 250_000 };
+const relayPolicySha256 = policySha256(tariff);
 const stage = "pilot";
 const runId = "diagnostic-fixture";
 const defaultTasks: ManifestTask[] = [
@@ -387,6 +391,78 @@ test("one millisecond above the exact primary threshold qualifies", () => {
     expect(report.bootstrap.primaryBelowTargetDraws).toBe(0);
 });
 
+test("revision 6 amends the exact revision 5 bytes and freezes one token per byte", () => {
+    expect(protocol.revision).toBe(6);
+    expect(protocol.amends_sha256).toBe("9eb7ef1b30b15826ca2a13136622abd6e3eda0867d70c4004206caec89f2161a");
+    expect(protocol.controller.inputBytesPerToken).toBe(1);
+    expect(() => policySha256({ ...tariff, inputBytesPerToken: 2 })).toThrow();
+});
+
+test("Rule G verifies ceiling charges even when observation totals match a forged receipt", () => {
+    const input = example();
+    const row = input.observations[0]!;
+    const settled = row.relay.calls[0]!;
+    const reservation = { requestBytes: 90, outputLimit: 10, tariff };
+    const estimate = { ...settled, callId: "interrupted", estimated: true, inputTokens: 90, outputTokens: 10, reservation };
+    row.relay.calls = [estimate, settled];
+    row.tokens = 200;
+    row.costMicros = 50;
+    for (const outcome of ["pass", "fail", "error", "timeout"] as const) {
+        row.outcome = outcome;
+        const report = scoreEvaluation(input);
+        expect(report.guards.budgetCompliant).toBe(true);
+        expect(report.arms.prime.relaySummary.estimatedCalls).toBe(1);
+    }
+    row.outcome = "pass";
+    for (const change of [
+        { costMicros: 24 }, { costMicros: 0 }, { inputTokens: 89 }, { outputTokens: 9 },
+        { cachedInputTokens: 1 }, { cacheWriteTokens: 1 }, { reservation: undefined },
+        { reservation: { ...reservation, requestBytes: 91 } },
+        { reservation: { ...reservation, outputLimit: 11 } },
+        { reservation: { ...reservation, tariff: { ...tariff, model: "different" } } },
+        { estimated: false },
+    ]) {
+        const forged = { ...estimate, ...change };
+        row.relay.calls = [forged, settled];
+        row.tokens = 100 + forged.inputTokens + forged.outputTokens;
+        row.costMicros = 25 + forged.costMicros;
+        expect(() => scoreEvaluation(input)).toThrow(/reservation/);
+    }
+    row.relay.calls = [estimate];
+    row.tokens = 100;
+    row.costMicros = 25;
+    expect(() => scoreEvaluation(input)).toThrow(/root relay call/);
+    row.outcome = "fail";
+    row.timeMs = LIMITS.timeMs + 1;
+    row.postCutoffWork = false;
+    expect(scoreEvaluation(input).guards.budgetCompliant).toBe(false);
+});
+
+test("unpriced cache writes invalidate settled and estimated calls independently of budget headroom", () => {
+    const input = example();
+    const row = input.observations[0]!;
+    const settled = row.relay.calls[0]!;
+    const reservation = { requestBytes: 90, outputLimit: 10, tariff };
+    const child = { ...settled, scope: "child" as const, callId: "child", estimated: true,
+        inputTokens: 90, outputTokens: 10, reservation };
+    row.tokens = 200;
+    row.costMicros = 50;
+    row.relay.calls = [{ ...settled, ttl_12h_tokens: 0 }, child];
+    expect(scoreEvaluation(input).guards.budgetCompliant).toBe(true);
+    for (const calls of [
+        [{ ...settled, ttl_12h_tokens: 1 }, child],
+        [settled, { ...child, ttl_12h_tokens: 1 }],
+    ]) {
+        row.relay.calls = calls;
+        expect(() => scoreEvaluation(input)).toThrow(/unpriced ttl_12h_tokens/);
+        expect(() => validatePartialRun({ manifest: input.manifest, observations: [row] })).toThrow(/ttl_12h_tokens/);
+    }
+    for (const value of [-1, 0.5, "0", false, null, Number.MAX_SAFE_INTEGER + 1]) {
+        const bad = { ...row, relay: { ...row.relay, calls: [settled, { ...child, ttl_12h_tokens: value }] } };
+        expect(() => validatePartialRun({ manifest: input.manifest, observations: [bad] })).toThrow(/ttl_12h_tokens.*safe integer/);
+    }
+});
+
 test("failed HTTP calls, timeout estimates and cache writes retain exact ledger totals", () => {
     const input = example();
     const row = input.observations[0]!;
@@ -404,7 +480,8 @@ test("failed HTTP calls, timeout estimates and cache writes retain exact ledger 
     }
     row.outcome = "timeout";
     row.timeMs = LIMITS.timeMs + 25;
-    row.relay.calls = [{ ...call, estimated: true, inputTokens: 90, outputTokens: 10 }, failed];
+    row.relay.calls = [{ ...call, estimated: true, inputTokens: 90, outputTokens: 10,
+        reservation: { requestBytes: 90, outputLimit: 10, tariff } }, failed];
     row.relay.refusedCallsAfterCutoff = 2;
     const report = scoreEvaluation(input);
     expect(report.guards.budgetCompliant).toBe(true);

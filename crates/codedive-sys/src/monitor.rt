@@ -151,6 +151,7 @@ pub(super) fn run() -> io::Result<()> {
     let deadline = Instant::now().checked_add(cmd.timeout).ok_or_else(bad)?;
     spawn::reset_child_signal()?;
     spawn::subreaper()?;
+    let mut notices = spawn::child_notifications();
     let pid = match spawn::spawn(&cmd.path, &cmd.args, &cmd.cwd, &cmd.env, &[0, 1, 2]) {
         Ok(pid) => pid,
         Err(e) => {
@@ -164,12 +165,14 @@ pub(super) fn run() -> io::Result<()> {
     let mut stopping: Option<Instant> = None;
     let mut force = false;
     loop {
+        let more = spawn::reap_adopted(pid)?;
         if spawn::exited(pid)? {
             // A dead leader still pins the PGID. Its children keep
             // their full grace period. Waiting on its pidfd would spin.
             if let Some(due) = stopping {
                 let left = due.saturating_duration_since(Instant::now());
                 if !left.is_zero() { std::thread::sleep(left); continue; }
+                if !force { spawn::before_escalation(pid)?; }
             }
             let (status, killed) = group.finish(force)?;
             if stopping.is_some() && !force && killed { notify(&mut channel, KILL_SENT); }
@@ -195,14 +198,26 @@ pub(super) fn run() -> io::Result<()> {
             force = true;
             notify(&mut channel, KILL_SENT);
         }
-        // Keep long-running commands asleep until cancellation, exit or
-        // the next deadline. Fall back to bounded checks without a pidfd.
+        // An orphan can exit without making the leader pidfd readable.
+        // Drain all ready statuses on a signal, including coalesced ones.
         let wait = if force { Duration::from_secs(60) }
             else { stopping.unwrap_or(deadline).saturating_duration_since(now) };
-        let wait = if watch.is_some() { wait } else { wait.min(Duration::from_millis(20)) };
+        let wait = if more { Duration::ZERO } else if notices.is_some() { wait }
+            else { wait.min(Duration::from_millis(20)) };
         let owner_fd = if stopping.is_none() { channel.as_raw_fd() } else { -1 };
         let target_fd = watch.as_ref().map_or(-1, |fd| fd.as_raw_fd());
-        if terminal::wait(&[owner_fd, target_fd], wait)?[0] {
+        let change_fd = notices.as_ref().map_or(-1, |file| file.as_raw_fd());
+        let ready = terminal::wait(&[owner_fd, target_fd, change_fd], wait)?;
+        if ready[2] {
+            if let Some(file) = &mut notices {
+                match file.read(&mut [0u8; 128]) {
+                    Ok(128) => {}
+                    Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                    _ => notices = None,
+                }
+            }
+        }
+        if ready[0] {
             // Only cancellation may follow the request. Closing the
             // owner's descriptor (including on owner death) cancels too.
             let mut byte = [0];

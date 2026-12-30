@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync,
-  readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+  readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 
 assert(process.platform === "linux", "Linux /proc required");
@@ -236,6 +236,44 @@ try {
   await refused("malformed-published-owner");
   unchanged(malformedBaseline, broken, malformedNames);
   rmSync(lease, { recursive: true });
+
+  // A crash can leave a synced owner before the lease rename, or a
+  // staged header before the first transcript rename. Both have an ID
+  // the next session will never choose.
+  const dead = await departedOwner();
+  const debris = (kind: "candidate" | "header" | "live" | "foreign" | "saved" | "mismatch" | "extra" | "link" | "busy") => {
+    const who = kind === "live" ? owner(process.pid, ownId) : dead;
+    const token = kind === "foreign" ? crypto.randomUUID() : crypto.randomUUID().replaceAll("-", "");
+    const path = join(sessions, crypto.randomUUID().replace(/-4/, "-7") + ".jsonl");
+    const key = createHash("sha256").update(path).digest("hex");
+    const suffix = ".candidate-" + who.pid + "-codedive-" + who.processStartId.slice(5) + "-" + token;
+    const dir = join(leaseRoot, key + ".lock" + (kind === "candidate" ? suffix : ""));
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, "owner.json"), JSON.stringify({ version: 1, token, pid: who.pid,
+      processStartId: who.processStartId, sessionPath: kind === "mismatch" ? session : path,
+      createdAt: who.createdAt }) + "\n", { mode: 0o600 });
+    if (kind === "saved") writeFileSync(path, "published", { mode: 0o600 });
+    if (kind === "extra") writeFileSync(join(dir, "unrelated"), "keep");
+    if (kind === "busy") mkdirSync(dir + ".guard", { mode: 0o700 });
+    if (kind === "link") symlinkSync(session, join(dir, "codedive-header.new"));
+    else if (kind !== "candidate") writeFileSync(join(dir, "codedive-header.new"), "in progress", { mode: 0o600 });
+    return dir;
+  };
+  const orphaned = [debris("candidate"), debris("header")];
+  const retained = [debris("live"), debris("foreign"), debris("saved"), debris("mismatch"),
+    debris("extra"), debris("link"), debris("busy")];
+  const before = retained.map(d => readdirSync(d).sort().map(f => [f, readFileSync(join(d, f), "utf8")]));
+  await resumed("reclaim-unpublished");
+  for (const dir of orphaned) assert(!existsSync(dir), "unpublished dead owner survived");
+  // The symlink points at the active transcript, whose contents just grew.
+  for (const [i, dir] of retained.entries()) {
+    assert.deepEqual(readdirSync(dir).sort(), before[i].map(([name]) => name));
+    for (const [name, bytes] of before[i]) {
+      const file = join(dir, name);
+      if (dir === retained[5] && name === "codedive-header.new") assert(lstatSync(file).isSymbolicLink());
+      else assert.equal(readFileSync(file, "utf8"), bytes);
+    }
+  }
 
   const seen = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const prior = calls;
