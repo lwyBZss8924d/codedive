@@ -14,6 +14,50 @@ use std::time::Duration;
 
 fn invalid() -> io::Error { io::Error::other("invalid session control record") }
 
+// The transcript lease is path-scoped. Two imports can have the same
+// header ID but different paths. A separate live lock fences that ID
+// across managers, including when an owner is too busy to answer a scan.
+// The lock files are stable. Never unlink an inode another opener
+// could already be holding. A process exit releases its ownership.
+fn claim(root: &Path, id: &str, phase: &str) -> io::Result<File> {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = root.join("session-owners");
+    codedive_session::private_dir(&directory)?;
+    let path = directory.join(format!("{}-{}", phase, codedive_session::checksum(id)));
+    let mut file = OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(0o400000 | 0o4000).open(&path)?;
+    let m = file.metadata()?;
+    if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 ||
+        m.uid() != fs::metadata(&directory)?.uid() { return Err(invalid()); }
+    file.try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => {
+            // The text is only a diagnostic. The lock alone fences owners.
+            let mut text = String::new();
+            let pid = (&file).take(16).read_to_string(&mut text).ok()
+                .and_then(|_| text.trim().parse::<u32>().ok());
+            let note = pid.map_or(String::new(), |p| format!(" (pid {})", p));
+            io::Error::other(format!("session ID is already active or starting{}", note))
+        }
+        TryLockError::Error(error) => error,
+    })?;
+    let named = fs::symlink_metadata(&path)?;
+    if (m.dev(), m.ino()) != (named.dev(), named.ino()) { return Err(invalid()); }
+    file.set_len(0)?;
+    writeln!(file, "{}", std::process::id())?;
+    Ok(file)
+}
+
+pub fn starting(root: &Path, id: &str) -> io::Result<File> {
+    let launch = claim(root, id, "starting")?;
+    // An unresponsive worker remains authoritative. It may also have
+    // survived the death of its original manager.
+    drop(owner(root, id)?);
+    Ok(launch)
+}
+
+pub fn owner(root: &Path, id: &str) -> io::Result<File> { claim(root, id, "live") }
+
 pub fn address(path: &Path) -> io::Result<UnixStream> {
     if path.as_os_str().len() < 108 { return UnixStream::connect(path); }
     let folder = File::open(path.parent().ok_or_else(invalid)?)?;
@@ -69,6 +113,10 @@ pub struct Room {
 
 impl Room {
     pub fn json(&self) -> String { record(&self.id, &self.socket, self.pid) }
+
+    pub fn uses(&self, socket: &str) -> bool {
+        Path::new(&self.socket).file_name().and_then(|s| s.to_str()) == Some(socket)
+    }
 
     pub fn stop(&self) -> io::Result<()> {
         let stopped = query(&self.control, Some(self.pid))?;

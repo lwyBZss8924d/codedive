@@ -1,0 +1,160 @@
+//! The v3 header identifies a conversation. The exact path identifies
+//! its writer lease, even when a user has renamed or copied the file.
+
+use crate::{broken, digest, log, regular};
+use codedive_json::quote;
+use codedive_message::SessionRow;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub struct Saved {
+    pub path: PathBuf,
+    pub id: String,
+    cwd: String,
+    device: u64,
+    inode: u64,
+}
+
+fn missing() -> io::Error { io::Error::new(io::ErrorKind::NotFound, "no saved session with this ID") }
+
+fn folder_ok(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other("expected a private sessions directory (mode 0700)"));
+    }
+    Ok(())
+}
+
+pub(super) fn socket(path: &Path) -> io::Result<String> {
+    let name = path.file_name().and_then(|s| s.to_str()).ok_or_else(broken)?;
+    Ok(format!("chat-{}.sock", digest::checksum(name)))
+}
+
+impl Saved {
+    fn header(path: &Path, file: &File) -> io::Result<Self> {
+        let text = log::header(file)?;
+        let row = SessionRow::parse(&text).map_err(|_| broken())?;
+        let id = row.id().ok_or_else(broken)?;
+        let root = row.value();
+        if row.kind().as_deref() != Some("session") || id.trim().is_empty() || id.len() > 512 ||
+            id.contains('/') || id.chars().any(char::is_control) ||
+            root.get("version").and_then(|v| v.unsigned()) != Some(3) {
+            return Err(broken());
+        }
+        for name in ["id", "cwd", "type", "version"] {
+            if root.members().filter(|(key, _)| key == name).count() != 1 { return Err(broken()); }
+        }
+        let cwd = root.get("cwd").and_then(|v| v.text()).ok_or_else(broken)?;
+        let meta = file.metadata()?;
+        Ok(Self { path: path.to_path_buf(), id, cwd, device: meta.dev(), inode: meta.ino() })
+    }
+
+    pub(super) fn confirm(&self, file: &File) -> io::Result<()> {
+        let observed = Self::header(&self.path, file)?;
+        if observed.id != self.id || observed.cwd != self.cwd || file.metadata()?.nlink() != 1 ||
+            observed.device != self.device || observed.inode != self.inode {
+            return Err(broken());
+        }
+        Ok(())
+    }
+
+    pub fn socket_name(&self) -> io::Result<String> { socket(&self.path) }
+
+    fn check(self, cwd: &str) -> io::Result<Self> {
+        if self.cwd != cwd { return Err(io::Error::other("the selected session belongs to another project")); }
+        Ok(self)
+    }
+
+    fn explicit(folder: &Path, key: &str) -> io::Result<Self> {
+        let path = if key.contains('/') { PathBuf::from(key) } else { folder.join(key) };
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") ||
+            fs::canonicalize(path.parent().ok_or_else(broken)?)? != folder {
+            return Err(io::Error::other("resume requires a file in the selected sessions directory"));
+        }
+        let path = folder.join(path.file_name().ok_or_else(broken)?);
+        Self::header(&path, &regular(&path)?)
+    }
+
+    /// No lease, write or repair. The screen can select and read a saved
+    /// conversation before it contacts the manager. The writer rechecks it.
+    pub fn find(agent: &Path, key: Option<&str>, cwd: &Path) -> io::Result<Option<Self>> {
+        if !agent.is_absolute() || !cwd.is_absolute() { return Err(broken()); }
+        let cwd = cwd.to_str().ok_or_else(broken)?;
+        if !agent.try_exists()? { return if key.is_none() { Ok(None) } else { Err(missing()) }; }
+        let root = fs::canonicalize(agent)?;
+        folder_ok(&root)?;
+        let folder = root.join("sessions");
+        if !folder.try_exists()? { return if key.is_none() { Ok(None) } else { Err(missing()) }; }
+        folder_ok(&folder)?;
+        if let Some(name) = key {
+            if name.is_empty() || name.chars().any(char::is_control) { return Err(broken()); }
+            if name.contains('/') || name.ends_with(".jsonl") {
+                return Ok(Some(Self::explicit(&folder, name)?.check(cwd)?));
+            }
+        }
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("jsonl") { continue; }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            files.push((meta.modified()?, path));
+        }
+        if key.is_none() { files.sort(); }
+        let mut found = None;
+        for (_, path) in files.into_iter().rev() {
+            let candidate = match regular(&path).and_then(|file| Self::header(&path, &file)) {
+                Ok(candidate) => candidate,
+                Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::Other) => {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("session");
+                    let _ = writeln!(io::stderr(), "codedive: skipping invalid header in {}", quote(name));
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if candidate.cwd != cwd { continue; }
+            let Some(id) = key else { return Ok(Some(candidate)); };
+            if candidate.id != id { continue; }
+            if found.is_some() {
+                return Err(io::Error::other("several files share this session ID, select a .jsonl path"));
+            }
+            found = Some(candidate);
+        }
+        if key.is_some() && found.is_none() { return Err(missing()); }
+        Ok(found)
+    }
+}
+
+/// Only presentation fields. This view has no execution or write authority.
+pub struct SavedText {
+    pub kind: &'static str,
+    pub text: String,
+}
+
+impl Saved {
+    pub fn screen(&self, through: Option<u64>) -> io::Result<Vec<SavedText>> {
+        let file = regular(&self.path)?;
+        self.confirm(&file)?;
+        let len = file.metadata()?.len();
+        let end = through.unwrap_or(len);
+        if end > len { return Err(broken()); }
+        let (offset, mut data) = log::tail(&file, end, usize::MAX)?;
+        // Mirror tail repair in memory. Only the leased writer may alter
+        // the file. An interrupted UTF-8 character never reaches the screen.
+        if through.is_none() {
+            while data.last() == Some(&0) { data.pop(); }
+            if !data.ends_with(b"\n") {
+                let start = data.iter().rposition(|&c| c == b'\n').ok_or_else(broken)? + 1;
+                if SessionRow::parse_bytes(&data[start..]).is_err() { data.truncate(start); }
+            }
+        } else if !data.ends_with(b"\n") { return Err(broken()); }
+        Ok(crate::rows::screen(&self.path, offset, &data))
+    }
+}

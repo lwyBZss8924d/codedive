@@ -9,12 +9,13 @@ mod log;
 mod queue;
 pub use queue::{Lane, Waiting};
 mod rows;
+mod saved;
+pub use saved::{Saved, SavedText};
 mod time;
 
 pub use rows::{Assistant, ToolCall};
 pub use digest::checksum;
 use codedive_json::quote;
-use codedive_message::SessionRow;
 use lease::Lease;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -75,58 +76,6 @@ fn regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn project(path: &Path) -> io::Result<String> {
-    let header = log::header(&regular(path)?)?;
-    let row = SessionRow::parse(&header).map_err(|_| broken())?;
-    if row.kind().as_deref() != Some("session") ||
-        row.value().get("version").and_then(|v| v.unsigned()) != Some(3) ||
-        row.id().as_deref() != path.file_stem().and_then(|s| s.to_str()) {
-        return Err(broken());
-    }
-    row.value().get("cwd").and_then(|v| v.text()).ok_or_else(broken)
-}
-
-fn latest(folder: &Path, cwd: &str) -> io::Result<Option<PathBuf>> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") { continue; }
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() => m,
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        files.push((meta.modified()?, path));
-    }
-    files.sort();
-    for (_, path) in files.into_iter().rev() {
-        match project(&path) {
-            Ok(project) if project == cwd => return Ok(Some(path)),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::InvalidData ||
-                e.kind() == io::ErrorKind::Other => {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("session");
-                let _ = writeln!(io::stderr(), "codedive: skipping invalid header in {}", quote(name));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(None)
-}
-
-fn selected(folder: &Path, key: &str) -> io::Result<PathBuf> {
-    if key.is_empty() || key.chars().any(|c| c.is_control()) { return Err(broken()); }
-    let path = if key.contains('/') { PathBuf::from(key) }
-        else if key.ends_with(".jsonl") { folder.join(key) }
-        else { folder.join(format!("{}.jsonl", key)) };
-    if path.extension().and_then(|s| s.to_str()) != Some("jsonl") ||
-        fs::canonicalize(path.parent().ok_or_else(broken)?)? != folder {
-        return Err(io::Error::other("resume requires a file in the selected sessions directory"));
-    }
-    Ok(folder.join(path.file_name().ok_or_else(broken)?))
-}
-
 fn new_log(path: &Path, cwd: &str, lease: &Lease) -> io::Result<()> {
     let id = path.file_stem().and_then(|s| s.to_str()).ok_or_else(broken)?;
     let body = format!("{{\"type\":\"session\",\"version\":3,\"id\":{},\"timestamp\":{},\"cwd\":{}}}\n",
@@ -147,6 +96,7 @@ fn new_log(path: &Path, cwd: &str, lease: &Lease) -> io::Result<()> {
 }
 
 pub struct Session {
+    id: String,
     file: File,
     path: PathBuf,
     end: u64,
@@ -168,31 +118,31 @@ impl Session {
         private_dir(&root.join("session-leases"))?;
         let project_dir = std::env::current_dir()?;
         let cwd = project_dir.to_str().ok_or_else(broken)?;
-        let existing = match resume {
-            Some(name) => Some(selected(&folder, name)?),
-            None if continuing => latest(&folder, cwd)?,
-            _ => None,
-        };
-        let new = existing.is_none();
-        let path = match existing {
-            Some(path) => path,
-            None => folder.join(format!("{}.jsonl", fresh_id()?)),
+        let existing = if resume.is_some() || continuing {
+            Saved::find(&root, resume, &project_dir)?
+        } else { None };
+        let (path, id) = if let Some(item) = &existing {
+            (item.path.clone(), item.id.clone())
+        } else {
+            let id = fresh_id()?;
+            (folder.join(format!("{}.jsonl", id)), id)
         };
         let lease = Lease::acquire(&root, &path)?;
-        if new {
+        if existing.is_none() {
             if path.try_exists()? { return Err(broken()); }
             new_log(&path, cwd, &lease)?;
-        } else if project(&path)? != cwd {
-            return Err(io::Error::other("the selected session belongs to another project"));
         }
         let file = OpenOptions::new().read(true).write(true).custom_flags(0o400000 | 0o4000).open(&path)?;
         if !file.metadata()?.is_file() { return Err(broken()); }
+        if let Some(saved) = existing { saved.confirm(&file)?; }
         let end = log::repair(&file, &lease)?;
         // The model needs the whole chat. A shorter tail serves only a screen.
         let (offset, data) = log::tail(&file, end, usize::MAX)?;
         let history = rows::history(&path, offset, &data);
-        Ok(Self { file, path, end, history, pending: None, draft: None, lease })
+        Ok(Self { id, file, path, end, history, pending: None, draft: None, lease })
     }
+
+    pub fn id(&self) -> &str { &self.id }
 
     pub fn path(&self) -> &Path { &self.path }
 
@@ -201,8 +151,7 @@ impl Session {
 
     /// Short, deterministic socket basename regardless of transcript path length.
     pub fn socket_name(&self) -> io::Result<String> {
-        let name = self.path.file_name().and_then(|s| s.to_str()).ok_or_else(broken)?;
-        Ok(format!("chat-{}.sock", digest::checksum(name)))
+        saved::socket(&self.path)
     }
 
     pub fn needs_flush(&self) -> bool { self.pending.is_some() }
@@ -321,6 +270,8 @@ impl Transcript {
     pub fn context(&self) -> &str {
         match &self.saved { Some(log) => log.context(), None => self.memory.context.as_str() }
     }
+
+    pub fn position(&self) -> u64 { self.saved.as_ref().map_or(0, |log| log.end) }
 
     pub fn storage_fd(&self) -> Option<i32> { self.saved.as_ref().map(Session::storage_fd) }
     pub fn needs_flush(&self) -> bool { self.saved.as_ref().is_some_and(Session::needs_flush) }

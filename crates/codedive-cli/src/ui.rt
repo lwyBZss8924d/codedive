@@ -60,7 +60,7 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
             return Ok(None);
         }
         if let Some(first) = words.first() {
-            if !matches!(first.as_str(), "--provider" | "--model" | "--resume" | "--base-url" | "--local" |
+            if !matches!(first.as_str(), "--provider" | "--model" | "--resume" | "--continue" | "--base-url" | "--local" |
                          "--sync" | "--catalog" | "--thinking" | "--offline" | "--system-prompt") {
                 return Ok(None);
             }
@@ -77,12 +77,14 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     if !socket.is_absolute() || !root.is_absolute() { return Err(bad()); }
     let mut screen = vec![String::from("__screen"), root.to_str().ok_or_else(bad)?.to_string()];
     let mut id = None;
+    let mut continuing = false;
     let mut options = Vec::new();
     let mut args = tail.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--sync" | "--catalog" => screen.push(arg.clone()),
-            "--resume" if id.is_none() => id = Some(args.next().filter(|s| !s.is_empty()).ok_or_else(bad)?.clone()),
+            "--continue" if id.is_none() && !continuing => continuing = true,
+            "--resume" if id.is_none() && !continuing => id = Some(args.next().filter(|s| !s.is_empty()).ok_or_else(bad)?.clone()),
             "--offline" => options.push(arg.clone()),
             "--local" | "--model" | "--provider" | "--base-url" | "--thinking" | "--system-prompt" => {
                 options.push(arg.clone());
@@ -90,6 +92,16 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
             }
             _ if !explicit => return Ok(None),
             _ => return Err(bad()),
+        }
+    }
+    // Select once so an intervening save in another chat cannot redirect
+    // --continue between the first frame and the worker opening the file.
+    if continuing || id.is_some() {
+        if let Some(saved) = codedive_session::Saved::find(&root, id.as_deref(), &std::env::current_dir()?)? {
+            let path = saved.path.to_str().ok_or_else(bad)?.to_string();
+            screen.push(String::from("--saved"));
+            screen.push(path.clone());
+            id = Some(path);
         }
     }
     let defaults = door::options(&options)?;
@@ -212,6 +224,8 @@ struct Ui {
     report: bool,
     route: Option<Document>,
     view: View,
+    saved: Option<codedive_session::Saved>,
+    through: Option<u64>,
     draft: Editor,
     edit: Option<QueueEdit>,
     pending: Option<Pending>,
@@ -229,7 +243,7 @@ struct Ui {
 impl Ui {
     fn new(root: PathBuf, report: bool) -> Self {
         Self {
-            root, report, route: None, view: View::default(), draft: Editor::new(), edit: None, pending: None,
+            root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None,
             replies: VecDeque::new(), deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
@@ -265,6 +279,16 @@ impl Ui {
     fn clear_pending(&mut self) {
         self.deadline = None;
         self.pending = None;
+    }
+
+    fn history(&mut self, through: Option<u64>) -> io::Result<()> {
+        let Some(saved) = &self.saved else { return Ok(()); };
+        if through.is_some() && through == self.through { return Ok(()); }
+        let entries = saved.screen(through)?;
+        self.view.has_history = !entries.is_empty();
+        self.view.scroll.restore(entries);
+        self.through = through;
+        Ok(())
     }
 
     fn set_queue(&mut self, event: Value<'_>) -> io::Result<()> {
@@ -323,6 +347,13 @@ impl Ui {
                 self.view.running = string(event, "state").as_deref() != Some("idle");
                 self.turn = turn;
                 self.set_queue(event)?;
+                if let Some(saved) = &self.saved {
+                    if string(event, "id").as_deref() != Some(saved.id.as_str()) { return Err(bad()); }
+                    // The live turn follows this exact durable prefix. A
+                    // snapshot replaces the live portion, never appends it.
+                    let end = event.get("beforeTurn").and_then(Value::unsigned).ok_or_else(bad)?;
+                    self.history(Some(end))?;
+                }
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
                 self.view.scroll.begin(&self.view.prompt, true);
                 self.view.tokens = event.get("tokens").and_then(Value::unsigned);
@@ -642,6 +673,11 @@ pub fn screen(args: &[String]) -> io::Result<()> {
     let mut ui = Ui::new(root, args.iter().any(|s| s == "--catalog"));
     if let Some(i) = args.iter().position(|s| s == "--route") {
         ui.route = Some(Document::parse(args.get(i + 1).ok_or_else(bad)?).map_err(|_| bad())?);
+    }
+    if let Some(i) = args.iter().position(|arg| arg == "--saved") {
+        let path = args.get(i + 1).ok_or_else(bad)?;
+        ui.saved = codedive_session::Saved::find(&ui.root, Some(path), &std::env::current_dir()?)?;
+        ui.history(None)?;
     }
     let mut tty = Tty::new(args.iter().any(|s| s == "--sync"))?;
     let mut parent = guard::channel()?;
