@@ -77,6 +77,9 @@ pub fn options(args: &[String]) -> io::Result<Vec<String>> {
 struct Launch {
     process: Starting,
     diagnostic: String,
+    // Kept until readiness, refusal, timeout or connection disposal.
+    // By readiness the worker holds its independent lifetime lock.
+    _reservation: Option<File>,
 }
 
 impl Launch {
@@ -85,7 +88,7 @@ impl Launch {
         let mut vars = environment();
         if let Some(paths) = paths { crate::jobs::apply_paths(&mut vars, paths)?; }
         config::service_profile(root, defaults, &mut vars)?;
-        Ok(Self { process: service::start(args, cwd, &vars)?, diagnostic: String::new() })
+        Ok(Self { process: service::start(args, cwd, &vars)?, diagnostic: String::new(), _reservation: None })
     }
 
     // Warnings can precede the success record. Keep the last diagnostic
@@ -239,6 +242,7 @@ impl Door {
                     let current = Document::parse(&defaults).map_err(|_| usage())?;
                     config::require_route(required, current.root(), false)?;
                 }
+                let mut reservation = None;
                 let mut args = vec![String::from("worker")];
                 args.extend(self.defaults.iter().cloned());
                 let cwd = request.get("cwd").and_then(|v| v.text()).ok_or_else(usage)?;
@@ -253,17 +257,21 @@ impl Door {
                             return Err(io::Error::other("session ID or file is already active under another identity"));
                         }
                     }
+                    reservation = Some(registry::starting(&self.root, &saved.id)?);
+                    args.splice(1..1, [String::from("--opening-id"), saved.id.clone()]);
                     args.push(String::from("--resume"));
                     args.push(string(&saved.path)?);
                 }
-                let child = Launch::new(&args, &self.root, Path::new(&cwd), &self.defaults,
-                                        request.get("shellPaths"))?;
+                let mut child = Launch::new(&args, &self.root, Path::new(&cwd), &self.defaults,
+                                            request.get("shellPaths"))?;
+                child._reservation = reservation;
                 Ok(Response::Pending(child))
             }
             Some("stop") => {
                 let id = id.ok_or_else(usage)?;
-                let room = registry::rooms(&self.root)?.into_iter().find(|r| r.id == id)
-                    .ok_or_else(|| io::Error::other("no live session with this ID"))?;
+                let mut owners = registry::rooms(&self.root)?.into_iter().filter(|r| r.id == id);
+                let room = owners.next().ok_or_else(|| io::Error::other("no live session with this ID"))?;
+                if owners.next().is_some() { return Err(io::Error::other("several live sessions share this ID")); }
                 room.stop()?;
                 Ok(Response::Text(format!("{{\"stopped\":{}}}", quote(&id))))
             }

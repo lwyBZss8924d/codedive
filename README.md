@@ -182,6 +182,7 @@ codedive list --json
 `open` returns `activeSessionId`, `socket` and `pid`. Connect a client to that socket using the JSON lines protocol above. `list` returns the manager PID and an array named `sessions`. Each live session runs in a separate process. A print command can run at the same time. Only one process may write a given chat.
 
 * To reconnect, use `codedive open --resume ID --json`. If that chat is no longer live, the manager starts it from the saved transcript. If a reply to `open` is lost, check `list` before starting another chat.
+* If imported files share an ID, select one with `codedive open --resume PATH --json`. Only one file with that ID can be live in the same state directory. A busy session keeps its ID even while absent from the list. Wait for the owner to exit before opening another copy. Leave the files under `session-owners/` in place. The kernel releases the locks when their owners exit.
 * Use `codedive stop ID` to stop one chat or `codedive shutdown --force` to end all live chats in the directory and stop the manager. Wait for saved completions first. These commands can interrupt an active turn and discard queued input. They leave the saved files in place.
 * The default management socket is `$CODEDIVE_HOME/door.sock`. Use `--socket /absolute/private/path` before the command to choose another socket for all clients. Only use a directory you control. Keep the same state directory for a given socket.
 * A client can start a missing manager automatically. For this mode, set up a local model in the provider files first. Command-line settings from an earlier manager are lost after a restart. Existing session processes survive the manager and appear again in `list`. An unresponsive chat may be absent until it responds.
@@ -233,6 +234,8 @@ bun crates/codedive-cli/probe/waiting.ts "$bin"
 bun crates/codedive-cli/probe/steer.ts "$bin"
 bun crates/codedive-cli/probe/steer-screen.ts "$bin"
 bun crates/codedive-cli/probe/saved-screen.ts "$bin"
+# Run directly under a reaping init with pidfds and a private Linux PID namespace
+bun crates/codedive-cli/probe/identity.ts "$bin"
 # In an isolated Linux PID namespace with strace available
 bun crates/codedive-cli/probe/finish.ts "$bin"
 bun crates/codedive-cli/probe/stop-shell.ts "$bin"
