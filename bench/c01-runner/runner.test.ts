@@ -630,7 +630,7 @@ for (const fast of [true, false]) {
   test("33 paired blocks, " + (fast ? "faster" : "slower") + " mock Codedive", async () => {
     let observations;
     if (fast) {
-      writeFileSync(configPath, JSON.stringify(config(client(65_000))));
+      writeFileSync(configPath, JSON.stringify(config(client(160_000))));
       const child = Bun.spawn([process.execPath, runner, "--config", configPath, "--out", output, "--score", report],
         { stderr: "inherit" });
       expect(await child.exited).toBe(0);
