@@ -1,9 +1,8 @@
-//! One writer per cell. An asyncio task inherits a context variable on
-//! creation, whereas an unrelated thread has no calling cell. Keep stale
-//! tasks attributed to their creator, even during another cell.
+//! The execution context owns Python text output. Inherited contexts keep
+//! their original tag even when a different cell is using the interpreter.
 
 use crate::protocol;
-use crate::python::{Method, Py, Raw, Result};
+use crate::python::{self, Method, Py, Raw, Result};
 use std::ptr::null_mut;
 
 fn returned(value: Result<Py>) -> Raw { value.map_or(null_mut(), Py::give) }
@@ -12,20 +11,35 @@ fn capture(owner: Raw, value: Raw) -> Result<Py> {
     let owner = Py::borrow(owner)?;
     let context = owner.arg(0)?;
     let current = context.invoke(b"get\0", &[&Py::string("")?])?;
-    let kind = if owner.arg(2)?.integer()? == 0 { "stdout" } else { "stderr" };
+    let kind = if owner.arg(1)?.integer()? == 0 { "stdout" } else { "stderr" };
     let data = Py::borrow(value)?;
     let text = data.unicode()?;
     let id = current.unicode()?;
     let sent = protocol::stream(id, kind, text);
-    if sent.is_err() { return crate::python::raise(b"BrokenPipeError\0", "cell output disconnected"); }
+    if sent.is_err() { return python::raise(b"BrokenPipeError\0", "cell output disconnected"); }
     Py::number(text.chars().count() as i64)
 }
 
-extern "C" fn on_interrupt(_: Raw, _: Raw) -> Raw {
-    if protocol::cancelled() {
-        return returned(crate::python::raise(b"KeyboardInterrupt\0", ""));
+fn targeted(owner: Raw) -> Result<bool> {
+    let owner = Py::borrow(owner)?;
+    let task = owner.arg(1)?.call(&[&owner.arg(2)?])?;
+    let none = Py::builtin(b"None\0")?;
+    if task.0 == none.0 { return Ok(protocol::interrupt_synchronous()); }
+    let id = owner.arg(0)?.invoke(b"get\0", &[&Py::string("")?])?;
+    if !protocol::cancelled(id.unicode()?) { return Ok(false); }
+    let root = owner.arg(3)?.invoke(b"get\0", &[&id])?;
+    Ok(task.0 == root.0 && protocol::claim_interrupt(id.unicode()?))
+}
+
+extern "C" fn on_interrupt(owner: Raw, _: Raw) -> Raw {
+    match targeted(owner) {
+        Ok(true) => returned(python::raise(b"KeyboardInterrupt\0", "")),
+        Err(()) => {
+            unsafe { python::PyErr_Clear(); }
+            returned(Py::builtin(b"None\0"))
+        }
+        Ok(false) => returned(Py::builtin(b"None\0")),
     }
-    returned(Py::builtin(b"None\0"))
 }
 
 extern "C" fn write(owner: Raw, data: Raw) -> Raw { returned(capture(owner, data)) }
@@ -33,59 +47,75 @@ extern "C" fn flush(_: Raw, _: Raw) -> Raw { returned(Py::builtin(b"None\0")) }
 extern "C" fn isatty(_: Raw, _: Raw) -> Raw { returned(Py::builtin(b"False\0")) }
 
 pub struct Streams {
-    methods: [&'static Method; 3],
     sys: Py,
     pub context: Py,
+    roots: Py,
     stdout: Py,
     stderr: Py,
+    writers: [Py; 2],
     signal: Py,
     handler: Py,
 }
 
+fn writer(context: &Py, base: &Py, which: i64, methods: &[&'static Method; 3]) -> Result<Py> {
+    let owner = Py::tuple(&[context, &Py::number(which)?])?;
+    let obj = Py::import(b"types\0")?.invoke(b"SimpleNamespace\0", &[])?;
+    for (name, method) in [b"write\0".as_slice(), b"flush\0", b"isatty\0"].iter().zip(methods.iter()) {
+        obj.set(name, &method.bind(&owner)?)?;
+    }
+    obj.set(b"encoding\0", &Py::string("utf-8")?)?;
+    obj.set(b"close\0", &obj.attr(b"flush\0")?)?;
+    obj.set(b"buffer\0", &base.attr(b"buffer\0")?)?;
+    obj.set(b"fileno\0", &base.attr(b"fileno\0")?)?;
+    Ok(obj)
+}
+
 impl Streams {
-    pub fn new(sys: Py) -> Result<Self> {
+    pub fn new(sys: Py, asyncio: &Py, event_loop: &Py) -> Result<Self> {
         let stdout = sys.attr(b"stdout\0")?;
         let stderr = sys.attr(b"stderr\0")?;
         let signal = Py::import(b"signal\0")?;
-        let handler = Method::permanent(b"cell_interrupt\0", on_interrupt, 1)
-            .bind(&Py::builtin(b"None\0")?)?;
         let context = Py::import(b"contextvars\0")?.invoke(b"ContextVar\0", &[&Py::string("cell_id")?])?;
+        let roots = Py::builtin(b"dict\0")?.call(&[])?;
+        let owner = Py::tuple(&[&context, &asyncio.attr(b"current_task\0")?, event_loop, &roots])?;
+        let handler = Method::permanent(b"cell_interrupt\0", on_interrupt, 1).bind(&owner)?;
         let methods = [Method::permanent(b"write\0", write, 8),
             Method::permanent(b"flush\0", flush, 4), Method::permanent(b"isatty\0", isatty, 4)];
-        let this = Self { sys, stdout, stderr, methods, signal, handler, context };
-        this.start("")?;
+        let writers = [writer(&context, &stdout, 0, &methods)?, writer(&context, &stderr, 1, &methods)?];
+        let this = Self { sys, context, roots, stdout, stderr, writers, signal, handler };
+        this.prepare()?;
         Ok(this)
     }
 
-    fn writer(&self, id: &Py, which: i64) -> Result<Py> {
-        let owner = Py::tuple(&[&self.context, id, &Py::number(which)?])?;
-        let obj = Py::import(b"types\0")?.invoke(b"SimpleNamespace\0", &[])?;
-        for (name, method) in [b"write\0".as_slice(), b"flush\0", b"isatty\0"].iter().zip(self.methods.iter()) {
-            obj.set(name, &method.bind(&owner)?)?;
-        }
-        obj.set(b"encoding\0", &Py::string("utf-8")?)?;
-        obj.set(b"close\0", &obj.attr(b"flush\0")?)?;
-        let base = if which == 0 { &self.stdout } else { &self.stderr };
-        obj.set(b"buffer\0", &base.attr(b"buffer\0")?)?;
-        obj.set(b"fileno\0", &base.attr(b"fileno\0")?)?;
-        Ok(obj)
-    }
-
-    pub fn start(&self, id: &str) -> Result<()> {
-        let key = Py::string(id)?;
+    pub fn prepare(&self) -> Result<()> {
         let sig = Py::number(2)?;
         self.signal.invoke(b"signal\0", &[&sig, &self.handler])?;
         self.signal.invoke(b"pthread_sigmask\0", &[&self.signal.attr(b"SIG_UNBLOCK\0")?, &Py::tuple(&[&sig])?])?;
-        self.sys.set(b"stdout\0", &self.writer(&key, 0)?)?;
-        self.sys.set(b"stderr\0", &self.writer(&key, 1)?)?;
-        self.context.invoke(b"set\0", &[&key])?;
+        self.sys.set(b"stdout\0", &self.writers[0])?;
+        self.sys.set(b"stderr\0", &self.writers[1])?;
         Ok(())
+    }
+
+    pub fn scope<T>(&self, id: &str, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let token = self.context.invoke(b"set\0", &[&Py::string(id)?])?;
+        let value = operation();
+        let failure = if value.is_err() { python::fetch_error().ok() } else { None };
+        self.context.invoke(b"reset\0", &[&token])?;
+        if let Some(error) = failure { return python::restore(error); }
+        value
+    }
+
+    pub fn track(&self, id: &str, task: &Py) -> Result<()> {
+        self.roots.item(&Py::string(id)?, task)
+    }
+
+    pub fn untrack(&self, id: &str) -> Result<()> {
+        self.roots.delete(&Py::string(id)?)
     }
 
     pub fn finish(&self) {
         for stream in [&self.stdout, &self.stderr] {
-            if stream.invoke(b"flush\0", &[]).is_err() { unsafe { crate::python::PyErr_Clear(); } }
+            if stream.invoke(b"flush\0", &[]).is_err() { unsafe { python::PyErr_Clear(); } }
         }
-        if self.start("").is_err() { unsafe { crate::python::PyErr_Clear(); } }
     }
 }

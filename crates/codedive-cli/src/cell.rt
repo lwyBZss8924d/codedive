@@ -150,6 +150,7 @@ pub struct Cells {
     options: Option<Options>,
     runtime: Option<Runtime>,
     sequence: u64,
+    fenced: bool,
 }
 
 struct Request {
@@ -157,18 +158,23 @@ struct Request {
     payload: Option<String>,
     deadline: Instant,
     interrupted: bool,
+    timed: bool,
+    admitted: bool,
 }
 
 struct Runtime {
     wire: Wire,
     ready: bool,
     pending: Option<Request>,
-    shell: Option<(String, jobs::Wait)>,
+    detached: Option<Request>,
+    overlap: bool,
+    retiring: Option<(String, Instant)>,
+    shell: Option<(String, String, jobs::Wait)>,
 }
 
 impl Cells {
     pub fn new(journal: &Path) -> Self {
-        Self { files: crate::files::Files::default(), base: journal.to_path_buf(), options: None, runtime: None, sequence: 0 }
+        Self { files: crate::files::Files::default(), base: journal.to_path_buf(), options: None, runtime: None, sequence: 0, fenced: false }
     }
 
     // Pin the same program and permission set across the tool loop.
@@ -201,14 +207,32 @@ impl Cells {
     pub fn current(&self) -> Option<&str> {
         self.runtime.as_ref()?.pending.as_ref().map(|job| job.id.as_str())
     }
+    pub fn background(&self) -> Option<&str> {
+        self.runtime.as_ref()?.detached.as_ref().map(|job| job.id.as_str())
+    }
+
+    pub fn detach(&mut self, id: &str) -> bool {
+        let Some(state) = self.runtime.as_mut() else { return false; };
+        if state.retiring.is_some() || state.detached.is_some() || !state.overlap ||
+           !state.pending.as_ref().is_some_and(|j| j.id == id && j.admitted && !j.interrupted) {
+            return false;
+        }
+        state.detached = state.pending.take();
+        true
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         let state = self.runtime.as_ref()?;
-        let end = state.pending.as_ref()?.deadline;
-        Some(state.shell.as_ref().and_then(|(_, w)| w.deadline()).map_or(end, |t| end.min(t)))
+        if state.retiring.is_some() { return Some(Instant::now() + Duration::from_millis(5)); }
+        [state.pending.as_ref().map(|job| job.deadline),
+         state.detached.as_ref().map(|job| job.deadline),
+         state.shell.as_ref().and_then(|(_, _, w)| w.deadline())].into_iter().flatten().min()
     }
 
     pub fn watch(&self, fds: &mut Vec<(i32, bool, bool)>) {
-        if let Some(state) = &self.runtime { state.wire.watch(fds); }
+        if let Some(state) = &self.runtime {
+            if state.retiring.is_none() { state.wire.watch(fds); }
+        }
     }
 
     fn payload(&self, request: Value<'_>, action: &str, id: &str) -> io::Result<String> {
@@ -239,7 +263,8 @@ impl Cells {
 
     pub fn interrupt(&mut self, id: &str) -> io::Result<()> {
         let state = self.runtime.as_mut().ok_or_else(bad)?;
-        let job = state.pending.as_mut().filter(|j| j.id == id).ok_or_else(bad)?;
+        let job = state.pending.as_mut().filter(|j| j.id == id)
+            .or_else(|| state.detached.as_mut().filter(|j| j.id == id)).ok_or_else(bad)?;
         if !job.interrupted {
             if state.ready {
                 state.wire.send(format!("{{\"type\":\"interrupt\",\"id\":{}}}", quote(id)))?;
@@ -251,6 +276,10 @@ impl Cells {
     }
 
     pub fn request(&mut self, req: Value<'_>, secret: &str) -> io::Result<String> {
+        self.begin(req, secret, false)
+    }
+
+    pub fn begin(&mut self, req: Value<'_>, secret: &str, timed: bool) -> io::Result<String> {
         let name = req.get("action").and_then(Value::text).ok_or_else(bad)?;
         let action = name.as_str();
         if action == "interrupt" {
@@ -259,7 +288,13 @@ impl Cells {
             self.interrupt(&id)?;
             return Ok(format!("{{\"type\":\"cellInterrupt\",\"id\":{}}}", quote(&id)));
         }
-        if self.busy() { return Err(io::Error::other("cell program is busy")); }
+        if self.busy() || (!timed && self.background().is_some()) {
+            return Err(io::Error::other("cell program is busy"));
+        }
+        if self.fenced { return Err(io::Error::other("previous cell cleanup unconfirmed")); }
+        if self.runtime.as_ref().is_some_and(|r| r.retiring.is_some()) {
+            return Err(io::Error::other("previous cell interpreter is still retiring"));
+        }
         if !secret.is_empty() && req.get("code").and_then(Value::text).is_some_and(|s| s.contains(secret)) {
             return Err(io::Error::other("cell content includes a configured credential"));
         }
@@ -272,20 +307,31 @@ impl Cells {
             names(req, &["type", "action"])?;
             return Ok(format!("{{\"type\":\"tools\",\"tools\":{}}}", host::tools(&options.deny, options.shell, self.files.enabled())));
         }
-        let id = format!("c{}", self.sequence.checked_add(1).ok_or_else(bad)?);
-        let wire = self.payload(req, action, &id)?;
+        let next = self.sequence.checked_add(1).ok_or_else(bad)?;
+        // Never reuse a stop target after a worker restart. Keep the public
+        // v3 socket sequence intact for an ordinary foreground program.
+        let id = if timed {
+            if !options.native || action != "execute" { return Err(bad()); }
+            let mut bytes = [0u8; 16];
+            fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+            format!("c{}", u128::from_ne_bytes(bytes))
+        } else { format!("c{}", next) };
+        let mut wire = self.payload(req, action, &id)?;
+        if timed { wire.pop(); wire.push_str(",\"background\":true}"); }
         if self.runtime.is_none() {
             self.runtime = Some(Runtime {
                 wire: Wire::start(&options.program)?, ready: false, pending: None, shell: None,
+                detached: None, overlap: false, retiring: None,
             });
         }
         let state = self.runtime.as_mut().ok_or_else(bad)?;
         let (payload, timeout) = if state.ready {
+            if timed && !state.overlap { return Err(io::Error::other("native cell bridge needs an update")); }
             state.wire.send(wire)?;
-            (None, EXECUTION)
+            (None, if timed { STARTUP } else { EXECUTION })
         } else { (Some(wire), STARTUP) };
         state.pending = Some(Request { id: id.clone(), payload,
-            deadline: Instant::now() + timeout, interrupted: false });
+            deadline: Instant::now() + timeout, interrupted: false, timed, admitted: !timed });
         self.sequence += 1;
         Ok(format!("{{\"type\":\"cellAccepted\",\"id\":{}}}", quote(&id)))
     }
@@ -293,23 +339,37 @@ impl Cells {
     pub fn tick(&mut self, jobs: &mut jobs::Jobs, key: &str) -> Vec<(String, String)> {
         let mut emitted = Vec::new();
         let (Some(options), Some(state)) = (&self.options, &mut self.runtime) else { return emitted; };
-        if let Err(e) = state.advance(options, &mut emitted, jobs, &mut self.files, key) {
-            if let Some((_, mut wait)) = state.shell.take() { let _ = jobs.stop(&mut wait); }
+        if state.retiring.is_none() {
+            let Err(e) = state.advance(options, &mut emitted, jobs, &mut self.files, key) else { return emitted; };
+            if let Some((_, _, mut wait)) = state.shell.take() { let _ = jobs.stop(&mut wait); }
             let uncertain = options.native && jobs.retire_cell().is_err();
-            if let Some(job) = state.pending.take() {
-                let mut reason = if job.interrupted { String::from("cell interrupted") } else { e.to_string() };
-                if options.native {
-                    reason.push_str(". Python session ended. The next cell will restart in a new interpreter without the previous variables. Check effects before retrying.");
-                    if uncertain { reason.push_str(" Shell cleanup is unconfirmed."); }
-                }
-                emitted.push((job.id.clone(), format!(
-                    "{{\"event\":\"done\",\"id\":{},\"status\":\"error\",\"reason\":{}}}",
-                    quote(&job.id), quote(&reason))));
-            }
-            // Dropping the monitor connection requests cleanup. A subsequent
-            // execute starts a new generation and never resends the old job.
-            self.runtime = None;
+            let suffix = if uncertain { " Shell cleanup is unconfirmed." } else { "" };
+            state.retiring = Some((format!("{}{}", e, suffix), Instant::now() + Duration::from_secs(5)));
         }
+        let (cause, until) = state.retiring.as_ref().unwrap();
+        // Termination of the application protocol and process retirement
+        // are different. Never start replacement code before the monitor
+        // has reaped its owned group, even with an inherited channel.
+        if options.native {
+            match state.wire.retire() {
+                Ok(true) => {}
+                Ok(false) if Instant::now() < *until => return emitted,
+                _ => self.fenced = true,
+            }
+        }
+        for job in [state.pending.take(), state.detached.take()].into_iter().flatten() {
+            let mut reason = if job.interrupted { String::from("cell interrupted") } else { cause.clone() };
+            if options.native {
+                reason.push_str(". Python session ended.");
+                if self.fenced { reason.push_str(" Cleanup unconfirmed. Further execution is disabled."); }
+                else { reason.push_str(" The next cell will restart in a new interpreter without the previous variables."); }
+                reason.push_str(" Check effects before retrying.");
+            }
+            emitted.push((job.id.clone(), format!(
+                "{{\"event\":\"done\",\"id\":{},\"status\":\"error\",\"reason\":{},\"stateLost\":{}}}",
+                quote(&job.id), quote(&reason), options.native)));
+        }
+        self.runtime = None;
         emitted
     }
 }
@@ -321,7 +381,12 @@ fn string(value: Value<'_>, field: &str) -> io::Result<String> {
 }
 
 impl Runtime {
-    fn callback(&mut self, obj: Value<'_>, options: &Options, jobs: &mut jobs::Jobs,
+    fn owner(&self, id: &str) -> Option<&Request> {
+        self.pending.as_ref().filter(|j| j.id == id)
+            .or_else(|| self.detached.as_ref().filter(|j| j.id == id))
+    }
+
+    fn callback(&mut self, obj: Value<'_>, owner: &str, options: &Options, jobs: &mut jobs::Jobs,
                 files: &mut crate::files::Files, secret: &str) -> io::Result<()> {
         let key = string(obj, "id")?;
         if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
@@ -336,7 +401,7 @@ impl Runtime {
             match jobs.request(&name, data, true, &options.deny, secret) {
                 Ok(jobs::Reply::Now(value)) => Ok(value),
                 Ok(jobs::Reply::Later(wait)) => {
-                    self.shell = Some((key, wait));
+                    self.shell = Some((owner.to_string(), key, wait));
                     return Ok(());
                 }
                 Err(e) => Err(e),
@@ -371,18 +436,18 @@ impl Runtime {
 
     fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>,
                jobs: &mut jobs::Jobs, files: &mut crate::files::Files, secret: &str) -> io::Result<()> {
-        if let Some((id, mut wait)) = self.shell.take() {
-            if self.pending.as_ref().is_none_or(|job| job.interrupted) {
+        if let Some((owner, id, mut wait)) = self.shell.take() {
+            if self.owner(&owner).is_none_or(|job| job.interrupted) {
                 jobs.stop(&mut wait)?;
             } else {
                 match jobs.result(&wait, secret) {
-                    Ok(None) => self.shell = Some((id, wait)),
+                    Ok(None) => self.shell = Some((owner, id, wait)),
                     Ok(Some(text)) => self.respond(&id, Ok(text), secret)?,
                     Err(e) => self.respond(&id, Err(e), secret)?,
                 }
             }
         }
-        if self.pending.as_ref().is_some_and(|job| Instant::now() >= job.deadline) {
+        if self.pending.iter().chain(self.detached.iter()).any(|job| Instant::now() >= job.deadline) {
             return Err(io::Error::other("cell request timed out"));
         }
         for raw in self.wire.step()? {
@@ -390,7 +455,7 @@ impl Runtime {
             let obj = doc.root();
             let kind = string(obj, "event")?;
             // Never let a conflicting second id or status reinterpret a frame.
-            for name in ["event", "id", "data", "status", "protocol"] {
+            for name in ["event", "id", "data", "status", "protocol", "cell_id", "background", "stateLost"] {
                 if obj.members().filter(|(key, _)| key == name).count() > 1 { return Err(invalid()); }
             }
             if !self.ready {
@@ -399,8 +464,10 @@ impl Runtime {
                 }
                 let job = self.pending.as_mut().ok_or_else(invalid)?;
                 if job.interrupted { return Err(io::Error::other("cell interrupted before startup")); }
+                self.overlap = options.native && obj.get("background").and_then(Value::boolean) == Some(true);
+                if job.timed && !self.overlap { return Err(io::Error::other("native cell bridge needs an update")); }
                 self.wire.send(job.payload.take().ok_or_else(invalid)?)?;
-                job.deadline = Instant::now() + EXECUTION;
+                job.deadline = Instant::now() + if job.timed { STARTUP } else { EXECUTION };
                 self.ready = true;
                 out.push((job.id.clone(), format!("{{\"event\":\"started\",\"pid\":{}}}", self.wire.pid())));
                 continue;
@@ -411,17 +478,32 @@ impl Runtime {
                 obj.get("id").is_some_and(|id| id.kind() == Kind::Null) { continue; }
             // A native asyncio task can write after its creator finished.
             // A stale output frame can never answer a later model call.
-            if options.native && matches!(kind.as_str(), "stdout" | "stderr" | "display") {
-                let incoming = string(obj, "id")?;
-                if self.pending.as_ref().is_none_or(|job| job.id != incoming) { continue; }
-            }
-            let job = self.pending.as_ref().ok_or_else(invalid)?;
             if kind == "host_request" {
-                if job.interrupted { return Err(io::Error::other("callback after interrupt")); }
-                self.callback(obj, options, jobs, files, secret)?;
+                let owner = if options.native && self.overlap {
+                    string(obj, "cell_id")?
+                } else {
+                    self.pending.as_ref().ok_or_else(invalid)?.id.clone()
+                };
+                let job = self.owner(&owner).ok_or_else(invalid)?;
+                if job.interrupted || !job.admitted { return Err(io::Error::other("callback outside active cell")); }
+                self.callback(obj, &owner, options, jobs, files, secret)?;
                 continue;
             }
-            if string(obj, "id")? != job.id { return Err(invalid()); }
+            let incoming = string(obj, "id")?;
+            let detached = self.detached.as_ref().is_some_and(|job| job.id == incoming);
+            let slot = if detached { &mut self.detached } else { &mut self.pending };
+            let Some(job) = slot.as_mut().filter(|job| job.id == incoming) else {
+                if options.native && matches!(kind.as_str(), "stdout" | "stderr" | "display") { continue; }
+                return Err(invalid());
+            };
+            if kind == "accepted" {
+                if !options.native || !job.timed || job.admitted { return Err(invalid()); }
+                job.admitted = true;
+                if !job.interrupted { job.deadline = Instant::now() + EXECUTION; }
+                out.push((job.id.clone(), obj.raw().to_string()));
+                continue;
+            }
+            if !job.admitted && !matches!(kind.as_str(), "error" | "done") { return Err(invalid()); }
             match kind.as_str() {
                 "stdout" | "stderr" | "result" => { string(obj, "text")?; }
                 "display" => {
@@ -429,9 +511,10 @@ impl Runtime {
                 }
                 "error" => { string(obj, "ename")?; string(obj, "evalue")?; }
                 "done" => {
-                    if self.shell.is_some() { return Err(invalid()); }
+                    if self.shell.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) { return Err(invalid()); }
                     let status = string(obj, "status")?;
                     if !matches!(status.as_str(), "ok" | "error") { return Err(invalid()); }
+                    if !job.admitted && status == "ok" { return Err(invalid()); }
                     if job.interrupted && status == "ok" {
                         return Err(io::Error::other("cell completed after interrupt"));
                     }
@@ -439,7 +522,7 @@ impl Runtime {
                 _ => return Err(invalid()),
             }
             out.push((job.id.clone(), obj.raw().to_string()));
-            if kind == "done" { self.pending = None; }
+            if kind == "done" { *slot = None; }
         }
         Ok(())
     }

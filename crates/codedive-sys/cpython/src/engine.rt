@@ -1,23 +1,37 @@
 //! Compile all parts of a cell before running anything. No generated
 //! Python source, temporary globals or implicit await of returned values.
 
+use crate::protocol;
 use crate::python::{self, Method, Py, Raw, Result};
 use crate::streams::Streams;
 use codedive_json::quote;
 use std::collections::VecDeque;
-use std::ptr::null_mut;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::ptr::null_mut;
 
 const ALLOW_TOP_LEVEL_AWAIT: i64 = 0x2000;
 const CO_COROUTINE: i64 = 0x80;
 const SOURCE_BYTES: usize = 8 * 1024 * 1024;
+
+struct Phase {
+    future: Py,
+    handle: Option<Py>,
+    trailing: bool,
+}
+
+pub struct Execution {
+    pub id: String,
+    phase: Phase,
+    tail: Option<Py>,
+}
 
 pub struct Engine {
     globals: Py,
     ast: Py,
     event_loop: Py,
     evaluate: Py,
+    wake_on_done: Py,
     compile: Py,
     none: Py,
     cache: Py,
@@ -30,10 +44,15 @@ pub struct Engine {
 // Run synchronous code on the same live loop as top-level await. This
 // permits create_task() in a cell with no explicit await expression.
 fn scheduled(args: &Py) -> Result<Py> {
-    let (future, code, scope) = (args.arg(0)?, args.arg(1)?, args.arg(2)?);
-    // asyncio assumes SystemExit and KeyboardInterrupt have already
-    // stopped the loop. Pass failures as values until it has stopped.
-    let (success, value) = match code.eval(&scope) {
+    let (future, code, scope, key) = (args.arg(0)?, args.arg(1)?, args.arg(2)?, args.arg(3)?);
+    let id = key.unicode()?;
+    let outcome = {
+        let _running = protocol::running(id);
+        if protocol::cancelled(id) { python::raise(b"KeyboardInterrupt\0", "") }
+        else { code.eval(&scope) }
+    };
+    // Keep BaseException out of the synchronous event loop callback.
+    let (success, value) = match outcome {
         Ok(value) => (1, value),
         Err(()) => (0, python::fetch_error()?),
     };
@@ -43,6 +62,10 @@ fn scheduled(args: &Py) -> Result<Py> {
 
 extern "C" fn evaluate(_: Raw, args: Raw) -> Raw {
     Py::borrow(args).and_then(|values| scheduled(&values)).map_or(null_mut(), Py::give)
+}
+
+extern "C" fn wake_on_done(stop: Raw, _: Raw) -> Raw {
+    Py::borrow(stop).and_then(|callback| callback.call(&[])).map_or(null_mut(), Py::give)
 }
 
 impl Engine {
@@ -61,15 +84,29 @@ impl Engine {
         let asyncio = Py::import(b"asyncio\0")?;
         let event_loop = asyncio.invoke(b"new_event_loop\0", &[])?;
         asyncio.invoke(b"set_event_loop\0", &[&event_loop])?;
-        let streams = Streams::new(sys)?;
+        let streams = Streams::new(sys, &asyncio, &event_loop)?;
         crate::bridge::install(&globals, &streams.context)?;
+        let wake_on_done = Method::permanent(b"cell_phase_done\0", wake_on_done, 8)
+            .bind(&event_loop.attr(b"stop\0")?)?;
         Ok(Self {
             globals, ast: Py::import(b"ast\0")?, event_loop, compile: Py::builtin(b"compile\0")?,
             evaluate: Method::permanent(b"evaluate\0", evaluate, 1).bind(&none)?,
-            cache: Py::import(b"linecache\0")?.attr(b"cache\0")?,
+            wake_on_done, cache: Py::import(b"linecache\0")?.attr(b"cache\0")?,
             entries: VecDeque::new(), serial: 0, retained: 0,
             none, streams,
         })
+    }
+
+    pub fn watch(&self, wake: &UnixStream) -> Result<()> {
+        let descriptor = Py::number(wake.as_raw_fd() as i64)?;
+        let stop = self.event_loop.attr(b"stop\0")?;
+        self.event_loop.invoke(b"add_reader\0", &[&descriptor, &stop])?;
+        Ok(())
+    }
+
+    pub fn drive(&self) -> Result<()> {
+        self.event_loop.invoke(b"run_forever\0", &[])?;
+        Ok(())
     }
 
     fn remember(&mut self, source: &Py, size: usize) -> Result<Py> {
@@ -97,100 +134,109 @@ impl Engine {
             &Py::number(ALLOW_TOP_LEVEL_AWAIT)?, &Py::number(1)?])
     }
 
-    fn execute(&mut self, code: &Py, driver: &mut crate::protocol::Driver) -> Result<Py> {
-        let (future, handle) = if code.attr(b"co_flags\0")?.integer()? & CO_COROUTINE != 0 {
-            let coro = code.eval(&self.globals)?;
-            (self.event_loop.invoke(b"create_task\0", &[&coro])?, None)
-        } else {
-            let pending = self.event_loop.invoke(b"create_future\0", &[])?;
-            let job = self.event_loop.invoke(b"call_soon\0", &[&self.evaluate, &pending, code, &self.globals])?;
-            (pending, Some(job))
-        };
-        if handle.is_none() {
-            // A wake byte asks the loop to yield. A coroutine that still
-            // runs synchronous code cannot reach this reader callback.
-            let descriptor = Py::number(driver.wake.as_raw_fd() as i64)?;
-            let stop = self.event_loop.attr(b"stop\0")?;
-            loop {
-                self.event_loop.invoke(b"add_reader\0", &[&descriptor, &stop])?;
-                let outcome = self.event_loop.invoke(b"run_until_complete\0", &[&future]).map_err(|_| python::fetch_error());
-                self.event_loop.invoke(b"remove_reader\0", &[&descriptor])?;
-                let error = match outcome {
-                    Ok(value) => return Ok(value),
-                    Err(error) => error?,
-                };
-                if !crate::protocol::cancelled() && future.invoke(b"done\0", &[])?.integer()? == 0 &&
-                    driver.on_yield(self).map_err(|_| ())? && !crate::protocol::cancelled() {
-                    continue;
-                }
-                if crate::protocol::cancelled() && self.annotate(&future, &error).is_err() {
-                    unsafe { python::PyErr_Clear(); }
-                }
-                future.invoke(b"cancel\0", &[])?;
-                return python::restore(error);
-            }
-        }
-        match self.event_loop.invoke(b"run_until_complete\0", &[&future]) {
-            Ok(value) => {
-                let outcome = value.arg(1)?;
-                if value.arg(0)?.integer()? == 1 { Ok(outcome) }
-                else { python::restore(outcome) }
-            }
-            Err(()) => {
-                let error = python::fetch_error()?;
-                if let Some(handle) = handle { handle.invoke(b"cancel\0", &[])?; }
-                future.invoke(b"cancel\0", &[])?;
-                python::restore(error)
-            }
-        }
-    }
-
-    fn annotate(&self, task: &Py, exception: &Py) -> Result<()> {
-        let frames = task.invoke(b"get_stack\0", &[])?;
-        for index in 0..frames.count()? {
-            let frame = frames.at(index)?;
-            let file = frame.attr(b"f_code\0")?.attr(b"co_filename\0")?;
-            if file.unicode()?.starts_with("<cell-") {
-                let lines = Py::import(b"traceback\0")?.invoke(b"format_stack\0", &[&frame, &Py::number(1)?])?;
-                let source = Py::string("")?.invoke(b"join\0", &[&lines])?;
-                exception.invoke(b"add_note\0", &[&source])?;
-            }
-        }
-        Ok(())
-    }
-
-    // Continue serving tasks spawned by the last cell while waiting for
-    // more commands. The protocol thread writes one wake byte per enqueue.
-    pub fn idle(&self, wake: &UnixStream) -> Result<()> {
-        let descriptor = Py::number(wake.as_raw_fd() as i64)?;
-        let stop = self.event_loop.attr(b"stop\0")?;
-        self.event_loop.invoke(b"add_reader\0", &[&descriptor, &stop])?;
-        self.event_loop.invoke(b"run_forever\0", &[])?;
-        self.event_loop.invoke(b"remove_reader\0", &[&descriptor])?;
-        Ok(())
-    }
-
-    pub fn run(&mut self, code: &str, driver: &mut crate::protocol::Driver) -> Result<Option<String>> {
-        let source = Py::string(code)?;
-        let file = self.remember(&source, code.len())?;
-        let tree = self.ast.invoke(b"parse\0", &[&source, &file])?;
+    fn phases(&self, source: &Py, file: &Py) -> Result<(Option<Py>, Option<Py>)> {
+        let tree = self.ast.invoke(b"parse\0", &[source, file])?;
         let body = tree.attr(b"body\0")?;
         let count = body.count()?;
-        let mut trailing = None;
+        let mut tail = None;
         if count > 0 {
             let last = body.at(count - 1)?;
             if last.instance(&self.ast.attr(b"Expr\0")?)? {
                 body.invoke(b"pop\0", &[])?;
                 let expression = self.ast.invoke(b"Expression\0", &[&last.attr(b"value\0")?])?;
-                trailing = Some(self.compile(&expression, &file, "eval")?);
+                tail = Some(self.compile(&expression, file, "eval")?);
             }
         }
-        if body.count()? != 0 { self.execute(&self.compile(&tree, &file, "exec")?, driver)?; }
-        let Some(expr) = trailing else { return Ok(None); };
-        let value = self.execute(&expr, driver)?;
-        if value.0 == self.none.0 { return Ok(None); }
-        self.globals.insert(b"_\0", &value)?;
-        Ok(Some(value.repr()?))
+        let body = if body.count()? == 0 { None } else { Some(self.compile(&tree, file, "exec")?) };
+        Ok((body, tail))
+    }
+
+    fn schedule(&self, id: &str, code: &Py, trailing: bool) -> Result<Phase> {
+        self.streams.scope(id, || {
+            let asynchronous = code.attr(b"co_flags\0")?.integer()? & CO_COROUTINE != 0;
+            let future = if asynchronous {
+                let coro = code.eval(&self.globals)?;
+                self.event_loop.invoke(b"create_task\0", &[&coro])?
+            } else {
+                self.event_loop.invoke(b"create_future\0", &[])?
+            };
+            // Install the completion hook before scheduling synchronous work.
+            future.invoke(b"add_done_callback\0", &[&self.wake_on_done])?;
+            let handle = if asynchronous {
+                self.streams.track(id, &future)?;
+                None
+            } else {
+                let key = Py::string(id)?;
+                Some(self.event_loop.invoke(b"call_soon\0",
+                    &[&self.evaluate, &future, code, &self.globals, &key])?)
+            };
+            Ok(Phase { future, handle, trailing })
+        })
+    }
+
+    pub fn start(&mut self, id: &str, code: &str) -> Result<Option<Execution>> {
+        self.streams.prepare()?;
+        let source = Py::string(code)?;
+        let file = self.remember(&source, code.len())?;
+        let (first, mut tail) = self.phases(&source, &file)?;
+        if protocol::cancelled(id) { return python::raise(b"KeyboardInterrupt\0", ""); }
+        let (code, trailing) = if let Some(body) = first { (body, false) }
+            else if let Some(code) = tail.take() { (code, true) }
+            else { return Ok(None); };
+        let phase = self.schedule(id, &code, trailing)?;
+        Ok(Some(Execution { id: id.into(), phase, tail }))
+    }
+
+    pub fn advance(&self, execution: &mut Execution) -> Result<Option<Option<String>>> {
+        let id = &execution.id;
+        let phase = &mut execution.phase;
+        let cancelled = protocol::cancelled(id);
+        if phase.future.invoke(b"done\0", &[])?.integer()? == 0 {
+            if cancelled && protocol::claim_interrupt(id) {
+                if let Some(handle) = &phase.handle { handle.invoke(b"cancel\0", &[])?; }
+                phase.future.invoke(b"cancel\0", &[])?;
+            }
+            return Ok(None);
+        }
+        if phase.handle.is_none() { self.streams.untrack(id)?; }
+        let result = phase.future.invoke(b"result\0", &[])?;
+        let value = if phase.handle.is_some() {
+            let value = result.arg(1)?;
+            if result.arg(0)?.integer()? != 1 { return python::restore(value); }
+            value
+        } else { result };
+
+        if cancelled || protocol::cancelled(id) { return Ok(Some(None)); }
+        if phase.trailing && value.0 != self.none.0 {
+            return self.streams.scope(id, || {
+                let _running = protocol::running(id);
+                if protocol::cancelled(id) { return python::raise(b"KeyboardInterrupt\0", ""); }
+                self.globals.insert(b"_\0", &value)?;
+                Ok(Some(Some(value.repr()?)))
+            });
+        }
+        if let Some(tail) = execution.tail.take() {
+            execution.phase = self.schedule(id, &tail, true)?;
+            return Ok(None);
+        }
+        Ok(Some(None))
+    }
+
+    // A Task raising KeyboardInterrupt or SystemExit can propagate through
+    // run_forever itself. Recover only if that precise task holds the error.
+    pub fn owns_loop_error(&self, execution: &Execution, error: &Py) -> Result<bool> {
+        let phase = &execution.phase;
+        if phase.handle.is_some() || phase.future.invoke(b"done\0", &[])?.integer()? == 0 ||
+            phase.future.invoke(b"cancelled\0", &[])?.integer()? != 0 { return Ok(false); }
+        Ok(phase.future.invoke(b"exception\0", &[])?.0 == error.0)
+    }
+
+    pub fn failure(&self, id: &str) -> (String, String, String) {
+        let failure = python::fetch_error();
+        self.streams.scope(id, || {
+            if let Ok(error) = failure { let _ = python::restore::<()>(error); }
+            Ok(python::exception())
+        }).unwrap_or_else(|_| python::exception())
     }
 
     pub fn names(&self) -> Result<String> {

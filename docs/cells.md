@@ -44,6 +44,22 @@ A model result keeps 65,536 Unicode characters across the streams, result and er
 
 To disable Python, remove the `cell` entry and start a fresh session. After any existing sessions have stopped, remove both generated links and their empty directories. Keep user-installed Python intact.
 
+## Let a cell finish in the background
+
+Build the extension and client from the same revision. In a saved live session, a model can give `python_repl` a positive integer `timeout` in seconds. The foreground wait begins when the interpreter accepts the code. It defaults to 60 seconds and is capped at 180. The five-minute execution limit still applies. Print commands and custom cell programs keep their foreground interface.
+
+When the wait expires, the original call gets an ID such as `(cell c123) keeps running`. The model can submit a second cell in the same namespace. Both tasks use one interpreter. They can see each other's writes when they yield. Blocking code can prevent the next cell from starting. A refused cell never runs later. One foreground and one background cell can run at a time. If the second call also times out while the background slot is occupied, the session requests its cancellation.
+
+The session saves a completed background result as a follow-up in the ordinary prompt queue. It can reach the model after the current turn even with no terminal attached. A paused queue stays paused. Sending the result to a provider can consume another request. Stored notices use the existing ticket and journal recovery rules. A live computation cannot resume from an interrupted interpreter.
+
+To stop a background cell, pass its exact ID and the next piece of code together.
+
+```json
+{"stop_cell":"c123","code":"print(globals().get('answer'))"}
+```
+
+Use a real outstanding ID from that session. Invalid arguments leave the original cell alone. Cooperative cancellation runs cleanup before the new code starts. Changes the old code already made can remain. If the cell ignores cancellation, the supervisor retires its process group. A fresh interpreter loses the old variables and reports the loss. The host refuses new code if it cannot confirm cleanup.
+
 ## Enable file tools
 
 File editing is off by default. To enable it for a trusted project, set `tools.allowEdit` in the private `settings.json` and start a fresh session. Keep the directory at mode 0700 and the file at 0600. Preserve any existing limits and denied functions. Configuration applies to all projects using this state directory. Use a dedicated state directory when granting access to one project.
@@ -80,7 +96,14 @@ bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" 
 bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" --shell
 bun crates/codedive-sys/cpython/probe/cell-print.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/background.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/notice-recovery.ts "$bin" "$python_bin" "$library"
+"$python_bin" -I -S -B tests/cell/async-bridge.py "$python_bin" "$library"
 ```
+
+Run each Bun probe directly under the container init. The background probe checks two cells exchanging a value through an async event, a completion with no terminal, invalid requests, cleanup before a cooperative stop returns and state loss after a forced stop.
+
+The notice recovery probe kills a test worker between persistence and admission of a background result. It checks that a replacement admits the result once and that reopening the conversation never reruns the cell. The external Python test drives the extension protocol on an isolated socket. It checks independent completion order, callback ownership and cancellation during asynchronous cleanup.
 
 The functions probe exercises direct and cell edits, a failed and a successful two-file patch, permission checks, missing Python and a model-visible interpreter restart. The session probe checks 520 retained variables, interrupts, host callbacks and death while a descendant holds the channel. Extended mode also waits for 1,000 short-lived processes and checks retirement of a child that ignores interrupts. Shell mode checks 200 command results, kills a supervised job and checks cleanup when the interpreter dies. The print probe checks lazy startup, operation without an interpreter, bounded output, errors and transcript replay against a synthetic provider.
 
