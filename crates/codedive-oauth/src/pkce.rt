@@ -1,39 +1,35 @@
-#![dialect(Rust)]
+#![targets("x86_64-linux")]
 
-/// A 256-bit random value and a SHA-256 digest both encode to exactly 43 bytes.
-pub fn base64url(bytes: &[u8; 32]) -> [u8; 43] {
-    let chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut encoded = [0; 43];
-    let mut bits = 0u32;
-    let mut count = 0;
-    let mut i = 0;
-    for &byte in bytes {
-        bits = (bits << 8) | u32::from(byte);
-        count += 8;
-        while count >= 6 {
-            count -= 6;
-            encoded[i] = chars[((bits >> count) & 63) as usize];
-            i += 1;
-        }
-    }
-    encoded[42] = chars[((bits << 2) & 63) as usize];
-    encoded
+/// RFC 4648 section 5. Encode the low six bits without padding.
+#[total]
+fn symbol(bits: u32) -> u8
+    ensures alphabet { result ≡ specs.symbol (bits % 64) }
+    ensures io { io.new ≡ io.old }
+{
+    let n = (bits % 64) as u8;
+    if n < 26 { b'A' + n }
+    else if n < 52 { b'a' + (n - 26) }
+    else if n < 62 { b'0' + (n - 52) }
+    else if n == 62 { b'-' }
+    else { b'_' }
 }
 
-/// RFC 7636 S256. The verifier's fixed length fits one padded SHA-256 block.
-pub fn challenge(verifier: &[u8; 43]) -> [u8; 43] {
-    let mut block = [0u8; 64];
-    block[..43].copy_from_slice(verifier);
-    block[43] = 0x80;
-    block[56..].copy_from_slice(&344u64.to_be_bytes());
-    let mut state = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    compress(&mut state, &block);
-    let mut digest = [0; 32];
-    for (chunk, word) in digest.chunks_exact_mut(4).zip(state) {
-        chunk.copy_from_slice(&word.to_be_bytes());
+/// Read each six-bit group from a two-byte window. The final group
+/// contains four bits from the last byte and two zero bits.
+#[total]
+pub fn base64url(bytes: &[u8; 32]) -> [u8; 43]
+    ensures encoding { result ≡ specs.encoded bytes.now 43 }
+    ensures io { io.new ≡ io.old }
+{
+    let mut encoded = [0; 43];
+    for i in 0..43usize {
+        let bit = 6 * i;
+        let j = bit / 8;
+        let low = if j < 31 { bytes[j + 1] } else { 0 };
+        let window = bytes[j] as u32 * 256 + low as u32;
+        encoded[i] = symbol(window >> (10 - bit % 8));
     }
-    base64url(&digest)
+    encoded
 }
 
 // FIPS 180-4 compression.
@@ -48,34 +44,103 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+const IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// The 43-byte verifier fits one block. Its last three bytes share a
+/// word with the padding bit. The last word is the bit count.
+#[total]
+fn block(v: &[u8; 43]) -> [u32; 64]
+    ensures padded { result ≡ specs.block v.now }
+    ensures io { io.new ≡ io.old }
+{
     let mut w = [0u32; 64];
-    for (i, word) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for i in 0..10usize {
+        let j = i * 4;
+        w[i] = u32::from_be_bytes([v[j], v[j + 1], v[j + 2], v[j + 3]]);
     }
-    for i in 16..64 {
+    w[10] = u32::from_be_bytes([v[40], v[41], v[42], 0x80]);
+    w[15] = 344;
+    w
+}
+
+#[total]
+fn schedule(v: &[u8; 43]) -> [u32; 64]
+    ensures words { result ≡ specs.schedule v.now 48 }
+    ensures io { io.new ≡ io.old }
+{
+    let mut w = block(v);
+    for i in 16..64usize {
         let x = w[i - 15];
         let y = w[i - 2];
         let a = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
         let b = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
         w[i] = w[i - 16].wrapping_add(a).wrapping_add(w[i - 7]).wrapping_add(b);
     }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
+    w
+}
+
+#[total]
+fn compress(w: &[u32; 64]) -> [u32; 8]
+    ensures rounds { result ≡ specs.rounds w.now 64 }
+    ensures io { io.new ≡ io.old }
+{
+    let mut state = IV;
+    for i in 0..64usize {
+        let [a, b, c, d, e, f, g, h] = state;
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let t1 = h.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g)).wrapping_add(K[i]).wrapping_add(w[i]);
         let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
+        state = [t1.wrapping_add(t2), a, b, c, d.wrapping_add(t1), e, f, g];
     }
-    for (dst, v) in state.iter_mut().zip([a,b,c,d,e,f,g,h]) {
-        *dst = dst.wrapping_add(v);
+    state
+}
+
+#[total]
+fn digest(state: &[u32; 8]) -> [u8; 32]
+    ensures bytes { result ≡ specs.digest state.now 32 }
+    ensures io { io.new ≡ io.old }
+{
+    let mut out = [0; 32];
+    for i in 0..32usize {
+        let j = i / 4;
+        out[i] = IV[j].wrapping_add(state[j]).to_be_bytes()[i % 4];
     }
+    out
+}
+
+/// RFC 7636 S256 for the fixed-size verifier emitted by base64url.
+#[total]
+pub fn challenge(verifier: &[u8; 43]) -> [u8; 43]
+    ensures s256 { result ≡ specs.s256 verifier.now }
+    ensures io { io.new ≡ io.old }
+{
+    base64url(&digest(&compress(&schedule(verifier))))
+}
+
+#[test]
+fn alphabet_boundaries_and_final_pad_bits()
+    ensures io { io.new ≡ io.old }
+{
+    assert!(symbol(0) == b'A' && symbol(25) == b'Z' && symbol(26) == b'a');
+    assert!(symbol(51) == b'z' && symbol(52) == b'0' && symbol(61) == b'9');
+    assert!(symbol(62) == b'-' && symbol(63) == b'_');
+    assert!(base64url(&[0; 32]) == [b'A'; 43]);
+    assert!(base64url(&[255; 32]) == *b"__________________________________________8");
+}
+
+#[test]
+fn rfc7636_appendix_b()
+    ensures io { io.new ≡ io.old }
+{
+    let bytes = [
+        116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186,
+        22, 212, 37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
+    ];
+    let verifier = base64url(&bytes);
+    assert!(verifier == *b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    assert!(challenge(&verifier) == *b"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
 }

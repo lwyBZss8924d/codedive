@@ -1,0 +1,250 @@
+/// Callback parsing passes the decoded bytes. A missing state is never valid.
+#[total]
+pub fn valid_state(expected: &str, received: &str) -> bool
+    ensures matches { (result ≡ true) ↔ specs.Matches expected.now received.now }
+    ensures io { io.new ≡ io.old }
+{
+    (expected.len() > 0) & expected.cmp(received).is_eq()
+}
+
+#[total]
+pub fn needs_refresh(now: u64, expires: u64, skew: u64) -> bool
+    ensures due { (result ≡ true) ↔ specs.Due now expires skew }
+    ensures io { io.new ≡ io.old }
+{
+    (now as u128) + (skew as u128) >= expires as u128
+}
+
+/// Reject zero lifetimes, overflow and grants that expired while waiting for the lock.
+#[total]
+pub fn grant_expiry(issued: u64, lifetime: u64, now: u64) -> Option<u64>
+    ensures deadline { result ≡ specs.expiry issued lifetime now }
+    ensures io { io.new ≡ io.old }
+{
+    let end = issued as u128 + lifetime as u128;
+    if (lifetime == 0) | (end > u64::MAX as u128) | (end <= now as u128) {
+        None
+    } else {
+        Some(end as u64)
+    }
+}
+
+/// Reject clock rollback. Reserve at most half the lifetime for early renewal.
+#[total]
+pub fn reusable(issued: u64, expires: u64, at: u64, renewable: bool) -> bool
+    ensures window { (result ≡ true) ↔ specs.Reusable issued expires at renewable }
+    ensures io { io.new ≡ io.old }
+{
+    if (at < issued) | (expires <= issued) { return false; }
+    let half = (expires - issued) / 2;
+    let skew = if renewable { if half < 60 { half } else { 60 } } else { 0 };
+    !needs_refresh(at, expires, skew)
+}
+
+#[derive(Clone, Copy)]
+pub enum Redirect { State, Denied, MissingCode, Accept }
+
+/// Decoding rejects malformed and duplicate fields first. Missing state maps
+/// to the empty string. Only a state-bound denial can override a code.
+#[total]
+pub fn redirect(expected: &str, received: &str, error: bool, code_len: usize) -> Redirect
+    ensures decision { result ≡ specs.redirect expected.now received.now error code_len }
+    ensures io { io.new ≡ io.old }
+{
+    if !valid_state(expected, received) { Redirect::State }
+    else if error { Redirect::Denied }
+    else if code_len == 0 { Redirect::MissingCode }
+    else { Redirect::Accept }
+}
+
+#[total]
+pub fn header_size(used: usize, name: usize, value: usize) -> Option<usize>
+    ensures budget { result ≡ specs.header_size used name value }
+    ensures io { io.new ≡ io.old }
+{
+    let next = used as u128 + name as u128 + value as u128 + 4;
+    if (name == 0) | (next > 8192) { None } else { Some(next as usize) }
+}
+
+#[total]
+fn alphanumeric(b: u8) -> bool
+    ensures ascii { result ≡ specs.alphanumeric b }
+    ensures io { io.new ≡ io.old }
+{
+    ((b >= b'0') & (b <= b'9')) | ((b >= b'A') & (b <= b'Z')) | ((b >= b'a') & (b <= b'z'))
+}
+
+/// RFC 6750 b64token. At least one data byte, followed only by optional padding.
+#[total]
+pub fn bearer(bytes: &[u8]) -> bool
+    ensures token { result ≡ specs.bearer bytes.now }
+    ensures io { io.new ≡ io.old }
+{
+    let mut seen = false;
+    let mut padding = false;
+    for &b in bytes {
+        if b == b'=' {
+            padding = true;
+        } else if padding | !(alphanumeric(b) | (b == b'-') | (b == b'.') | (b == b'_')
+            | (b == b'~') | (b == b'+') | (b == b'/')) {
+            return false;
+        } else {
+            seen = true;
+        }
+    }
+    seen
+}
+
+#[total]
+pub fn header_bytes(bytes: &[u8], name: bool) -> bool
+    ensures valid { result ≡ specs.header_bytes bytes.now name }
+    ensures io { io.new ≡ io.old }
+{
+    for &b in bytes {
+        if name {
+            if !(alphanumeric(b) | (b == b'-')) { return false; }
+        } else if (b < 32) | (b > 126) { return false; }
+    }
+    true
+}
+
+/// Transport-owned fields cannot be overridden by token endpoint options.
+/// The caller folds ASCII case once for this check and duplicate detection.
+#[total]
+pub fn reserved(key: &str) -> bool
+    ensures owned { result ≡ specs.reserved key.now }
+    ensures io { io.new ≡ io.old }
+{
+    key.cmp("host").is_eq()
+        | key.cmp("content-type").is_eq()
+        | key.cmp("content-length").is_eq()
+        | key.cmp("connection").is_eq()
+        | key.cmp("transfer-encoding").is_eq()
+        | key.cmp("expect").is_eq()
+        | key.cmp("upgrade").is_eq()
+        | key.cmp("trailer").is_eq()
+        | key.cmp("te").is_eq()
+        | key.cmp("user-agent").is_eq()
+        | key.cmp("accept").is_eq()
+}
+
+/// An HTTP request target must be graphic ASCII. Pasted forms can contain
+/// UTF-8. In both forms an unescaped fragment terminator is invalid.
+#[total]
+pub fn query_bytes(bytes: &[u8], http: bool) -> bool
+    ensures query { result ≡ specs.query bytes.now http }
+    ensures io { io.new ≡ io.old }
+{
+    for &b in bytes {
+        if (b == b'#') | (http & ((b < 33) | (b > 126))) { return false; }
+    }
+    true
+}
+
+/// The advertised host can be localhost, but binding never needs DNS.
+#[total]
+pub fn loopback(host: &str) -> Option<&'static str>
+    ensures bind { (elim result [ None ↦ None | Some ip ↦ Some ip.now ]) ≡ specs.loopback host.now }
+    ensures io { io.new ≡ io.old }
+{
+    if host.cmp("localhost").is_eq() | host.cmp("127.0.0.1").is_eq() { Some("127.0.0.1") }
+    else if host.cmp("[::1]").is_eq() { Some("[::1]") }
+    else { None }
+}
+
+/// Require a single leading slash and no dot segments. A count of three
+/// means this segment can no longer be "." or "..".
+#[total]
+pub fn callback_path(bytes: &[u8]) -> bool
+    ensures path { result ≡ specs.path true false 0 bytes.now }
+    ensures io { io.new ≡ io.old }
+{
+    let mut start = true;
+    let mut root = false;
+    let mut dots = 0u8;
+    for &b in bytes {
+        if b == b'/' {
+            if root | (dots == 1) | (dots == 2) { return false; }
+            dots = 0;
+        } else if start {
+            return false;
+        } else if b == b'.' {
+            if dots < 3 { dots += 1; }
+        } else if alphanumeric(b) | (b == b'_') | (b == b'-') | (b == b'~') {
+            dots = 3;
+        } else {
+            return false;
+        }
+        root = start;
+        start = false;
+    }
+    !start & (dots != 1) & (dots != 2)
+}
+
+/// Endpoint and resource path bytes, before splitting scheme or authority.
+#[total]
+pub fn target(bytes: &[u8]) -> bool
+    ensures safe { result ≡ specs.target bytes.now }
+    ensures io { io.new ≡ io.old }
+{
+    if bytes.len() > 8192 { return false; }
+    for &b in bytes {
+        if (b < 33) | (b > 126) | (b == b'#') | (b == b'\\') { return false; }
+    }
+    true
+}
+
+#[test]
+fn grant_windows()
+    ensures io { io.new ≡ io.old }
+{
+    assert!(grant_expiry(10, 0, 9).is_none());
+    assert!(grant_expiry(10, 1, 11).is_none());
+    assert!(grant_expiry(u64::MAX, 1, 0).is_none());
+    assert!(grant_expiry(u64::MAX - 1, 1, 0) == Some(u64::MAX));
+    assert!(!reusable(10, 15, 9, true) && !reusable(10, 10, 10, false));
+    assert!(reusable(10, 15, 12, true) && !reusable(10, 15, 13, true));
+    assert!(reusable(10, 15, 14, false) && !reusable(10, 15, 15, false));
+    assert!(reusable(0, 200, 139, true) && !reusable(0, 200, 140, true));
+    assert!(!reusable(0, u64::MAX, u64::MAX - 1, true));
+}
+
+#[test]
+fn callback_precedence()
+    ensures io { io.new ≡ io.old }
+{
+    assert!(!query_bytes(b"code=a#b", false) && !query_bytes(b"code=a b", true));
+    assert!(query_bytes(b"code=a%23b", true) && query_bytes(b"code=a b", false));
+    assert!(matches!(redirect("", "", false, 1), Redirect::State));
+    assert!(matches!(redirect("s", "S", true, 1), Redirect::State));
+    assert!(matches!(redirect("s", "s", true, 1), Redirect::Denied));
+    assert!(matches!(redirect("s", "s", false, 0), Redirect::MissingCode));
+    assert!(matches!(redirect("s", "s", false, 1), Redirect::Accept));
+}
+
+#[test]
+fn token_and_field_boundaries()
+    ensures io { io.new ≡ io.old }
+{
+    assert!(bearer(b"Aa0-._~+/==") && bearer(b"t"));
+    assert!(!bearer(b"") && !bearer(b"==") && !bearer(b"t=t") && !bearer(b"t t"));
+    assert!(!bearer(b"t:") && !bearer(b"t\r\n") && !bearer(b"\xff"));
+    assert!(header_size(8187, 1, 0) == Some(8192));
+    assert!(header_size(8187, 1, 1).is_none() && header_size(0, 0, 0).is_none());
+    assert!(header_size(1, usize::MAX, usize::MAX).is_none());
+    assert!(header_bytes(b"X-01", true) && !header_bytes(b"X:", true));
+    assert!(header_bytes(b" ~", false) && !header_bytes(b"\x7f", false));
+    assert!(reserved("user-agent") && reserved("te") && !reserved("x-accept"));
+}
+
+#[test]
+fn redirect_and_endpoint_paths()
+    ensures io { io.new ≡ io.old }
+{
+    assert!(loopback("localhost") == Some("127.0.0.1") && loopback("[::1]") == Some("[::1]"));
+    assert!(loopback("127.0.0.1.example").is_none());
+    assert!(callback_path(b"/") && callback_path(b"/a/.../.ok/-_~"));
+    assert!(!callback_path(b"") && !callback_path(b"//a") && !callback_path(b"/a/../b"));
+    assert!(!callback_path(b"/a/.") && !callback_path(b"/a?") && !callback_path(b"login"));
+    assert!(target(b"/ok?q=1") && !target(b"/a#b") && !target(b"/a\\b"));
+}
