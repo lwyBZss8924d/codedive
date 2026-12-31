@@ -38,6 +38,12 @@ For a cell callback use the same arguments with the function name in `data.type`
 
 A nonzero exit is a command result. A signal produces 128 plus its signal number. A running job has a null exit code. Duration is in seconds. A live client gets numbered `toolOutput` events with the handle, originating turn and incremental text. The job and the cell callback keep the first 512 KiB and the last 1.5 MiB of the combined standard output and error stream. To avoid filling every later model request with the same build log, direct tools send the model up to 49,152 leading and 16,384 trailing Unicode characters. Polling uses the same limit. Each view cuts on character boundaries, replaces malformed UTF-8 with `�` and adds a single marker reporting the original byte count dropped.
 
+### Terminal commands
+
+The same shell grant and deny list apply to commands typed at the prompt. `!command` records a `bashExecution` message with the command, bounded output and completion status. `!!command` also records `excludeFromContext` and stays out of subsequent model requests. A terminal command runs in the worker's project directory, even when the display attached from another folder. Enter shell lines in an idle chat. A busy worker refuses them, keeping the draft for inspection.
+
+The prompt shows live output as it arrives, up to 256 KiB of preview. At completion the saved view replaces the preview with the same character limit used for model tool observations. The screen reports a pending stop before the process group's five-second grace period ends. A private terminal job rejects model and cell requests to poll or kill its active handle. Session files, local displays and shell side effects can still expose private output. A shell has the permissions of its account.
+
 Use a live session for background work. A chat can own 16 concurrent jobs, each with a 24-hour deadline. It retains output for up to 16 recent completions. Leaving the terminal connected or detached keeps the session running. Ending the owning process cancels its outstanding groups. A print command has no live owner after exit.
 
 ## Offline operation and recovery

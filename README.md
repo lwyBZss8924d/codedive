@@ -60,6 +60,26 @@ A refused prompt stays editable. If the session has not acknowledged a submissio
 
 Use `--sync` on terminals that support synchronized output. The optional `--catalog` records use of a fresh public catalog snapshot in the private state directory. The context size comes from the selected model's row. Local undated catalogs can supply a size without a benchmark receipt.
 
+### Use commands in the terminal
+
+Type `/` for the menu. Filter by name or alias, move with the arrow keys, then use Tab to complete or Enter to run the selected command. Press Esc to leave a panel. Use Page Up and Page Down to read long results.
+
+| Input | What happens |
+| --- | --- |
+| `/new` or `/clear` | Leave the current worker running and open a fresh chat. `/clear` takes no arguments. |
+| `/new --name "Build notes" -- Summarize this project` | Save the new name before sending the first prompt. A failed rename leaves the prompt in the editor. |
+| `/name Build notes` or `/rename Build notes` | Rename this idle session. |
+| `/session` | Read the active session ID, file, name and message counts. |
+| `/context` or `/usage` | Read token totals from the current branch. Missing usage and unpriced costs are marked. `/context all` currently shows the same single session. |
+| `/system-prompt` | View the system text used by this worker. |
+| `/copy` | Ask the terminal to copy the last assistant reply via OSC 52, up to 512 KiB. Your terminal may decline the request. |
+| `/hotkeys`, `/help`, `/changelog` | Show keyboard shortcuts, basic commands or release notes. |
+| `/quit` or `/exit` | Detach this display. |
+
+Codedive recognizes 41 built-in command names and five aliases from Prime Agent. Other recognized features show an availability notice. A near miss such as `/modle` suggests `/model` locally. An unrelated slash-prefixed message such as `/zzzz hello` goes to the model like ordinary text.
+
+With [shell access](docs/shell.md) explicitly enabled, enter `!pwd` to run a command. Its output is saved in the conversation and becomes part of later model input. Use `!!pwd` to exclude that command and its output from model context. Both forms are visible to other displays and saved locally. Keep secrets out of commands. Esc stops the running process group. Detaching leaves it running.
+
 ### Choose a provider
 
 For repeated use, create a private `~/.codedive` directory and put these two files there. Both files support comments and trailing commas.
@@ -167,6 +187,8 @@ The first output line gives the session ID, process ID and local Unix socket. In
 * A prompt can select `"streamingBehavior":"steer"` or `"streamingBehavior":"followUp"`. The socket defaults to follow-up. A grouped `start` has the first turn number plus a `group` of additional numbers. One answer serves the group. Its other `done` events carry `batchTurn` and refer to the same usage.
 * Send `{"type":"get_queue"}` to inspect `steering`, `followUp` and `parked` in the reply's `data`. The same object appears as `queue` in snapshots and sequenced `queue_update` events. To edit a particular waiting prompt use `{"type":"mutate_queued_message","lane":"steering","index":0,"turn":2,"expectedText":"old","mutation":{"type":"replace","text":"new","lane":"followUp"}}`. Check for `data.status` of `applied` or `rejected`. Other mutations are `{"type":"delete"}` and `{"type":"move","direction":-1}`. Indexes start at zero. Use direction 1 to move down.
 * Send `{"type":"cancel","turn":1}` to cancel one turn. `{"type":"abort"}` also parks waiting prompts across restarts. Use `{"type":"resume_queue"}` to run them. `{"type":"abort_and_send_queued"}` stops the active turn and sends the current steering group together once. Send `{"type":"shutdown"}` when the session is idle to close it.
+* Request a local panel with `{"type":"info","command":"session","argument":""}`. Other values include `context`, `system-prompt`, `copy` and `name`. A name change requires an argument. Only an explicit terminal `/copy` initiates clipboard output.
+* Send `{"type":"shell","command":"pwd","excludeFromContext":true}` to an idle session with shell access. Wait for `shell_started`, stream the turn's `delta` events, then replace the preview with `shell_result` and wait for a saved `done`. A stop emits `shell_stopping`. Never resend a command after losing a reply without checking its effects.
 * A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. A prompt already started can remain interrupted. Reopen the same session to process saved waiting prompts.
 
 The socket serves at most 64 clients and accepts UTF-8 JSON lines up to 128 KiB including the line feed. A partial line expires after 10 seconds from its first byte. Set `--message-timeout-ms` to 1 through 60000 to change that deadline. Keep the directory private. Other processes running as the same user can access this chat.
@@ -269,6 +291,9 @@ Run the manager crash probes inside a disposable Linux container with an init pr
 bun crates/codedive-cli/probe/worker-crash.ts "$bin"
 bun crates/codedive-cli/probe/worker-guard.ts "$bin"
 bun crates/codedive-cli/probe/worker-retry.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
+bun crates/codedive-cli/probe/slash-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
+bun crates/codedive-cli/probe/bang-pty.ts "$bin"
+bun crates/codedive-cli/probe/reconnect.ts "$bin"
 ```
 
 The probes require Linux process descriptors and a private writable temporary directory. They interrupt only the manager or worker they started and verify request counts at a loopback provider. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).

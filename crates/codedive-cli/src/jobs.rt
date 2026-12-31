@@ -71,11 +71,13 @@ pub struct Wait { index: u64, due: Option<Instant>, model: bool }
 
 impl Wait {
     pub fn deadline(&self) -> Option<Instant> { self.due }
+    pub fn matches(&self, index: u64) -> bool { self.index == index }
 }
 
 struct Job {
     index: u64,
     from_cell: bool,
+    terminal: bool,
     turn: u64,
     pid: i32,
     child: Option<Child>,
@@ -186,6 +188,15 @@ pub struct Jobs {
     offline: bool,
 }
 
+fn terminal_access(command: &str, enabled: bool, deny: &[String], key: &str) -> io::Result<()> {
+    if !enabled { return Err(io::Error::other("shell disabled by tools.allowShell")); }
+    if deny.iter().any(|name| name == "bash") { return Err(io::Error::other("shell denied by policy")); }
+    if command.contains('\0') || command.trim().is_empty() || !key.is_empty() && command.contains(key) {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 impl Jobs {
     pub fn new(id: &str, enabled: bool, offline: bool) -> io::Result<Self> {
         let mut jobs = Self { active: Vec::new(), turn: 0, dir: None, next: 1, offline };
@@ -258,6 +269,31 @@ impl Jobs {
         Ok(None)
     }
 
+    pub fn terminal(&mut self, command: &str, deny: &[String], key: &str) -> io::Result<Wait> {
+        terminal_access(command, self.dir.is_some(), deny, key)?;
+        let Reply::Later(mut wait) = self.start(command.to_string(), false, key, true)? else { return Err(invalid()); };
+        self.lookup(wait.index)?.terminal = true;
+        // A terminal command remains attached until it exits or is stopped.
+        wait.due = None;
+        Ok(wait)
+    }
+
+    pub fn terminal_result(&mut self, wait: &Wait, result: &mut codedive_session::Bash, key: &str)
+        -> io::Result<bool> {
+        let job = self.lookup(wait.index)?;
+        if !job.terminal { return Err(invalid()); }
+        if job.child.is_some() { return Ok(false); }
+        let (mut output, truncated) = job.capture.observation();
+        if let Some(failure) = &job.failure {
+            output.push('\n');
+            output.push_str(failure);
+        }
+        result.output = transport::redact(&output, key);
+        result.truncated = truncated;
+        result.code = job.code;
+        Ok(true)
+    }
+
     pub fn request(&mut self, name: &str, args: Value<'_>, tagged: bool,
                    deny: &[String], key: &str) -> io::Result<Reply> {
         if !NAMES.contains(&name) { return Err(bad()); }
@@ -275,6 +311,10 @@ impl Jobs {
         }
         let handle = args.get("handle").and_then(Value::text).ok_or_else(bad)?;
         let index = number(&handle)?;
+        // In particular a model or cell must not poll the output of !!.
+        if self.active.iter().any(|j| j.index == index && j.terminal) {
+            return Err(io::Error::other("terminal job is unavailable to tools"));
+        }
         if !self.active.iter().any(|j| j.index == index) {
             // A held reference never grants authority over a recycled PID.
             if name == "bash_kill" {
@@ -322,7 +362,7 @@ impl Jobs {
         let start = Instant::now();
         let child = Child::start_job(&spec, file, self.offline)?;
         let pid = child.pid();
-        self.active.push(Job { index, from_cell: !model, turn: self.turn, pid, child: Some(child), start, finished: None,
+        self.active.push(Job { index, from_cell: !model, terminal: false, turn: self.turn, pid, child: Some(child), start, finished: None,
             code: None, failure: None, capture: Capture::new(), preview: Vec::new() });
         if background { return Ok(Reply::Now(self.lookup(index)?.describe(key, model)?)); }
         Ok(Reply::Later(Wait { index, due: Some(start + FOREGROUND), model }))
@@ -401,6 +441,16 @@ fn program(command: String, key: &str, offline: bool) -> io::Result<Program> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interactive_commands_require_the_shell_grant_and_safe_text() {
+        assert!(terminal_access("echo hello", true, &[], "secret").is_ok());
+        assert!(terminal_access("echo hello", false, &[], "").is_err());
+        assert!(terminal_access("echo denied", true, &["bash".into()], "").is_err());
+        assert!(terminal_access("echo secret", true, &[], "secret").is_err());
+        assert!(terminal_access("bad\0arg", true, &[], "").is_err());
+        assert!(terminal_access("  ", true, &[], "").is_err());
+    }
 
     #[test]
     fn only_opening_client_paths_enter_the_session() {
