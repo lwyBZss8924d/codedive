@@ -43,6 +43,7 @@ After a response with usage data, the top line shows the latest token count and,
 | Ctrl+Z and then `fg` | Suspend the foreground job and restore its screen. Use Ctrl+_ for undo. |
 | Ctrl+D on an empty draft | Leave the chat running in the background. |
 | Page Up or Page Down | Move through loaded rows. Return to the bottom to follow new output. |
+| Left at the start of the draft | Open the session list. Escape returns to the previous view. |
 
 While editing a queued prompt, Enter saves it as steering and Alt+Enter saves it as a follow-up. Submit a blank edit to remove the prompt. An empty draft outside queue editing sends nothing. If another screen changes or delivers your selection, a rejected edit stays available until you dismiss it.
 
@@ -59,6 +60,18 @@ If a session process crashes, the screen keeps your draft while the manager reop
 A refused prompt stays editable. If the session has not acknowledged a submission within four seconds, the screen disconnects. Check the transcript before sending that prompt again. On a terminal with bracketed paste, a multiline paste enters the draft as a single edit.
 
 Use `--sync` on terminals that support synchronized output. The optional `--catalog` records use of a fresh public catalog snapshot in the private state directory. The context size comes from the selected model's row. Local undated catalogs can supply a size without a benchmark receipt.
+
+### Find and resume a chat
+
+Press Left at the start of your draft, or use `/resume`, `/list` or `/switch`. To start directly in the picker, run `codedive --resume` in a terminal.
+
+1. Type part of a title or project folder. A query with a slash searches the project path. Titles rank first, then folders, then session IDs.
+2. Move with Up and Down. Enter joins a live chat or previews a saved transcript. Escape returns to your draft. Browsing leaves a running answer alone.
+3. In a saved preview, check the project shown above `resume>`. The first submission resumes the chat **in that project**, even if you opened the picker from another directory. If the file or project changed, select it again. Viewing a saved chat alone starts no worker and sends no request.
+
+Use `codedive agents`, `codedive list`, `codedive sessions` or a piped `codedive --resume` for the same text inventory. `codedive sessions --json` includes paths and worker status. These listings can include conversation titles or the beginning of a prompt. Treat their output as private. The separate `codedive list --json` management command reports only live workers and may start a missing manager.
+
+The picker rescans while open. It reuses unchanged titles in memory and writes no index. It skips unreadable files and invalid headers, and reports a filename for inspection. Verify damaged histories before resuming. A nonresponsive worker may briefly appear as saved. The session lease still applies.
 
 ### Use commands in the terminal
 
@@ -294,6 +307,10 @@ bun crates/codedive-cli/probe/worker-retry.ts "$bin" "$PWD/bench/c01-runner/pty.
 bun crates/codedive-cli/probe/slash-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 bun crates/codedive-cli/probe/bang-pty.ts "$bin"
 bun crates/codedive-cli/probe/reconnect.ts "$bin"
+bun crates/codedive-cli/probe/list-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
+bun crates/codedive-cli/probe/list-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts" --extended
+bun crates/codedive-cli/probe/choose.ts "$bin"
+bun crates/codedive-cli/probe/switch.ts "$bin"
 ```
 
 The probes require Linux process descriptors and a private writable temporary directory. They interrupt only the manager or worker they started and verify request counts at a loopback provider. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).

@@ -1,7 +1,7 @@
 //! The launcher supervises the tty and observes the manager. The foreground
 //! screen connects directly to its session, so manager loss cannot end a turn.
 
-use crate::{catalog, commands, config, door, registry, viewport::{Lane, Queue, Queued, View}};
+use crate::{catalog, commands, config, door, registry, roster, viewport::{Lane, Queue, Queued, View}};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::{guard, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
@@ -27,15 +27,59 @@ struct Target {
     id: Option<String>,
     defaults: Vec<String>,
     live: Option<registry::Room>,
+    browse: bool,
 }
 
 impl Target {
+    fn switch(&self, mut from: &UnixStream) -> io::Result<(String, BufReader<UnixStream>)> {
+        let mut operation = [0u8; 1];
+        from.read_exact(&mut operation)?;
+        if operation[0] == b'N' {
+            return door::exchange(&self.socket, &self.root, "attach", None, &self.defaults);
+        }
+        if operation[0] != b'S' { return Err(bad()); }
+        // Only a filename, project and identity cross the guardian.
+        // Drafts and prompts stay on the screen until identity is proven.
+        let raw = registry::read_record(from, 64 * 1024)?;
+        let doc = Document::parse(&raw).map_err(|_| bad())?;
+        let row = doc.root();
+        let cwd = string(row, "cwd").ok_or_else(bad)?;
+        let file = string(row, "path").ok_or_else(bad)?;
+        let key = string(row, "key").ok_or_else(bad)?;
+        let saved = codedive_session::Saved::find(&self.root, Some(&file), Path::new(&cwd))?
+            .ok_or_else(bad)?;
+        if saved.recovery_key()? != key { return Err(io::Error::other("selected chat or project changed")); }
+        if let Some(pid) = row.get("pid") {
+            let room = registry::live(&self.root, &saved.id)?;
+            if Some(room.pid as u64) != pid.unsigned() || !room.uses(&saved.socket_name()?) {
+                return Err(io::Error::other("selected worker changed"));
+            }
+            let pair = door::exchange(&self.socket, &self.root, "join", Some(&saved.id), &self.defaults)?;
+            if !room.matches(&pair.0) { return Err(bad()); }
+            Ok(pair)
+        } else {
+            door::exchange_at(&self.socket, &self.root, "attach", Some(&file), &self.defaults,
+                              Path::new(&cwd), Some(&key))
+        }
+    }
+
     fn attach(&self, mut remote: UnixStream) -> io::Result<()> {
         // The screen acknowledges the actual first frame before any startup I/O.
         remote.read_exact(&mut [0u8; 1])?;
         let op = if self.live.is_some() { "join" } else { "attach" };
-        let (mut record, mut manager) = match door::exchange(&self.socket, &self.root, op,
-                                                         self.id.as_deref(), &self.defaults) {
+        let first = if self.browse {
+            // A bare --resume is passive until a live row is chosen or a
+            // user submits work from a saved preview.
+            loop {
+                match self.switch(&remote) {
+                    Ok(pair) => break Ok(pair),
+                    Err(e) => writeln!(remote, "{{\"changeError\":{}}}", quote(&e.to_string()))?,
+                }
+            }
+        } else {
+            door::exchange(&self.socket, &self.root, op, self.id.as_deref(), &self.defaults)
+        };
+        let (mut record, mut manager) = match first {
             Ok((text, _)) if self.live.as_ref().is_some_and(|room| !room.matches(&text)) => {
                 writeln!(remote, "{{\"error\":\"session changed while attaching\"}}")?;
                 return Ok(());
@@ -46,7 +90,8 @@ impl Target {
                 return Ok(());
             }
         };
-        writeln!(remote, "{}", record)?;
+        if self.browse { writeln!(remote, "{{\"new\":{}}}", record)?; }
+        else { writeln!(remote, "{}", record)?; }
         // This control socket is separate from the live chat. A shutdown
         // frame is deliberate. Only EOF or a reset should elect a new door.
         let doc = Document::parse(&record).map_err(|_| bad())?;
@@ -61,12 +106,7 @@ impl Target {
                     let ready = terminal::multiplex(&[(manager.get_ref().as_raw_fd(), true, false),
                                                        (remote.as_raw_fd(), true, false)], Duration::from_secs(3600))?;
                     if ready[1].0 {
-                        let mut operation = [0u8; 1];
-                        remote.read_exact(&mut operation)?;
-                        if operation[0] != b'N' { return Err(bad()); }
-                        // Only the foreground launcher may switch management
-                        // connections. No draft or provider text crosses here.
-                        match door::exchange(&self.socket, &self.root, "attach", None, &self.defaults) {
+                        match self.switch(&remote) {
                             Ok((text, next)) => {
                                 let doc = Document::parse(&text).map_err(|_| bad())?;
                                 id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
@@ -130,6 +170,15 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     };
     let explicit = words.first().is_some_and(|s| s == "ui");
     let interactive = terminal::is_terminal(0) && terminal::is_terminal(1);
+    if let [op, rest @ ..] = words {
+        if matches!(op.as_str(), "agents" | "sessions" | "list" | "--resume")
+            && (rest.is_empty() || matches!(rest, [arg] if arg == "--json"))
+            && (op != "list" || rest.is_empty())
+            && !(op == "--resume" && interactive && rest.is_empty()) {
+            crate::roster::print(&config::session_dir()?, !rest.is_empty())?;
+            return Ok(Some(0));
+        }
+    }
     if let [name, tail @ ..] = words {
         if name == "attach" {
             let usage = || io::Error::other("expected attach [--] ID [--sync] [--catalog]");
@@ -149,7 +198,7 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
             let mut screen = vec![String::from("__screen"), root.to_str().ok_or_else(bad)?.to_string(),
                                   String::from("--linked"), id.clone(), room.channel()?.to_string()];
             screen.extend_from_slice(flags);
-            let target = Target { root, socket, id: Some(id.clone()), defaults: Vec::new(), live: Some(room) };
+            let target = Target { root, socket, id: Some(id.clone()), defaults: Vec::new(), live: Some(room), browse: false };
             return guard::run(&screen, move |channel| { let _ = target.attach(channel); }).map(Some);
         }
     }
@@ -177,12 +226,18 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     let mut id = None;
     let mut continuing = false;
     let mut options = Vec::new();
-    let mut args = tail.iter();
+    let mut browse = false;
+    let mut args = tail.iter().peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--sync" | "--catalog" => screen.push(arg.clone()),
-            "--continue" if id.is_none() && !continuing => continuing = true,
-            "--resume" if id.is_none() && !continuing => id = Some(args.next().filter(|s| !s.is_empty()).ok_or_else(bad)?.clone()),
+            "--continue" if id.is_none() && !continuing && !browse => continuing = true,
+            "--resume" if id.is_none() && !continuing && !browse => {
+                if args.peek().is_none_or(|value| value.starts_with("--")) {
+                    browse = true;
+                    screen.push(String::from("--browse"));
+                } else { id = Some(args.next().filter(|s| !s.is_empty()).ok_or_else(bad)?.clone()); }
+            }
             "--offline" => options.push(arg.clone()),
             "--local" | "--model" | "--provider" | "--base-url" | "--thinking" | "--system-prompt" => {
                 options.push(arg.clone());
@@ -205,7 +260,7 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     let defaults = door::options(&options)?;
     screen.push(String::from("--route"));
     screen.push(config::Options::parse(&defaults)?.requested_route());
-    let target = Target { root, socket, id, defaults, live: None };
+    let target = Target { root, socket, id, defaults, live: None, browse };
     guard::run(&screen, move |channel| { let _ = target.attach(channel); }).map(Some)
 }
 
@@ -314,6 +369,29 @@ enum Reply { Prompt, Retry, Shell, Mutation, Abort(u64), Info(&'static str), New
 
 struct Pending { reply: Reply, body: String }
 
+struct Preview {
+    row: roster::Row,
+    identity: Option<String>,
+    view: View,
+    draft: Editor,
+}
+
+struct Selection {
+    row: roster::Row,
+    key: String,
+    lane: Option<Lane>,
+}
+
+impl Selection {
+    fn request(&self) -> io::Result<String> {
+        let saved = &self.row.item.saved;
+        let pid = self.row.pid.map_or_else(String::new, |n| format!(",\"pid\":{}", n));
+        let path = saved.path.to_str().ok_or_else(bad)?;
+        Ok(format!("S{{\"path\":{},\"cwd\":{},\"key\":{}{}}}\n",
+                   quote(path), quote(saved.project()), quote(&self.key), pid))
+    }
+}
+
 struct Ui {
     root: PathBuf,
     report: bool,
@@ -325,6 +403,13 @@ struct Ui {
     edit: Option<QueueEdit>,
     pending: Option<Pending>,
     switching: Option<commands::New>,
+    picker: roster::Picker,
+    reading: Option<Preview>,
+    selecting: Option<Selection>,
+    parked: std::collections::BTreeMap<String, Editor>,
+    initial_picker: bool,
+    current: Option<(String, i32)>,
+    draft_key: Option<String>,
     switch_sent: bool,
     clipboard: Option<String>,
     interrupted: Option<String>,
@@ -344,6 +429,8 @@ impl Ui {
         Self {
             root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
             switching: None, switch_sent: false, clipboard: None,
+            picker: roster::Picker::default(), reading: None, selecting: None,
+            parked: std::collections::BTreeMap::new(), initial_picker: false, current: None, draft_key: None,
             replies: VecDeque::new(), deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
@@ -367,6 +454,16 @@ impl Ui {
         codedive_session::Saved::attached(&self.root, &id, channel)
     }
 
+    fn track(&mut self, doc: &Document) -> io::Result<()> {
+        let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+        let socket = string(doc.root(), "socket").ok_or_else(bad)?;
+        let channel = Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+        self.draft_key = codedive_session::Saved::attached(&self.root, &id, channel)
+            .and_then(|item| item.recovery_key()).ok();
+        self.current = Some((id, doc.root().get("pid").and_then(Value::unsigned).ok_or_else(bad)? as i32));
+        Ok(())
+    }
+
     fn connect(&mut self, doc: &Document, replacement: bool) -> io::Result<Link> {
         let link = Link::from_record(&self.root, doc)?;
         if replacement {
@@ -380,10 +477,12 @@ impl Ui {
             self.view.ready = false;
             self.view.detached = false;
         }
+        self.track(doc)?;
         Ok(link)
     }
 
     fn lost(&mut self, reason: String) {
+        self.current = None;
         self.view.notice = reason;
         self.view.running = false;
         self.view.detached = true;
@@ -505,7 +604,7 @@ impl Ui {
             Some("info") if sequence.is_none() => self.info(event)?,
             Some("shell_started") if sequence.is_none() && self.take_reply(Reply::Shell) => {
                 self.clear_pending();
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.view.notice.clear();
             }
             Some("shell_stopping") if turn == self.turn => {
@@ -528,7 +627,7 @@ impl Ui {
             Some("queue_update") => self.set_queue(event)?,
             Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Prompt) => {
                 self.clear_pending();
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.view.menu.clear();
                 self.view.notice.clear();
             }
@@ -697,7 +796,7 @@ impl Ui {
         }
         if !matches!(reply, Some(Reply::Info(key)) if key == name) { return Err(bad()); }
         self.clear_pending();
-        self.draft.acknowledge();
+        self.acknowledge_draft();
         self.view.menu.clear();
         match name.as_str() {
             "copy" => {
@@ -727,16 +826,20 @@ impl Ui {
         self.view.menu.clear();
         match command {
             Quit => self.quit = true,
+            Sessions(query) => {
+                self.acknowledge_draft();
+                self.picker.show(query);
+            }
             Invalid(error) => {
                 self.view.notice = error;
                 self.keys.clear();
             }
             Notice(text) => {
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.view.notice = text;
             }
             Panel(title, body) => {
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.panel(title, body);
             }
             Remote(name, argument) => self.inspect(name, &argument, Reply::Info(name)),
@@ -751,7 +854,147 @@ impl Ui {
         }
     }
 
+    fn pick(&mut self) -> io::Result<()> {
+        self.picker.filter();
+        let Some(row) = self.picker.chosen() else { return Ok(()); };
+        let saved = &row.item.saved;
+        if let Some(pid) = row.pid {
+            if self.current.as_ref().is_some_and(|(id, n)| *id == saved.id && *n == pid) {
+                self.close_preview();
+                self.picker.close();
+                return Ok(());
+            }
+            self.selecting = Some(Selection { key: saved.recovery_key()?, row, lane: None });
+            return Ok(());
+        }
+        row.item.current()?;
+        let history = saved.screen(None)?;
+        row.item.current()?;
+        let identity = saved.recovery_key().ok();
+        let mut view = View { saved: true, has_history: !history.is_empty(), model: row.item.title.clone(),
+            notice: format!("{}   Esc return   Type a prompt to resume", saved.project()), ..View::default() };
+        view.scroll.restore(history);
+        self.close_preview();
+        let draft = identity.as_ref().and_then(|k| self.parked.remove(k)).unwrap_or_default();
+        self.reading = Some(Preview { row, identity, draft, view });
+        self.picker.close();
+        Ok(())
+    }
+
+    fn close_preview(&mut self) {
+        if let Some(preview) = self.reading.take() {
+            if !preview.draft.text().is_empty() {
+                if let Some(key) = preview.identity { self.parked.insert(key, preview.draft); }
+            }
+        }
+    }
+
+    fn preview_key(&mut self, key: Action) {
+        let preview = self.reading.as_mut().unwrap();
+        match key {
+            Action::Left if preview.draft.cursor_byte() == 0 => self.picker.show(String::new()),
+            Action::PageUp => preview.view.scroll.page(true),
+            Action::PageDown => preview.view.scroll.page(false),
+            Action::Quit if preview.draft.text().is_empty() => self.quit = true,
+            Action::Stop | Action::Interrupt => {
+                self.close_preview();
+                if self.initial_picker { self.picker.show(String::new()); }
+            }
+            Action::Enter | Action::FollowUp => {
+                let draft = preview.draft.text().trim();
+                if draft.is_empty() { return; }
+                match commands::parse(draft) {
+                    Some(commands::Command::Quit) => { self.quit = true; return; }
+                    Some(commands::Command::Sessions(query)) => {
+                        preview.draft.acknowledge();
+                        self.picker.show(query);
+                        return;
+                    }
+                    _ => {}
+                }
+                let item = &preview.row.item;
+                if preview.identity.is_none() || item.current().is_err() ||
+                    preview.identity != item.saved.recovery_key().ok() {
+                    preview.view.notice = String::from("session or project changed, open the list again");
+                    self.keys.clear();
+                    return;
+                }
+                let lane = if key == Action::Enter { Lane::Steering } else { Lane::FollowUp };
+                self.selecting = Some(Selection { row: preview.row.clone(),
+                    key: preview.identity.clone().unwrap(), lane: Some(lane) });
+                preview.view.notice = String::from("opening saved session");
+            }
+            _ => { preview.draft.apply(key); }
+        }
+    }
+
+    fn switch_error(&mut self, why: String) {
+        self.switching = None;
+        self.selecting = None;
+        self.switch_sent = false;
+        self.keys.clear();
+        self.dirty = true;
+        if self.picker.open { self.picker.error(io::Error::other(why)); }
+        else if let Some(preview) = self.reading.as_mut() { preview.view.notice = why; }
+        else { self.refused(why); }
+    }
+
+    fn acknowledge_draft(&mut self) {
+        self.draft.acknowledge();
+        // Never replay buffered keystrokes against an older unsent draft.
+        if self.keys.is_empty() {
+            if let Some(old) = self.draft_key.as_ref().and_then(|key| self.parked.remove(key)) {
+                self.draft = old;
+            }
+        }
+    }
+
+    fn select_draft(&mut self, key: &str, submitting: bool) -> io::Result<Editor> {
+        // Take the editor just parked by close_preview before saving the
+        // terminal draft. Both can belong to the same stopped worker.
+        let preview = if submitting { Some(self.parked.remove(key).ok_or_else(bad)?) } else { None };
+        if !self.draft.text().is_empty() {
+            if let Some(key) = self.draft_key.take() {
+                self.parked.insert(key, std::mem::take(&mut self.draft));
+            }
+        }
+        Ok(preview.unwrap_or_else(|| self.parked.remove(key).unwrap_or_default()))
+    }
+
+    fn selected(&mut self, doc: &Document) -> io::Result<Link> {
+        let choice = self.selecting.as_ref().ok_or_else(bad)?;
+        let saved = &choice.row.item.saved;
+        let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+        let socket = string(doc.root(), "socket").ok_or_else(bad)?;
+        let pid = doc.root().get("pid").and_then(Value::unsigned).ok_or_else(bad)? as i32;
+        if saved.id != id || saved.socket_name()?.as_str() !=
+           Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)? ||
+           choice.row.pid.is_some_and(|expected| expected != pid) { return Err(bad()); }
+        let confirmed = codedive_session::Saved::attached(&self.root, &id, &saved.socket_name()?)?;
+        if confirmed.recovery_key()? != choice.key { return Err(bad()); }
+        if choice.lane.is_some() && !self.reading.as_ref().is_some_and(|preview|
+            preview.identity.as_ref() == Some(&choice.key) && !preview.draft.text().trim().is_empty()
+        ) { return Err(bad()); }
+        let link = Link::from_record(&self.root, doc)?;
+        let choice = self.selecting.take().unwrap();
+        self.close_preview();
+        let draft = self.select_draft(&choice.key, choice.lane.is_some())?;
+        let mut next = Ui::new(self.root.clone(), self.report);
+        next.route = self.route.take();
+        next.current = Some((id, pid));
+        next.saved = Some(confirmed);
+        next.draft = draft;
+        next.draft_key = Some(choice.key);
+        next.parked = std::mem::take(&mut self.parked);
+        *self = next;
+        // Submit only what the user entered on that specific preview.
+        // The live worker must still deliver its first snapshot before send.
+        if let Some(lane) = choice.lane { self.submit(lane); }
+        Ok(link)
+    }
+
     fn fresh(&mut self, doc: &Document) -> io::Result<Link> {
+        if self.selecting.is_some() { return self.selected(doc); }
         let task = self.switching.take().ok_or_else(bad)?;
         self.switch_sent = false;
         let link = Link::from_record(&self.root, doc)?;
@@ -764,9 +1007,12 @@ impl Ui {
         // first snapshot supplies its committed boundary, as on reconnect.
         let saved = self.attached(doc)?;
         let route = self.route.take();
+        let parked = std::mem::take(&mut self.parked);
         *self = Ui::new(self.root.clone(), self.report);
         self.saved = Some(saved);
         self.route = route;
+        self.parked = parked;
+        self.track(doc)?;
         self.draft = Editor::with_text(task.prompt.unwrap_or_default());
         // Name the new chat before admitting its optional prompt. If that
         // fails the prompt stays editable and no provider call is issued.
@@ -831,7 +1077,10 @@ impl Ui {
     }
 
     fn next_key(&mut self) -> Option<Action> {
-        if self.switching.is_some() || self.quit { return None; }
+        if self.switching.is_some() || self.selecting.is_some() || self.quit { return None; }
+        if self.picker.open && self.picker.waiting && matches!(self.keys.front(), Some(Action::Enter)) {
+            return None;
+        }
         if self.pending.is_none() { return self.keys.pop_front(); }
         let index = self.keys.iter().position(|key| matches!(key, Action::Stop | Action::Interrupt))?;
         self.keys.remove(index)
@@ -840,6 +1089,22 @@ impl Ui {
     fn apply(&mut self) {
         while let Some(key) = self.next_key() {
             self.dirty = true;
+            if self.picker.open {
+                match key {
+                    Action::Stop | Action::Interrupt => {
+                        self.picker.close();
+                        if self.initial_picker && self.reading.is_none() { self.quit = true; }
+                    }
+                    Action::Quit => self.quit = true,
+                    Action::Enter => if let Err(e) = self.pick() {
+                        self.picker.error(e);
+                        self.keys.clear();
+                    },
+                    _ => self.picker.key(key),
+                }
+                continue;
+            }
+            if self.reading.is_some() { self.preview_key(key); continue; }
             if let Some((_, panel)) = self.view.panel.as_mut() {
                 match key {
                     Action::PageUp | Action::Up => { panel.page(true); continue; }
@@ -870,6 +1135,8 @@ impl Ui {
                 Action::Interrupt if self.pending.is_none() && self.edit.is_none()
                     && self.draft.text().is_empty() => { self.quit = true; return; }
                 Action::Interrupt => {}
+                Action::Left if self.edit.is_none() && self.draft.cursor_byte() == 0 =>
+                    self.picker.show(String::new()),
                 Action::QueuePrev => self.browse(true),
                 Action::QueueNext => self.browse(false),
                 Action::QueueMove(direction) => self.move_queue(direction),
@@ -952,7 +1219,11 @@ impl Tty {
                 ui.dirty = true;
             } else { ui.actions(vec![Action::Interrupt]); }
         }
+        let browsing = ui.picker.open || ui.reading.is_some();
         ui.actions(self.decoder.feed(&bytes[start..count]));
+        // Coalesce model deltas, but do not make each key wait behind a
+        // streaming frame when browsing saved conversations.
+        if browsing || ui.picker.open || ui.reading.is_some() { self.next = Instant::now(); }
         self.escape = self.decoder.awaiting_escape().then(|| Instant::now() + Duration::from_millis(45));
         Ok(())
     }
@@ -981,8 +1252,15 @@ impl Tty {
             ui.dirty = true;
         }
         if !ui.dirty || !self.bytes.is_empty() || self.next > Instant::now() { return Ok(()); }
-        let draft = ui.edit.as_ref().map_or(&ui.draft, |edit| &edit.draft);
-        ui.view.draw(&mut self.render, &mut self.bytes, size, draft.text(), draft.cursor_byte())?;
+        if ui.picker.open {
+            ui.picker.filter();
+            ui.picker.draw(&mut self.render, &mut self.bytes, size)?;
+        } else if let Some(preview) = ui.reading.as_mut() {
+            preview.view.draw(&mut self.render, &mut self.bytes, size, preview.draft.text(), preview.draft.cursor_byte())?;
+        } else {
+            let draft = ui.edit.as_ref().map_or(&ui.draft, |edit| &edit.draft);
+            ui.view.draw(&mut self.render, &mut self.bytes, size, draft.text(), draft.cursor_byte())?;
+        }
         if let Some(wire) = ui.clipboard.take() { self.bytes.extend_from_slice(wire.as_bytes()); }
         self.next = Instant::now() + FRAME;
         ui.dirty = false;
@@ -1002,7 +1280,10 @@ pub fn screen(args: &[String]) -> io::Result<()> {
     if let Some(i) = args.iter().position(|s| s == "--route") {
         ui.route = Some(Document::parse(args.get(i + 1).ok_or_else(bad)?).map_err(|_| bad())?);
     }
-    if let Some((id, channel)) = linked {
+    if args.iter().any(|arg| arg == "--browse") {
+        ui.initial_picker = true;
+        ui.picker.show(String::new());
+    } else if let Some((id, channel)) = linked {
         ui.saved = Some(codedive_session::Saved::attached(&ui.root, id, channel)?);
         // The initial snapshot supplies the committed history boundary.
         // Reading beyond it could briefly duplicate an in-progress turn.
@@ -1018,14 +1299,19 @@ pub fn screen(args: &[String]) -> io::Result<()> {
     let mut watching = true;
     let mut link: Option<Link> = None;
     loop {
+        match ui.picker.refresh(&ui.root) {
+            Ok(true) => { ui.dirty = true; tty.next = Instant::now(); }
+            Ok(false) => {}
+            Err(error) => { ui.picker.error(error); ui.dirty = true; }
+        }
         ui.apply();
         if ui.quit { return Ok(()); }
-        if ui.switching.is_some() && !ui.switch_sent {
-            if watching && parent.get_mut().write_all(b"N").is_ok() {
+        if notified && (ui.switching.is_some() || ui.selecting.is_some()) && !ui.switch_sent {
+            let message = match &ui.selecting { Some(choice) => choice.request()?, None => String::from("N") };
+            if watching && parent.get_mut().write_all(message.as_bytes()).is_ok() {
                 ui.switch_sent = true;
             } else {
-                ui.switching = None;
-                ui.refused(String::from("manager disconnected, check the session list"));
+                ui.switch_error(String::from("manager disconnected, check the session list"));
             }
         }
         if let Some(room) = &mut link {
@@ -1037,12 +1323,12 @@ pub fn screen(args: &[String]) -> io::Result<()> {
             notified = true;
         }
         let now = Instant::now();
-        let mut delay = Duration::from_millis(80);
+        let mut delay = ui.picker.timeout();
         if ui.dirty && tty.bytes.is_empty() { delay = delay.min(tty.next.saturating_duration_since(now)); }
         if let Some(until) = tty.escape { delay = delay.min(until.saturating_duration_since(now)); }
         if let Some(until) = ui.deadline { delay = delay.min(until.saturating_duration_since(now)); }
         let buffered = watching && !parent.buffer().is_empty();
-        if buffered { delay = Duration::ZERO; }
+        if buffered || (notified && ui.selecting.is_some() && !ui.switch_sent) { delay = Duration::ZERO; }
         let fds = [
             (0, true, false),
             (tty.output.as_raw_fd(), false, !tty.bytes.is_empty()),
@@ -1065,16 +1351,15 @@ pub fn screen(args: &[String]) -> io::Result<()> {
                     if let Some(new) = doc.root().get("new") {
                         let record = Document::parse(new.raw()).map_err(|_| bad())?;
                         match ui.fresh(&record) {
-                            Ok(opened) => link = Some(opened),
+                            Ok(opened) => { connected = true; link = Some(opened); }
                             Err(error) => {
                                 link = None;
-                                ui.lost(format!("check session list before retrying: {}", error));
+                                ui.switch_error(format!("check session list before retrying: {}", error));
+                                ui.lost(String::from("cannot connect to selected session"));
                             }
                         }
                     } else if let Some(why) = string(doc.root(), "changeError") {
-                        ui.switching = None;
-                        ui.switch_sent = false;
-                        ui.refused(format!("{} (check the session list before retrying)", why));
+                        ui.switch_error(format!("{} (check the session list before retrying)", why));
                     } else if let Some(why) = string(doc.root(), "recovering") {
                         ui.lost(format!("interrupted: {}", why));
                         link = None;
@@ -1091,8 +1376,9 @@ pub fn screen(args: &[String]) -> io::Result<()> {
                 }
                 Err(_) => {
                     watching = false;
-                    ui.switching = None;
-                    ui.switch_sent = false;
+                    if ui.selecting.is_some() || ui.switching.is_some() {
+                        ui.switch_error(String::from("manager disconnected, check the session list"));
+                    }
                     if connected {
                         if !ui.view.detached { ui.view.notice = String::from("manager disconnected"); }
                         ui.dirty = true;
@@ -1140,6 +1426,68 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn same_chat_resume_sends_only_the_preview_and_restores_unsent_text_on_ack() {
+        for (lane, behavior, receipt) in [
+            (Lane::Steering, "steer", r#"{"type":"accepted","turn":13}"#),
+            (Lane::FollowUp, "followUp", r#"{"type":"queued","turn":13}"#),
+        ] {
+            let mut ui = running();
+            ui.draft_key = Some("same".into());
+            ui.draft = Editor::with_text("!old unsent draft".into());
+            ui.draft.apply(Home);
+            // close_preview just parked the submitted editor for this same chat.
+            ui.parked.insert("same".into(), Editor::with_text("new preview prompt".into()));
+            ui.draft = ui.select_draft("same", true).unwrap();
+            ui.draft_key = Some("same".into());
+            ui.submit(lane);
+            let req = sent(&mut ui);
+            assert_eq!(string(req.root(), "type").as_deref(), Some("prompt"));
+            assert_eq!(string(req.root(), "text").as_deref(), Some("new preview prompt"));
+            assert_eq!(string(req.root(), "streamingBehavior").as_deref(), Some(behavior));
+            event(&mut ui, receipt);
+            assert!(ui.pending.is_none());
+            assert_eq!(ui.draft.text(), "!old unsent draft");
+            assert_eq!(ui.draft.cursor_byte(), 0);
+        }
+    }
+
+    #[test]
+    fn refused_preview_stays_editable_and_missing_preview_never_falls_back() {
+        let mut ui = running();
+        ui.draft_key = Some("same".into());
+        ui.draft = Editor::with_text("old unsent draft".into());
+        assert!(ui.select_draft("same", true).is_err());
+        assert_eq!(ui.draft.text(), "old unsent draft");
+        ui.parked.insert("same".into(), Editor::with_text("!echo preview".into()));
+        ui.draft = ui.select_draft("same", true).unwrap();
+        ui.draft_key = Some("same".into());
+        ui.submit(Lane::Steering);
+        assert_eq!(string(sent(&mut ui).root(), "command").as_deref(), Some("echo preview"));
+        event(&mut ui, r#"{"type":"error","message":"disabled"}"#);
+        assert!(ui.pending.is_none());
+        assert_eq!(ui.draft.text(), "!echo preview");
+        assert_eq!(ui.parked.get("same").unwrap().text(), "old unsent draft");
+    }
+
+    #[test]
+    fn resuming_with_buffered_input_never_submits_an_older_draft() {
+        let mut ui = running();
+        ui.draft_key = Some("same".into());
+        ui.draft = Editor::with_text("old unsent draft".into());
+        ui.parked.insert("same".into(), Editor::with_text("new preview prompt".into()));
+        ui.draft = ui.select_draft("same", true).unwrap();
+        ui.draft_key = Some("same".into());
+        ui.submit(Lane::Steering);
+        sent(&mut ui);
+        ui.actions(vec![Enter]);
+        event(&mut ui, r#"{"type":"accepted","turn":13}"#);
+        ui.apply();
+        assert!(ui.pending.is_none());
+        assert_eq!(ui.draft.text(), "");
+        assert_eq!(ui.parked.get("same").unwrap().text(), "old unsent draft");
     }
 
     #[test]
@@ -1278,7 +1626,7 @@ mod tests {
             DirBuilder::new().mode(0o700).create(&sessions)?;
             let path = sessions.join("fresh.jsonl");
             let channel = format!("chat-{}.sock", codedive_session::checksum("fresh.jsonl"));
-            let doc = Document::parse(&format!(r#"{{"activeSessionId":"fresh","socket":"{channel}"}}"#)).unwrap();
+            let doc = Document::parse(&format!(r#"{{"activeSessionId":"fresh","pid":123,"socket":"{channel}"}}"#)).unwrap();
             let header = "{\"type\":\"session\",\"version\":3,\"id\":\"fresh\",\"cwd\":\"/project\"}\n";
             for command in ["/new", "/clear"] {
                 fs::write(&path, header)?;

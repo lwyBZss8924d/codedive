@@ -180,12 +180,18 @@ try {
     "settings", "effort", "fast", "tier", "export", "import", "share", "btw", "logs",
     "traces", "telemetry", "update", "nightly", "fork", "clone", "tree", "login",
     "logout", "mcp", "plugins", "compact", "refine", "goal", "autonomous", "rlm-max-depth",
-    "heartbeat", "heartbeats", "factory", "resume", "reload", "speed",
+    "heartbeat", "heartbeats", "factory", "reload", "speed",
   ];
   const recognized = pending.map(name => [name, name]).concat([["thinking", "effort"], ["side", "btw"]]);
   for (const [typed, canonical] of recognized) {
     await action("/" + typed + "\r", "recognized /" + typed, value =>
       ready(value) && value.includes("/" + canonical + " is not available in this build"));
+    countPosts(0);
+  }
+  for (const name of ["resume", "list", "switch"]) {
+    await action("/" + name + "\r", "session picker via /" + name,
+      value => /^Sessions\b/m.test(value) && /^search>/m.test(value));
+    await action("\x1b", "dismiss session picker", value => ready(value) && !/^Sessions\b/m.test(value));
     countPosts(0);
   }
   await action("/modle\r", "close typo suggests /model", value => /(?:did you mean|suggestion)\s*[: ]*\/model\b/i.test(value));
