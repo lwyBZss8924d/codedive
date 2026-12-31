@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { env as host } from "node:process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -263,6 +263,16 @@ int main(int argc, char **argv) {
     delay = atoi(argv[1]);
     fault = argv[2];
     scenario = getenv("C01_SCENARIO");
+    if (FAULT("cwd")) {
+        char path[4096], expected[8192], actual[8192];
+        assert(getcwd(path, sizeof path));
+        snprintf(expected, sizeof expected, "{\"type\":\"session\",\"version\":3,\"cwd\":\"%s\"}\n", path);
+        snprintf(path, sizeof path, "%s/cwd.jsonl", getenv("C01_STATE"));
+        FILE *input = fopen(path, "rb");
+        assert(input && fgets(actual, sizeof actual, input));
+        assert(!strcmp(actual, expected) && fgetc(input) == EOF);
+        fclose(input);
+    }
     // Leave room for PTY scheduling on two CPUs while keeping warm actions shorter than cold startup.
     if (!IS("cold") && delay > 32000) delay = 32000;
     assert(strlen(getenv("C01_SOCKET")) < sizeof addr.sun_path);
@@ -444,7 +454,8 @@ int main(int argc, char **argv) {
             return 0;
         }
     } else {
-        if (IS("switch")) frame(FAULT("initial") ? "[session:switch-a][tail:switch-a]corpus switch marker a 2a" :
+        if (IS("switch")) frame(FAULT("warm-switch") ? "live source ready> corpus switch marker a 2a" :
+                                FAULT("initial") ? "[session:switch-a][tail:switch-a]corpus switch marker a 2a" :
                                                     "corpus switch marker a 2a");
         else frame(ready);
         for (int i = 0; i < 25; i++) {
@@ -573,6 +584,55 @@ function config(prime = client(0), codedive = client(0)): Config {
     prime, codedive,
   };
 }
+
+test("fresh copies of both arms share one canonical project path without rewriting fixture bytes", async () => {
+  const parent = realpathSync(mkdtempSync(join(root, "private-")));
+  const trial = join(parent, "trial"), project = join(trial, "project");
+  const candidate = { ...config(), trial_parent: parent };
+  const bytes = JSON.stringify({ type: "session", version: 3, cwd: project }) + "\n";
+  for (const arm of ["prime", "codedive"] as const) {
+    const input = join(fixtures, arm, "cwd.jsonl");
+    writeFileSync(input, bytes, { flag: "wx" });
+    try {
+      const row = await runTrial(candidate, arm, client(0, "cwd"), "tui", Bun.nanoseconds(), 3000);
+      expect(row.status).toBe("pass");
+      expect(existsSync(trial)).toBe(false);
+      expect(readFileSync(input, "utf8")).toBe(bytes);
+    } finally { rmSync(input); }
+  }
+}, 10000);
+
+test("decline an occupied, indirect or shared trial path without deleting its contents", async () => {
+  const parent = realpathSync(mkdtempSync(join(root, "occupied-")));
+  const alias = join(root, "alias");
+  symlinkSync(parent, alias);
+  const trial = join(parent, "trial");
+  mkdirSync(trial);
+  writeFileSync(join(trial, "sentinel"), "preserve");
+  async function rejects(path: string) {
+    const row = await runTrial({ ...config(), trial_parent: path }, "prime", client(0), "cold", Bun.nanoseconds(), 3000);
+    expect(row.issues).toEqual(["temporary directory allocation failed"]);
+  }
+  await rejects(parent);
+  expect(readFileSync(join(trial, "sentinel"), "utf8")).toBe("preserve");
+  rmSync(trial, { recursive: true });
+  await rejects(alias);
+  await rejects(parent + "/.");
+  chmodSync(parent, 0o755);
+  await rejects(parent);
+  chmodSync(parent, 0o700);
+  expect(existsSync(trial)).toBe(false);
+});
+
+test("a transcript preview alone cannot satisfy a configured live switch prompt", async () => {
+  const adapter = { ...client(0), switchReady: "live source ready>" };
+  const row = await runTrial(config(), "codedive", adapter, "switch", Bun.nanoseconds(), 650);
+  expect(row.status).toBe("timeout");
+  expect(row.issues).toContain("timeout");
+  expect(row.surviving_processes).toBe(0);
+  const warm = { ...client(0, "warm-switch"), switchReady: adapter.switchReady };
+  expect((await runTrial(config(), "codedive", warm, "switch", Bun.nanoseconds(), 3000)).status).toBe("pass");
+});
 
 function observer() {
   const frames: string[] = [], replies: string[] = [];

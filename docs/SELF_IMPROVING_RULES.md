@@ -13,21 +13,29 @@ Keep the original failure or a minimal synthetic reproduction, the exact revisio
 | A failed process launch can have platform-specific cleanup timing. | Verify the target libc ABI and prove every controlled child was reaped. A host timing allowance must not weaken the target check. | The worker probe checks missing executable, isolation, cancellation and final `ECHILD`. The target requires immediate cleanup on failed launch. |
 | A short terminal write can leave an incomplete escape or a held synchronized update. | Invalidate the snapshot on write or flush failure. Reset and fully redraw on retry. Check row payloads on a terminal. | Renderer unit tests inject output failures. The PTY fixture checks four complete frames and rejects repainting the stable heading. |
 | An indexed filename test guessed an internal document number that changed after sorting. | Assert returned paths, ranking and full substring matches. Include a false match with all trigrams in different locations. | Picker unit tests cover ordering, repeated trigrams, short queries and path filtering. |
+| A saved transcript could appear before the active session had used the model catalog. | Require the warm prompt and starting transcript together before searching for another session. | The C01 runner rejects a preview-only switch, checks the catalog receipt and starts timing at Enter. |
+| A clean terminal environment dropped user Git ignore settings. | Give completion only its absolute home and configuration roots. | The file menu probe checks the screen environment, home lookup, user excludes and unchanged request bytes. |
 
-## Replay after integrating the corresponding feature branches
+## Replay the assembled client
 
-Use the [compiler setup](ARCHITECTURE.md#toolchain-layout). The PTY verifier and the external scorers require Bun. Record its version. The worker probe uses x86-64 Linux with glibc and a C compiler for header checks.
+Use the [compiler setup](ARCHITECTURE.md#toolchain-layout). The external
+fixtures need Bun and a Linux x86-64 host with glibc. Use a disposable
+environment for the [terminal and worker tests](../README.md#build-and-test).
 
 ```sh
-bun test bench/c01-scorer bench/c02-scorer
-workspace/harness-tooling/repo-harness-cli bazel test --test_env=PATH \
-  //crates/codedive-tui:session_catalog_test //crates/codedive-tui:tui_pty_test \
-  //crates/codedive-daemon:daemon_recovery_test //crates/codedive-rlm:rlm_parity_test \
-  //crates/codedive-providers:openai_stream_test //crates/codedive-codeact:stream_turn_test
-workspace/harness-tooling/repo-harness-cli bazel run //crates/codedive-daemon:worker_supervision_probe
-workspace/harness-tooling/repo-harness-cli bazel build //crates/codedive-rlm:offline_loop
-bash crates/codedive-rlm/restart.sh bazel-bin/crates/codedive-rlm/offline_loop
+bun test bench/c01-scorer bench/c02-scorer bench/c01-runner/runner.test.ts
+harness=workspace/harness-tooling/repo-harness-cli
+"$harness" bazel test --test_env=PATH //crates/codedive-tui:editor_test \
+  //crates/codedive-session:session_test //crates/codedive-cli:print_test
+"$harness" bazel build -c opt //:codedive
+bin="$PWD/bazel-bin/crates/codedive-cli/codedive"
+bun crates/codedive-cli/probe/offline.ts "$bin"
+bun crates/codedive-cli/probe/init03.ts "$bin"
+bun crates/codedive-cli/probe/print-wire.ts "$bin" --extended
 ```
+
+Keep pending recursion, real-provider, matched speed and held-out evaluation
+requirements open until their own checks pass.
 
 ## Preserve evidence boundaries
 

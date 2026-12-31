@@ -1,0 +1,282 @@
+//! The file picker changes the draft. It never reads attachments into a
+//! model request. One cancellable directory walk belongs to one open menu.
+
+use codedive_files::{FileWalkSession, Token, active_token, accept_completion};
+use codedive_tui::{editor::Editor, keys::Action};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::time::{Duration, Instant};
+
+struct Page {
+    query: String,
+    names: Vec<String>,
+    done: bool,
+    incomplete: bool,
+}
+
+struct Search {
+    project: PathBuf,
+    requests: SyncSender<String>,
+    replies: Receiver<io::Result<Page>>,
+    pending: Option<String>,
+}
+
+fn run(project: &Path, requests: Receiver<String>, out: &SyncSender<io::Result<Page>>) -> io::Result<()> {
+    let mut walk = FileWalkSession::new(project)?;
+    let mut first = true;
+    while let Ok(mut query) = requests.recv() {
+        let mut publish = Instant::now();
+        loop {
+            // Never rescan the tree for each character. Coalesce obsolete
+            // requests and publish shallow results before the full walk.
+            match requests.try_recv() {
+                Ok(next) => { query = next; publish = Instant::now(); }
+                Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Empty) => {}
+            }
+            if !walk.done() { walk.step_batch(if first { 64 } else { 256 }); }
+            first = false;
+            if walk.done() || Instant::now() >= publish {
+                let names = walk.search(&query, 128).into_iter().map(str::to_owned).collect();
+                let page = Page { query: query.clone(), names, done: walk.done(),
+                    incomplete: walk.truncated() || walk.skipped() != 0 };
+                if out.send(Ok(page)).is_err() { return Ok(()); }
+                if walk.done() { break; }
+                publish = Instant::now() + Duration::from_millis(40);
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Job {
+    root: PathBuf,
+    input: Receiver<String>,
+    output: SyncSender<io::Result<Page>>,
+}
+
+impl Job {
+    fn execute(self) {
+        if let Err(e) = run(&self.root, self.input, &self.output) { let _ = self.output.send(Err(e)); }
+    }
+}
+
+/// Reserve one thread after first paint. It sleeps without opening a
+/// project until the editor actually asks for a completion. Each opening
+/// builds a fresh index, with its own cancellation and result channels.
+pub struct Worker(SyncSender<Job>);
+
+impl Worker {
+    pub fn start() -> io::Result<Self> {
+        // Hand off only to a waiting worker. A walk still retiring from a
+        // different project must not delay the next visible completion.
+        let (send, receive) = mpsc::sync_channel::<Job>(0);
+        std::thread::Builder::new().spawn(move || {
+            while let Ok(job) = receive.recv() { job.execute(); }
+        })?;
+        Ok(Self(send))
+    }
+}
+
+impl Search {
+    fn start(project: &Path, worker: Option<&Worker>) -> io::Result<Self> {
+        let (requests, input) = mpsc::sync_channel(1);
+        let (output, replies) = mpsc::sync_channel(1);
+        let job = Job { root: project.to_path_buf(), input, output };
+        let pending = match worker {
+            None => Some(job),
+            Some(worker) => match worker.0.try_send(job) {
+                Ok(()) => None,
+                Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => Some(job),
+            }
+        };
+        if let Some(job) = pending {
+            std::thread::Builder::new().spawn(move || job.execute())?;
+        }
+        Ok(Self { project: project.to_path_buf(), requests, replies, pending: None })
+    }
+}
+
+#[derive(Default)]
+pub struct Menu {
+    search: Option<Search>,
+    token: Option<Token>,
+    names: Vec<String>,
+    selected: usize,
+    moved: bool,
+    dismissed: bool,
+    done: bool,
+    incomplete: bool,
+}
+
+impl Menu {
+    pub fn clear(&mut self) { *self = Self::default(); }
+
+    pub fn visible(&self) -> bool { self.token.is_some() && !self.dismissed }
+
+    pub fn loading(&self) -> bool { self.visible() && !self.done }
+
+    pub fn update(&mut self, draft: &Editor, project: Option<&Path>, worker: Option<&Worker>) -> io::Result<bool> {
+        if !draft.text().contains('@') {
+            let repaint = self.visible();
+            self.clear();
+            return Ok(repaint);
+        }
+        let Some(token) = active_token(draft.text(), draft.cursor_byte()) else {
+            let repaint = self.visible();
+            self.clear();
+            return Ok(repaint);
+        };
+        if token.query.len() > 4096 { let repaint = self.visible(); self.clear(); return Ok(repaint); }
+        if self.token.as_ref() == Some(&token) && self.dismissed { return Ok(false); }
+        let current;
+        let dir = match project {
+            Some(path) => path,
+            None => { current = std::env::current_dir()?; &current }
+        };
+        if self.search.as_ref().is_none_or(|s| s.project != dir) {
+            self.clear();
+            self.search = match Search::start(dir, worker) {
+                Ok(search) => Some(search),
+                Err(e) => { self.token = Some(token); return Err(e); }
+            };
+        }
+        let search = self.search.as_mut().unwrap();
+        let mut changed = false;
+        if self.token.as_ref() != Some(&token) {
+            search.pending = Some(token.query.clone());
+            self.token = Some(token);
+            self.selected = 0;
+            self.names.clear();
+            self.done = false;
+            self.incomplete = false;
+            self.moved = false;
+            self.dismissed = false;
+            changed = true;
+        }
+        if let Some(query) = search.pending.take() {
+            match search.requests.try_send(query) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(value)) => search.pending = Some(value),
+                Err(mpsc::TrySendError::Disconnected(_)) => return Err(io::Error::other("file search closed")),
+            }
+        }
+        loop {
+            match search.replies.try_recv() {
+                Ok(result) => {
+                    let page = result?;
+                    if self.token.as_ref().is_none_or(|t| t.query != page.query) { continue; }
+                    self.selected = self.names.get(self.selected).filter(|_| self.moved)
+                        .and_then(|name| page.names.iter().position(|v| v == name)).unwrap_or(0);
+                    self.names = page.names;
+                    self.done = page.done;
+                    self.incomplete = page.incomplete;
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err(io::Error::other("file search closed")),
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn dismiss(&mut self) {
+        self.search = None;
+        self.names.clear();
+        self.dismissed = true;
+    }
+
+    pub fn handle(&mut self, key: &Action, draft: &mut Editor) -> bool {
+        if !self.visible() { return false; }
+        if !matches!(key, Action::Stop | Action::Up | Action::Down | Action::Enter | Action::Tab) {
+            return false;
+        }
+        if self.token != active_token(draft.text(), draft.cursor_byte()) { return false; }
+        match key {
+            Action::Stop => self.dismiss(),
+            Action::Up | Action::Down if !self.names.is_empty() => {
+                let n = self.names.len();
+                self.selected = (self.selected + if *key == Action::Up { n - 1 } else { 1 }) % n;
+                self.moved = true;
+            }
+            Action::Enter | Action::Tab => {
+                let Some(name) = self.names.get(self.selected) else { return *key == Action::Tab; };
+                if let Some((text, cursor)) = accept_completion(draft.text(), draft.cursor_byte(), name) {
+                    draft.complete(text, cursor);
+                    self.token = None;
+                    self.names.clear();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn lines(&self, limit: usize) -> Vec<String> {
+        if limit == 0 { return Vec::new(); }
+        let mut rows = Vec::new();
+        if limit > 1 {
+            let suffix = if !self.done { " · searching" } else if self.incomplete { " · partial" }
+                else if self.names.is_empty() { " · no matches" } else { "" };
+            rows.push(format!("Files{}", suffix));
+        }
+        let count = limit - rows.len();
+        let top = (self.selected + 1).saturating_sub(count);
+        for (i, name) in self.names.iter().enumerate().skip(top).take(count) {
+            rows.push(if i == self.selected { format!("> {}", name) } else { name.clone() });
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_worker_cannot_hold_the_next_menu() {
+        let dir = std::env::temp_dir().join(format!("file-menu-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let worker = Worker::start().unwrap();
+        let first = Search::start(&dir, Some(&worker)).unwrap();
+        first.requests.send(String::from("one")).unwrap();
+        let first_page = first.replies.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        assert_eq!(first_page.query, "one");
+        // Keep the first walk waiting for another query while the new
+        // menu asks for its own results. It must never queue behind it.
+        let second = Search::start(&dir, Some(&worker)).unwrap();
+        second.requests.send(String::from("two")).unwrap();
+        let result = second.replies.recv_timeout(Duration::from_secs(3));
+        drop(first);
+        drop(second);
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(result.unwrap().unwrap().query, "two");
+    }
+
+    #[test]
+    fn escape_dismisses_only_the_current_reference() {
+        let mut draft = Editor::with_text(String::from("read @src"));
+        let mut menu = Menu { token: active_token(draft.text(), draft.cursor_byte()),
+            names: vec![String::from("src/")], ..Menu::default() };
+        assert!(menu.handle(&Action::Stop, &mut draft));
+        assert!(!menu.update(&draft, None, None).unwrap());
+        assert!(!menu.visible());
+        assert!(!menu.handle(&Action::Enter, &mut draft));
+        assert_eq!(draft.text(), "read @src");
+    }
+
+    #[test]
+    fn a_completion_is_undoable_and_does_not_use_an_old_query() {
+        let mut draft = Editor::with_text(String::from("read @src"));
+        let mut menu = Menu { token: active_token(draft.text(), draft.cursor_byte()),
+            names: vec![String::from("src/a b.rt")], ..Menu::default() };
+        draft.apply(Action::Char('x'));
+        assert!(!menu.handle(&Action::Enter, &mut draft));
+        draft.apply(Action::Backspace);
+        assert!(menu.handle(&Action::Tab, &mut draft));
+        assert_eq!(draft.text(), "read @\"src/a b.rt\" ");
+        draft.apply(Action::Undo);
+        assert_eq!(draft.text(), "read @src");
+    }
+}

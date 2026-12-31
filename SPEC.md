@@ -4,7 +4,7 @@ Codedive aims to provide a fast interactive coding agent with durable sessions. 
 
 ## First public interface
 
-The initial smoke task transforms the input `hello` into a deterministic local artifact. The two commands below define the intended interface. They require a compiled CLI and a private state directory.
+The offline check passes the input `hello` through the built-in echo tool. Use a compiled CLI and an existing, owned private directory with mode 0700 on Linux.
 
 ```sh
 state="$(mktemp -d)"
@@ -13,6 +13,10 @@ codedive resume --state-dir "$state" --task init03-smoke --verify
 ```
 
 Both invocations must return the same result and digest. A duplicate run must leave the original intact. Resume must reject a missing, reordered, truncated or corrupted event stream, a mismatched checkpoint or a changed output. Checkpoint publication must be atomic on the same filesystem. This fixed operation needs no model, command shell or background process.
+
+The input accepts 1 to 4,096 UTF-8 bytes. The CLI returns a JSON object with `result` and `sha256` of those exact bytes. It stages the input, operation, result and checkpoint together in the same directory, syncs the file and publishes `init03-smoke.jsonl` with a hard link that cannot replace an existing result. Use a local filesystem supporting hard links, directory locks and directory sync. The CLI may report a busy directory while another writer owns it. Repeat with the same input to verify a committed result. A conflicting input fails. An interrupted run before publication can leave a private temporary file. Verification ignores temporary files.
+
+The checkpoint covers the exact preceding event bytes. Verification checks the echo result against the recorded input and rejects any departure from the canonical journal. These checks detect damage. Anyone who can replace the entire directory can also supply a new consistent journal. Keep it private. The [offline probe](crates/codedive-cli/probe/offline.ts) checks replay, contention and corruption. A [chat probe](crates/codedive-cli/probe/init03.ts) separately exercises persisted tool results with a loopback provider.
 
 ## Acceptance milestones
 

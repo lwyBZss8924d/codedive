@@ -9,7 +9,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json message session edit tui cli; do
+for unit in json message session edit tui files cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -33,7 +33,7 @@ for unit in json message session edit tui cli; do
     fi
     name=codedive_$unit
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
-    if [[ $unit != json && $unit != tui ]]; then
+    if [[ $unit != json && $unit != tui && $unit != files ]]; then
         args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib")
     fi
     if [[ $unit == session ]]; then
@@ -41,6 +41,7 @@ for unit in json message session edit tui cli; do
     fi
     if [[ $unit == cli ]]; then
         args+=(--extern "codedive_edit=$scratch/libcodedive_edit.rlib"
+               --extern "codedive_files=$scratch/libcodedive_files.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib" -L "dependency=$scratch")

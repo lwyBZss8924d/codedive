@@ -1,5 +1,5 @@
 import {
-  cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ export type Config = {
   functional_parity_passed: boolean;
   seed: number;
   fixtures: string;
+  trial_parent?: string;
   bundle: string;
   prime: Client;
   codedive: Client;
@@ -45,7 +46,7 @@ function readDigest(path: string) {
 function version(client: Client) {
   if (!Array.isArray(client.command) || !client.command.length ||
       !client.command.every(arg => typeof arg === "string") ||
-      [client.ready, client.paint, client.prompt, client.roster, client.path, client.jobCommand, client.jobProcess]
+      [client.ready, client.switchReady, client.paint, client.prompt, client.roster, client.path, client.jobCommand, client.jobProcess]
         .some(s => s !== undefined && !s?.trim()) ||
       (client.clear !== undefined && typeof client.clear !== "string") ||
       !!client.jobCommand !== !!client.jobProcess)
@@ -79,11 +80,27 @@ export function freezeCatalog(path: string) {
   return { fetchedAt, bytes, expected: sha(bytes) };
 }
 
+// Saved chats contain the absolute working directory. Allocate an identical
+// pathname for both arms without rewriting the frozen session corpus.
+// Never take ownership of an existing trial, even after a failed run.
+function allocateTrial(parent?: string) {
+  if (parent === undefined) return mkdtempSync(join(tmpdir(), "c01-"));
+  if (typeof parent !== "string" || !parent.startsWith("/") || realpathSync(parent) !== parent)
+    throw new Error("expected an absolute, canonical trial parent");
+  const info = lstatSync(parent);
+  if (!info.isDirectory() || info.uid !== process.geteuid?.() || (info.mode & 0o777) !== 0o700)
+    throw new Error("expected a private trial parent owned by the current user");
+  const root = join(parent, "trial");
+  mkdirSync(root, { mode: 0o700 });
+  return root;
+}
+
 export async function runTrial(
-  config: Config, arm: Arm, client: Client, scenario: Scenario, origin: number, timeout: number,
+  config: Pick<Config, "fixtures" | "bundle" | "seed" | "trial_parent">,
+  arm: Arm, client: Client, scenario: Scenario, origin: number, timeout: number,
   snapshot = freezeCatalog(config.bundle), previousAge = 0,
 ) {
-  let root: string | undefined;
+  let root: string | undefined, owner: { dev: bigint; ino: bigint } | undefined;
   const row: Record<string, unknown> & { scenario: Scenario; catalog_age_ms_at_end?: number } =
     { scenario, catalog_cache_hit: false };
   const issues: string[] = [];
@@ -94,7 +111,8 @@ export async function runTrial(
     if (!bundle || !snapshot) {
       issues.push("missing or changed bundle");
     } else {
-      root = mkdtempSync(join(tmpdir(), "c01-"));
+      root = allocateTrial(config.trial_parent);
+      owner = lstatSync(root, { bigint: true });
       const state = join(root, "agent");
       const cache = join(state, "models", "provider-model-catalog.v1.json");
       const proof = join(state, "catalog-use.json");
@@ -140,7 +158,14 @@ export async function runTrial(
     issues.push(root ? "trial setup or verification failed" : "temporary directory allocation failed");
   } finally {
     try {
-      if (root) rmSync(root, { recursive: true, force: true });
+      if (root) {
+        const current = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+        if (current) {
+          if (!owner || !current.isDirectory() || current.dev !== owner.dev || current.ino !== owner.ino)
+            throw new Error("trial directory changed");
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
     } catch {
       issues.push("temporary directory cleanup failed");
     }
@@ -207,7 +232,7 @@ export async function runBenchmark(config: Config, onStart?: (observations: unkn
         trials.push(row);
         lastAge = Math.max(lastAge, row.catalog_age_ms_at_end ?? 0);
         stopReason = row.issues.find(issue => issue === "temporary directory allocation failed" ||
-          issue === "process cleanup failed") ?? "";
+          issue === "process cleanup failed" || issue === "temporary directory cleanup failed") ?? "";
       }
     }
   }
