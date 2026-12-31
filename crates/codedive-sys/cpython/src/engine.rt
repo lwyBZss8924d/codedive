@@ -28,6 +28,7 @@ pub struct Execution {
 
 pub struct Engine {
     globals: Py,
+    store: Option<crate::checkpoint::Store>,
     ast: Py,
     event_loop: Py,
     evaluate: Py,
@@ -89,12 +90,46 @@ impl Engine {
         let wake_on_done = Method::permanent(b"cell_phase_done\0", wake_on_done, 8)
             .bind(&event_loop.attr(b"stop\0")?)?;
         Ok(Self {
-            globals, ast: Py::import(b"ast\0")?, event_loop, compile: Py::builtin(b"compile\0")?,
+            globals, store: None, ast: Py::import(b"ast\0")?, event_loop, compile: Py::builtin(b"compile\0")?,
             evaluate: Method::permanent(b"evaluate\0", evaluate, 1).bind(&none)?,
             wake_on_done, cache: Py::import(b"linecache\0")?.attr(b"cache\0")?,
             entries: VecDeque::new(), serial: 0, retained: 0,
             none, streams,
         })
+    }
+
+    pub fn restore(&mut self) -> std::io::Result<String> {
+        let failed = || std::io::Error::other("invalid variable checkpoint settings");
+        let options = Py::borrow(unsafe { crate::PySys_GetXOptions() }).map_err(|_| failed())?;
+        let Ok(location) = options.get(b"codedive-variables\0") else { return Ok(String::new()); };
+        let path = std::path::Path::new(location.unicode().map_err(|_| failed())?);
+        let clear = options.get(b"codedive-reset\0").is_ok();
+        let trusted = options.get(b"codedive-trusted-dill\0").is_ok_and(|v| v.unicode() == Ok("1"));
+        let (store, notice) = crate::checkpoint::Store::open(path, &self.globals, clear, trusted)?;
+        self.store = Some(store);
+        Ok(notice)
+    }
+
+    pub fn disarm_checkpoint(&self) {
+        if let Some(store) = &self.store { store.disarm(); }
+    }
+
+    pub fn checkpoint(&self) -> std::io::Result<()> {
+        let Some(store) = &self.store else { return Ok(()); };
+        store.stage(&self.globals)?;
+        // Each result is already durable. Superseded callbacks merely
+        // wake the loop. Shutdown also checks for changes after the timer.
+        let schedule = || -> Result<Py> {
+            let stop = self.event_loop.attr(b"stop\0")?;
+            self.event_loop.invoke(b"call_later\0", &[&Py::from_float(1.5)?, &stop])
+        };
+        if schedule().is_err() { python::clear_error(); store.publish(&self.globals, true)?; }
+        Ok(())
+    }
+
+    pub fn publish(&self, shutdown: bool) -> std::io::Result<()> {
+        let Some(store) = &self.store else { return Ok(()); };
+        store.publish(&self.globals, shutdown)
     }
 
     pub fn watch(&self, wake: &UnixStream) -> Result<()> {

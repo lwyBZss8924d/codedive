@@ -363,6 +363,9 @@ fn reject(id: &str, details: (String, String, String)) -> io::Result<()> {
 
 fn finish(engine: &Engine, pipes: &crate::raw::RawPipes, id: &str,
           result: python::Result<Option<String>>) -> io::Result<()> {
+    // A failed or interrupted cell may have changed the shared namespace.
+    // Only a new successful stage should re-enable delayed publication.
+    engine.disarm_checkpoint();
     let failure = result.is_err().then(|| engine.failure(id));
     let interrupted = release(id)?;
     engine.streams.finish();
@@ -373,6 +376,11 @@ fn finish(engine: &Engine, pipes: &crate::raw::RawPipes, id: &str,
         return reject(id, ("KeyboardInterrupt".into(), String::new(), trace));
     }
     if let Some(details) = failure { return reject(id, details); }
+    if engine.checkpoint().is_err() {
+        python::clear_error();
+        return reject(id, ("CheckpointError".into(),
+            "Cell ran but its variables could not be saved. Check effects before retrying.".into(), String::new()));
+    }
     if let Ok(Some(text)) = result {
         event("result", id, &format!("\"text\":{}", quote(&capped(&text))))?;
     }
@@ -437,7 +445,9 @@ pub fn serve() -> io::Result<()> {
     engine.watch(&wake).map_err(|_| bad())?;
     let version = python::Py::import(b"sys\0").and_then(|sys| sys.attr(b"version\0"))
         .and_then(|v| v.text()).map_err(|_| bad())?;
-    send(format!("{{\"event\":\"ready\",\"protocol\":3,\"python\":{},\"background\":true}}", quote(&version)))?;
+    let recovery = engine.restore()?;
+    send(format!("{{\"event\":\"ready\",\"protocol\":3,\"python\":{},\"background\":true,\"variables\":{}}}",
+                 quote(&version), quote(&recovery)))?;
     let interpreter = unsafe { pthread_self() };
     std::thread::Builder::new().spawn(move || {
         let status = listen(socket, &mut trigger, interpreter);
@@ -452,6 +462,7 @@ pub fn serve() -> io::Result<()> {
         }
         advance(&engine, &mut jobs, &pipes)?;
         let shutdown = RUNS.lock().map_err(|_| bad())?.shutdown.clone();
+        if jobs.is_empty() { engine.publish(shutdown.is_some())?; }
         if let Some(id) = shutdown {
             event("done", &id, "\"status\":\"ok\"")?;
             unsafe { _exit(0); }

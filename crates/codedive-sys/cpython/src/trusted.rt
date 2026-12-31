@@ -1,0 +1,112 @@
+//! Optional code-bearing snapshots, limited to a trusted local interpreter.
+//! Loading a pickle can execute arbitrary code. Never enable it based on
+//! the contents of a journal, checkpoint, project, model request or tool.
+use crate::python::{self, Method, Py, Raw, Result};
+use std::ptr::null_mut;
+
+pub struct Trusted {
+    buffer: Py,
+    view: Py,
+    sink: Py,
+    write: &'static Method,
+    dump: Py,
+    loader: Py,
+    skip: Py,
+}
+
+fn append(owner: Raw, chunk: Raw) -> Result<Py> {
+    let args = Py::borrow(owner)?;
+    let buffer = args.arg(0)?;
+    let limit = args.arg(1)?.integer()?;
+    let offset = buffer.invoke(b"tell\0", &[])?.integer()?;
+    // CPython passes ordinary bytes and framed memoryviews. Count
+    // bytes in the buffer, independent of the view's element width.
+    let block = args.arg(3)?.call(&[&Py::borrow(chunk)?])?;
+    let size = block.attr(b"nbytes\0")?.integer()?;
+    if size < 0 || offset < 0 || offset > limit || size > limit - offset {
+        let flag = args.arg(2)?;
+        if flag.count()? == 0 { flag.push(&Py::number(1)?)?; }
+        return python::raise(b"OverflowError\0", "checkpoint value limit");
+    }
+    buffer.invoke(b"write\0", &[&block])
+}
+
+extern "C" fn write(owner: Raw, chunk: Raw) -> Raw {
+    append(owner, chunk).map_or(null_mut(), Py::give)
+}
+
+// dill revives ordinary open and even closed files by reopening them in
+// their old mode. Decline the variable instead of truncating a user's
+// file or taking ownership of a recycled descriptor. This guard is for
+// accidental effects. It does not sandbox malicious reducers.
+fn resolve(owner: Raw, args: Raw) -> Result<Py> {
+    let binding = Py::borrow(owner)?;
+    let args = Py::borrow(args)?;
+    if args.argc()? != 3 { return python::raise(b"TypeError\0", "invalid dill reference"); }
+    let target = binding.arg(0)?.call(&[&args.arg(0)?, &args.arg(1)?, &args.arg(2)?])?;
+    if target.0 == binding.arg(1)?.0 || target.0 == binding.arg(2)?.0 {
+        return python::raise(b"ValueError\0", "cannot reopen files from checkpoints");
+    }
+    Ok(target)
+}
+
+extern "C" fn find_class(owner: Raw, args: Raw) -> Raw {
+    resolve(owner, args).map_or(null_mut(), Py::give)
+}
+
+impl Trusted {
+    pub fn new() -> Result<Self> {
+        let dill = Py::import(b"dill\0")?;
+        // This integration relies on a specific file-handle constructor.
+        // Version drift must never silently remove the loader's guard.
+        if dill.attr(b"__version__\0")?.unicode()? != "0.4.1" { return Err(()); }
+        let base = dill.attr(b"Unpickler\0")?;
+        let types = Py::import(b"types\0")?;
+        let io = Py::import(b"io\0")?;
+        let reopen = Py::import(b"dill._dill\0")?.attr(b"_create_filehandle\0")?;
+        let binding = Py::tuple(&[&base.attr(b"find_class\0")?, &reopen, &io.attr(b"open\0")?])?;
+        let method = Method::permanent(b"find_class\0", find_class, 1).bind(&binding)?.method()?;
+        let namespace = Py::dict()?;
+        namespace.insert(b"find_class\0", &method)?;
+        let loader = Py::builtin(b"type\0")?.call(&[
+            &Py::string("CellVariableLoader")?, &Py::tuple(&[&base])?, &namespace,
+        ])?;
+        Ok(Self {
+            view: Py::builtin(b"memoryview\0")?,
+            buffer: io.attr(b"BytesIO\0")?, sink: types.attr(b"SimpleNamespace\0")?,
+            write: Method::permanent(b"write\0", write, 8),
+            dump: dill.attr(b"dump\0")?, loader,
+            skip: Py::tuple(&[&io.attr(b"IOBase\0")?, &types.attr(b"ModuleType\0")?,
+                              &Py::import(b"_socket\0")?.attr(b"socket\0")?])?,
+        })
+    }
+
+    pub fn save(&self, value: &Py, limit: usize, reason: &'static str,
+                work: &mut usize) -> std::result::Result<Py, &'static str> {
+        let failure = |()| "dill-save";
+        if value.instance(&self.skip).map_err(failure)? { return Err("unsupported-type"); }
+        let overflow = Py::list().map_err(failure)?;
+        let bytes = self.buffer.call(&[]).map_err(failure)?;
+        let write_one = || -> Result<Py> {
+            let sink = self.sink.call(&[])?;
+            let state = Py::tuple(&[&bytes, &Py::number(limit as i64)?, &overflow, &self.view])?;
+            sink.set(b"write\0", &self.write.bind(&state)?)?;
+            // Use a fixed protocol. Bind user functions to __main__ on load
+            // so changes to other restored variables remain visible.
+            let no = Py::builtin(b"False\0")?;
+            self.dump.call(&[value, &sink, &Py::number(4)?, &no, &Py::number(0)?, &no])?;
+            bytes.invoke(b"getvalue\0", &[])
+        };
+        let outcome = write_one();
+        if outcome.is_err() { python::clear_error(); }
+        let charged = bytes.invoke(b"tell\0", &[]).and_then(|n| n.integer()).map_err(failure)?;
+        *work = work.saturating_sub((charged as usize).saturating_add(1));
+        if overflow.count().map_err(failure)? != 0 { return Err(reason); }
+        outcome.map_err(failure)
+    }
+
+    pub fn load(&self, bytes: &Py) -> Result<Py> {
+        let buffer = self.buffer.call(&[bytes])?;
+        self.loader.call(&[&buffer])?.invoke(b"load\0", &[])
+    }
+}

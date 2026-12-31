@@ -297,10 +297,12 @@ impl Worker {
         }
     }
 
-    fn notify(&self, clients: &mut [Client], record: String) {
+    fn notify(&self, clients: &mut [Client], record: String, ready: bool) {
         let frame = line(record);
         for client in clients {
             if client.following.as_ref().is_some_and(|key| Arc::ptr_eq(key, &self.observers)) {
+                if client.awaiting_recovery && !ready { continue; }
+                client.awaiting_recovery = false;
                 client.until = Instant::now() + STARTUP;
                 let _ = client.peer.reply(frame.clone());
             }
@@ -313,7 +315,7 @@ impl Worker {
             Some(ms) => format!("{} (restart {} of 5 in {} ms)", why, self.attempts + 1, ms),
             None => format!("{} (restart limit reached)", why),
         };
-        self.notify(clients, format!("{{\"recovering\":{}}}", quote(&message)));
+        self.notify(clients, format!("{{\"recovering\":{}}}", quote(&message)), false);
         let Some(&ms) = delay else { return false; };
         self.phase = Phase::Pause(Instant::now() + Duration::from_millis(ms));
         true
@@ -350,7 +352,7 @@ impl Worker {
                     Ok(None) => {
                         // The worker could still take its lease. Leave this
                         // uncertain startup for list and manual reconciliation.
-                        self.notify(clients, String::from("{\"recovering\":\"startup timed out, check list\"}"));
+                        self.notify(clients, String::from("{\"recovering\":\"startup timed out, check list\"}"), false);
                         return false;
                     }
                     Err(e) => return self.failed(clients, &e.to_string()),
@@ -369,7 +371,7 @@ impl Worker {
                         Path::new(&address).file_name() != Path::new(&self.socket).file_name()) {
                     return false;
                 }
-                self.notify(clients, ready);
+                self.notify(clients, ready, true);
                 self.pid = child.pid();
                 self.phase = Phase::Live(child);
                 self.since = now;
@@ -387,7 +389,7 @@ struct Door {
     starting: usize,
 }
 
-enum Response { Text(String), Pending(Launch, Origin) }
+enum Response { Text(String), Pending(Launch, Origin), Recovering(Arc<()>) }
 
 impl Door {
     fn reply(&mut self, input: &[u8]) -> io::Result<Response> {
@@ -421,6 +423,17 @@ impl Door {
                     if let Some(key) = &selection {
                         if saved.recovery_key()? != *key { return Err(io::Error::other("selected project or chat changed")); }
                         args.splice(1..1, [String::from("--select-bind"), key.clone()]);
+                    }
+                    // A resume can race the manager's existing restart. Join
+                    // its exact observer set. Never start or retry a writer.
+                    if request.get("op").and_then(|v| v.text()).as_deref() == Some("attach") && selection.is_none() {
+                        if let Some(worker) = self.workers.iter().find(|w|
+                            w.saved.path == saved.path && !matches!(w.phase, Phase::Live(_))) {
+                            if saved.recovery_key()? != worker.key {
+                                return Err(io::Error::other("session changed during recovery"));
+                            }
+                            return Ok(Response::Recovering(worker.observers.clone()));
+                        }
                     }
                     let socket = saved.socket_name()?;
                     for room in registry::rooms(&self.root)? {
@@ -485,6 +498,7 @@ impl Door {
 struct Client {
     peer: Peer,
     attached: bool,
+    awaiting_recovery: bool,
     issuer: Option<OwnedFd>,
     start: Option<(Launch, Origin)>,
     following: Option<Arc<()>>,
@@ -493,10 +507,10 @@ struct Client {
 }
 
 impl Client {
-    fn watching(&self) -> bool { self.attached && self.sending && !self.peer.wants_write() }
+    fn watching(&self) -> bool { self.attached && self.sending && !self.awaiting_recovery && !self.peer.wants_write() }
 
     fn interest(&self) -> (i32, bool, bool) {
-        if self.watching() { return (self.peer.fd(), true, false); }
+        if self.watching() || self.awaiting_recovery { return (self.peer.fd(), true, false); }
         if let Some((launch, _)) = &self.start { return (launch.process.fd(), true, false); }
         (self.peer.fd(), !self.sending, self.sending)
     }
@@ -516,6 +530,11 @@ impl Client {
                 .and_then(|op| op.text())).as_deref(), Some("attach" | "join"));
             match door.reply(command)? {
                 Response::Text(text) => return Ok(Some(text)),
+                Response::Recovering(observers) => {
+                    self.following = Some(observers);
+                    self.awaiting_recovery = true;
+                    self.sending = true;
+                }
                 Response::Pending(start, origin) => self.start = Some((start, origin)),
             }
         } else if self.peer.read_closed() { return Err(io::Error::other("missing door request")); }
@@ -525,6 +544,7 @@ impl Client {
     fn poll(&mut self, door: &mut Door, active: bool) -> io::Result<bool> {
         if self.watching() { return Ok(!active); }
         let expired = Instant::now() >= self.until;
+        if self.awaiting_recovery { return Ok(!expired && !active); }
         if self.sending && expired { return Ok(false); }
         if !active && !expired { return Ok(true); }
         if !self.sending {
@@ -633,7 +653,8 @@ fn listen(door: &mut Door, endpoint: &Endpoint) -> io::Result<()> {
                     let _ = peer.flush();
                     continue;
                 }
-                clients.push(Client { peer, issuer, attached: false, start: None, following: None, sending: false,
+                clients.push(Client { peer, issuer, attached: false, awaiting_recovery: false, start: None,
+                                      following: None, sending: false,
                                       until: Instant::now() + STARTUP });
             }
         }
