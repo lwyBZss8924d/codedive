@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 
-use crate::{Error, Result, codec};
+use crate::{Error, Result, codec, config::{Endpoint, valid_value}};
 use codedive_json::{Document, Kind, Value};
-use codedive_mcp_policy::reflected;
+use codedive_mcp_policy::{self as policy, reflected};
 pub use codedive_mcp_codec::{INIT, Inventory, Negotiated, output};
 
 pub const READY: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#;
@@ -43,4 +43,66 @@ pub fn message(bytes: &[u8], id: u64, secrets: &[String]) -> Result<Option<Docum
     protect(&doc, secrets)?;
     if codec::frame(doc.root(), Some(id), false, false)?.is_some() { return Ok(None); }
     Ok(Some(doc))
+}
+
+pub fn session_id(value: &[u8], secrets: &[String]) -> Result<String> {
+    if value.is_empty() || value.len() > 4096 || !value.iter().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Protocol);
+    }
+    let id = std::str::from_utf8(value).map_err(|_| Error::Protocol)?;
+    if secrets.iter().any(|s| policy::reflected(id.contains(s), false)) { return Err(Error::Credential); }
+    Ok(id.to_string())
+}
+
+// Check each resolved header before the host looks up the next environment variable.
+pub struct Request<'a> {
+    head: String,
+    secrets: Vec<String>,
+    raw: &'a str,
+    target: &'a str,
+    authority: &'a str,
+    session: Option<&'a str>,
+}
+
+impl<'a> Request<'a> {
+    pub fn new<O>(url: &'a Endpoint<O>, negotiated: Option<&Negotiated>, session: Option<&'a str>,
+        raw: &'a str) -> Self {
+        let mut head = format!("POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n\
+            Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n\
+            Connection: close\r\nContent-Length: {}\r\n", url.target, url.authority, raw.len());
+        if let Some(caps) = negotiated { head.push_str(&format!("MCP-Protocol-Version: {}\r\n", caps.version)); }
+        if let Some(s) = session { head.push_str(&format!("Mcp-Session-Id: {s}\r\n")); }
+        Self { head, secrets: Vec::new(), raw, target: &url.target, authority: &url.authority, session }
+    }
+
+    pub fn header(&mut self, name: &str, value: String, from_env: bool) -> Result<()> {
+        if !valid_value(&value) { return Err(Error::Credential); }
+        let lower = name.to_ascii_lowercase();
+        let sensitive = from_env || ["key", "secret", "token", "auth", "cookie", "password", "credential"]
+            .iter().any(|part| lower.contains(*part));
+        if sensitive && (self.target.contains(&value) || self.authority.contains(&value) ||
+            self.session.is_some_and(|id| id.contains(&value))) { return Err(Error::Credential); }
+        self.head.push_str(&format!("{name}: {value}\r\n"));
+        if sensitive { self.secrets.push(value); }
+        Ok(())
+    }
+
+    pub fn finish(self, token: Option<&str>) -> Result<(Vec<u8>, Vec<String>)> {
+        let Self { mut head, mut secrets, raw, .. } = self;
+        if let Some(s) = token {
+            if !policy::bearer(s.len(), s.bytes().all(|b| b.is_ascii_graphic()), head.contains(s)) {
+                return Err(Error::Credential);
+            }
+            secrets.push(s.to_string());
+            head.push_str("Authorization: Bearer ");
+            head.push_str(s);
+            head.push_str("\r\n");
+        }
+        if !secrets.is_empty() && raw.contains('\\') {
+            protect(&Document::parse(raw).map_err(|_| Error::Usage)?, &secrets)?;
+        } else if secrets.iter().any(|s| policy::reflected(raw.contains(s), false)) { return Err(Error::Credential); }
+        head.push_str("\r\n");
+        head.push_str(raw);
+        Ok((head.into_bytes(), secrets))
+    }
 }

@@ -7,14 +7,18 @@
 //! that supports file locking. Use browser().finish(timeout) or device().poll(timeout)
 //! before get(path). Reopening the same profile and directory reuses the grant.
 //! Endpoints use HTTP/1.1 over system-trusted TLS or explicit loopback HTTP.
-use codedive_json::{Document, Kind, Value, quote};
+use codedive_json::Value;
+pub use oauth_codec::{Error, PkceConfig, Profile, Result, TokenOptions};
+use oauth_codec::{
+    Grant, MAX_HEAD, TokenResponse, ascii, callback_query, decode, form, object, optional,
+    next_interval, profile_binding, query_params, revoked, seconds, text, token_body, token_fields,
+};
 use oauth_pkce::{base64url, challenge};
 use oauth_policy::{
     Redirect, bearer, callback_path, grant_expiry, loopback, needs_refresh, query_bytes, redirect, reusable,
 };
 use oauth_wire::Endpoint;
 pub use oauth_wire::Reply;
-use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,67 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REQUEST: Duration = Duration::from_secs(15);
 const MAX_FILE: u64 = 128 * 1024;
-const MAX_HEAD: usize = 8192;
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-/// Never attach a remote response, callback URL, request body or token to an error.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Configuration, Random, Callback, State, Denied, Expired, Timeout, Transport,
-    InvalidResponse, Storage, Busy, SignInRequired,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Configuration => "Invalid OAuth configuration",
-            Self::Random => "Secure randomness unavailable",
-            Self::Callback => "Invalid sign-in callback",
-            Self::State => "Sign-in state missing or mismatched",
-            Self::Denied => "Sign-in denied",
-            Self::Expired => "Device code expired",
-            Self::Timeout => "Sign-in timed out",
-            Self::Transport => "Account service unavailable",
-            Self::InvalidResponse => "Invalid account service response",
-            Self::Storage => "Cannot access private credential store",
-            Self::Busy => "Credential store busy",
-            Self::SignInRequired => "Please sign in again",
-        })
-    }
-}
-
-impl std::error::Error for Error {}
-
-pub struct Profile<'a> {
-    pub client_id: &'a str,
-    pub scope: &'a str,
-    pub authorization_endpoint: Option<&'a str>,
-    pub device_authorization_endpoint: Option<&'a str>,
-    pub token_endpoint: &'a str,
-    pub resource_origin: &'a str,
-}
-
-pub struct PkceConfig<'a> {
-    pub callback_port: Option<u16>,
-    pub callback_host: &'a str,
-    pub callback_path: &'a str,
-}
-
-impl Default for PkceConfig<'_> {
-    fn default() -> Self {
-        Self { callback_port: None, callback_host: "127.0.0.1", callback_path: "/callback" }
-    }
-}
-
-/// Applied only to the token endpoint, never the authorization URL or the store.
-#[derive(Default)]
-pub struct TokenOptions<'a> {
-    pub json: bool,
-    pub client_secret: Option<&'a str>,
-    pub headers: &'a [(&'a str, &'a str)],
-}
 
 pub struct Client<'a> {
     profile: Profile<'a>,
@@ -101,71 +45,6 @@ fn random() -> Result<[u8; 43]> {
     Ok(base64url(&bytes))
 }
 
-fn ascii(bytes: &[u8]) -> Result<&str> {
-    std::str::from_utf8(bytes).map_err(|_| Error::InvalidResponse)
-}
-
-fn form(fields: &[(&str, &str)]) -> String {
-    let mut out = String::new();
-    for &(key, value) in fields {
-        if !out.is_empty() { out.push('&'); }
-        out.push_str(key);
-        out.push('=');
-        for b in value.bytes() {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                out.push(b as char);
-            } else if b == b' ' {
-                out.push('+');
-            } else {
-                out.push_str(&format!("%{:02X}", b));
-            }
-        }
-    }
-    out
-}
-
-fn decode(value: &str) -> Result<String> {
-    let mut bytes = Vec::new();
-    let mut input = value.bytes();
-    while let Some(b) = input.next() {
-        bytes.push(match b {
-            b'+' => b' ',
-            b'%' => {
-                let mut hex = || input.next().and_then(|c| (c as char).to_digit(16)).ok_or(Error::Callback);
-                (hex()? * 16 + hex()?) as u8
-            }
-            _ => b,
-        });
-    }
-    let text = String::from_utf8(bytes).map_err(|_| Error::Callback)?;
-    if text.chars().any(char::is_control) { return Err(Error::Callback); }
-    Ok(text)
-}
-
-fn object(bytes: &[u8]) -> Result<Document> {
-    let doc = Document::parse_bytes(bytes).map_err(|_| Error::InvalidResponse)?;
-    let root = doc.root();
-    let mut names = std::collections::BTreeSet::new();
-    if root.kind() != Kind::Object || root.members().any(|(name, _)| !names.insert(name)) {
-        return Err(Error::InvalidResponse);
-    }
-    Ok(doc)
-}
-
-fn text(v: Value<'_>, key: &str) -> Result<String> {
-    v.get(key).and_then(Value::text)
-        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
-        .ok_or(Error::InvalidResponse)
-}
-
-fn optional(v: Value<'_>, key: &str) -> Result<Option<String>> {
-    if v.get(key).is_none() { Ok(None) } else { text(v, key).map(Some) }
-}
-
-fn seconds(v: Value<'_>, key: &str) -> Result<u64> {
-    v.get(key).and_then(Value::unsigned).filter(|n| *n > 0).ok_or(Error::InvalidResponse)
-}
-
 fn now() -> Result<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).map_err(|_| Error::Storage)
 }
@@ -177,21 +56,12 @@ fn exchange(endpoint: &Endpoint, fields: &[(&str, &str)], limit: Duration) -> Re
 impl<'a> Client<'a> {
     pub fn new(profile: Profile<'a>, directory: &Path) -> Result<Self> {
         let p = &profile;
-        if p.client_id.trim().is_empty() || p.client_id.chars().any(char::is_control)
-            || p.scope.chars().any(char::is_control)
-            || p.authorization_endpoint.is_none() && p.device_authorization_endpoint.is_none() {
-            return Err(Error::Configuration);
-        }
+        let binding = profile_binding(p)?;
         for url in [p.authorization_endpoint, p.device_authorization_endpoint].into_iter().flatten() {
             if url.contains('?') || Endpoint::parse(url).is_none() { return Err(Error::Configuration); }
         }
         let token = Endpoint::parse(p.token_endpoint).ok_or(Error::Configuration)?;
         let resource = Endpoint::parse(p.resource_origin).ok_or(Error::Configuration)?;
-        if p.resource_origin.split_once("://").ok_or(Error::Configuration)?.1.contains(['/', '?']) {
-            return Err(Error::Configuration);
-        }
-        let binding = [p.client_id, p.token_endpoint, p.resource_origin, p.scope,
-            p.authorization_endpoint.unwrap_or(""), p.device_authorization_endpoint.unwrap_or("")].join("\n");
         let store = Store::open(directory, binding)?;
         Ok(Self { profile, token, resource, store, options: TokenOptions::default() })
     }
@@ -204,14 +74,7 @@ impl<'a> Client<'a> {
     }
 
     fn token_request(&self, fields: &[(&str, &str)], limit: Duration) -> Result<Reply> {
-        let mut params = fields.to_vec();
-        if let Some(secret) = self.options.client_secret { params.push(("client_secret", secret)); }
-        let body = if self.options.json {
-            let pairs = params.iter().map(|(k, v)| format!("{}:{}", quote(k), quote(v)));
-            format!("{{{}}}", pairs.collect::<Vec<_>>().join(","))
-        } else {
-            form(&params)
-        };
+        let body = token_body(&self.options, fields);
         self.token.post_with(&body, self.options.json, self.options.headers, REQUEST.min(limit))
             .map_err(|_| Error::Transport)
     }
@@ -307,24 +170,7 @@ pub struct Browser<'a> {
 }
 
 fn callback(head: &str, authority: &str, route: &str, expected: &str) -> Result<String> {
-    let mut lines = head.split("\r\n");
-    let line = lines.next().ok_or(Error::Callback)?;
-    let path = line.strip_prefix("GET ").and_then(|s| s.strip_suffix(" HTTP/1.1"))
-        .ok_or(Error::Callback)?;
-    let query = path.strip_prefix(route).and_then(|s| s.strip_prefix('?')).ok_or(Error::Callback)?;
-    let mut host = None;
-    for line in lines {
-        if line.is_empty() { break; }
-        let (key, value) = line.split_once(':').ok_or(Error::Callback)?;
-        if key.trim() != key || key.is_empty() || value.contains(['\n', '\r']) {
-            return Err(Error::Callback);
-        }
-        if key.eq_ignore_ascii_case("host") && host.replace(value.trim()).is_some() {
-            return Err(Error::Callback);
-        }
-    }
-    if host != Some(authority) { return Err(Error::Callback); }
-    parse_query(query, expected, true)
+    parse_query(callback_query(head, authority, route)?, expected, true)
 }
 
 fn checked_code(expected: &str, state: &str, error: bool, code: String) -> Result<String> {
@@ -338,11 +184,7 @@ fn checked_code(expected: &str, state: &str, error: bool, code: String) -> Resul
 
 fn parse_query(query: &str, expected: &str, http: bool) -> Result<String> {
     if !query_bytes(query.as_bytes(), http) { return Err(Error::Callback); }
-    let mut params = std::collections::BTreeMap::new();
-    for pair in query.split('&') {
-        let (key, value) = pair.split_once('=').ok_or(Error::Callback)?;
-        if params.insert(decode(key)?, decode(value)?).is_some() { return Err(Error::Callback); }
-    }
+    let mut params = query_params(query)?;
     let state = params.remove("state").unwrap_or_default();
     checked_code(expected, &state, params.contains_key("error"), params.remove("code").unwrap_or_default())
 }
@@ -461,71 +303,31 @@ impl Device<'_> {
                 ("client_id", self.client.profile.client_id),
             ], remaining)?;
             if left().is_zero() { return Err(expired); }
-            if !matches!(reply.status, 200 | 400) { return Err(Error::Denied); }
-            let doc = object(&reply.body)?;
-            let v = doc.root();
-            match optional(v, "error")?.as_deref() {
-                None if reply.status == 200 => return self.client.save_login(&reply, issued),
-                Some("authorization_pending") => {}
-                Some("slow_down") => interval = interval.checked_add(5).ok_or(Error::Expired)?,
-                Some("expired_token") => return Err(Error::Expired),
-                _ => return Err(Error::Denied),
+            match next_interval(reply.status, &reply.body, interval)? {
+                Some(next) => interval = next,
+                None => return self.client.save_login(&reply, issued),
             }
         }
     }
 }
 
-
-// A token never implements Display or Debug. Refresh responses may omit a new
-// refresh token or scope, in which case the previous grant still supplies it.
-struct Grant {
-    access: String,
-    refresh: Option<String>,
-    scope: String,
-    issued: u64,
-    expires: u64,
+fn issue(token: TokenResponse, issued: u64, clock: fn() -> Result<u64>) -> Result<Grant> {
+    if !bearer(token.access.as_bytes()) { return Err(Error::InvalidResponse); }
+    let expires = grant_expiry(issued, token.lifetime, clock()?).ok_or(Error::InvalidResponse)?;
+    Ok(Grant { access: token.access, refresh: token.refresh, scope: token.scope, issued, expires })
 }
 
-fn token_fields(v: Value<'_>) -> Result<(String, Option<String>)> {
-    if v.get("error").is_some() || !text(v, "token_type")?.eq_ignore_ascii_case("Bearer") {
-        return Err(Error::InvalidResponse);
-    }
-    let access = text(v, "access_token")?;
+fn stored(bytes: &[u8], binding: &str) -> Result<Grant> {
+    let doc = object(bytes)?;
+    let v = doc.root();
+    if v.get("profile").and_then(Value::text).as_deref() != Some(binding) { return Err(Error::SignInRequired); }
+    let (access, refresh) = token_fields(v)?;
     if !bearer(access.as_bytes()) { return Err(Error::InvalidResponse); }
-    Ok((access, optional(v, "refresh_token")?))
-}
-
-impl Grant {
-    fn issued(v: Value<'_>, issued: u64, old: Option<String>, scope: &str) -> Result<Self> {
-        let (access, refresh) = token_fields(v)?;
-        let scope = optional(v, "scope")?.unwrap_or_else(|| scope.to_string());
-        let lifetime = if v.get("expires_in").is_none() { 3600 } else { seconds(v, "expires_in")? };
-        let expires = grant_expiry(issued, lifetime, now()?).ok_or(Error::InvalidResponse)?;
-        Ok(Self { access, refresh: refresh.or(old), scope, issued, expires })
-    }
-
-    fn encode(&self, binding: &str) -> String {
-        let refresh = match &self.refresh {
-            Some(value) => format!(r#","refresh_token":{}"#, quote(value)),
-            None => String::new(),
-        };
-        format!(concat!(
-            r#"{{"profile":{},"access_token":{},"token_type":"Bearer","scope":{},"#,
-            r#""issued_at":{},"expires_at":{}{}}}"#
-        ), quote(binding), quote(&self.access), quote(&self.scope), self.issued, self.expires, refresh)
-    }
-
-    fn stored(bytes: &[u8], binding: &str) -> Result<Self> {
-        let doc = object(bytes)?;
-        let v = doc.root();
-        if v.get("profile").and_then(Value::text).as_deref() != Some(binding) { return Err(Error::SignInRequired); }
-        let (access, refresh) = token_fields(v)?;
-        let issued = v.get("issued_at").and_then(Value::unsigned).ok_or(Error::Storage)?;
-        let expires = seconds(v, "expires_at")?;
-        if needs_refresh(issued, expires, 0) { return Err(Error::Storage); }
-        let scope = v.get("scope").and_then(Value::text).ok_or(Error::Storage)?;
-        Ok(Self { access, refresh, scope, issued, expires })
-    }
+    let issued = v.get("issued_at").and_then(Value::unsigned).ok_or(Error::Storage)?;
+    let expires = seconds(v, "expires_at")?;
+    if needs_refresh(issued, expires, 0) { return Err(Error::Storage); }
+    let scope = v.get("scope").and_then(Value::text).ok_or(Error::Storage)?;
+    Ok(Grant { access, refresh, scope, issued, expires })
 }
 
 struct Store {
@@ -620,7 +422,7 @@ impl Store {
         let mut bytes = Vec::new();
         storage(file.take(MAX_FILE + 1).read_to_end(&mut bytes))?;
         if bytes.len() as u64 > MAX_FILE { return Err(Error::Storage); }
-        Grant::stored(&bytes, &self.binding)
+        stored(&bytes, &self.binding)
     }
 
     fn save(&self, grant: &Grant) -> Result<()> {
@@ -649,7 +451,8 @@ impl Client<'_> {
     fn save_login(&self, reply: &Reply, issued: u64) -> Result<()> {
         let doc = object(&reply.body)?;
         let _guard = self.store.lock()?;
-        let grant = Grant::issued(doc.root(), issued, None, self.profile.scope)?;
+        let token = TokenResponse::parse(doc.root(), None, self.profile.scope)?;
+        let grant = issue(token, issued, now)?;
         self.store.save(&grant)
     }
 
@@ -664,16 +467,14 @@ impl Client<'_> {
             ("grant_type", "refresh_token"), ("refresh_token", refresh),
             ("client_id", self.profile.client_id),
         ], REQUEST)?;
-        let invalid_grant = reply.status == 400 && object(&reply.body).is_ok_and(|d| {
-            d.root().get("error").and_then(Value::text).as_deref() == Some("invalid_grant")
-        });
-        if reply.status == 401 || invalid_grant {
+        if revoked(reply.status, &reply.body) {
             self.store.revoke()?;
             return Err(Error::SignInRequired);
         }
         if reply.status != 200 { return Err(Error::Transport); }
         let doc = object(&reply.body)?;
-        let grant = Grant::issued(doc.root(), at, old.refresh, &old.scope)?;
+        let token = TokenResponse::parse(doc.root(), old.refresh, &old.scope)?;
+        let grant = issue(token, at, now)?;
         self.store.save(&grant)?;
         Ok(grant)
     }
@@ -1229,8 +1030,20 @@ mod tests {
         let data = issued(&secret(), &secret());
         for bad in [data.replace("Bearer", "MAC"), data.replace("3600", "0"),
             data.replace("3600", "18446744073709551615"), issued("a\nb", "c")] {
-            assert!(object(bad.as_bytes()).and_then(|doc| Grant::issued(doc.root(), now()?, None, "")).is_err());
+            assert!(object(bad.as_bytes()).and_then(|doc| {
+                issue(TokenResponse::parse(doc.root(), None, "")?, 1, || Ok(1))
+            }).is_err());
         }
+    }
+
+    #[test]
+    fn response_expiry_is_checked_at_issue_time() {
+        let doc = object(br#"{"access_token":"fixture","token_type":"Bearer","expires_in":5}"#).unwrap();
+        let parse = || TokenResponse::parse(doc.root(), Some("old".to_string()), "read").unwrap();
+        let grant = issue(parse(), 100, || Ok(104)).unwrap();
+        assert_eq!(grant.refresh.as_deref(), Some("old"));
+        assert_eq!(grant.scope, "read");
+        assert!(matches!(issue(parse(), 100, || Ok(105)), Err(Error::InvalidResponse)));
     }
 
     #[test]

@@ -2,39 +2,18 @@
 
 //! User-only stdio MCP. A host executable must call codedive_sys::monitor_entry
 //! before parsing its own arguments.
-mod registry;
-mod protocol;
+mod store;
 mod transport;
 
-use codedive_json::{Document, Kind, Value};
-use codedive_mcp_codec::{self as codec, object};
+use codedive_json::{Document, Value};
+use codedive_mcp_codec::{Input, arguments};
+use codedive_mcp_core::protocol;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, Duration};
 use transport::Session;
-pub use registry::{Registry, Server, Summary, STARTUP_MS, CALL_MS};
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-// Never copy server-controlled diagnostics, arguments or environment values into errors.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Error {
-    Usage, Name, Config, SettingsIo, Busy, NotFound, Exists, Disabled, MissingEnv,
-    Launch, StartupTimeout, CallTimeout, Transport, Exited, Protocol, Unsupported,
-    Limit, ToolNotFound, ToolFailed, Rpc(i64), Cleanup,
-}
-
-impl From<codec::Error> for Error {
-    fn from(error: codec::Error) -> Self {
-        match error {
-            codec::Error::Protocol => Error::Protocol,
-            codec::Error::Unsupported => Error::Unsupported,
-            codec::Error::Rpc(code) => Error::Rpc(code),
-            codec::Error::Limit => Error::Limit,
-            codec::Error::ToolFailed => Error::ToolFailed,
-        }
-    }
-}
+pub use codedive_mcp_core::{Error, Result, registry::{Server, Summary, STARTUP_MS, CALL_MS}};
+pub use store::Registry;
 
 /// One independent connection pool per chat. No process-wide call lock.
 pub struct McpManager {
@@ -91,13 +70,8 @@ impl McpManager {
     }
 
     fn invoke(&mut self, server: &str, tool: &str, args: Option<Value<'_>>) -> Result<String> {
-        if tool.trim().is_empty() { return Err(Error::Usage); }
-        let input = match args {
-            None => "{}",
-            Some(v) if v.kind() == Kind::Null => "{}",
-            Some(v) => { object(v).map_err(|_| Error::Usage)?; v.raw() }
-        };
-        self.run(server, Some((tool, input)))
+        let raw = arguments(tool, args).ok_or(Error::Usage)?;
+        self.run(server, Some((tool, raw)))
     }
 
     /// A direct tool receives a named object. A cell may alternatively pass positional arguments.
@@ -112,21 +86,11 @@ impl McpManager {
     fn dispatch(&mut self, function: &str, input: &str, positional: bool) -> Result<String> {
         if input.len() > protocol::FRAME_LIMIT { return Err(Error::Limit); }
         let doc = Document::parse(input).map_err(|_| Error::Usage)?;
-        let value = doc.root();
-        let list = match function {
-            "mcp.list_tools" => true,
-            "mcp.call_tool" => false,
-            _ => return Err(Error::Usage),
-        };
-        let indexed = positional && value.kind() == Kind::Array;
-        if indexed {
-            if (list && value.len() != 1) || (!list && !(2..=3).contains(&value.len())) { return Err(Error::Usage); }
-        } else { object(value).map_err(|_| Error::Usage)?; }
-        let arg = |key, n| if indexed { value.at(n) } else { value.get(key) };
-        let server = arg("server", 0).and_then(|v| v.text()).ok_or(Error::Usage)?;
-        if list { return self.list_tools(&server); }
-        let name = arg("tool", 1).and_then(|v| v.text()).ok_or(Error::Usage)?;
-        self.invoke(&server, &name, arg("arguments", 2))
+        let params = Input::parse(function, doc.root(), positional, false).ok_or(Error::Usage)?;
+        let server = params.arg("server", 0).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        if function == "mcp.list_tools" { return self.list_tools(&server); }
+        let name = params.arg("tool", 1).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        self.invoke(&server, &name, params.arg("arguments", 2))
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
