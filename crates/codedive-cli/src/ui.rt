@@ -360,16 +360,21 @@ impl Ui {
         self.dirty = true;
     }
 
+    fn attached(&self, doc: &Document) -> io::Result<codedive_session::Saved> {
+        let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+        let socket = string(doc.root(), "socket").ok_or_else(bad)?;
+        let channel = Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+        codedive_session::Saved::attached(&self.root, &id, channel)
+    }
+
     fn connect(&mut self, doc: &Document, replacement: bool) -> io::Result<Link> {
         let link = Link::from_record(&self.root, doc)?;
         if replacement {
-            let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
-            let socket = string(doc.root(), "socket").ok_or_else(bad)?;
-            let channel = Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+            let saved = self.attached(doc)?;
             // Drop all old acknowledgements and cursors. A fresh snapshot
             // reconstructs the saved prefix and starts a new event sequence.
             self.lost(String::from("session restarted"));
-            self.saved = Some(codedive_session::Saved::attached(&self.root, &id, channel)?);
+            self.saved = Some(saved);
             self.through = None;
             self.sequence = None;
             self.view.ready = false;
@@ -750,8 +755,17 @@ impl Ui {
         let task = self.switching.take().ok_or_else(bad)?;
         self.switch_sent = false;
         let link = Link::from_record(&self.root, doc)?;
+        self.enter_fresh(doc, task)?;
+        Ok(link)
+    }
+
+    fn enter_fresh(&mut self, doc: &Document, task: commands::New) -> io::Result<()> {
+        // Validate the new journal before discarding the old view. The
+        // first snapshot supplies its committed boundary, as on reconnect.
+        let saved = self.attached(doc)?;
         let route = self.route.take();
         *self = Ui::new(self.root.clone(), self.report);
+        self.saved = Some(saved);
         self.route = route;
         self.draft = Editor::with_text(task.prompt.unwrap_or_default());
         // Name the new chat before admitting its optional prompt. If that
@@ -759,7 +773,7 @@ impl Ui {
         if let Some(name) = task.name {
             self.inspect("name", &name, Reply::NewName);
         } else if !self.draft.text().is_empty() { self.prompt(Lane::Steering); }
-        Ok(link)
+        Ok(())
     }
 
     fn prompt(&mut self, lane: Lane) {
@@ -1251,6 +1265,54 @@ mod tests {
         assert_eq!(frame.get("turn").and_then(Value::unsigned), Some(12));
         assert_eq!(string(frame, "expectedText").as_deref(), Some("after"));
         assert_eq!(frame.get("mutation").unwrap().raw(), r#"{"type":"delete"}"#);
+    }
+
+    #[test]
+    fn fresh_snapshot_restores_the_first_turn_when_the_next_start_was_lost() -> io::Result<()> {
+        use std::fs::{self, DirBuilder};
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!("cd-fresh-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let check = || -> io::Result<()> {
+            let sessions = root.join("sessions");
+            DirBuilder::new().mode(0o700).create(&sessions)?;
+            let path = sessions.join("fresh.jsonl");
+            let channel = format!("chat-{}.sock", codedive_session::checksum("fresh.jsonl"));
+            let doc = Document::parse(&format!(r#"{{"activeSessionId":"fresh","socket":"{channel}"}}"#)).unwrap();
+            let header = "{\"type\":\"session\",\"version\":3,\"id\":\"fresh\",\"cwd\":\"/project\"}\n";
+            for command in ["/new", "/clear"] {
+                fs::write(&path, header)?;
+                let mut ui = running();
+                ui.root = root.clone();
+                ui.command(commands::parse(command).unwrap());
+                let task = ui.switching.take().unwrap();
+                ui.enter_fresh(&doc, task)?;
+                event(&mut ui, &format!(r#"{{"type":"snapshot","seq":1,"state":"idle","id":"fresh","beforeTurn":{}}}"#, header.len()));
+                event(&mut ui, r#"{"type":"start","seq":2,"turn":1,"prompt":"first prompt"}"#);
+                event(&mut ui, r#"{"type":"delta","seq":3,"turn":1,"text":"first answer"}"#);
+                event(&mut ui, r#"{"type":"done","seq":4,"turn":1}"#);
+                let history = format!("{header}{}", concat!(
+                    "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n",
+                    "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"first answer\"}],\"stopReason\":\"stop\"}}\n"));
+                fs::write(&path, format!("{history}{}", "{\"type\":\"message\",\"id\":\"c\",\"parentId\":\"b\",\"message\":{\"role\":\"user\",\"content\":\"second prompt\"}}\n"))?;
+                // Skip the second start. The durable log already includes
+                // the current prompt, which must come from the snapshot only.
+                let next = format!(concat!(r#"{{"type":"snapshot","seq":7,"turn":2,"id":"fresh","state":"running","#,
+                    r#""beforeTurn":{},"prompt":"second prompt","text":"second answer"}}"#), history.len());
+                event(&mut ui, &next);
+                event(&mut ui, &next);
+                let (rows, _, _) = ui.view.scroll.visible(80, 24);
+                let text = rows.join("\n");
+                for expected in ["first prompt", "first answer", "second prompt", "second answer"] {
+                    assert_eq!(text.matches(expected).count(), 1, "{command} lost or duplicated {expected}");
+                }
+                assert!(!text.contains("held"));
+            }
+            Ok(())
+        };
+        let result = check();
+        fs::remove_dir_all(&root)?;
+        result
     }
 
     #[test]
