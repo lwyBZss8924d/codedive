@@ -13,7 +13,7 @@ Every row is open until the corresponding executable check has passed with a pin
 | Recursive calls | Spawn, enforce depth and spending limits, collect once, cancel descendants | Open |
 | Daemon | Detach mid-job, reattach after supervisor restart and verify one completion | [Two displays](../crates/codedive-cli/probe/attach.ts) and [50 joins](../crates/codedive-cli/probe/attach-many.ts) cover detach, live recovery, drafts and cancellation. Automatic manager and worker restart remain open. |
 | Interactive commands | Compare slash spellings and visible panels. Confirm shell inclusion, exclusion, cancellation and reconnection. | [Command probe](../crates/codedive-cli/probe/slash-pty.ts), [shell probe](../crates/codedive-cli/probe/bang-pty.ts) and [live-job replay](../crates/codedive-cli/probe/reconnect.ts) cover a subset. Other menu actions and multi-agent usage remain open. |
-| Multi-session concurrency | Isolate state, test fairness, measure successful throughput | Open |
+| Multi-session concurrency | Isolate state, test fairness, measure successful throughput | [Picker](../crates/codedive-cli/probe/list-pty.ts), [project identity](../crates/codedive-cli/probe/choose.ts) and [four-client switching](../crates/codedive-cli/probe/switch.ts) cover discovery, preview and selection. Matched timing and scheduling fairness remain open. |
 | Context | Compact a long session and verify references and usage across turns | Open |
 | Fully Rattle delivery | Verify dependency inventory, install from clean source and run offline | Open |
 | Client speed | Compare cold start, TUI, switch, reconnect and throughput with matched hardware | Unmeasured |
