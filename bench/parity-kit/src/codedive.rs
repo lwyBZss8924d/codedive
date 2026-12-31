@@ -30,8 +30,59 @@ fn binary() -> PathBuf {
     path.map(|p| std::path::absolute(&p).unwrap_or(p)).unwrap_or_else(|| "codedive".into())
 }
 
+// Fixture capabilities are selected for the entire run. A trial name or
+// expected answer never changes tool permissions or interpreter choice.
+fn configure(mut settings: Value, python: Option<&str>, library: Option<&str>,
+             shell: bool, edit: bool, children: bool) -> Result<Value, &'static str> {
+    if !settings.is_object() || settings.get("tools").is_some_and(|tools| !tools.is_object()) {
+        return Err("expected object settings and tool policy");
+    }
+    match (python, library) {
+        (None, None) => {}
+        (Some(exe), Some(dir)) if Path::new(exe).is_absolute() && Path::new(dir).is_absolute()
+                && !dir.contains(':') && settings.get("cell").is_none() => {
+            settings["cell"] = json!({"python": exe, "library": dir});
+        }
+        _ => return Err("supply absolute CODEDIVE_KIT_PYTHON and CODEDIVE_KIT_LIBRARY together, without a second cell configuration"),
+    }
+    for (enable, name) in [(shell, "allowShell"), (edit, "allowEdit"), (children, "allowSubagents")] {
+        if enable {
+            if settings["tools"].get(name).is_some() { return Err("conflicting tool policy in fixture"); }
+            settings["tools"][name] = json!(true);
+        }
+    }
+    Ok(settings)
+}
+
+fn fixture_path(name: &'static str) -> Result<Option<String>, &'static str> {
+    // The original OsString can contain private host paths. Discard
+    // it here so no diagnostic can format its rejected bytes.
+    std::env::var_os(name).map(|value| value.into_string().map_err(|_| name)).transpose()
+}
+
+fn fixture_settings(settings: Value) -> Result<Value, &'static str> {
+    configure(settings, fixture_path("CODEDIVE_KIT_PYTHON")?.as_deref(),
+        fixture_path("CODEDIVE_KIT_LIBRARY")?.as_deref(),
+        std::env::var("CODEDIVE_KIT_SHELL").as_deref() == Ok("1"),
+        std::env::var("CODEDIVE_KIT_EDIT").as_deref() == Ok("1"),
+        std::env::var("CODEDIVE_KIT_CHILDREN").as_deref() == Ok("1"))
+}
+
+fn cell_process(words: &[std::borrow::Cow<'_, str>], python: Option<&str>) -> bool {
+    let Some(exe) = python else { return false; };
+    Path::new(exe).is_absolute() && words.len() >= 6 &&
+        words.iter().take(6).map(|word| word.as_ref()).eq([exe, "-P", "-s", "-B", "-X", "codedive-cell=3"])
+}
+
 impl Product {
     pub fn new(name: &str, provider: &str, settings: Value) -> Self {
+        // The shared constructor returns Self. Invalid run inputs are a
+        // CLI usage error before installation, never a product verdict.
+        let settings = fixture_settings(settings).unwrap_or_else(|reason| {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "parity-kit: invalid Codedive fixture configuration: {reason}");
+            std::process::exit(2)
+        });
         let models = ["fake-1", "fake-2"].map(|id| json!({
             "provider": "parity", "id": id, "contextWindow": 200_000, "maxTokens": 8000
         }));
@@ -110,7 +161,9 @@ impl Product {
         self.chat(&["--resume", session])
     }
 
-    pub fn attach(&self, session: &str) -> Result<Term, String> { self.resume(session) }
+    pub fn attach(&self, session: &str) -> Result<Term, String> {
+        Term::spawn(self.command(&["attach", session]))
+    }
 
     pub fn prompt(&self, text: &str) -> String {
         text.to_owned()
@@ -120,12 +173,62 @@ impl Product {
         term.send(STOP);
     }
 
-    // The saved roster from `agents` cannot establish that a session is live.
+    // The public CLI can start a door when listing. Observe the existing listener only.
     pub fn list(&self) -> Vec<Value> {
-        let Ok(output) = self.run(&["list", "--json"], None) else { return vec![]; };
-        if !output.status.success() { return vec![]; }
-        let list: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-        list.as_array().or(list["sessions"].as_array()).cloned().unwrap_or_default()
+        #[cfg(target_os = "linux")]
+        return self.live_list().unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        Vec::new()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn live_list(&self) -> Option<Vec<Value>> {
+        use std::io::{ErrorKind, Read, Write};
+        use std::time::Duration;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut socket, pid) = existing_door(&self.socket())?;
+        let request = format!("{}\n", json!({"op": "list", "cwd": self.project.to_str()?}));
+        let mut pending = request.as_bytes();
+        let mut reply = Vec::new();
+        let mut buffer = [0; 8192];
+        while Instant::now() < deadline {
+            if !pending.is_empty() {
+                match socket.write(pending) {
+                    Ok(n) if n != 0 => {
+                        pending = &pending[n..];
+                        continue;
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                    _ => return None,
+                }
+            } else {
+                match socket.read(&mut buffer) {
+                    Ok(0) => return None,
+                    Ok(n) => {
+                        let newline = buffer[..n].iter().position(|&byte| byte == b'\n');
+                        let record = &buffer[..newline.map_or(n, |end| end + 1)];
+                        if reply.len() + record.len() > 128 * 1024 {
+                            return None;
+                        }
+                        reply.extend_from_slice(record);
+                        if newline.is_some() {
+                            let response: Value = serde_json::from_slice(&reply).ok()?;
+                            if response["type"] == "error" || response.get("error").is_some() ||
+                                response["pid"].as_i64() != Some(i64::from(pid)) {
+                                return None;
+                            }
+                            return response["sessions"].as_array().cloned();
+                        }
+                        continue;
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                    Err(_) => return None,
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
     }
 
     pub fn stop(&self, session: &str) -> Result<Output, String> { self.run(&["stop", session], None) }
@@ -147,6 +250,64 @@ impl Product {
         files.sort_by_key(|p| (p.metadata().and_then(|m| m.modified()).ok(), p.clone()));
         files
     }
+}
+
+#[cfg(target_os = "linux")]
+fn existing_door(path: &Path) -> Option<(std::os::unix::net::UnixStream, i32)> {
+    use nix::libc;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
+
+    // Linux sockaddr_un has a zero pathname terminator. Mirror the product's
+    // proc-fd spelling for long paths and keep that directory open during connect.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let (directory, short_path);
+    let bytes = if path.as_os_str().len() < address.sun_path.len() {
+        path.as_os_str().as_bytes()
+    } else {
+        directory = std::fs::File::open(path.parent()?).ok()?;
+        short_path = format!("/proc/self/fd/{}/{}", directory.as_raw_fd(), path.file_name()?.to_str()?);
+        short_path.as_bytes()
+    };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return None;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, &byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = byte as libc::c_char;
+    }
+
+    // Connect must also be nonblocking in case the listener's queue is full.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
+    if raw < 0 {
+        return None;
+    }
+    // Transfer the new descriptor immediately so all early returns close it.
+    let socket = unsafe { UnixStream::from_raw_fd(raw) };
+    let connected = unsafe {
+        libc::connect(socket.as_raw_fd(), (&address as *const libc::sockaddr_un).cast(),
+                      std::mem::size_of_val(&address) as libc::socklen_t)
+    };
+    if connected != 0 {
+        return None;
+    }
+
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let expected = std::mem::size_of_val(&peer) as libc::socklen_t;
+    let mut length = expected;
+    let read = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+                         (&mut peer as *mut libc::ucred).cast(), &mut length)
+    };
+    if read != 0 || length != expected || peer.pid <= 1 || peer.uid != unsafe { libc::geteuid() } {
+        return None;
+    }
+    // Role classification already requires the PID to belong to this kit.
+    if process(peer.pid)?.role != Role::Door {
+        return None;
+    }
+    Some((socket, peer.pid))
 }
 
 impl Drop for Product {
@@ -234,7 +395,11 @@ pub fn open_saved(term: &mut Term, name: &str, last_line: &str) -> Result<Instan
 }
 
 pub fn role(words: &[std::borrow::Cow<'_, str>]) -> Role {
-    if words.iter().any(|w| w == "rlm.repl") { return Role::Python; }
+    if words.is_empty() { return Role::Other; }
+    if cell_process(words, std::env::var("CODEDIVE_KIT_PYTHON").ok().as_deref()) ||
+        (words.get(1).map(|s| s.as_ref()) == Some("-m") && words.get(2).map(|s| s.as_ref()) == Some("rlm.repl")) {
+        return Role::Python;
+    }
     if Path::new(&*words[0]).file_name() != binary().file_name() { return Role::Other; }
     let arg = |n: usize| words.get(n).map(|s| s.as_ref());
     match arg(if arg(1) == Some("--socket") { 3 } else { 1 }) {
@@ -243,7 +408,7 @@ pub fn role(words: &[std::borrow::Cow<'_, str>]) -> Role {
         // A relay or batch worker owns one request, never the durable session.
         Some("--codedive-worker") if arg(5) == Some("session") => Role::Session,
         Some("worker") => Role::Session,
-        Some("ui" | "attach" | "-p") => Role::Ui,
+        Some("ui" | "__screen" | "attach" | "-p") => Role::Ui,
         _ => Role::Other,
     }
 }
@@ -284,6 +449,47 @@ mod tests {
 
 
     #[test]
+    fn children_require_a_separate_grant_and_respect_fixture_policy() {
+        let original = json!({"tools":{"allowEdit":false}});
+        let active = configure(original.clone(), None, None, false, false, true).unwrap();
+        assert_eq!(active, json!({"tools":{"allowEdit":false, "allowSubagents":true}}));
+        assert_eq!(configure(original.clone(), None, None, false, false, false).unwrap(), original);
+        for grant in [false, true] {
+            let preset = json!({"tools":{"allowSubagents":grant}});
+            assert!(configure(preset, None, None, false, false, true).is_err());
+        }
+    }
+
+    #[test]
+    fn cell_and_host_tools_require_separate_explicit_inputs() {
+        let original = json!({"other": 9});
+        assert_eq!(configure(original.clone(), None, None, false, false, false).unwrap(), original);
+        let configured = configure(original, Some("/opt/cpython"), Some("/opt/cell"), true, false, false).unwrap();
+        assert_eq!(configured, json!({"other": 9, "cell": {"python": "/opt/cpython", "library": "/opt/cell"},
+                                     "tools": {"allowShell": true}}));
+        assert!(configure(json!({}), Some("/python"), None, false, false, false).is_err());
+        assert!(configure(json!({}), None, Some("/lib"), false, false, false).is_err());
+        assert!(configure(json!({}), Some("python"), Some("/lib"), false, false, false).is_err());
+        assert!(configure(json!({}), Some("/python"), Some("/dir:."), false, false, false).is_err());
+        assert!(configure(json!({"tools":{"allowEdit":false}}), None, None, false, true, false).is_err());
+        assert!(configure(configured, Some("/python"), Some("/dir"), false, false, false).is_err());
+    }
+
+    #[test]
+    fn native_cell_marker_requires_the_configured_interpreter_and_argv_prefix() {
+        let matches = |args: &str, exe: Option<&str>| {
+            let words = args.split_whitespace().map(std::borrow::Cow::Borrowed).collect::<Vec<_>>();
+            cell_process(&words, exe)
+        };
+        let args = "/python -P -s -B -X codedive-cell=3 -X codedive-bash=1";
+        assert!(matches(args, Some("/python")));
+        assert!(!matches(args, None));
+        assert!(!matches(args, Some("/other")));
+        assert!(!matches("/python -c echo -X codedive-cell=3", Some("/python")));
+        assert!(!matches("/python -P -s -B -X codedive-cell=30", Some("/python")));
+    }
+
+    #[test]
     fn id_only_client_fails_a_path_resume() {
         use std::os::unix::fs::PermissionsExt;
         let mut p = Product::new("path", "http://127.0.0.1:1/v1", json!({}));
@@ -310,6 +516,9 @@ esac
             role(&words)
         };
         assert_eq!(classify("--socket path ui state"), Role::Ui);
+        assert_eq!(classify("__screen state"), Role::Ui);
+        assert_eq!(classify("--socket path attach live42"), Role::Ui);
+        assert_eq!(classify("--socket path attach rlm.repl"), Role::Ui);
         assert_eq!(classify("--socket path serve state --local 42"), Role::Door);
         assert_eq!(classify("--codedive-worker 1 2 3 serve state"), Role::Door);
         for worker in ["relay", "batch"] {
@@ -317,6 +526,100 @@ esac
         }
         assert_eq!(classify("worker state"), Role::Session);
         assert_eq!(classify("-m rlm.repl"), Role::Python);
+    }
+
+    #[test]
+    fn listing_never_launches_a_replacement_and_attach_forwards_the_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = Product::new("passive", "http://127.0.0.1:1/v1", json!({}));
+        p.binary = p.root.join("client");
+        std::fs::write(&p.binary, r#"#!/bin/sh
+printf '%s\n' "$3" >> "$HOME"/invocations
+test "$#" = 4 && test "$1" = --socket && test "$2" = "$HOME"/door.sock &&
+    test "$3" = attach && test "$4" = live42
+"#).unwrap();
+        std::fs::set_permissions(&p.binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let invocations = p.root.join("invocations");
+        assert!(p.list().is_empty() && !invocations.exists());
+        assert!(p.attach("live42").unwrap().exit(3.0).unwrap().success());
+        assert_eq!(std::fs::read_to_string(invocations).unwrap(), "attach\n");
+    }
+
+    #[test]
+    fn invalid_interpreter_inputs_fail_before_installation() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        // Run the actual infallible fixture constructor in an isolated
+        // test process. Never change the parent test suite's environment.
+        if std::env::args().nth(1).as_deref() == Some("fixture-path") {
+            let _product = Product::new("invalid", "http://127.0.0.1:1/v1", json!({}));
+            return;
+        }
+        for variable in ["CODEDIVE_KIT_PYTHON", "CODEDIVE_KIT_LIBRARY"] {
+            for malformed in [true, false] {
+                let path = if malformed {
+                    OsString::from_vec(b"/fixture-canary-\xff".to_vec())
+                } else { OsString::from("/fixture-canary") };
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["fixture-path", "--exact", "prime::tests::invalid_interpreter_inputs_fail_before_installation"])
+                    .env_remove("CODEDIVE_KIT_PYTHON").env_remove("CODEDIVE_KIT_LIBRARY")
+                    .env(variable, path).env("CODEDIVE_BIN", "/no-client-in-this-test")
+                    .output().unwrap();
+                let diagnostic = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(2));
+                assert!(diagnostic.contains(variable));
+                assert!(!diagnostic.contains("fixture-canary") && !diagnostic.contains("panicked"));
+                assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-canary"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_list_reply_cannot_supply_a_live_session() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::{net::UnixListener, process::CommandExt};
+        use std::time::Duration;
+
+        if std::env::args().nth(1).as_deref() == Some("serve") {
+            let listener = UnixListener::bind("door.sock").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            for failed in [false, true] {
+                let end = Instant::now() + Duration::from_secs(5);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((peer, _)) => break peer,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                            std::thread::sleep(Duration::from_millis(2)),
+                        Err(e) => panic!("fixture accept failed: {e}"),
+                    }
+                };
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut request = String::new();
+                BufReader::new(&socket).read_line(&mut request).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&request).unwrap()["op"], "list");
+                let mut reply = json!({"pid": std::process::id(), "sessions": [{"activeSessionId": "live-test"}]});
+                if failed {
+                    reply["type"] = json!("error");
+                    reply["message"] = json!("failed");
+                }
+                writeln!(socket, "{reply}").unwrap();
+            }
+            return;
+        }
+        let product = Product::new("failed-list", "http://127.0.0.1:1/v1", json!({}));
+        let mut peer = Command::new(std::env::current_exe().unwrap()).arg0(binary())
+            .args(["serve", "--exact", "prime::tests::failed_list_reply_cannot_supply_a_live_session"])
+            .current_dir(&product.root).stdout(Stdio::null()).spawn().unwrap();
+        let ready = until(3.0, || product.socket().exists());
+        let listed = product.list();
+        let failed = product.list();
+        let status = peer.wait().unwrap();
+        let _ = std::fs::remove_file(product.socket());
+        assert!(ready && status.success());
+        assert_eq!(listed, vec![json!({"activeSessionId": "live-test"})]);
+        assert!(failed.is_empty(), "an explicit error reported a live session");
     }
 
     #[test]

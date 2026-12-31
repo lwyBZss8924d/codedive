@@ -604,7 +604,7 @@ impl Ui {
             Some("info") if sequence.is_none() => self.info(event)?,
             Some("shell_started") if sequence.is_none() && self.take_reply(Reply::Shell) => {
                 self.clear_pending();
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.view.notice.clear();
             }
             Some("shell_stopping") if turn == self.turn => {
@@ -627,7 +627,7 @@ impl Ui {
             Some("queue_update") => self.set_queue(event)?,
             Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Prompt) => {
                 self.clear_pending();
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.view.menu.clear();
                 self.view.notice.clear();
             }
@@ -796,7 +796,7 @@ impl Ui {
         }
         if !matches!(reply, Some(Reply::Info(key)) if key == name) { return Err(bad()); }
         self.clear_pending();
-        self.draft.acknowledge();
+        self.acknowledge_draft();
         self.view.menu.clear();
         match name.as_str() {
             "copy" => {
@@ -827,7 +827,7 @@ impl Ui {
         match command {
             Quit => self.quit = true,
             Sessions(query) => {
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.picker.show(query);
             }
             Invalid(error) => {
@@ -835,11 +835,11 @@ impl Ui {
                 self.keys.clear();
             }
             Notice(text) => {
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.view.notice = text;
             }
             Panel(title, body) => {
-                self.draft.acknowledge();
+                self.acknowledge_draft();
                 self.panel(title, body);
             }
             Remote(name, argument) => self.inspect(name, &argument, Reply::Info(name)),
@@ -939,6 +939,28 @@ impl Ui {
         else { self.refused(why); }
     }
 
+    fn acknowledge_draft(&mut self) {
+        self.draft.acknowledge();
+        // Never replay buffered keystrokes against an older unsent draft.
+        if self.keys.is_empty() {
+            if let Some(old) = self.draft_key.as_ref().and_then(|key| self.parked.remove(key)) {
+                self.draft = old;
+            }
+        }
+    }
+
+    fn select_draft(&mut self, key: &str, submitting: bool) -> io::Result<Editor> {
+        // Take the editor just parked by close_preview before saving the
+        // terminal draft. Both can belong to the same stopped worker.
+        let preview = if submitting { Some(self.parked.remove(key).ok_or_else(bad)?) } else { None };
+        if !self.draft.text().is_empty() {
+            if let Some(key) = self.draft_key.take() {
+                self.parked.insert(key, std::mem::take(&mut self.draft));
+            }
+        }
+        Ok(preview.unwrap_or_else(|| self.parked.remove(key).unwrap_or_default()))
+    }
+
     fn selected(&mut self, doc: &Document) -> io::Result<Link> {
         let choice = self.selecting.as_ref().ok_or_else(bad)?;
         let saved = &choice.row.item.saved;
@@ -950,19 +972,18 @@ impl Ui {
            choice.row.pid.is_some_and(|expected| expected != pid) { return Err(bad()); }
         let confirmed = codedive_session::Saved::attached(&self.root, &id, &saved.socket_name()?)?;
         if confirmed.recovery_key()? != choice.key { return Err(bad()); }
+        if choice.lane.is_some() && !self.reading.as_ref().is_some_and(|preview|
+            preview.identity.as_ref() == Some(&choice.key) && !preview.draft.text().trim().is_empty()
+        ) { return Err(bad()); }
         let link = Link::from_record(&self.root, doc)?;
         let choice = self.selecting.take().unwrap();
         self.close_preview();
-        if !self.draft.text().is_empty() {
-            if let Some(key) = self.draft_key.take() {
-                self.parked.insert(key, std::mem::take(&mut self.draft));
-            }
-        }
+        let draft = self.select_draft(&choice.key, choice.lane.is_some())?;
         let mut next = Ui::new(self.root.clone(), self.report);
         next.route = self.route.take();
         next.current = Some((id, pid));
         next.saved = Some(confirmed);
-        next.draft = self.parked.remove(&choice.key).unwrap_or_default();
+        next.draft = draft;
         next.draft_key = Some(choice.key);
         next.parked = std::mem::take(&mut self.parked);
         *self = next;
@@ -1405,6 +1426,68 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn same_chat_resume_sends_only_the_preview_and_restores_unsent_text_on_ack() {
+        for (lane, behavior, receipt) in [
+            (Lane::Steering, "steer", r#"{"type":"accepted","turn":13}"#),
+            (Lane::FollowUp, "followUp", r#"{"type":"queued","turn":13}"#),
+        ] {
+            let mut ui = running();
+            ui.draft_key = Some("same".into());
+            ui.draft = Editor::with_text("!old unsent draft".into());
+            ui.draft.apply(Home);
+            // close_preview just parked the submitted editor for this same chat.
+            ui.parked.insert("same".into(), Editor::with_text("new preview prompt".into()));
+            ui.draft = ui.select_draft("same", true).unwrap();
+            ui.draft_key = Some("same".into());
+            ui.submit(lane);
+            let req = sent(&mut ui);
+            assert_eq!(string(req.root(), "type").as_deref(), Some("prompt"));
+            assert_eq!(string(req.root(), "text").as_deref(), Some("new preview prompt"));
+            assert_eq!(string(req.root(), "streamingBehavior").as_deref(), Some(behavior));
+            event(&mut ui, receipt);
+            assert!(ui.pending.is_none());
+            assert_eq!(ui.draft.text(), "!old unsent draft");
+            assert_eq!(ui.draft.cursor_byte(), 0);
+        }
+    }
+
+    #[test]
+    fn refused_preview_stays_editable_and_missing_preview_never_falls_back() {
+        let mut ui = running();
+        ui.draft_key = Some("same".into());
+        ui.draft = Editor::with_text("old unsent draft".into());
+        assert!(ui.select_draft("same", true).is_err());
+        assert_eq!(ui.draft.text(), "old unsent draft");
+        ui.parked.insert("same".into(), Editor::with_text("!echo preview".into()));
+        ui.draft = ui.select_draft("same", true).unwrap();
+        ui.draft_key = Some("same".into());
+        ui.submit(Lane::Steering);
+        assert_eq!(string(sent(&mut ui).root(), "command").as_deref(), Some("echo preview"));
+        event(&mut ui, r#"{"type":"error","message":"disabled"}"#);
+        assert!(ui.pending.is_none());
+        assert_eq!(ui.draft.text(), "!echo preview");
+        assert_eq!(ui.parked.get("same").unwrap().text(), "old unsent draft");
+    }
+
+    #[test]
+    fn resuming_with_buffered_input_never_submits_an_older_draft() {
+        let mut ui = running();
+        ui.draft_key = Some("same".into());
+        ui.draft = Editor::with_text("old unsent draft".into());
+        ui.parked.insert("same".into(), Editor::with_text("new preview prompt".into()));
+        ui.draft = ui.select_draft("same", true).unwrap();
+        ui.draft_key = Some("same".into());
+        ui.submit(Lane::Steering);
+        sent(&mut ui);
+        ui.actions(vec![Enter]);
+        event(&mut ui, r#"{"type":"accepted","turn":13}"#);
+        ui.apply();
+        assert!(ui.pending.is_none());
+        assert_eq!(ui.draft.text(), "");
+        assert_eq!(ui.parked.get("same").unwrap().text(), "old unsent draft");
     }
 
     #[test]

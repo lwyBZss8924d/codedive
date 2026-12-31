@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_http::response;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+fn counter(value: Json<'_>, name: &str) -> Option<u64> {
+    match value.get(name) { Some(v) => v.unsigned(), None => Some(0) }
+}
+
+fn usage(value: Json<'_>, bytes: u64, limit: u64) -> Option<Usage> {
+    object(value)?;
+    if ["input_tokens", "output_tokens", "input_tokens_details", "output_tokens_details"]
+        .iter().any(|name| value.get(name).is_some()) { return None; }
+    let input = value.get("prompt_tokens")?.unsigned()?;
+    let output = value.get("completion_tokens")?.unsigned()?;
+    if input > bytes || output > limit || input + output == 0 { return None; }
+    if let Some(total) = value.get("total_tokens") {
+        if total.unsigned()? != input + output { return None; }
+    }
+    if let Some(details) = value.get("completion_tokens_details") {
+        object(details)?;
+        if counter(details, "reasoning_tokens")? > output { return None; }
+    }
+    let mut cached = 0;
+    let mut writes = None;
+    let mut short = None;
+    for source in [Some(value), value.get("prompt_tokens_details")].into_iter().flatten() {
+        if source.kind() == JsonKind::Null { continue; }
+        object(source)?;
+        cached = cached.max(counter(source, "cached_tokens")?);
+        for key in ["cache_write_tokens", "cache_creation_input_tokens"] {
+            if let Some(n) = source.get(key) {
+                let count = n.unsigned()?;
+                if writes.replace(count).is_some_and(|old| old != count) { return None; }
+            }
+        }
+        if let Some(details) = source.get("cache_write_tokens_details") {
+            object(details)?;
+            if counter(details, "ttl_12h_tokens")? != 0 { return None; }
+            if let Some(n) = details.get("ttl_30m_tokens") {
+                let count = n.unsigned()?;
+                if short.replace(count).is_some_and(|old| old != count) { return None; }
+            }
+        }
+    }
+    let made = writes.unwrap_or(short.unwrap_or(0));
+    if cached > input || made > input - cached || short.unwrap_or(0) > made { return None; }
+    Some(charge(input, output, 0))
+}
+
+#[derive(Default)]
+struct Reply {
+    text: String,
+    bill: Option<Usage>,
+    done: bool,
+    failed: bool,
+}
+
+impl Reply {
+    fn frame(&mut self, raw: &str, stream: bool, bytes: u64, limit: u64) -> Option<()> {
+        if self.done { return None; }
+        if stream && raw.trim() == "[DONE]" {
+            self.done = true;
+            return Some(());
+        }
+        if self.bill.is_some() { return None; }
+        let doc = Document::parse(raw).ok()?;
+        let root = doc.root();
+        object(root)?;
+        if root.get("error").is_some() { self.failed = true; }
+        if let Some(choices) = root.get("choices") {
+            if choices.kind() != JsonKind::Array || choices.len() > 1 { return None; }
+            if let Some(choice) = choices.at(0) {
+                object(choice)?;
+                if let Some(reason) = choice.get("finish_reason") {
+                    if reason.kind() != JsonKind::Null && reason.text()? != "stop" { self.failed = true; }
+                }
+                if let Some(part) = choice.get(if stream { "delta" } else { "message" }) {
+                    object(part)?;
+                    if let Some(text) = part.get("content") {
+                        if text.kind() != JsonKind::Null { self.text.push_str(&text.text()?); }
+                    }
+                }
+            }
+        }
+        if let Some(v) = root.get("usage") {
+            if v.kind() != JsonKind::Null { self.bill = Some(usage(v, bytes, limit)?); }
+        }
+        self.done = !stream;
+        Some(())
+    }
+}
+
+fn invalid() -> io::Error { io::Error::other("unsettled chat completion") }
+
+fn receive(input: impl Read, kind: Kind, bytes: u64) -> Option<Receipt> {
+    let response = response::read(input).ok()?;
+    match response.status {
+        200 => {}
+        429 => return Some(Receipt { usage: Usage::default(), outcome: Outcome::Retry }),
+        400..=599 => return Some(failure()),
+        _ => return None,
+    }
+    if response.header("content-encoding").is_some() { return None; }
+    let mime = std::str::from_utf8(response.header("content-type").unwrap_or_default()).ok()?;
+    let stream = mime.split(';').next()?.trim().eq_ignore_ascii_case("text/event-stream");
+    let mut reply = Reply::default();
+    let limit = output_limit(kind);
+    if stream {
+        response.events(|event| {
+            if event.kind != "message" { return Err(invalid()); }
+            reply.frame(&event.data, true, bytes, limit).ok_or_else(invalid)
+        }).ok()?;
+    } else {
+        let mut body = Vec::new();
+        response.body(|part| {
+            if body.len() + part.len() > 1024 * 1024 { return Err(invalid()); }
+            body.extend_from_slice(part);
+            Ok(())
+        }).ok()?;
+        reply.frame(std::str::from_utf8(&body).ok()?, false, bytes, limit)?;
+    }
+    if !reply.done { return None; }
+    let outcome = if reply.failed { Outcome::Failed }
+        else { plan::outcome(kind, &reply.text).unwrap_or(Outcome::Failed) };
+    Some(Receipt { usage: reply.bill?, outcome })
+}
+
+fn failure() -> Receipt { Receipt { outcome: Outcome::Failed, usage: Usage::default() } }
+
+fn endpoint(base: &str) -> Option<(SocketAddr, &str, &str)> {
+    let url = base.strip_prefix("http://")?.trim_end_matches('/');
+    if !url.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_/:[]~".contains(&b)) { return None; }
+    let (host, path) = url.split_at(url.find('/').unwrap_or(url.len()));
+    if path.split('/').any(|p| p == "." || p == "..") { return None; }
+    let authority = if host.starts_with("localhost:") || host == "localhost" {
+        host.replacen("localhost", "127.0.0.1", 1)
+    } else { host.to_string() };
+    let addr = authority.parse::<SocketAddr>().ok()
+        .or_else(|| format!("{authority}:80").parse().ok())?;
+    if !addr.ip().is_loopback() || addr.port() == 0 { return None; }
+    Some((addr, host, path))
+}
+
+struct Timed<'a> {
+    socket: TcpStream,
+    permit: &'a Permit,
+    interrupted: bool,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let left = self.permit.remaining();
+            if left.is_zero() {
+                self.interrupted = true;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.socket.set_read_timeout(Some(left.min(Duration::from_millis(250))))?;
+            match self.socket.read(buf) {
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+pub(super) fn post(cfg: &Config, call: &Call, permit: &Permit) -> Option<Receipt> {
+    let mut base = cfg.root_base_url.as_str();
+    let mut affinity = format!("{}-root", cfg.attempt_id);
+    if call.kind == Kind::Agent {
+        base = cfg.child_base_url.as_deref().filter(|s| !s.is_empty()).unwrap_or(base);
+        affinity = format!("{}-child-{}", cfg.attempt_id, call.node);
+    }
+    let Some((addr, host, prefix)) = endpoint(base) else { return Some(failure()); };
+    if cfg.attempt_id.is_empty() || affinity.len() > 256 ||
+        !affinity.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)) {
+        return Some(failure());
+    }
+    let Some(body) = plan::body(cfg, call) else { return Some(failure()); };
+    let bytes = body.len() as u64;
+    let required = charge(bytes, output_limit(call.kind), 0);
+    if required.tokens > call.reserve.tokens || required.micro_usd > call.reserve.micro_usd ||
+        (call.kind == Kind::Agent && body.len() > CHILD_BYTES) { return Some(failure()); }
+    let request = format!("POST {prefix}/chat/completions HTTP/1.1\r\nHost: {host}\r\n\
+        Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n\
+        x-session-affinity: {affinity}\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n{body}");
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, permit.remaining()) else {
+        return Some(failure());
+    };
+    if permit.stopped() || stream.set_write_timeout(Some(permit.remaining())).is_err() {
+        return Some(failure());
+    }
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut input = Timed { socket: stream, permit, interrupted: false };
+    let result = receive(&mut input, call.kind, bytes);
+    // A revoked prediction may already have spent its entire hold. Only a local
+    // interruption can take this path. A malformed or missing provider bill fences the run.
+    if input.interrupted && call.guard.is_some() {
+        return Some(Receipt { usage: Usage { ms: 0, ..call.reserve }, outcome: Outcome::Cancelled });
+    }
+    result
+}
