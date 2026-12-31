@@ -68,7 +68,7 @@ function collectPrompts(source: string, prompts: Set<string>) {
     } else if (macroDepth && [")", "]", "}"].includes(token)) macroDepth--;
     if (token !== "const" && token !== "static") continue;
     const role = tokens[i + 1]?.replace(/^r#/, "");
-    if (!roles.includes(role)) continue;
+    if (!roles.includes(role) && role !== "VERIFY") continue;
     const [colon, ref, type, equals, literal, end] = tokens.slice(i + 2, i + 8);
     if (macroDepth || prompts.has(role) || colon !== ":" || ref !== "&" || type !== "str" || equals !== "=" ||
         end !== ";" || !/^(?:r#*)?"/.test(literal)) {
@@ -81,7 +81,8 @@ function collectPrompts(source: string, prompts: Set<string>) {
     } catch {
       throw Error("BL-03 requires a raw string or JSON-compatible escapes");
     }
-    bytes += Buffer.byteLength(value, "utf8");
+    // Verification appends the same suffix to both PLAN and AGENT.
+    bytes += Buffer.byteLength(value, "utf8") * (role === "VERIFY" ? 2 : 1);
     prompts.add(role);
   }
   return bytes;
@@ -100,7 +101,7 @@ export function checkBitterLesson(files: Iterable<readonly [string, string]>) {
     }
   }
   if (!hasDriver) return null;
-  if (prompts.size !== roles.length) throw Error("BL-03 missing PLAN, AGENT or REDUCE");
+  if (!roles.every(role => prompts.has(role))) throw Error("BL-03 missing PLAN, AGENT or REDUCE");
   if (bytes > 1500) {
     throw Error("BL-03 combined prompts exceed 1500 UTF-8 bytes (" + bytes.toLocaleString("en-US") + " > 1,500)");
   }

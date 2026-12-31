@@ -24,6 +24,16 @@ test("BL-01 leaves evaluation tools and unrelated crates alone and allows an abs
   ])).toBeNull();
 });
 
+test("BL-03 counts the driver's VERIFY suffix on both PLAN and AGENT", async () => {
+  const source = await Bun.file(new URL("../../" + plan, import.meta.url)).text();
+  const check = (extra: number) => checkBitterLesson([
+    [plan, source.replace("Solve the task.", "a".repeat(extra) + "Solve the task.")],
+  ]);
+  expect(check(0)).toBe(1273);
+  expect(check(227)).toBe(1500);
+  expect(() => check(228)).toThrow("1,501 > 1,500");
+});
+
 test("BL-03 counts the active PLAN after a nested comment, even with // before its close", () => {
   const fixture = (bytes: number) => `/* outer /* inner */ pub const PLAN: &str = "x"; // */ pub const PLAN: &str = "${"a".repeat(bytes - 2)}";
 pub const AGENT: &str = "b";
@@ -64,6 +74,8 @@ test("BL-03 fails closed on missing, commented, ambiguous or computed prompts", 
   for (const invalid of ["", "// " + prompt, "/* " + prompt + " */", prompt + prompt,
     prompt + 'const r#PLAN: &str = "B";', 'const PLAN: &str = "\\q";',
     'const PLAN: &str = concat!("a","b");', 'const PLAN: &str = OTHER;',
+    'const VERIFY: &str = "v";', prompt + 'const VERIFY: &str = OTHER;',
+    prompt + 'const VERIFY: &str = "v"; const r#VERIFY: &str = "v";',
     `macro_rules! define { () => { ${prompt} } }`, `define!(${prompt});`]) {
     expect(() => checkBitterLesson([[plan, [agent, reduce, invalid].join("\n")]])).toThrow("BL-03");
   }
