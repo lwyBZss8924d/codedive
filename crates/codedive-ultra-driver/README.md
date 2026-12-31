@@ -65,6 +65,38 @@ common credential filenames are denied. Use an isolated project containing
 only data the relay may receive. A filename filter cannot detect secrets
 embedded in ordinary source files.
 
+## Optional execution evidence
+
+The CLI can use `cfg.run_with_verification(&task, setting, stop, verify)`.
+The original `run`, constructors and `Config` fields are unchanged. Only
+an enabled turn with this callback advertises verification. The planner
+or an agent can add a leaf such as
+`{"kind":"verify","command":"check","after":[0]}`. The command is data
+for the host. It is limited to 4,096 UTF-8 bytes and must contain no NUL.
+
+`Verification` takes `&ExecutionPermit`. Its `call` supplies the admitted
+node, inputs and reservation. Its `command` is the requested check.
+The CLI must approve the command and workspace, run it in isolation,
+enforce `permit.remaining()` and `max_stream_bytes`, and cancel and reap
+any children. The permit covers up to 30 seconds of local work and
+authorizes zero model tokens and zero spend. The driver starts no process.
+
+* Return `Execution::Observed(WorkspaceObservation { ... })` with the exit
+  status, stdout and stderr text, separate truncation flags and a timeout
+  flag. Only a timeout permits a missing status. Nonzero exits are evidence.
+  The driver keeps at most 1,024 UTF-8 bytes per stream. It commits the
+  command and observation to a source-labelled value before reduction.
+* Return `Execution::Denied` for a refused grant or `Execution::UnknownUsage`
+  for missing accounting. Both halt the turn without retry or fallback.
+  Missing callbacks, predictions on verification nodes and duplicate
+  commands are refused. The host remains responsible for recognizing
+  different commands with equivalent effects.
+
+Verification uses the coordinator's local `ReadTool` leaf with a reserved
+NUL prefix that file paths cannot supply. Receipts and clock samples suffice
+for replay. A replay never calls the host. The three protocol prompts use
+1,273 UTF-8 bytes combined with verification enabled.
+
 ## Admission and settlement
 
 | Call | Affinity | Maximum output tokens |
@@ -84,12 +116,20 @@ The relay remains authoritative for the actual tariff. Local reads and
 local reduction consume elapsed time only.
 
 JSON completions need a valid bill. Streamed usage remains provisional
-until `[DONE]`. HTTP 429 requests a retry. Other HTTP errors and invalid
-billed plans fail the call and allow funded ordinary recovery. A locally
-interrupted speculative POST consumes its full token and cost reservation.
-Missing or malformed bills stop recovery. The coordinator's worker type
-requires a concrete receipt, so the adapter uses an overrun marker to stop
-the wave and exports the missing receipt as `None` for replay.
+until `[DONE]`. On canonical `/attempt/<id>/{root,child}/v1` routes, swarm
+requests opt in to the [relay's settlement protocol](../../bench/c02-runner/README.md#http-error-settlement).
+The driver checks the exact attempt, route, serial, status and canonical
+body under a unique fixed length of at most 512 bytes. Ordinary requests
+keep their original bytes and cannot use this opt-in receipt.
+
+Only an attested local capacity refusal can retry. An attested validation
+failure or a billed error may use funded ordinary recovery. An attested
+cutoff cancels. For billed errors the driver debits the relay's actual
+input, output and microdollars. An unbound, malformed or missing bill
+burns the reservation and blocks recovery. A locally interrupted
+speculative POST retains its full hold. The coordinator's worker type
+requires a concrete receipt, so the adapter uses an overrun marker to
+fence the wave and exports the missing receipt as `None` for replay.
 
 ## Offline tests
 

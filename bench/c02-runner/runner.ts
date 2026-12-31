@@ -212,7 +212,7 @@ async function runPlannedAttempt(relay: Relay, slot: Slot, plan: Plan, timeoutMs
             if (!verify || (!verify.timeout && !verify.signals.length && [0, 1].includes(verify.code))) {
                 if (declaredOutcome === "fail" || verify?.code === 1) outcome = "fail";
                 else if ((declaredOutcome === "pass" || (declaredOutcome === undefined && verify?.code === 0)) &&
-                    calls.some(c => c.scope === "root" && !c.estimated && c.inputTokens + c.outputTokens > 0)) outcome = "pass";
+                    calls.some(c => c.scope === "root" && !c.failed && !c.estimated && c.inputTokens + c.outputTokens > 0)) outcome = "pass";
             }
         }
         if (violations.length) outcome = "error";

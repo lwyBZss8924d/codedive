@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use super::*;
+
+// ReadTool is the coordinator's local leaf. NUL is forbidden in every user path.
+pub(super) const TAG: &str = "\0verify:";
+pub(super) const TIME_MS: u64 = 30_000;
+const STREAM_BYTES: usize = 1024;
+
+pub struct ExecutionPermit<'a> {
+    pub call: &'a Call,
+    pub command: &'a str,
+    pub permit: &'a Permit,
+    pub max_stream_bytes: usize,
+}
+
+/// The host owns permission, isolation, cancellation, output collection and reaping.
+pub type Verification = Box<dyn Fn(&ExecutionPermit<'_>) -> Execution + Send + Sync>;
+
+pub enum Execution {
+    Observed(WorkspaceObservation),
+    Denied,
+    UnknownUsage,
+}
+
+pub struct WorkspaceObservation {
+    pub exit_status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+}
+
+#[total]
+fn admitted(guarded: bool, attempt: u8, stopped: bool, first: bool, ms: u64) -> bool
+    ensures exact { (result ≡ true) ↔ specs.Execute guarded attempt stopped first ms }
+    ensures speculative { guarded ≡ true → result ≡ false }
+    ensures duplicate { first ≡ false → result ≡ false }
+    ensures expired { stopped ≡ true → result ≡ false }
+{
+    !guarded & (attempt == 0) & !stopped & first & (ms > 0) & (ms <= TIME_MS)
+}
+
+fn prefix(s: &str) -> &str {
+    let mut end = STREAM_BYTES.min(s.len());
+    while !s.is_char_boundary(end) { end -= 1; }
+    &s[..end]
+}
+
+impl WorkspaceObservation {
+    fn evidence(self, command: &str) -> String {
+        let status = self.exit_status.map(|code| code.to_string()).unwrap_or_else(|| "null".to_string());
+        let out = prefix(&self.stdout);
+        let err = prefix(&self.stderr);
+        format!(r#"{{"exit_status":{status},"timed_out":{},"stdout_truncated":{},"stderr_truncated":{},"command":{},"stdout":{},"stderr":{}}}"#,
+            self.timed_out, self.stdout_truncated || out.len() != self.stdout.len(),
+            self.stderr_truncated || err.len() != self.stderr.len(), quote(command), quote(out), quote(err))
+    }
+}
+
+impl Turn {
+    pub(super) fn observe(&self, command: &str, call: &Call, permit: &Permit) -> Option<Receipt> {
+        let denied = Some(Receipt { usage: Usage::default(), outcome: Outcome::Cancelled });
+        let Some(verify) = &self.verify else { return denied; };
+        let first = self.claimed.lock().unwrap().insert(command.to_string());
+        if !admitted(call.guard.is_some(), call.attempt, permit.stopped(), first, call.reserve.ms) {
+            return denied;
+        }
+        let grant = ExecutionPermit { call, command, permit, max_stream_bytes: STREAM_BYTES };
+        match verify(&grant) {
+            Execution::Denied => denied,
+            Execution::UnknownUsage => None,
+            Execution::Observed(value) => {
+                if value.exit_status.is_none() && !value.timed_out { return None; }
+                Some(Receipt::answer(&value.evidence(command), Usage::default()))
+            }
+        }
+    }
+}

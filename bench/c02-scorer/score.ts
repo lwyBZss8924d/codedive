@@ -1,6 +1,6 @@
 // Offline scoring only. The manifest and observations are supplied by the caller.
 import protocol from "./protocol.json";
-import { LIMITS, normalized, policySha256 as tariffDigest, reservation, type Tariff } from "./tariff";
+import { LIMITS, normalized, policySha256 as tariffDigest, price, reservation, type Tariff } from "./tariff";
 export { LIMITS } from "./tariff";
 
 export const PROTOCOL = "codedive.harness-metric.v2";
@@ -36,6 +36,7 @@ export interface RelayCall {
     ttl_12h_tokens?: number;
     failed?: boolean;
     httpStatus?: number;
+    unknownUsage?: true;
     estimated?: boolean;
     reservation?: { requestBytes: number; outputLimit: number; tariff: Tariff };
     /** Includes any billed reasoning subset. */
@@ -59,6 +60,7 @@ export interface Observation {
     relay: {
         policySha256: string;
         enforcedCostCapMicros: number;
+        capacityRefusals?: number;
         refusedCallsAfterCutoff?: number;
         calls: readonly RelayCall[];
     };
@@ -152,6 +154,7 @@ function readRelay(
         if (raw.ttl_12h_tokens !== undefined && numberAt(raw.ttl_12h_tokens, `${callPath}.ttl_12h_tokens`, true) > 0) {
             throw new Error(`${callPath} unpriced ttl_12h_tokens`);
         }
+        if ("unknownUsage" in raw) throw new Error(`${callPath} unknownUsage cannot be scored`);
         const callId = idAt(raw.callId, `${callPath}.callId`);
         if (usedCallIds.has(callId)) throw new Error(`${callPath} repeats a relay call ID`);
         usedCallIds.add(callId);
@@ -175,26 +178,34 @@ function readRelay(
         for (const flag of ["failed", "estimated"] as const) {
             if (raw[flag] !== undefined && typeof raw[flag] !== "boolean") throw new Error(`${callPath} invalid ${flag}`);
         }
-        if (raw.failed || raw.httpStatus !== undefined) {
+        if ("failed" in raw || "httpStatus" in raw) {
             const status = numberAt(raw.httpStatus, `${callPath}.httpStatus`, true);
-            if (!raw.failed || status < 400 || status > 599 || call.inputTokens || call.outputTokens || call.costMicros) {
+            if (raw.failed !== true || raw.estimated || status < 400 || status > 599 ||
+                !(call.inputTokens || call.outputTokens)) {
                 throw new Error(`${callPath} invalid failed HTTP receipt`);
             }
             call.httpStatus = status;
             call.failed = true;
         }
-        if (raw.estimated) {
+        if (raw.estimated || call.failed) {
             const proof = objectAt(raw.reservation, `${callPath}.reservation`);
             const requestBytes = numberAt(proof.requestBytes, "requestBytes", true);
             const outputLimit = numberAt(proof.outputLimit, "outputLimit", true);
             const tariff = normalized(proof.tariff as Tariff);
             if (tariffDigest(tariff) !== policySha256) throw new Error(`${callPath} reservation policy mismatch`);
             const { input, cost } = reservation(tariff, requestBytes, outputLimit);
-            if (!cost || call.inputTokens !== input || call.outputTokens !== outputLimit ||
-                call.costMicros !== cost || call.cachedInputTokens || call.cacheWriteTokens) {
-                throw new Error(`${callPath} estimate differs from the full reservation`);
+            if (call.failed) {
+                const charge = price(tariff, call.inputTokens, call.cachedInputTokens, call.cacheWriteTokens ?? 0, call.outputTokens);
+                if (call.inputTokens > input || call.outputTokens > outputLimit || charge > cost || call.costMicros !== charge) {
+                    throw new Error(`${callPath} billed HTTP error differs from its tariff or exceeds its reservation`);
+                }
+            } else {
+                if (!cost || call.inputTokens !== input || call.outputTokens !== outputLimit ||
+                    call.costMicros !== cost || call.cachedInputTokens || call.cacheWriteTokens) {
+                    throw new Error(`${callPath} estimate differs from the full reservation`);
+                }
+                call.estimated = true;
             }
-            call.estimated = true;
             call.reservation = { requestBytes, outputLimit, tariff };
         } else if (raw.reservation !== undefined) {
             throw new Error(`${callPath} unexpected reservation proof`);
@@ -204,16 +215,18 @@ function readRelay(
         return call;
     });
     if (outcome === "pass" && !calls.some(call =>
-        call.scope === "root" && !call.estimated && (call.inputTokens > 0 || call.outputTokens > 0),
+        call.scope === "root" && !call.failed && !call.estimated && (call.inputTokens > 0 || call.outputTokens > 0),
     )) {
         throw new Error(`${path} passing attempt requires a root relay call with billed tokens`);
     }
     if (billedTokens !== BigInt(expectedTokens) || costMicros !== BigInt(expectedCostMicros)) {
         throw new Error(`${path} totals differ from the observation usage`);
     }
+    const capacityRefusals = relay.capacityRefusals === undefined ? 0 :
+        numberAt(relay.capacityRefusals, `${path}.capacityRefusals`, true);
     const refusedCallsAfterCutoff = relay.refusedCallsAfterCutoff === undefined ? 0 :
         numberAt(relay.refusedCallsAfterCutoff, `${path}.refusedCallsAfterCutoff`, true);
-    return { policySha256, enforcedCostCapMicros: LIMITS.costMicros, calls, refusedCallsAfterCutoff };
+    return { policySha256, enforcedCostCapMicros: LIMITS.costMicros, calls, capacityRefusals, refusedCallsAfterCutoff };
 }
 
 function readManifest(input: unknown) {
@@ -377,8 +390,9 @@ function armSummary(rows: readonly ScoredObservation[]) {
     let totalTokens = 0n;
     const elapsed: number[] = [];
     const deadlineReceiptLag = { count: 0, maxMs: 0 };
-    const relaySummary = { failedCalls: 0, estimatedCalls: 0, refusedCallsAfterCutoff: 0 };
+    const relaySummary = { failedCalls: 0, estimatedCalls: 0, capacityRefusals: 0, refusedCallsAfterCutoff: 0 };
     for (const row of rows) {
+        relaySummary.capacityRefusals += row.relay.capacityRefusals ?? 0;
         relaySummary.refusedCallsAfterCutoff += row.relay.refusedCallsAfterCutoff ?? 0;
         for (const call of row.relay.calls) {
             if (call.failed) relaySummary.failedCalls++;

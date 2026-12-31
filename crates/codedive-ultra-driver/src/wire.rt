@@ -96,15 +96,62 @@ impl Reply {
 
 fn invalid() -> io::Error { io::Error::other("unsettled chat completion") }
 
-fn receive(input: impl Read, kind: Kind, bytes: u64) -> Option<Receipt> {
-    let response = response::read(input).ok()?;
-    match response.status {
-        200 => {}
-        429 => return Some(Receipt { usage: Usage::default(), outcome: Outcome::Retry }),
-        400..=599 => return Some(failure()),
-        _ => return None,
+#[total]
+fn no_charge(status: u16, body: &str, expected: &str) -> bool
+    ensures exact { (result ≡ true) ↔ specs.NoCharge status body.now expected.now }
+    ensures mismatch { body.now ≢ expected.now → result ≡ false }
+{
+    ((status == 400) | (status == 410) | (status == 429)) & body.cmp(expected).is_eq()
+}
+
+#[total]
+fn valid_bill(status: u16, input: u64, output: u64, bytes: u64, limit: u64, cost: u64, reserved: u64) -> bool
+    ensures exact { (result ≡ true) ↔ specs.Billed status input output bytes limit cost reserved }
+    ensures empty { input ≡ 0 → output ≡ 0 → result ≡ false }
+    ensures bound { result ≡ true → cost ≤ reserved }
+{
+    (400 <= status) & (status <= 599) & ((input > 0) | (output > 0))
+        & (input <= bytes) & (output <= limit) & (cost <= reserved)
+}
+
+fn settlement(response: response::Response<impl Read>, binding: &str, call: &Call, bytes: u64) -> Option<Receipt> {
+    let status = response.status;
+    if response.header("content-type")? != b"application/vnd.codedive.billing+json" { return None; }
+    let length = std::str::from_utf8(response.header("content-length")?).ok()?.parse::<usize>().ok()?;
+    if length > 512 { return None; }
+    let mut raw = Vec::new();
+    response.body(|part| { raw.extend_from_slice(part); Ok(()) }).ok()?;
+    let body = std::str::from_utf8(&raw).ok()?;
+    let denial = match status {
+        400 => Some(("validation", Outcome::Failed)),
+        410 => Some(("cutoff", Outcome::Cancelled)),
+        429 => Some(("capacity", Outcome::Retry)),
+        _ => None,
+    };
+    if let Some((reason, outcome)) = denial {
+        let expected = format!(r#"["no_charge",{binding},{status},"{reason}"]"#);
+        if no_charge(status, body, &expected) {
+            return Some(Receipt { usage: Usage::default(), outcome });
+        }
     }
+    let doc = Document::parse(body).ok()?;
+    let bill = doc.root();
+    let input = bill.at(6)?.unsigned()?;
+    let output = bill.at(7)?.unsigned()?;
+    let cost = bill.at(8)?.unsigned()?;
+    if body != format!(r#"["billed",{binding},{status},{input},{output},{cost}]"#) ||
+        !valid_bill(status, input, output, bytes, output_limit(call.kind), cost, call.reserve.micro_usd) {
+        return None;
+    }
+    Some(Receipt { usage: Usage { ms: 0, tokens: input.checked_add(output)?, micro_usd: cost },
+        outcome: Outcome::Failed })
+}
+
+fn receive(input: impl Read, call: &Call, bytes: u64, binding: Option<&str>) -> Option<Receipt> {
+    let response = response::read(input).ok()?;
     if response.header("content-encoding").is_some() { return None; }
+    if response.status != 200 { return settlement(response, binding?, call, bytes); }
+    let kind = call.kind;
     let mime = std::str::from_utf8(response.header("content-type").unwrap_or_default()).ok()?;
     let stream = mime.split(';').next()?.trim().eq_ignore_ascii_case("text/event-stream");
     let mut reply = Reply::default();
@@ -168,7 +215,7 @@ impl Read for Timed<'_> {
     }
 }
 
-pub(super) fn post(cfg: &Config, call: &Call, permit: &Permit) -> Option<Receipt> {
+pub(super) fn post(cfg: &Config, call: &Call, permit: &Permit, verify: bool) -> Option<Receipt> {
     let mut base = cfg.root_base_url.as_str();
     let mut affinity = format!("{}-root", cfg.attempt_id);
     if call.kind == Kind::Agent {
@@ -180,14 +227,25 @@ pub(super) fn post(cfg: &Config, call: &Call, permit: &Permit) -> Option<Receipt
         !affinity.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)) {
         return Some(failure());
     }
-    let Some(body) = plan::body(cfg, call) else { return Some(failure()); };
+    let Some(body) = plan::body(cfg, call, verify) else { return Some(failure()); };
     let bytes = body.len() as u64;
     let required = charge(bytes, output_limit(call.kind), 0);
     if required.tokens > call.reserve.tokens || required.micro_usd > call.reserve.micro_usd ||
         (call.kind == Kind::Agent && body.len() > CHILD_BYTES) { return Some(failure()); }
+    // Only canonical loopback routes opt in. Ordinary requests keep their exact wire bytes.
+    let mut serial = String::new();
+    let mut binding = None;
+    if call.kind != Kind::Ordinary {
+        for scope in ["root", "child"] {
+            if prefix == format!("/attempt/{}/{scope}/v1", cfg.attempt_id) {
+                serial = format!("x-codedive-receipt-serial: {}\r\n", call.serial);
+                binding = Some(format!(r#"1,"{}","{scope}",{}"#, cfg.attempt_id, call.serial));
+            }
+        }
+    }
     let request = format!("POST {prefix}/chat/completions HTTP/1.1\r\nHost: {host}\r\n\
         Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n\
-        x-session-affinity: {affinity}\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n{body}");
+        {serial}x-session-affinity: {affinity}\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n{body}");
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, permit.remaining()) else {
         return Some(failure());
     };
@@ -196,7 +254,7 @@ pub(super) fn post(cfg: &Config, call: &Call, permit: &Permit) -> Option<Receipt
     }
     stream.write_all(request.as_bytes()).ok()?;
     let mut input = Timed { socket: stream, permit, interrupted: false };
-    let result = receive(&mut input, call.kind, bytes);
+    let result = receive(&mut input, call, bytes, binding.as_deref());
     // A revoked prediction may already have spent its entire hold. Only a local
     // interruption can take this path. A malformed or missing provider bill fences the run.
     if input.interrupted && call.guard.is_some() {

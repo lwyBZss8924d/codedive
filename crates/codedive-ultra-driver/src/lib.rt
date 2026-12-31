@@ -7,9 +7,12 @@ use codedive_ultra_swarm::{self as swarm, Call, Cancel, Child, Event, Fault, Kin
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+mod execution;
 mod plan;
 mod read;
 mod wire;
+
+pub use execution::{Execution, ExecutionPermit, Verification, WorkspaceObservation};
 
 pub type Ordinary = Box<dyn Fn(&Call, &Permit) -> Option<Receipt> + Send + Sync>;
 
@@ -74,17 +77,34 @@ impl Config {
         }
     }
 
+    /// Opt in to host-verified, isolated workspace observations on this turn only.
+    pub fn run_with_verification(self, task: &Task, setting: Option<&str>, stop: Cancel,
+        verify: Verification) -> Report {
+        drive(self, task, setting, stop, Some(verify))
+    }
+}
+
+struct Turn {
+    cfg: Config,
+    verify: Option<Verification>,
+    claimed: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl Turn {
     fn execute(&self, call: &Call, permit: &Permit) -> Option<Receipt> {
         match call.kind {
             Kind::ReadTool => {
-                let outcome = match read::inspect(&self.project_root, &call.prompt) {
+                if let Some(command) = call.prompt.strip_prefix(execution::TAG) {
+                    return self.observe(command, call, permit);
+                }
+                let outcome = match read::inspect(&self.cfg.project_root, &call.prompt) {
                     Some(text) => Outcome::Done(text, vec![]),
                     None => Outcome::Failed,
                 };
                 return Some(Receipt { usage: Usage::default(), outcome });
             }
             Kind::Ordinary => {
-                if let Some(handle) = &self.ordinary_fallback { return handle(call, permit); }
+                if let Some(handle) = &self.cfg.ordinary_fallback { return handle(call, permit); }
             }
             // The engine always visits Reduce. With just the planner's value it is local.
             Kind::Reduce if call.inputs.len() == 1 => {
@@ -92,13 +112,13 @@ impl Config {
             }
             _ => {}
         }
-        wire::post(self, call, permit)
+        wire::post(&self.cfg, call, permit, self.verify.is_some())
     }
 }
 
 // Worker is a bare function pointer. Serialize print turns, never their workers.
 static TURN: Mutex<()> = Mutex::new(());
-static ACTIVE: Mutex<Option<Arc<Config>>> = Mutex::new(None);
+static ACTIVE: Mutex<Option<Arc<Turn>>> = Mutex::new(None);
 
 // Worker cannot return Option. An impossible overrun fences the wave and burns exactly
 // its reservation, just like a lost receipt. Decode this private marker before export.
@@ -115,8 +135,12 @@ fn worker(call: &Call, permit: &Permit) -> Receipt {
 
 /// Pass the exact ULTRA_SWARM_CODE_MODE setting. None selects ordinary execution.
 pub fn run(cfg: Config, task: &Task, setting: Option<&str>, stop: Cancel) -> Report {
+    drive(cfg, task, setting, stop, None)
+}
+
+fn drive(cfg: Config, task: &Task, setting: Option<&str>, stop: Cancel, verify: Option<Verification>) -> Report {
     let _turn = TURN.lock().unwrap();
-    *ACTIVE.lock().unwrap() = Some(Arc::new(cfg));
+    *ACTIVE.lock().unwrap() = Some(Arc::new(Turn { cfg, verify, claimed: Mutex::new(Default::default()) }));
     let mut report = swarm::run(task, setting, worker, stop);
     *ACTIVE.lock().unwrap() = None;
     if matches!(report.result, Err(Fault::Overrun | Fault::UnknownUsage)) {

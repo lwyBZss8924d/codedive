@@ -65,7 +65,7 @@ Example synthetic tariff in integer microdollars per million tokens
 }
 ```
 
-Revision 6 changes the policy digest. Set `manifest.relayPolicySha256` to
+Revision 7 changes the policy digest. Set `manifest.relayPolicySha256` to
 the output of the first command before
 freezing manifests. Run each authorized stage separately. Preserve the exact
 pilot and primary stdout bytes, including the trailing newline. Obtain both
@@ -288,16 +288,50 @@ exceed the reported write total and supplies it when omitted. Repeated
 counts must agree. Any positive `ttl_12h_tokens`, even on an interim or
 failed response, blocks dispatch and scoring. The audit retains at least
 the reservation and prices those tokens at 2.5 times the ordinary input
-rate, counting each once. The protocol v6 tariff stays unchanged.
+rate, counting each once. The scoring tariff excludes extended writes.
 For each affected call the journal records the highest reported count in
 `observation.relay.calls[].ttl_12h_tokens`. The standalone scorer rejects
 positive or malformed counts even if the reservation covered the charge.
 Older receipts without this field remain readable. Retain their original
 audits because their cost alone cannot establish the write lifetime.
 
-HTTP 4xx and 5xx replies without generated output or cache writes release capacity and reach
-the client with their original status and body. The receipt records
-`failed: true`, `httpStatus` and zero usage.
+## HTTP error settlement
+
+A client can send one `x-codedive-receipt-serial` header on an attempt
+URL. Use a canonical nonnegative decimal safe integer. The relay never
+forwards the header upstream. It builds the following JSON arrays locally,
+with no whitespace, an exact content length and media type
+`application/vnd.codedive.billing+json`.
+
+| Condition | Response body |
+| --- | --- |
+| Local rejection before dispatch | `["no_charge",1,attempt,scope,serial,status,reason]` |
+| Billed upstream error | `["billed",1,attempt,scope,serial,status,inputTokens,outputTokens,costMicros]` |
+
+Only validation (400), cutoff (410) and capacity (429) can attest zero
+usage. The literal reasons are `validation`, `cutoff` and `capacity`.
+Local rejections create no provider call row. Unbound requests, aborted
+requests and attempts blocked by an accounting violation get no proof.
+
+Revision 7 replaces the earlier zero-usage rule for provider errors.
+A complete upstream 400–599 JSON bill with positive token usage keeps
+`failed: true`, the actual `httpStatus`, counters and `reservation`.
+Restore and offline scoring verify the tariff against the policy digest,
+check both token ceilings and recompute the exact charge, including
+input-only bills with explicit zero output. Count each bill once. A pass
+still requires a separate successful billed root call.
+
+The relay discards provider-supplied proof headers and bodies. A bare
+status, zero bill, incomplete counters, contradictory evidence or lost
+reply blocks further dispatch. The relay records one `failed: true`,
+`unknownUsage: true` estimate with the upstream status when available.
+For a buffered HTTP error stream, audit every readable event even after
+a fault. Keep the maximum of the reservation and observed values for
+each input, output and cost counter independently. Return an empty 502.
+Restore and scoring reject unknown usage and legacy failed rows without
+the reservation proof. Timeout drain and Rule G remain separate.
+
+## Stream interruption and cutoff
 
 Rule G charges the full reservation once if an HTTP 200 event stream
 breaks off before settlement or a matching failed or incomplete Responses
