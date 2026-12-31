@@ -41,6 +41,12 @@ fn tokens(raw: Option<&str>) -> Option<u64> {
     count("total_tokens").or_else(|| count("prompt_tokens")?.checked_add(count("completion_tokens")?))
 }
 
+struct Shell {
+    wait: crate::jobs::Wait,
+    entry: codedive_session::Bash,
+    finished: bool,
+}
+
 pub struct Chat {
     pub id: String,
     settings: Arc<Settings>,
@@ -51,6 +57,7 @@ pub struct Chat {
     pub jobs: crate::jobs::Jobs,
     policy: Policy,
     batch: Option<Batch>,
+    shell: Option<Shell>,
     rounds: usize,
     queue: VecDeque<Waiting>,
     parked: bool,
@@ -73,13 +80,19 @@ pub struct Chat {
     feed: Option<Feed>,
     saving: Option<Reply>,
     retry: Option<Instant>,
+    interrupted: Option<(String, String)>,
     warning: Option<String>,
     pub closing: bool,
 }
 
 impl Chat {
-    pub fn new(settings: Settings, log: Session) -> io::Result<Self> {
-        Self::open(settings, Some(log))
+    pub fn new(settings: Settings, log: Session, recovering: bool) -> io::Result<Self> {
+        let mut chat = Self::open(settings, Some(log))?;
+        if recovering {
+            chat.interrupted = chat.log.interrupt(&chat.settings.provider, &chat.settings.model)?;
+            chat.before_turn = chat.log.position();
+        }
+        Ok(chat)
     }
 
     pub fn open(settings: Settings, log: Option<Session>) -> io::Result<Self> {
@@ -104,12 +117,12 @@ impl Chat {
             return Err(io::Error::other("waiting prompt includes the configured credential"));
         }
         Ok(Self {
-            id, cells, jobs, policy, batch: None, rounds: 0,
+            id, cells, jobs, policy, batch: None, shell: None, rounds: 0,
             settings: Arc::new(settings), before_turn: log.position(), log, foreground: false,
             route, queue, next, parked, queue_dirty: false, send: None, group: Vec::new(),
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
-            completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None,
+            completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None, interrupted: None,
             warning: None, closing: false,
         })
     }
@@ -130,11 +143,13 @@ impl Chat {
             self.batch.as_ref().is_some_and(|batch| !batch.waiting())).then(Instant::now))
     }
 
-    fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() && self.batch.is_none() && !self.cells.busy() }
+    fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() && self.batch.is_none() && self.shell.is_none() && !self.cells.busy() }
 
     pub fn snapshot(&self) -> Line {
         let state = if self.saving.is_some() { "saving" }
-            else if self.feed.is_some() || self.batch.is_some() { "running" } else { "idle" };
+            else if self.shell.as_ref().is_some_and(|s| s.entry.cancelled) { "stopping" }
+            else if self.feed.is_some() || self.batch.is_some() || self.shell.is_some() { "running" } else { "idle" };
+        let interrupted = self.interrupted.as_ref().map_or_else(|| String::from("null"), |(id, _)| quote(id));
         let cell = self.cells.current().map_or_else(|| String::from("null"), quote);
         let warning = self.warning.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
         let error = self.last_error.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
@@ -142,12 +157,12 @@ impl Chat {
             "\"beforeTurn\":{},\"completedSeq\":{},\"lastError\":{},\"activeCell\":{},\"route\":{},",
             "\"state\":\"{}\",\"turn\":{},\"queued\":{},\"queue\":{},\"model\":{},\"provider\":{},",
             "\"thinking\":{},\"tools\":{},\"tokens\":{},\"truncated\":{},",
-            "\"prompt\":{},\"text\":{},\"warning\":{}}}"),
+            "\"prompt\":{},\"text\":{},\"warning\":{},\"interrupted\":{}}}"),
             self.sequence, quote(&self.id), std::process::id(), self.before_turn, self.completed, error, cell, self.settings.worker_route(), state,
             self.current, self.queue.len(), self.preview(),
             quote(&self.settings.model), quote(&self.settings.provider),
             quote(&self.thinking), quote(&self.tools), self.token_count(), self.truncated,
-            quote(&self.prompt), quote(&self.text), warning))
+            quote(&self.prompt), quote(&self.text), warning, interrupted))
     }
 
     fn token_count(&self) -> String {
@@ -173,7 +188,7 @@ impl Chat {
         let req = doc.root();
         if req.kind() != Kind::Object { return Err(io::Error::other("expected JSON command object")); }
         if req.get("type").and_then(|v| v.text()).as_deref() == Some("cell") {
-            if self.closing || self.feed.is_some() || self.saving.is_some() || self.batch.is_some() {
+            if self.closing || self.feed.is_some() || self.saving.is_some() || self.batch.is_some() || self.shell.is_some() {
                 return Err(io::Error::other("session is busy"));
             }
             if !self.policy.cell { return Err(io::Error::other("cell tool not enabled or denied by policy")); }
@@ -189,6 +204,17 @@ impl Chat {
                     return Err(io::Error::other("session is busy"));
                 }
                 self.admit(text, lane)
+            }
+            Command::Shell(command, exclude) => self.shell(command, exclude),
+            Command::Info(name, arg) => self.info(&name, &arg),
+            Command::Retry(id) => {
+                let text = self.interrupted.as_ref().filter(|(row, _)| row == &id)
+                    .ok_or_else(|| io::Error::other("no matching interrupted prompt"))?.1.clone();
+                if self.parked { return Err(io::Error::other("resume the waiting queue before retrying")); }
+                let reply = self.admit(text, Lane::FollowUp)?;
+                self.interrupted = None;
+                self.emit("retried", self.current, "");
+                Ok(reply)
             }
             Command::Stop(mode, target) => self.cancel(mode, target),
             Command::GetQueue => Ok(line(format!("{{\"type\":\"queue\",\"data\":{}}}", self.preview()))),
@@ -217,6 +243,88 @@ impl Chat {
                 Ok(line(String::from("{\"type\":\"closing\"}")))
             }
         }
+    }
+
+    fn shell(&mut self, command: String, exclude: bool) -> io::Result<Line> {
+        self.validate(&command)?;
+        if !self.idle() || !self.queue.is_empty() { return Err(io::Error::other("session is busy")); }
+        let id = self.next;
+        let next = id.checked_add(1).ok_or_else(|| io::Error::other("turn number exhausted"))?;
+        let fd = self.log.storage_fd().ok_or_else(|| io::Error::other("terminal commands require a session"))?;
+        codedive_sys::require_space(fd)?;
+        self.jobs.turn = id;
+        let wait = self.jobs.terminal(&command, &self.policy.deny, self.settings.secret())?;
+        let entry = codedive_session::Bash { command, exclude, output: String::new(), code: None,
+            truncated: false, cancelled: false };
+        self.before_turn = self.log.position();
+        self.next = next;
+        self.current = id;
+        self.prompt = entry.prompt();
+        self.text.clear();
+        self.thinking.clear();
+        self.tools.clear();
+        self.truncated = false;
+        self.last_error = None;
+        self.shell = Some(Shell { wait, entry, finished: false });
+        self.emit("start", id, &format!(",\"prompt\":{},\"shell\":true", quote(&self.prompt)));
+        Ok(line(format!("{{\"type\":\"shell_started\",\"turn\":{}}}", id)))
+    }
+
+    fn shell_progress(&mut self) -> io::Result<()> {
+        let Some(shell) = &mut self.shell else { return Ok(()); };
+        if !shell.finished {
+            if !self.jobs.terminal_result(&shell.wait, &mut shell.entry, self.settings.secret())? {
+                return Ok(());
+            }
+            shell.finished = true;
+        }
+        // A failed sync can only retry the exact pending row. A second
+        // shell execution is never a way to recover an uncertain receipt.
+        if self.log.needs_flush() { self.log.flush()?; }
+        else { self.log.push_shell(&shell.entry)?; }
+        self.text = shell.entry.display();
+        self.shell = None;
+        self.retry = None;
+        self.warning = None;
+        self.emit("shell_result", self.current, &format!(",\"text\":{}", quote(&self.text)));
+        self.finish(None);
+        Ok(())
+    }
+
+    fn info(&mut self, name: &str, arg: &str) -> io::Result<Line> {
+        let stats = self.log.stats();
+        let key = self.settings.secret();
+        let body = match name {
+            "session" if arg.is_empty() => {
+                let file = self.log.path().and_then(|p| p.to_str()).unwrap_or("in memory");
+                format!("ID  {}\nName  {}\nFile  {}\nUser messages  {}\nAssistant messages  {}\nTool results  {}",
+                    self.id, stats.name.as_deref().unwrap_or("untitled"), file,
+                    stats.prompts, stats.answers, stats.results)
+            }
+            "context" if arg.is_empty() || arg == "all" => {
+                let latest = stats.last_tokens.map_or_else(|| "unknown".into(), |v| v.to_string());
+                let total = if stats.answers == stats.unknown { String::from("unknown") }
+                    else if stats.unknown == 0 { stats.total_tokens.to_string() }
+                    else { format!("{} reported, {} missing", stats.total_tokens, stats.unknown) };
+                format!("Current session  {}\nModel  {}\nLast response  {} tokens\nTotal tokens  {}\nCost  unavailable",
+                    self.id, self.settings.model, latest, total)
+            }
+            "system-prompt" if arg.is_empty() => self.settings.system.clone(),
+            "copy" if arg.is_empty() => stats.last_answer.as_deref().map(str::trim)
+                .filter(|s| !s.is_empty()).ok_or_else(|| io::Error::other(
+                    "no assistant text available to copy within 512 KiB"))?.to_string(),
+            "name" if self.idle() && !self.closing => {
+                if !key.is_empty() && arg.contains(key) { return Err(io::Error::other("unsafe session name")); }
+                self.log.set_name(arg)?;
+                format!("Session named {}", arg)
+            }
+            "name" => return Err(io::Error::other("cannot rename a busy session")),
+            _ => return Err(io::Error::other("invalid info request")),
+        };
+        if !key.is_empty() && body.contains(key) { return Err(io::Error::other("unsafe response content")); }
+        let reply = format!("{{\"type\":\"info\",\"command\":{},\"body\":{}}}", quote(name), quote(&body));
+        if reply.len() > 4 * 1024 * 1024 { return Err(io::Error::other("info response too large")); }
+        Ok(line(reply))
     }
 
     fn preview(&self) -> String { steering::preview(&self.queue, self.parked) }
@@ -258,10 +366,15 @@ impl Chat {
         }
         let cell = self.cells.current().map(str::to_string);
         if (id != self.current && !self.group.contains(&id)) ||
-            (self.feed.is_none() && self.batch.is_none() && cell.is_none()) {
+            (self.feed.is_none() && self.batch.is_none() && cell.is_none() && self.shell.is_none()) {
             return Err(io::Error::other("no such active or queued turn"));
         }
-        if let Some(feed) = self.feed.take() {
+        if let Some(shell) = &mut self.shell {
+            if shell.finished { return Err(io::Error::other("shell command has already exited")); }
+            self.jobs.stop(&mut shell.wait)?;
+            shell.entry.cancelled = true;
+            self.emit("shell_stopping", id, "");
+        } else if let Some(feed) = self.feed.take() {
             // Drop the receiver immediately. No buffered delta or partial
             // function argument may cross the stop boundary.
             feed.cancel();
@@ -578,8 +691,17 @@ impl Chat {
 
     pub fn tick(&mut self, readable: bool) -> io::Result<()> {
         let active = self.cells.busy();
-        for (index, turn, text) in self.jobs.step(self.settings.secret()) {
-            if !self.foreground {
+        for (index, turn, mut text) in self.jobs.step(self.settings.secret()) {
+            if self.shell.as_ref().is_some_and(|active| active.wait.matches(index)) {
+                // Keep an immediate reconnect snapshot even without another
+                // delta. The final bounded observation replaces the preview.
+                let mut keep = (256usize * 1024).saturating_sub(self.text.len()).min(text.len());
+                while !text.is_char_boundary(keep) { keep -= 1; }
+                if keep == 0 { continue; }
+                text.truncate(keep);
+                self.text.push_str(&text);
+                self.emit("delta", turn, &format!(",\"text\":{}", quote(&text)));
+            } else if !self.foreground {
                 self.emit("toolOutput", turn, &format!(",\"handle\":\"job-{}\",\"text\":{}", index, quote(&text)));
             }
         }
@@ -604,6 +726,13 @@ impl Chat {
             }
         }
         if self.retry.is_some_and(|time| time > Instant::now()) { return Ok(()); }
+        if self.shell.is_some() {
+            if let Err(error) = self.shell_progress() {
+                self.warn(&error.to_string());
+                self.retry = Some(Instant::now() + RETRY);
+            }
+            return Ok(());
+        }
         if self.idle() && ((!self.parked && !self.queue.is_empty()) || self.retry.is_some()) {
             if self.retry.take().is_some() { self.warning = None; }
             self.advance();

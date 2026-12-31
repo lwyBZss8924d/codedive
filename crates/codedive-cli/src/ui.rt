@@ -1,13 +1,13 @@
 //! The launcher supervises the tty and observes the manager. The foreground
 //! screen connects directly to its session, so manager loss cannot end a turn.
 
-use crate::{catalog, config, door, registry, viewport::{Lane, Queue, Queued, View}};
+use crate::{catalog, commands, config, door, registry, viewport::{Lane, Queue, Queued, View}};
 use codedive_json::{Document, Kind, Value, quote};
-use codedive_sys::{guard, service, terminal};
+use codedive_sys::{guard, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
@@ -34,7 +34,7 @@ impl Target {
         // The screen acknowledges the actual first frame before any startup I/O.
         remote.read_exact(&mut [0u8; 1])?;
         let op = if self.live.is_some() { "join" } else { "attach" };
-        let (record, mut manager) = match door::exchange(&self.socket, &self.root, op,
+        let (mut record, mut manager) = match door::exchange(&self.socket, &self.root, op,
                                                          self.id.as_deref(), &self.defaults) {
             Ok((text, _)) if self.live.as_ref().is_some_and(|room| !room.matches(&text)) => {
                 writeln!(remote, "{{\"error\":\"session changed while attaching\"}}")?;
@@ -47,9 +47,78 @@ impl Target {
             }
         };
         writeln!(remote, "{}", record)?;
-        manager.set_read_timeout(None)?;
-        let _ = manager.read(&mut [0u8; 1]);
-        Ok(())
+        // This control socket is separate from the live chat. A shutdown
+        // frame is deliberate. Only EOF or a reset should elect a new door.
+        let doc = Document::parse(&record).map_err(|_| bad())?;
+        let mut id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+        let mut address = string(doc.root(), "socket").ok_or_else(bad)?;
+        let mut attempts = 0;
+        'observe: loop {
+            manager.get_ref().set_read_timeout(None)?;
+            let attached = Instant::now();
+            loop {
+                if manager.buffer().is_empty() {
+                    let ready = terminal::multiplex(&[(manager.get_ref().as_raw_fd(), true, false),
+                                                       (remote.as_raw_fd(), true, false)], Duration::from_secs(3600))?;
+                    if ready[1].0 {
+                        let mut operation = [0u8; 1];
+                        remote.read_exact(&mut operation)?;
+                        if operation[0] != b'N' { return Err(bad()); }
+                        // Only the foreground launcher may switch management
+                        // connections. No draft or provider text crosses here.
+                        match door::exchange(&self.socket, &self.root, "attach", None, &self.defaults) {
+                            Ok((text, next)) => {
+                                let doc = Document::parse(&text).map_err(|_| bad())?;
+                                id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+                                address = string(doc.root(), "socket").ok_or_else(bad)?;
+                                writeln!(remote, "{{\"new\":{}}}", text)?;
+                                manager = next;
+                                record = text;
+                                attempts = 0;
+                                continue 'observe;
+                            }
+                            Err(e) => writeln!(remote, "{{\"changeError\":{}}}", quote(&e.to_string()))?,
+                        }
+                    }
+                    if !ready[0].0 { continue; }
+                }
+                let event = match registry::next_record(&mut manager, 128 * 1024) {
+                    Ok(event) => event,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => break,
+                    Err(e) => return Err(e),
+                };
+                let notice = Document::parse(&event).map_err(|_| bad())?;
+                let fields = notice.root();
+                if fields.get("shutdown").and_then(Value::boolean) == Some(true) { return Ok(()); }
+                if string(fields, "recovering").is_none() {
+                    if string(fields, "activeSessionId").as_deref() != Some(&id) ||
+                        string(fields, "socket").is_none_or(|next|
+                            Path::new(&next).file_name() != Path::new(&address).file_name()) { return Err(bad()); }
+                    record = event.clone();
+                }
+                writeln!(remote, "{}", event)?;
+            }
+            if attached.elapsed() >= Duration::from_secs(30) { attempts = 0; }
+            loop {
+                if attempts == 5 { return Err(io::Error::other("manager restart limit reached")); }
+                std::thread::sleep(Duration::from_millis(75u64 << attempts));
+                attempts += 1;
+                // Never use open/attach as a retry. Rejoin the exact live
+                // worker or leave a lost session for explicit recovery.
+                let room = registry::live(&self.root, &id)?;
+                if !room.matches(&record) { return Err(bad()); }
+                match door::exchange(&self.socket, &self.root, "join", Some(&id), &self.defaults) {
+                    Ok((text, next)) if room.matches(&text) => {
+                        manager = next;
+                        break;
+                    }
+                    Ok(_) => return Err(bad()),
+                    Err(e) if attempts == 5 => return Err(e),
+                    Err(_) => {}
+                }
+            }
+        }
     }
 }
 
@@ -148,15 +217,12 @@ struct Link {
 }
 
 impl Link {
-    fn from_guard(remote: &UnixStream) -> io::Result<Self> {
-        let line = registry::read_record(remote, 128 * 1024)?;
-        let doc = Document::parse(&line).map_err(|_| bad())?;
+    fn from_record(root: &Path, doc: &Document) -> io::Result<Self> {
         if let Some(reason) = string(doc.root(), "error") { return Err(io::Error::other(reason)); }
         let path = string(doc.root(), "socket").ok_or_else(bad)?;
-        let socket = registry::address(Path::new(&path))?;
-        if doc.root().get("pid").and_then(Value::unsigned) != Some(service::peer_pid(&socket)? as u64) {
-            return Err(io::Error::other("session process changed"));
-        }
+        let pid = doc.root().get("pid").and_then(Value::unsigned)
+            .and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0).ok_or_else(bad)?;
+        let socket = registry::live_address(root, Path::new(&path), pid)?;
         socket.set_nonblocking(true)?;
         Ok(Self { socket, incoming: Vec::new(), outgoing: Vec::new(), written: 0 })
     }
@@ -244,7 +310,7 @@ impl QueueEdit {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reply { Prompt, Mutation, Abort(u64) }
+enum Reply { Prompt, Retry, Shell, Mutation, Abort(u64), Info(&'static str), NewName }
 
 struct Pending { reply: Reply, body: String }
 
@@ -258,6 +324,10 @@ struct Ui {
     draft: Editor,
     edit: Option<QueueEdit>,
     pending: Option<Pending>,
+    switching: Option<commands::New>,
+    switch_sent: bool,
+    clipboard: Option<String>,
+    interrupted: Option<String>,
     replies: VecDeque<Reply>,
     deadline: Option<Instant>,
     keys: VecDeque<Action>,
@@ -272,7 +342,8 @@ struct Ui {
 impl Ui {
     fn new(root: PathBuf, report: bool) -> Self {
         Self {
-            root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None,
+            root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
+            switching: None, switch_sent: false, clipboard: None,
             replies: VecDeque::new(), deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
@@ -282,24 +353,48 @@ impl Ui {
         self.view.notice = format!("refused: {}", why);
         // Do not run any later line of an unmarked paste against a
         // rejected prompt. Keep the first draft available for editing.
-        if self.pending.as_ref().is_some_and(|pending| pending.reply == Reply::Prompt) {
+        if self.pending.as_ref().is_some_and(|pending| matches!(pending.reply, Reply::Prompt | Reply::Shell)) {
             self.keys.clear();
         }
         self.clear_pending();
         self.dirty = true;
     }
 
+    fn attached(&self, doc: &Document) -> io::Result<codedive_session::Saved> {
+        let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
+        let socket = string(doc.root(), "socket").ok_or_else(bad)?;
+        let channel = Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+        codedive_session::Saved::attached(&self.root, &id, channel)
+    }
+
+    fn connect(&mut self, doc: &Document, replacement: bool) -> io::Result<Link> {
+        let link = Link::from_record(&self.root, doc)?;
+        if replacement {
+            let saved = self.attached(doc)?;
+            // Drop all old acknowledgements and cursors. A fresh snapshot
+            // reconstructs the saved prefix and starts a new event sequence.
+            self.lost(String::from("session restarted"));
+            self.saved = Some(saved);
+            self.through = None;
+            self.sequence = None;
+            self.view.ready = false;
+            self.view.detached = false;
+        }
+        Ok(link)
+    }
+
     fn lost(&mut self, reason: String) {
         self.view.notice = reason;
         self.view.running = false;
         self.view.detached = true;
+        self.interrupted = None;
         self.clear_pending();
         self.replies.clear();
         self.stop = None;
         self.abort_requested = None;
         // Keep typeahead editable. Never run a buffered submission after
         // losing the connection and its outstanding receipts.
-        self.keys.retain(|key| !matches!(key, Action::Enter | Action::FollowUp |
+        self.keys.retain(|key| !matches!(key, Action::Enter | Action::FollowUp | Action::Retry |
             Action::QueuePrev | Action::QueueNext | Action::QueueMove(_) |
             Action::Stop | Action::Interrupt | Action::Quit));
         self.dirty = true;
@@ -372,8 +467,16 @@ impl Ui {
                     }
                     self.view.model = model;
                 }
+                self.interrupted = string(event, "interrupted");
+                if self.interrupted.is_some() {
+                    self.view.notice = String::from("interrupted prompt available · Ctrl+R to send it again");
+                }
                 self.view.ready = true;
-                self.view.running = string(event, "state").as_deref() != Some("idle");
+                let state = string(event, "state");
+                self.view.running = state.as_deref() != Some("idle");
+                if state.as_deref() == Some("stopping") {
+                    self.view.notice = String::from("Stopping shell command");
+                }
                 self.turn = turn;
                 self.set_queue(event)?;
                 if let Some(saved) = &self.saved {
@@ -399,10 +502,34 @@ impl Ui {
                     self.view.scroll.append("notice", "[incomplete]\n");
                 }
             }
+            Some("info") if sequence.is_none() => self.info(event)?,
+            Some("shell_started") if sequence.is_none() && self.take_reply(Reply::Shell) => {
+                self.clear_pending();
+                self.draft.acknowledge();
+                self.view.notice.clear();
+            }
+            Some("shell_stopping") if turn == self.turn => {
+                self.view.notice = String::from("Stopping shell command");
+            }
+            Some("shell_result") if turn == self.turn => {
+                if self.view.notice == "Stopping shell command" { self.view.notice.clear(); }
+                self.view.scroll.begin(&self.view.prompt, true);
+                self.view.scroll.append("result", &string(event, "text").ok_or_else(bad)?);
+            }
+            Some("retried") => {
+                self.interrupted = None;
+                if self.view.notice.starts_with("interrupted prompt") { self.view.notice.clear(); }
+            }
+            Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Retry) => {
+                self.clear_pending();
+                self.interrupted = None;
+                self.view.notice.clear();
+            }
             Some("queue_update") => self.set_queue(event)?,
             Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Prompt) => {
                 self.clear_pending();
                 self.draft.acknowledge();
+                self.view.menu.clear();
                 self.view.notice.clear();
             }
             Some("mutation") if sequence.is_none() && self.take_reply(Reply::Mutation) => {
@@ -424,7 +551,9 @@ impl Ui {
                 self.turn = turn;
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
                 self.view.scroll.begin(&self.view.prompt, false);
-                if self.edit.is_none() && self.pending.is_none() { self.view.notice.clear(); }
+                if self.edit.is_none() && self.pending.is_none() && self.interrupted.is_none() {
+                    self.view.notice.clear();
+                }
                 self.view.running = true;
                 self.abort_requested = None;
             }
@@ -476,7 +605,8 @@ impl Ui {
             Some("error") => {
                 let reason = string(event, "message").unwrap_or_else(|| String::from("session error"));
                 match if sequence.is_none() { self.replies.pop_front() } else { None } {
-                    Some(Reply::Prompt | Reply::Mutation) => self.refused(reason),
+                    Some(Reply::Prompt | Reply::Retry | Reply::Shell | Reply::Mutation | Reply::Info(_) | Reply::NewName) =>
+                        self.refused(reason),
                     Some(Reply::Abort(turn)) => {
                         if self.abort_requested == Some(turn) { self.abort_requested = None; }
                         self.view.notice = format!("refused: {}", reason);
@@ -542,18 +672,144 @@ impl Ui {
         }
     }
 
+    fn panel(&mut self, title: &str, body: String) {
+        self.view.panel = Some((title.to_string(), crate::scroll::Scroll::panel(body)));
+        self.view.notice.clear();
+        self.view.menu.clear();
+        self.dirty = true;
+    }
+
+    fn inspect(&mut self, name: &str, argument: &str, reply: Reply) {
+        self.prepare(reply, format!("{{\"type\":\"info\",\"command\":{},\"argument\":{}}}",
+                                   quote(name), quote(argument)));
+    }
+
+    fn info(&mut self, event: Value<'_>) -> io::Result<()> {
+        // Only the reply to an explicit /copy may send a clipboard request.
+        let name = string(event, "command").ok_or_else(bad)?;
+        let mut body = string(event, "body").ok_or_else(bad)?;
+        let reply = self.replies.pop_front();
+        if reply == Some(Reply::NewName) && name == "name" {
+            self.clear_pending();
+            self.view.notice = body;
+            if !self.draft.text().is_empty() { self.prompt(Lane::Steering); }
+            return Ok(());
+        }
+        if !matches!(reply, Some(Reply::Info(key)) if key == name) { return Err(bad()); }
+        self.clear_pending();
+        self.draft.acknowledge();
+        self.view.menu.clear();
+        match name.as_str() {
+            "copy" => {
+                if body.len() > 512 * 1024 || body.trim().is_empty() { return Err(bad()); }
+                let mut wire = String::from("\x1b]52;c;");
+                crate::input::push_base64(&mut wire, body.as_bytes());
+                wire.push('\x07');
+                self.clipboard = Some(wire);
+                self.view.notice = String::from("Clipboard request sent to terminal (OSC 52)");
+            }
+            "name" => self.view.notice = body,
+            "context" => {
+                if let Some(n) = self.view.window { body.push_str(&format!("\nContext window  {} tokens", n)); }
+                self.panel("Context and usage", body);
+            }
+            "session" => self.panel("Session", body),
+            "system-prompt" => {
+                self.panel(&format!("System prompt · {} UTF-16 units", body.encode_utf16().count()), body);
+            }
+            _ => return Err(bad()),
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, command: commands::Command) {
+        use commands::Command::*;
+        self.view.menu.clear();
+        match command {
+            Quit => self.quit = true,
+            Invalid(error) => {
+                self.view.notice = error;
+                self.keys.clear();
+            }
+            Notice(text) => {
+                self.draft.acknowledge();
+                self.view.notice = text;
+            }
+            Panel(title, body) => {
+                self.draft.acknowledge();
+                self.panel(title, body);
+            }
+            Remote(name, argument) => self.inspect(name, &argument, Reply::Info(name)),
+            New(request) => {
+                if self.view.detached || !self.view.ready {
+                    self.view.notice = String::from("open a session before using /new");
+                    return;
+                }
+                self.switching = Some(request);
+                self.view.notice = String::from("starting a new session");
+            }
+        }
+    }
+
+    fn fresh(&mut self, doc: &Document) -> io::Result<Link> {
+        let task = self.switching.take().ok_or_else(bad)?;
+        self.switch_sent = false;
+        let link = Link::from_record(&self.root, doc)?;
+        self.enter_fresh(doc, task)?;
+        Ok(link)
+    }
+
+    fn enter_fresh(&mut self, doc: &Document, task: commands::New) -> io::Result<()> {
+        // Validate the new journal before discarding the old view. The
+        // first snapshot supplies its committed boundary, as on reconnect.
+        let saved = self.attached(doc)?;
+        let route = self.route.take();
+        *self = Ui::new(self.root.clone(), self.report);
+        self.saved = Some(saved);
+        self.route = route;
+        self.draft = Editor::with_text(task.prompt.unwrap_or_default());
+        // Name the new chat before admitting its optional prompt. If that
+        // fails the prompt stays editable and no provider call is issued.
+        if let Some(name) = task.name {
+            self.inspect("name", &name, Reply::NewName);
+        } else if !self.draft.text().is_empty() { self.prompt(Lane::Steering); }
+        Ok(())
+    }
+
+    fn prompt(&mut self, lane: Lane) {
+        let mode = match lane { Lane::Steering => "steer", Lane::FollowUp => "followUp" };
+        let body = format!("{{\"type\":\"prompt\",\"text\":{},\"streamingBehavior\":\"{}\"}}",
+                           quote(self.draft.text()), mode);
+        self.prepare(Reply::Prompt, body);
+    }
+
     fn submit(&mut self, lane: Lane) {
         if let Some(edit) = &self.edit {
             let text = edit.draft.text();
+            if text.trim_start().starts_with('!') {
+                self.view.notice = String::from("shell commands cannot replace a queued model prompt");
+                self.keys.clear();
+                return;
+            }
             let change = if text.trim().is_empty() { String::from(r#"{"type":"delete"}"#) } else {
                 format!("{{\"type\":\"replace\",\"text\":{},\"lane\":\"{}\"}}", quote(text), lane.name())
             };
             self.prepare(Reply::Mutation, edit.mutation(&change));
         } else if !self.draft.text().trim().is_empty() {
-            let mode = match lane { Lane::Steering => "steer", Lane::FollowUp => "followUp" };
-            let body = format!("{{\"type\":\"prompt\",\"text\":{},\"streamingBehavior\":\"{}\"}}",
-                               quote(self.draft.text()), mode);
-            self.prepare(Reply::Prompt, body);
+            if let Some(rest) = self.draft.text().trim().strip_prefix('!') {
+                let (exclude, command) = match rest.strip_prefix('!') {
+                    Some(text) => (true, text.trim()),
+                    None => (false, rest.trim()),
+                };
+                if command.is_empty() {
+                    self.view.notice = String::from("type a command after !");
+                } else {
+                    self.prepare(Reply::Shell, format!(concat!("{{\"type\":\"shell\",",
+                        "\"command\":{},\"excludeFromContext\":{}}}"), quote(command), exclude));
+                }
+            } else if let Some(command) = commands::parse(self.draft.text()) {
+                self.command(command);
+            } else { self.prompt(lane); }
         }
     }
 
@@ -575,6 +831,7 @@ impl Ui {
     }
 
     fn next_key(&mut self) -> Option<Action> {
+        if self.switching.is_some() || self.quit { return None; }
         if self.pending.is_none() { return self.keys.pop_front(); }
         let index = self.keys.iter().position(|key| matches!(key, Action::Stop | Action::Interrupt))?;
         self.keys.remove(index)
@@ -583,6 +840,28 @@ impl Ui {
     fn apply(&mut self) {
         while let Some(key) = self.next_key() {
             self.dirty = true;
+            if let Some((_, panel)) = self.view.panel.as_mut() {
+                match key {
+                    Action::PageUp | Action::Up => { panel.page(true); continue; }
+                    Action::PageDown | Action::Down => { panel.page(false); continue; }
+                    Action::Enter | Action::Stop | Action::Interrupt => { self.view.panel = None; continue; }
+                    _ => self.view.panel = None,
+                }
+            }
+            if self.edit.is_none() && self.view.menu.open() {
+                match key {
+                    Action::Up | Action::Down => { self.view.menu.step(key == Action::Up); continue; }
+                    Action::Stop if !self.view.running => { self.view.menu.clear(); continue; }
+                    Action::Tab | Action::Enter => {
+                        if let Some(word) = self.view.menu.completion(key == Action::Enter) {
+                            self.draft = Editor::with_text(word);
+                            self.view.menu.clear();
+                        }
+                        if key == Action::Tab { continue; }
+                    }
+                    _ => {}
+                }
+            }
             match key {
                 Action::Quit if self.edit.is_none() && self.draft.text().is_empty() => { self.quit = true; return; }
                 Action::Stop if self.edit.is_some() => { self.close_edit(); self.view.notice.clear(); }
@@ -596,10 +875,18 @@ impl Ui {
                 Action::QueueMove(direction) => self.move_queue(direction),
                 Action::PageUp => self.view.scroll.page(true),
                 Action::PageDown => self.view.scroll.page(false),
+                Action::Retry => {
+                    if let Some(id) = &self.interrupted {
+                        self.prepare(Reply::Retry, format!("{{\"type\":\"retry\",\"id\":{}}}", quote(id)));
+                    } else { self.view.notice = String::from("no interrupted prompt to retry"); }
+                }
                 Action::Enter => self.submit(Lane::Steering),
                 Action::FollowUp => self.submit(Lane::FollowUp),
                 _ => if let Some(edit) = self.edit.as_mut() { edit.draft.apply(key); }
-                     else { self.draft.apply(key); },
+                     else {
+                         self.draft.apply(key);
+                         self.view.menu.update(self.draft.text(), self.draft.cursor_byte());
+                     },
             }
         }
     }
@@ -696,6 +983,7 @@ impl Tty {
         if !ui.dirty || !self.bytes.is_empty() || self.next > Instant::now() { return Ok(()); }
         let draft = ui.edit.as_ref().map_or(&ui.draft, |edit| &edit.draft);
         ui.view.draw(&mut self.render, &mut self.bytes, size, draft.text(), draft.cursor_byte())?;
+        if let Some(wire) = ui.clipboard.take() { self.bytes.extend_from_slice(wire.as_bytes()); }
         self.next = Instant::now() + FRAME;
         ui.dirty = false;
         self.flush()
@@ -724,7 +1012,7 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         ui.history(None)?;
     }
     let mut tty = Tty::new(args.iter().any(|s| s == "--sync"))?;
-    let mut parent = guard::channel()?;
+    let mut parent = BufReader::new(guard::channel()?);
     let mut notified = false;
     let mut connected = false;
     let mut watching = true;
@@ -732,12 +1020,20 @@ pub fn screen(args: &[String]) -> io::Result<()> {
     loop {
         ui.apply();
         if ui.quit { return Ok(()); }
+        if ui.switching.is_some() && !ui.switch_sent {
+            if watching && parent.get_mut().write_all(b"N").is_ok() {
+                ui.switch_sent = true;
+            } else {
+                ui.switching = None;
+                ui.refused(String::from("manager disconnected, check the session list"));
+            }
+        }
         if let Some(room) = &mut link {
             if let Err(error) = ui.send(room) { ui.lost(error.to_string()); link = None; }
         }
         tty.draw(&mut ui)?;
         if !notified && tty.bytes.is_empty() {
-            parent.write_all(b"1")?;
+            parent.get_mut().write_all(b"1")?;
             notified = true;
         }
         let now = Instant::now();
@@ -745,34 +1041,65 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         if ui.dirty && tty.bytes.is_empty() { delay = delay.min(tty.next.saturating_duration_since(now)); }
         if let Some(until) = tty.escape { delay = delay.min(until.saturating_duration_since(now)); }
         if let Some(until) = ui.deadline { delay = delay.min(until.saturating_duration_since(now)); }
+        let buffered = watching && !parent.buffer().is_empty();
+        if buffered { delay = Duration::ZERO; }
         let fds = [
             (0, true, false),
             (tty.output.as_raw_fd(), false, !tty.bytes.is_empty()),
-            (if watching { parent.as_raw_fd() } else { -1 }, true, false),
+            (if watching { parent.get_ref().as_raw_fd() } else { -1 }, true, false),
             link.as_ref().map_or((-1, false, false), |l| (l.socket.as_raw_fd(), true, !l.outgoing.is_empty())),
         ];
         let ready = terminal::multiplex(&fds, delay)?;
         if ready[1].1 { tty.flush()?; }
-        if ready[2].0 {
-            if !connected {
-                match Link::from_guard(&parent) {
-                    Ok(session) => { connected = true; link = Some(session); }
-                    Err(error) => {
-                        watching = false;
-                        ui.lost(format!("cannot open session: {}", error));
-                    }
-                }
-            } else {
-                watching = false;
-                if !ui.view.detached { ui.view.notice = String::from("manager disconnected"); }
-                ui.dirty = true;
-            }
-        }
         if let Some(room) = &mut link {
             let result = if ready[3].0 { room.receive(&mut ui) } else { Ok(()) };
             if let Err(e) = result.and_then(|_| if ready[3].1 { room.flush() } else { Ok(()) }) {
                 ui.lost(if ui.view.running { format!("interrupted: {}", e) } else { e.to_string() });
                 link = None;
+            }
+        }
+        if buffered || ready[2].0 {
+            match registry::next_record(&mut parent, 128 * 1024) {
+                Ok(record) => {
+                    let doc = Document::parse(&record).map_err(|_| bad())?;
+                    if let Some(new) = doc.root().get("new") {
+                        let record = Document::parse(new.raw()).map_err(|_| bad())?;
+                        match ui.fresh(&record) {
+                            Ok(opened) => link = Some(opened),
+                            Err(error) => {
+                                link = None;
+                                ui.lost(format!("check session list before retrying: {}", error));
+                            }
+                        }
+                    } else if let Some(why) = string(doc.root(), "changeError") {
+                        ui.switching = None;
+                        ui.switch_sent = false;
+                        ui.refused(format!("{} (check the session list before retrying)", why));
+                    } else if let Some(why) = string(doc.root(), "recovering") {
+                        ui.lost(format!("interrupted: {}", why));
+                        link = None;
+                    } else {
+                        match ui.connect(&doc, connected) {
+                            Ok(session) => { connected = true; link = Some(session); }
+                            Err(error) => {
+                                if !connected { watching = false; }
+                                ui.lost(format!("cannot open session: {}", error));
+                                link = None;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    watching = false;
+                    ui.switching = None;
+                    ui.switch_sent = false;
+                    if connected {
+                        if !ui.view.detached { ui.view.notice = String::from("manager disconnected"); }
+                        ui.dirty = true;
+                    } else {
+                        ui.lost(String::from("cannot open session: manager disconnected"));
+                    }
+                }
             }
         }
         if ui.deadline.is_some_and(|end| Instant::now() >= end) {
@@ -813,6 +1140,56 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn shell_lines_are_never_admitted_as_model_prompts() {
+        for (command, hidden) in [("!echo once", false), (" !!echo once", true)] {
+            let mut ui = running();
+            ui.actions(vec![Paste(command.into()), FollowUp]);
+            let frame = sent(&mut ui);
+            assert_eq!(string(frame.root(), "type").as_deref(), Some("shell"));
+            assert_eq!(string(frame.root(), "command").as_deref(), Some("echo once"));
+            assert_eq!(frame.root().get("excludeFromContext").and_then(Value::boolean), Some(hidden));
+            event(&mut ui, r#"{"type":"error","message":"disabled"}"#);
+            assert_eq!(ui.draft.text(), command);
+            assert!(ui.pending.is_none());
+        }
+        let mut ui = running();
+        ui.actions(vec![QueueNext, Home, KillEnd, Paste("!!secret".into()), Enter]);
+        assert!(ui.pending.is_none() && ui.edit.is_some());
+        assert!(ui.view.notice.contains("cannot replace"));
+    }
+
+    #[test]
+    fn an_unsolicited_session_reply_cannot_write_the_clipboard() {
+        let mut ui = running();
+        let msg = Document::parse(r#"{"type":"info","command":"copy","body":"unrequested"}"#).unwrap();
+        assert!(ui.event(msg.root()).is_err());
+        assert!(ui.clipboard.is_none());
+        ui.actions(vec![Paste("/copy".into()), Enter]);
+        sent(&mut ui);
+        event(&mut ui, r#"{"type":"info","command":"copy","body":"hi"}"#);
+        assert_eq!(ui.clipboard.as_deref(), Some("\x1b]52;c;aGk=\x07"));
+    }
+
+    #[test]
+    fn retry_keeps_the_draft_and_discards_typeahead_on_disconnect() {
+        let mut ui = running();
+        ui.interrupted = Some("receipt".into());
+        ui.actions(vec![Paste("not for submission".into())]);
+        ui.actions(Decoder::default().feed(b"\x12"));
+        assert_eq!(sent(&mut ui).root().raw(), r#"{"type":"retry","id":"receipt"}"#);
+        event(&mut ui, r#"{"type":"accepted","turn":22}"#);
+        assert_eq!(ui.draft.text(), "not for submission");
+        ui.actions(vec![Retry]);
+        assert!(ui.pending.is_none());
+        ui.interrupted = Some("next".into());
+        ui.actions(vec![Retry, Retry, Enter]);
+        ui.lost("interrupted".into());
+        ui.apply();
+        assert!(ui.interrupted.is_none() && ui.pending.is_none() && ui.keys.is_empty());
+        assert_eq!(ui.draft.text(), "not for submission");
     }
 
     #[test]
@@ -888,6 +1265,54 @@ mod tests {
         assert_eq!(frame.get("turn").and_then(Value::unsigned), Some(12));
         assert_eq!(string(frame, "expectedText").as_deref(), Some("after"));
         assert_eq!(frame.get("mutation").unwrap().raw(), r#"{"type":"delete"}"#);
+    }
+
+    #[test]
+    fn fresh_snapshot_restores_the_first_turn_when_the_next_start_was_lost() -> io::Result<()> {
+        use std::fs::{self, DirBuilder};
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!("cd-fresh-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&root)?;
+        let check = || -> io::Result<()> {
+            let sessions = root.join("sessions");
+            DirBuilder::new().mode(0o700).create(&sessions)?;
+            let path = sessions.join("fresh.jsonl");
+            let channel = format!("chat-{}.sock", codedive_session::checksum("fresh.jsonl"));
+            let doc = Document::parse(&format!(r#"{{"activeSessionId":"fresh","socket":"{channel}"}}"#)).unwrap();
+            let header = "{\"type\":\"session\",\"version\":3,\"id\":\"fresh\",\"cwd\":\"/project\"}\n";
+            for command in ["/new", "/clear"] {
+                fs::write(&path, header)?;
+                let mut ui = running();
+                ui.root = root.clone();
+                ui.command(commands::parse(command).unwrap());
+                let task = ui.switching.take().unwrap();
+                ui.enter_fresh(&doc, task)?;
+                event(&mut ui, &format!(r#"{{"type":"snapshot","seq":1,"state":"idle","id":"fresh","beforeTurn":{}}}"#, header.len()));
+                event(&mut ui, r#"{"type":"start","seq":2,"turn":1,"prompt":"first prompt"}"#);
+                event(&mut ui, r#"{"type":"delta","seq":3,"turn":1,"text":"first answer"}"#);
+                event(&mut ui, r#"{"type":"done","seq":4,"turn":1}"#);
+                let history = format!("{header}{}", concat!(
+                    "{\"type\":\"message\",\"id\":\"a\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n",
+                    "{\"type\":\"message\",\"id\":\"b\",\"parentId\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"first answer\"}],\"stopReason\":\"stop\"}}\n"));
+                fs::write(&path, format!("{history}{}", "{\"type\":\"message\",\"id\":\"c\",\"parentId\":\"b\",\"message\":{\"role\":\"user\",\"content\":\"second prompt\"}}\n"))?;
+                // Skip the second start. The durable log already includes
+                // the current prompt, which must come from the snapshot only.
+                let next = format!(concat!(r#"{{"type":"snapshot","seq":7,"turn":2,"id":"fresh","state":"running","#,
+                    r#""beforeTurn":{},"prompt":"second prompt","text":"second answer"}}"#), history.len());
+                event(&mut ui, &next);
+                event(&mut ui, &next);
+                let (rows, _, _) = ui.view.scroll.visible(80, 24);
+                let text = rows.join("\n");
+                for expected in ["first prompt", "first answer", "second prompt", "second answer"] {
+                    assert_eq!(text.matches(expected).count(), 1, "{command} lost or duplicated {expected}");
+                }
+                assert!(!text.contains("held"));
+            }
+            Ok(())
+        };
+        let result = check();
+        fs::remove_dir_all(&root)?;
+        result
     }
 
     #[test]

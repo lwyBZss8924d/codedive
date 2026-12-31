@@ -2,6 +2,7 @@
 // explicit /dev/tty input, a long paste, a window change and manager loss.
 import assert from "node:assert/strict";
 import { dlopen } from "bun:ffi";
+import { createConnection } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, isAbsolute } from "node:path";
 
@@ -51,6 +52,43 @@ async function send(str:string) {
   tty.write(encoder.encode(str));
   await Bun.sleep(1);
 }
+// Do not invoke a CLI that could start the manager as a side effect.
+async function automaticReplacement(previous: number, worker: number) {
+  const deadline = performance.now() + 5000;
+  const path = join(state, "door.sock");
+  while (performance.now() < deadline) {
+    if (fault) throw fault;
+    assert(ui && ui.exitCode === null && !ui.signalCode, "display exited during manager recovery");
+    const reply = await new Promise<string | undefined>((resolve, reject) => {
+      const peer = createConnection({ path }).setEncoding("utf8");
+      let text = "";
+      peer.setTimeout(350, () => peer.destroy());
+      peer.once("connect", () => peer.write(JSON.stringify({ op: "list", cwd: root }) + "\n"));
+      peer.on("data", chunk => {
+        text += chunk;
+        if (text.length > 16384) { reject(new Error("oversized manager reply")); peer.destroy(); }
+        else if (text.includes("\n")) { resolve(text); peer.destroy(); }
+      });
+      peer.once("error", err => {
+        if (!["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(err.code ?? "")) reject(err);
+      });
+      peer.once("close", () => resolve(undefined));
+    });
+    if (reply) {
+      const found = JSON.parse(reply);
+      if (found.pid !== previous) {
+        assert(Number.isSafeInteger(found.pid) && found.pid > 1);
+        assert(readFileSync("/proc/" + found.pid + "/cmdline").includes(Buffer.from(path)));
+        assert.equal(found.sessions.length, 1);
+        assert.equal(found.sessions[0].pid, worker);
+        return found.pid;
+      }
+    }
+    await Bun.sleep(15);
+  }
+  throw new Error("the existing terminal did not restore its manager");
+}
+
 const ctl=async(...args:string[])=>{
   const child=Bun.spawn([bin,...args],{cwd:root,env,stdin:"ignore",stdout:"pipe",stderr:"pipe",timeout:9000});
   const [code,out,err]=await Promise.all([child.exited,new Response(child.stdout).text(),new Response(child.stderr).text()]);
@@ -108,12 +146,14 @@ try {
     await wait("pending text before door death",()=>output.includes("preserved"));
     assert.equal(libc.symbols.pidfd_send_signal(fd,9,null,0),0);
   } finally { libc.symbols.close(fd); }
-  await wait("loss of management",()=>output.includes("manager disconnected"));
+  const automatic = await automaticReplacement(pid, roster.sessions[0].pid);
+  assert.equal(posts.length, 6, "manager recovery repeated an earlier prompt");
   await send(" after restart\r");
   await wait("session still active",()=>posts.at(-1)==="preserved after restart" && output.includes("answer 7"));
   const replacement=await ctl("list","--json");
   assert.equal(replacement.sessions[0].pid,roster.sessions[0].pid);
   assert.notEqual(replacement.pid,pid);
+  assert.equal(replacement.pid, automatic, "a second client had to launch another manager");
   await send("\x04");
   await wait("Ctrl-D",()=>ui!.exitCode!==null);
   assert.equal(await ui.exited,0);

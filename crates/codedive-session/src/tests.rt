@@ -11,6 +11,84 @@ fn time_and_lease_key_boundaries() {
 }
 
 #[test]
+fn local_shell_history_keeps_private_output_out_of_context() -> io::Result<()> {
+    let path = Path::new("session.jsonl");
+    let name = rows::name_row(None, "Test Name")?;
+    let visible = Bash { command: "echo hello".into(), output: "hello\n".into(),
+        code: Some(0), cancelled: false, truncated: false, exclude: false };
+    let first = visible.entry(Some(&name.id))?;
+    let second = Bash { command: "echo secret".into(), output: "secret".into(), exclude: true,
+        ..visible }.entry(Some(&first.id))?;
+    let data = format!("{}{}{}", name.data, first.data, second.data);
+    let loaded = rows::history(path, 50, data.as_bytes());
+    assert_eq!(loaded.stats.name.as_deref(), Some("Test Name"));
+    assert_eq!(loaded.stats.results, 2);
+    assert!(loaded.context.contains("hello") && !loaded.context.contains("secret"));
+    let view = rows::screen(path, 50, data.as_bytes());
+    assert_eq!(view.iter().map(|v| v.text.as_str()).collect::<Vec<_>>(),
+        vec!["!echo hello", "hello\n[exit 0]", "!!echo secret", "secret\n[exit 0]"]);
+    assert!(rows::name_row(None, "bad\nname").is_err());
+    Ok(())
+}
+
+#[test]
+fn retry_belongs_only_to_a_single_unanswered_prompt() -> io::Result<()> {
+    let path = Path::new("fixture.jsonl");
+    let first = rows::user(None, r#""first""#)?;
+    let second = rows::user(Some(&first.id), r#""second""#)?;
+    let turn = Assistant { provider: "p", model: "m", text: "", thinking: "", usage: None,
+        truncated: false, error: None };
+    let done = rows::assistant(Some(&first.id), &turn)?;
+    let effect = rows::calls(Some(&first.id), &turn, &[call_fixture("id", "{}")])?;
+    let pending = rows::history(path, 3, first.data.as_bytes());
+    assert_eq!(pending.retryable, Some((first.id.clone(), "first".into())));
+    for tail in [second.data, effect.data] {
+        let active = rows::history(path, 3, format!("{}{}", first.data, tail).as_bytes());
+        assert!(active.unanswered && active.retryable.is_none());
+    }
+    let closed = rows::history(path, 3, format!("{}{}", first.data, done.data).as_bytes());
+    assert!(!closed.unanswered && closed.retryable.is_none());
+    Ok(())
+}
+
+// The existing live-journal integration test owns the Linux writer lease.
+fn recovery_closes_the_turn_once_and_never_replays_calls() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("codedive-interrupt-{}", nonce()?));
+    let check = (|| {
+        let mut session = Session::open(&root, None, false)?;
+        let path = session.path().to_path_buf();
+        let file = path.to_str().unwrap();
+        session.admit(r#""once""#)?;
+        let id = session.history.parent.clone().unwrap();
+        drop(session);
+        let mut reopened = Transcript::new(Some(Session::open(&root, Some(file), false)?));
+        assert_eq!(reopened.interrupt("test", "test")?, Some((id, "once".into())));
+        let cut = fs::read_to_string(&path)?;
+        assert_eq!(cut.matches("[interrupted]").count(), 1);
+        assert!(!reopened.context().contains("[interrupted]"));
+        drop(reopened);
+
+        let mut session = Session::open(&root, Some(file), false)?;
+        assert!(!session.history.unanswered);
+        session.admit(r#""act""#)?;
+        let turn = Assistant { provider: "test", model: "test", text: "", thinking: "", usage: None,
+            truncated: false, error: None };
+        session.push_calls(&turn, &[call_fixture("unconfirmed", "{}")])?;
+        drop(session);
+
+        let mut reopened = Transcript::new(Some(Session::open(&root, Some(file), false)?));
+        assert!(reopened.interrupt("test", "test")?.is_none());
+        assert!(reopened.context().contains("unknown after interruption"));
+        assert!(fs::read_to_string(&path)?.contains("check prior work"));
+        let size = reopened.position();
+        assert!(reopened.interrupt("test", "test")?.is_none());
+        assert_eq!(reopened.position(), size);
+        Ok(())
+    })();
+    check.and(fs::remove_dir_all(&root))
+}
+
+#[test]
 fn a_failed_prompt_stays_in_the_chat_without_its_failed_answer() -> io::Result<()> {
     let user = rows::user(None, "\"hello\"")?;
     let args = Assistant { provider: "local", model: "test", text: "world", thinking: "private",
@@ -169,6 +247,7 @@ fn v3_tool_rows_and_model_projection_keep_literal_arguments() -> io::Result<()> 
 #[test]
 fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> {
     use std::os::unix::fs::FileExt;
+    recovery_closes_the_turn_once_and_never_replays_calls()?;
     let dir = std::env::temp_dir().join(format!("codedive-tool-history-{}", nonce()?));
     let checked = (|| {
         let mut session = Session::open(&dir, None, false)?;

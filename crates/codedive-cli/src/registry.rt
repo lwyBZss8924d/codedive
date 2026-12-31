@@ -7,7 +7,7 @@ use codedive_sys::service;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -65,9 +65,30 @@ pub fn address(path: &Path) -> io::Result<UnixStream> {
     UnixStream::connect(format!("/proc/self/fd/{}/{}", folder.as_raw_fd(), name))
 }
 
+/// A long path is advertised through the current worker's open directory.
+/// That alias changes with the PID, the actual private channel does not.
+pub fn live_address(root: &Path, path: &Path, pid: i32) -> io::Result<UnixStream> {
+    let direct = root.join(path.file_name().ok_or_else(invalid)?);
+    if path != direct && !path.starts_with(format!("/proc/{}/fd", pid)) { return Err(invalid()); }
+    let expected = fs::symlink_metadata(&direct)?;
+    let actual = fs::symlink_metadata(path)?;
+    if !expected.file_type().is_socket() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(invalid());
+    }
+    let socket = address(path)?;
+    if service::peer_pid(&socket)? != pid { return Err(io::Error::other("session process changed")); }
+    Ok(socket)
+}
+
 pub fn read_record(socket: &UnixStream, limit: u64) -> io::Result<String> {
+    next_record(&mut BufReader::new(socket), limit)
+}
+
+// The reader of a subscription must outlive each line. A replacement
+// notice and readiness can arrive in a single read.
+pub fn next_record(reader: &mut impl BufRead, limit: u64) -> io::Result<String> {
     let mut bytes = Vec::new();
-    match BufReader::new(socket.take(limit)).read_until(b'\n', &mut bytes) {
+    match reader.take(limit).read_until(b'\n', &mut bytes) {
         Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "no session control response")),
         Err(error) if bytes.is_empty() => return Err(error),
         Err(_) => return Err(invalid()),
