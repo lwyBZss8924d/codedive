@@ -14,6 +14,8 @@ fn direct_and_nested_plans() {
         assert_eq!(plan::outcome(Kind::Plan, raw), Some(Outcome::Done("ok".to_string(), vec![])));
     }
     for raw in ["{broken", "[]", "{}", r#"{"children":false}"#, r#"{"children":[{"kind":"write"}]}"#,
+        r#"{"children":[{"kind":"read","path":"\u0000verify:check"}]}"#,
+        r#"{"children":[{"kind":"verify","command":" "}]}"#,
         r#"{"children":[],"children":[],"answer":"wrong"}"#] {
         assert_eq!(plan::outcome(Kind::Plan, raw), None);
     }
@@ -109,12 +111,24 @@ fn accept(listener: &TcpListener, route: &str, limit: u64) -> Request {
     }
     let h = std::str::from_utf8(&head).unwrap();
     assert_eq!(h.lines().next().unwrap(), format!("POST /attempt/trial/{route}/v1/chat/completions HTTP/1.1"));
+    if limit == 4096 {
+        assert!(!h.to_ascii_lowercase().contains("x-codedive-receipt-serial:"));
+    } else {
+        assert!(header(h, "x-codedive-receipt-serial").parse::<usize>().is_ok());
+    }
     let affinity = header(h, "x-session-affinity").to_string();
     if limit != 1536 { assert_eq!(affinity, "trial-root"); }
     assert!(!h.to_ascii_lowercase().contains("authorization:"));
     let size = header(h, "content-length").parse::<usize>().unwrap();
     let mut body = vec![0; size];
     socket.read_exact(&mut body).unwrap();
+    if limit == 4096 {
+        let expected = format!("POST /attempt/trial/root/v1/chat/completions HTTP/1.1\r\nHost: {}\r\n\
+            Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n\
+            x-session-affinity: trial-root\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",
+            listener.local_addr().unwrap());
+        assert_eq!(h, expected);
+    }
     let doc = Document::parse_bytes(&body).unwrap();
     let v = doc.root();
     assert_eq!(v.get("max_tokens").unwrap().unsigned(), Some(limit));
@@ -123,6 +137,10 @@ fn accept(listener: &TcpListener, route: &str, limit: u64) -> Request {
     assert_eq!(v.get("reasoning_effort").unwrap().text().unwrap(), "high");
     assert_eq!(v.get("stream_options").unwrap().get("include_usage").unwrap().boolean(), Some(true));
     let text = v.get("messages").unwrap().items().last().unwrap().get("content").unwrap().text().unwrap();
+    if limit == 4096 {
+        let expected = format!(r#"{{"model":"test-model","max_tokens":4096,"stream":true,"stream_options":{{"include_usage":true}},"seed":17,"reasoning_effort":"high","messages":[{{"role":"user","content":{}}}]}}"#, quote(&text));
+        assert_eq!(body.as_slice(), expected.as_bytes());
+    }
     Request { socket, affinity, text, bytes: size as u64 }
 }
 
@@ -131,6 +149,13 @@ const BILL: &str = r#"{"prompt_tokens":11,"completion_tokens":3,"total_tokens":1
 fn fixed(status: u16, body: &str) -> String {
     format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
 }
+
+fn proof(status: u16, body: &str) -> String {
+    fixed(status, body).replace("application/json", "application/vnd.codedive.billing+json")
+}
+
+const CAPACITY: &str = r#"["no_charge",1,"trial","root",0,429,"capacity"]"#;
+const INVALID: &str = r#"["no_charge",1,"trial","root",0,400,"validation"]"#;
 
 fn json(text: &str) -> String {
     fixed(200, &format!(r#"{{"choices":[{{"message":{{"content":{}}}}}],"usage":{BILL}}}"#, quote(text)))
@@ -248,7 +273,7 @@ fn root_script(script: Vec<(u64, String)>, setting: Option<&str>) -> Report {
 
 #[test]
 fn bad_plan_or_http_failure_recovers_original_turn() {
-    for (raw, paid) in [(json("{broken"), 2), (fixed(500, "unavailable"), 1), (fixed(400, ""), 1)] {
+    for (raw, paid) in [(json("{broken"), 2), (proof(400, INVALID), 1)] {
         let r = root_script(vec![(1024, raw), (4096, sse("recovered"))], Some("1"));
         assert_eq!(r.result.as_deref(), Ok("recovered"));
         assert!(r.events.contains(&Event::Fallback(Fault::Worker)));
@@ -259,7 +284,7 @@ fn bad_plan_or_http_failure_recovers_original_turn() {
 
 #[test]
 fn rate_limit_then_single_billed_answer_and_default_off() {
-    let direct = root_script(vec![(1024, fixed(429, "")), (1024, sse("DIRECT: once"))], Some("1"));
+    let direct = root_script(vec![(1024, proof(429, CAPACITY)), (1024, sse("DIRECT: once"))], Some("1"));
     assert_eq!(direct.result.as_deref(), Ok("once"));
     assert!(direct.events.contains(&Event::Retry(0)));
     assert_eq!(direct.charged.tokens, 14);
@@ -275,7 +300,7 @@ fn rate_limit_then_single_billed_answer_and_default_off() {
 fn handler_owns_ordinary_execution_and_accounting() {
     let (mut cfg, listener) = relay();
     let task = cfg.task("original");
-    let server = thread::spawn(move || accept(&listener, "root", 1024).reply(&fixed(500, "")));
+    let server = thread::spawn(move || accept(&listener, "root", 1024).reply(&proof(400, INVALID)));
     let answer = String::from("multi-turn");
     cfg.ordinary_fallback = Some(Box::new(move |call, permit| {
         assert_eq!(call.kind, Kind::Ordinary);
@@ -299,16 +324,66 @@ fn uncertain_bills_burn_the_hold_without_recovery() {
         json("free").replace(r#""total_tokens":14"#, r#""total_tokens":13"#),
         json("free").replace(r#""prompt_tokens":11"#, r#""prompt_tokens":-1"#),
         fixed(200, &format!(r#"{{"choices":[],"usage":{BILL},"usage":{BILL}}}"#)),
+        fixed(400, ""), fixed(429, ""), fixed(502, ""), fixed(503, "busy"),
+        fixed(429, CAPACITY), proof(429, &CAPACITY.replace("root", "child")),
+        proof(429, &CAPACITY.replace("trial", "other")), proof(429, &CAPACITY.replace(",0,", ",1,")),
+        proof(429, &CAPACITY.replace("capacity", "cutoff")), proof(400, CAPACITY),
+        proof(429, CAPACITY).replace("Content-Length:", "Content-Length: 1\r\nContent-Length:"),
+        proof(429, CAPACITY).replace("Content-Type:", "Content-Type: application/json\r\nContent-Type:"),
+        proof(429, CAPACITY).replace("Content-Type:", "Content-Encoding: gzip\r\nContent-Type:"),
+        proof(429, CAPACITY).trim_end_matches(']').to_string(),
+        proof(503, r#"["billed",1,"trial","root",0,503,0,0,0]"#),
+        proof(503, r#"["billed",1,"trial","root",0,503,7,0,999999]"#),
+        proof(503, r#"["billed",1,"trial","root",0,503,7,2048,1]"#),
+        proof(503, r#"["billed",1,"trial","root",0,503,7,0,1,0]"#),
         partial.clone(),
         format!("{partial}data: {{\"choices\":[],\"usage\":{BILL}}}\n\ndata: [DONE]\n\n"),
     ] {
         let r = root_script(vec![(1024, wire)], Some("1"));
         assert_eq!(r.result, Err(Fault::UnknownUsage));
         assert!(r.events.contains(&Event::Returned(0, None)));
-        assert!(!r.events.iter().any(|e| matches!(e, Event::Fallback(_))));
+        assert!(!r.events.iter().any(|e| matches!(e, Event::Fallback(_) | Event::Retry(_))));
         let Event::Begin(task, _) = &r.events[0] else { panic!() };
         assert_eq!(r.charged, task.plan);
     }
+}
+
+#[test]
+fn billed_errors_debit_once_and_cutoff_stops() {
+    for status in [429, 503] {
+        let paid = proof(status, &format!(r#"["billed",1,"trial","root",0,{status},7,0,14]"#));
+        let r = root_script(vec![(1024, paid), (4096, json("fallback"))], Some("1"));
+        assert_eq!(r.result.as_deref(), Ok("fallback"));
+        assert_eq!(r.charged.tokens, 21);
+        assert_eq!(r.charged.micro_usd, 72);
+        assert!(!r.events.contains(&Event::Retry(0)));
+    }
+    let cutoff = proof(410, r#"["no_charge",1,"trial","root",0,410,"cutoff"]"#);
+    let r = root_script(vec![(1024, cutoff)], Some("1"));
+    assert_eq!(r.result, Err(Fault::Cancelled));
+    assert_eq!(r.charged.tokens, 0);
+    let off = root_script(vec![(4096, proof(429, CAPACITY))], None);
+    assert_eq!(off.result, Err(Fault::UnknownUsage));
+}
+
+#[test]
+fn lost_child_after_a_bound_denial_cannot_retry_or_recover() {
+    let (cfg, listener) = relay();
+    let task = cfg.task("original");
+    let server = thread::spawn(move || {
+        accept(&listener, "root", 1024).reply(&json(r#"{"children":[{"kind":"agent","prompt":"part"}]}"#));
+        accept(&listener, "child", 1536).reply(&proof(429, r#"["no_charge",1,"trial","child",1,429,"capacity"]"#));
+        accept(&listener, "child", 1536).reply(&fixed(502, ""));
+    });
+    let report = run(cfg, &task, Some("1"), Cancel::default());
+    server.join().unwrap();
+    assert_eq!(report.result, Err(Fault::UnknownUsage));
+    assert!(report.events.contains(&Event::Retry(1)));
+    assert!(report.events.contains(&Event::Returned(2, None)));
+    assert_eq!(report.charged.tokens, 14 + 13_536);
+    assert_eq!(report.charged.micro_usd, 58 + 45_360);
+    assert!(!report.events.iter().any(|e| matches!(e, Event::Fallback(_))));
+    check_replay(&task, Some("1"), &report);
 }
 
 #[test]
@@ -368,7 +443,7 @@ fn escaped_multibyte_children_fit_and_retain_each_source() {
         inputs: (0..3).map(|source| swarm::Value { source, text: long.clone() }).collect(),
         reserve: charge(12_000, 1536, 60_000), guard: None,
     };
-    let body = plan::body(&cfg, &call).unwrap();
+    let body = plan::body(&cfg, &call, false).unwrap();
     assert!((11_900..=12_000).contains(&body.len()));
     let doc = Document::parse(&body).unwrap();
     assert!(doc.root().get("seed").is_none() && doc.root().get("reasoning_effort").is_none());
@@ -415,4 +490,119 @@ fn usage_subsets_do_not_double_charge_or_hide_invalid_bills() {
     assert_eq!(report.result.as_deref(), Ok("answer"));
     assert_eq!(report.charged.tokens, 14);
     assert_eq!(report.charged.micro_usd, 58);
+}
+
+#[test]
+fn verified_observations_are_bounded_and_replayed_without_execution() {
+    for (task_text, command, timed_out) in [("inspect the change", "check one", false),
+        ("review the revision", "probe two", true)] {
+        let (cfg, listener) = relay();
+        let task = cfg.task(task_text);
+        let count = Arc::new(Mutex::new(0));
+        let calls = count.clone();
+        let server = thread::spawn(move || {
+            accept(&listener, "root", 1024).reply(&json(r#"{"children":[{"kind":"agent","prompt":"inspect"}]}"#));
+            let plan = format!(r#"{{"context":"hypothesis","children":[{{"kind":"verify","command":"{command}"}}]}}"#);
+            accept(&listener, "child", 1536).reply(&json(&plan));
+            let reduce = accept(&listener, "root", 2048);
+            let (_, raw) = reduce.text.split_once("\n[input 2]\n").unwrap();
+            let doc = Document::parse(raw).unwrap();
+            let value = doc.root();
+            assert_eq!(value.get("command").unwrap().text().unwrap(), command);
+            if timed_out { assert_eq!(value.get("exit_status").unwrap().kind(), JsonKind::Null); }
+            else { assert_eq!(value.get("exit_status").unwrap().unsigned(), Some(7)); }
+            assert_eq!(value.get("stdout").unwrap().text().unwrap(), "界".repeat(341));
+            assert_eq!(value.get("stderr").unwrap().text().unwrap(), "details\n");
+            assert_eq!(value.get("stdout_truncated").unwrap().boolean(), Some(true));
+            assert_eq!(value.get("stderr_truncated").unwrap().boolean(), Some(true));
+            assert_eq!(value.get("timed_out").unwrap().boolean(), Some(timed_out));
+            reduce.reply(&json("grounded"));
+        });
+        let verify: Verification = Box::new(move |grant| {
+            assert_eq!(grant.command, command);
+            assert!(grant.call.guard.is_none() && grant.call.attempt == 0);
+            assert_eq!(grant.call.inputs[0].text, "hypothesis");
+            assert_eq!(grant.max_stream_bytes, 1024);
+            assert!(grant.permit.remaining() <= Duration::from_secs(30) && !grant.permit.stopped());
+            assert_eq!(grant.call.reserve, Usage { ms: 30_000, tokens: 0, micro_usd: 0 });
+            *calls.lock().unwrap() += 1;
+            Execution::Observed(WorkspaceObservation {
+                exit_status: if timed_out { None } else { Some(7) },
+                stdout: "界".repeat(342), stderr: "details\n".to_string(),
+                stdout_truncated: false, stderr_truncated: true, timed_out,
+            })
+        });
+        let report = cfg.run_with_verification(&task, Some("1"), Cancel::default(), verify);
+        server.join().unwrap();
+        assert_eq!(report.result.as_deref(), Ok("grounded"));
+        assert_eq!(report.charged.tokens, 42);
+        check_replay(&task, Some("1"), &report);
+        assert_eq!(*count.lock().unwrap(), 1);
+    }
+}
+
+#[test]
+fn verification_refusal_and_missing_usage_halt_before_reduction() {
+    for mode in ["denied", "unknown", "no host", "predicted", "duplicate", "unfunded"] {
+        let (cfg, listener) = relay();
+        let mut task = cfg.task("original");
+        if mode == "unfunded" {
+            task.plan.ms = 10_000;
+            task.ceiling.ms = 20_000;
+        }
+        let count = Arc::new(Mutex::new(0));
+        let calls = count.clone();
+        let server = thread::spawn(move || {
+            let plan = match mode {
+                "predicted" => r#"{"children":[{"kind":"agent","prompt":"x"},{"kind":"verify","command":"check","after":[0],"prediction":"y"}]}"#,
+                "duplicate" => r#"{"children":[{"kind":"verify","command":"check"},{"kind":"verify","command":"check"}]}"#,
+                _ => r#"{"children":[{"kind":"verify","command":"check"}]}"#,
+            };
+            accept(&listener, "root", 1024).reply(&json(plan));
+            listener
+        });
+        let verify: Verification = Box::new(move |_| {
+            *calls.lock().unwrap() += 1;
+            if mode == "unknown" { Execution::UnknownUsage } else { Execution::Denied }
+        });
+        let report = if mode == "no host" { run(cfg, &task, Some("1"), Cancel::default()) }
+            else { cfg.run_with_verification(&task, Some("1"), Cancel::default(), verify) };
+        let listener = server.join().unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        match mode {
+            "unknown" => {
+                assert_eq!(report.result, Err(Fault::UnknownUsage));
+                assert!(report.events.contains(&Event::Returned(1, None)));
+                assert!(report.charged.ms >= 30_000);
+            }
+            "unfunded" => assert_eq!(report.result, Err(Fault::Budget)),
+            _ => assert_eq!(report.result, Err(Fault::Cancelled)),
+        }
+        assert_eq!(*count.lock().unwrap(), if matches!(mode, "unknown" | "denied") { 1 } else { 0 });
+        assert_eq!(report.charged.tokens, 14);
+        assert!(!report.events.iter().any(|e| matches!(e, Event::Retry(_) | Event::Fallback(_))));
+        check_replay(&task, Some("1"), &report);
+    }
+}
+
+#[test]
+fn verification_opt_in_never_changes_ordinary_requests_or_bypasses_cancellation() {
+    let (cfg, listener) = relay();
+    let task = cfg.task("exact bytes");
+    let stop = Cancel::default();
+    stop.stop();
+    let report = cfg.run_with_verification(&task, Some("1"), stop, Box::new(|_| panic!()));
+    assert_eq!(report.result, Err(Fault::Cancelled));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    check_replay(&task, Some("1"), &report);
+    let (cfg, listener) = relay();
+    let server = thread::spawn(move || {
+        let ordinary = accept(&listener, "root", 4096);
+        assert_eq!(ordinary.text, "exact bytes");
+        ordinary.reply(&json("plain"));
+    });
+    let off = cfg.run_with_verification(&task, Some("true"), Cancel::default(), Box::new(|_| panic!()));
+    server.join().unwrap();
+    assert_eq!(off.result.as_deref(), Ok("plain"));
+    check_replay(&task, Some("true"), &off);
 }

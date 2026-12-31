@@ -60,16 +60,21 @@ function receipt(usage: any, chat: boolean, tariff: Required<Tariff>, cacheWrite
         costMicros: price(tariff, inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens) };
 }
 
+function generated(value: any) {
+    return value?.output?.length || value?.output_text || value?.choices?.length || value?.delta;
+}
+
 function hasOutput(value: any) {
     const usage = value?.usage;
-    return value?.output?.length || value?.output_text || value?.choices?.length || value?.delta ||
+    return generated(value) ||
         (usage?.output_tokens !== undefined && usage.output_tokens !== 0) ||
         (usage?.completion_tokens !== undefined && usage.completion_tokens !== 0);
 }
 
 const lineBreak = /\r\n|[\r\n]/;
 
-type Decode = (payload: string | Uint8Array, stream: boolean, httpError?: boolean) => any;
+type Decode = (payload: string | Uint8Array, stream: boolean) => any;
+type MeteredCall = RelayCall & { unknownUsage?: true };
 class StreamFault extends Error {}
 
 function eventData(lines: string[]) {
@@ -77,20 +82,35 @@ function eventData(lines: string[]) {
     return fields.length ? fields.map(line => line.slice(5).replace(/^ /, "")).join("\n") : undefined;
 }
 
-function validateErrorBody(bytes: Uint8Array, decode: Decode) {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+function foreignCounters(usage: any, chat: boolean) {
+    return (chat
+        ? "input_tokens" in usage || "output_tokens" in usage || "input_tokens_details" in usage || "output_tokens_details" in usage
+        : "prompt_tokens" in usage || "completion_tokens" in usage || "prompt_tokens_details" in usage || "completion_tokens_details" in usage
+    );
+}
+
+function errorUsage(bytes: Uint8Array, decode: Decode, chat: boolean, audit: (usage: any) => void) {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     const events = text.replace(/\r\n?/g, "\n").split("\n\n").map(block => eventData(block.split("\n")))
         .filter(data => data !== undefined);
-    for (const part of events.length ? events : [text]) {
-        if (part === "[DONE]") continue;
-        let value;
-        try { value = decode(part, events.length > 0, true); } catch (error) {
-            if (error instanceof StreamFault || events.length || /^\s*[\[{]/.test(part)) throw error;
-            continue; // Plain-text error body.
+    // An error stream is provisional. Retain readable counters for audit only.
+    if (events.length) {
+        for (const part of events) {
+            if (part === "[DONE]") continue;
+            const value = decode(part, true);
+            audit(value?.usage);
+            audit(value?.response?.usage);
         }
-        if (hasOutput(value) || hasOutput(value?.response) ||
-            (events.length && !value?.error && value?.type !== "error")) throw new Error("ambiguous HTTP error usage");
+        throw new Error("missing HTTP error bill");
     }
+    const value = decode(text, false);
+    const usage = value?.usage;
+    if (!record(usage) || foreignCounters(usage, chat) || generated(value) || generated(value.error) ||
+        (value.status != null && value.status !== "failed" && value.status !== "incomplete")) {
+        audit(usage);
+        throw new Error("ambiguous HTTP error usage");
+    }
+    return usage;
 }
 
 const terminal = ["completed", "incomplete", "failed", "cancelled"];
@@ -199,10 +219,7 @@ function compatible(value: any, chat: boolean, stream: boolean, names: string[])
     const usage = source?.usage;
     const name = names[0];
     if (names.some(other => other !== name)) return false;
-    if (record(usage) && (chat
-        ? "input_tokens" in usage || "output_tokens" in usage || "input_tokens_details" in usage || "output_tokens_details" in usage
-        : "prompt_tokens" in usage || "completion_tokens" in usage || "prompt_tokens_details" in usage || "completion_tokens_details" in usage
-    )) return false;
+    if (record(usage) && foreignCounters(usage, chat)) return false;
     if (!chat) {
         if (!stream) return value.type !== "error" && !("response" in value);
         if (name && name !== "message" && name !== value.type) return false;
@@ -354,7 +371,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
         return { deadline, closed: false, timedOut: false, refused: false, refusedCallsAfterCutoff: 0,
             capacityRefusals: 0, waiting, wake, tokens: 0, costMicros: 0, dispatched: 0, stopped: 0,
             issues, violate, timer: undefined as ReturnType<typeof setTimeout> | undefined,
-            calls: [] as RelayCall[], pending: new Map<Promise<void>, () => void>() };
+            calls: [] as MeteredCall[], pending: new Map<Promise<void>, () => void>() };
     }
 
     const server = Bun.serve({
@@ -371,18 +388,30 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 (match[1] && (match[1] !== id || match[2] !== scope))) {
                 return new Response(null, { status: 403 });
             }
+            const rawSerial = request.headers.get("x-codedive-receipt-serial");
+            if (rawSerial !== null && (!match[1] || !/^(0|[1-9]\d{0,15})$/.test(rawSerial) ||
+                !Number.isSafeInteger(Number(rawSerial)))) return new Response(null, { status: 400 });
+            // This header is local to the validated attempt route. Never forward provider proof bytes.
+            const settlement = (status: number, detail: "validation" | "cutoff" | "capacity" | [number, number, number]) => {
+                if (rawSerial === null || request.signal.aborted || violations.size) return new Response(null, { status });
+                const binding = [1, id, scope, Number(rawSerial), status];
+                const proof = JSON.stringify(typeof detail === "string"
+                    ? ["no_charge", ...binding, detail] : ["billed", ...binding, ...detail]);
+                return new Response(proof, { status, headers: { "content-type": "application/vnd.codedive.billing+json" } });
+            };
+            const invalid = () => settlement(400, "validation");
             const cutoff = () => entry.closed || performance.now() >= entry.deadline;
             const deny = (late: boolean) => {
                 if (late) entry.refusedCallsAfterCutoff++;
                 else entry.refused = true;
-                return new Response(null, { status: late ? 410 : 429 });
+                return late ? settlement(410, "cutoff") : settlement(429, "capacity");
             };
             if (cutoff()) return deny(true);
             const chat = match[4] === "chat/completions";
             const raw = await request.bytes();
             let body;
-            try { body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)); }
-            catch { return new Response(null, { status: 400 }); }
+            try { body = parseJson(raw, () => { throw new Error("duplicate request member"); }); }
+            catch { return invalid(); }
             const outputField = chat ? (body?.max_tokens !== undefined ? "max_tokens" : "max_completion_tokens")
                 : "max_output_tokens";
             if (body?.model !== tariff.model || (body.n !== undefined && body.n !== 1) || body.background ||
@@ -392,10 +421,10 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     body.tools.some((tool: any) => tool?.type !== "function"))) ||
                 (chat && body.max_tokens !== undefined && body.max_completion_tokens !== undefined) ||
                 (body.stream !== undefined && typeof body.stream !== "boolean")) {
-                return new Response(null, { status: 400 });
+                return invalid();
             }
             const requested = body[outputField] === undefined ? tariff.maxOutputTokens : body[outputField];
-            if (!Number.isSafeInteger(requested) || requested < 1) return new Response(null, { status: 400 });
+            if (!Number.isSafeInteger(requested) || requested < 1) return invalid();
             const output = Math.min(requested, tariff.maxOutputTokens);
             body[outputField] = output;
             if (chat && body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
@@ -422,7 +451,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             const abort = new AbortController();
             const done = Promise.withResolvers<void>();
             entry.dispatched++;
-            let bill: RelayCall | undefined;
+            let bill: MeteredCall | undefined;
             let seenResponseId: string | undefined;
             let seenInProgress = false;
             let seenUsage: ReturnType<typeof receipt> | undefined;
@@ -479,7 +508,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 for (const part of evidence(value, stream)) auditUsage(part.usage);
                 throw new StreamFault(fault);
             };
-            const decode: Decode = (payload, stream, httpError) => {
+            const decode: Decode = (payload, stream) => {
                 const value = parseJson(payload, (usages, reported) => {
                     recordExtended(reported);
                     // Even malformed lifetimes might have been overwritten. Preserve the audit floor.
@@ -494,9 +523,6 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     if ((part !== source && "usage" in part) || (chat ? responseShape(part) : chatShape(part))) {
                         reject(value, stream, "incompatible stream envelope");
                     }
-                }
-                if (httpError && record(source?.usage) && checkedWrites(source.usage)) {
-                    reject(value, stream, "cache writes on HTTP error");
                 }
                 return value;
             };
@@ -529,45 +555,43 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 if (!entry.pending.delete(done.promise)) return;
                 const late = performance.now() > entry.deadline;
                 if (late && !entry.timedOut) entry.violate("provider active at cutoff");
-                if (!bill && estimate) {
+                if (!bill) {
+                    if (!estimate) entry.violate("missing provider usage");
                     if (!cost) entry.violate("invalid zero-cost reservation");
                     bill = { scope, callId, cachedInputTokens: 0, estimated: true,
                         reservation: { requestBytes: bytes, outputLimit: output, tariff },
                         ...floor };
+                    if (!estimate) bill.unknownUsage = true;
                 }
-                if (bill) {
-                    // A large reservation can cover the charge without making the tariff valid.
-                    if (extendedWrites) bill.ttl_12h_tokens = extendedWrites;
-                    if (floor.inputTokens > input || floor.outputTokens > output || floor.costMicros > cost) {
-                        Object.assign(bill, floor);
-                    }
-                    entry.calls.push(bill);
-                    // Preserve known charges but never release an unsettled reservation.
-                    if (complete && !entry.issues.size && !late && !entry.timedOut && !abort.signal.aborted) {
-                        entry.stopped++;
-                        entry.tokens += bill.inputTokens + bill.outputTokens - tokens;
-                        entry.costMicros += bill.costMicros - cost;
-                    }
-                } else {
-                    entry.violate("missing provider usage");
+                // A large reservation can cover the charge without making the tariff valid.
+                if (extendedWrites) bill.ttl_12h_tokens = extendedWrites;
+                if (floor.inputTokens > input || floor.outputTokens > output || floor.costMicros > cost) {
+                    Object.assign(bill, floor);
+                }
+                entry.calls.push(bill);
+                // Preserve known charges but never release an unsettled reservation.
+                if (complete && !entry.issues.size && !late && !entry.timedOut && !abort.signal.aborted) {
+                    entry.stopped++;
+                    entry.tokens += bill.inputTokens + bill.outputTokens - tokens;
+                    entry.costMicros += bill.costMicros - cost;
                 }
                 done.resolve();
                 entry.wake();
             };
             entry.pending.set(done.promise, () => {
-                finish(false, entry.timedOut || seenUsage !== undefined);
+                finish(false, entry.timedOut);
                 abort.abort();
             });
             // Keep a conservative audit charge on contradictions, never a clean Rule G settlement.
             let receiving = true;
             const failed = (reason: string, error: unknown) => {
-                if (abort.signal.aborted) return;
+                if (!entry.pending.has(done.promise)) return;
                 if (receiving && entry.timedOut) finish(false, true);
                 else {
                     if (error instanceof StreamFault) entry.violate(error.message);
                     entry.violate(reason);
                     bill = undefined;
-                    finish(false, error instanceof StreamFault || seenUsage !== undefined);
+                    finish();
                 }
             };
             try {
@@ -578,13 +602,17 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     const bytes = await response.bytes();
                     receiving = false;
                     if (response.status < 400 || response.status > 599) throw new Error("invalid HTTP error status");
-                    validateErrorBody(bytes, decode);
-                    bill = { callId, scope, failed: true, httpStatus: response.status,
-                        inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costMicros: 0 };
+                    const usage = errorUsage(bytes, decode, chat, auditUsage);
+                    let charge;
+                    try { charge = receipt(usage, chat, tariff, checkedWrites(usage)); }
+                    catch (error) { auditUsage(usage); throw error; }
+                    const { reasoningTokens, ...actual } = charge;
+                    if (!(actual.inputTokens + actual.outputTokens)) throw new Error("unattested zero usage");
+                    account(actual);
+                    bill = { callId, scope, failed: true, httpStatus: response.status, ...actual };
                     finish(true);
-                    if (cutoff()) return new Response(null, { status: response.status });
-                    return new Response(bytes, { status: response.status,
-                        headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" } });
+                    if (cutoff()) return new Response(null, { status: 502 });
+                    return settlement(response.status, [actual.inputTokens, actual.outputTokens, actual.costMicros]);
                 }
                 const mediaType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
                 if (mediaType !== "text/event-stream") {

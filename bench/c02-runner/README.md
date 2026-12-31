@@ -295,9 +295,42 @@ positive or malformed counts even if the reservation covered the charge.
 Older receipts without this field remain readable. Retain their original
 audits because their cost alone cannot establish the write lifetime.
 
-HTTP 4xx and 5xx replies without generated output or cache writes release capacity and reach
-the client with their original status and body. The receipt records
-`failed: true`, `httpStatus` and zero usage.
+## HTTP error settlement
+
+A client can send one `x-codedive-receipt-serial` header on an attempt
+URL. Use a canonical nonnegative decimal safe integer. The relay never
+forwards the header upstream. It builds the following JSON arrays locally,
+with no whitespace, an exact content length and media type
+`application/vnd.codedive.billing+json`.
+
+| Condition | Response body |
+| --- | --- |
+| Local rejection before dispatch | `["no_charge",1,attempt,scope,serial,status,reason]` |
+| Billed upstream error | `["billed",1,attempt,scope,serial,status,inputTokens,outputTokens,costMicros]` |
+
+Only validation (400), cutoff (410) and capacity (429) can attest zero
+usage. The literal reasons are `validation`, `cutoff` and `capacity`.
+Local rejections create no provider call row. Unbound requests, aborted
+requests and attempts blocked by an accounting violation get no proof.
+
+A complete upstream 400–599 JSON bill with positive token usage is
+metered under the configured tariff, including input-only bills with
+explicit zero output. The call keeps `failed: true`, its `httpStatus`
+and actual counters. The relay discards provider-supplied proof headers
+and bodies. A bare status, a zero bill, incomplete counters, contradictory
+evidence or a lost reply cannot release a hold. The relay blocks new
+dispatches before waking waiters and records one `unknownUsage: true`
+estimate at the reservation or higher observed floor. A missing reply
+returns an empty 502. Timeout drain and Rule G retain their separate
+semantics.
+
+The frozen v6 scorer accepts failed HTTP rows only at zero. The runner
+journals billed failures at their actual amounts and stops the matrix
+before scoring. Restore rejects failed HTTP rows, including legacy free
+errors, and unknown usage. A compatible scorer and policy revision are
+needed before scoring such failures.
+
+## Stream interruption and cutoff
 
 Rule G charges the full reservation once if an HTTP 200 event stream
 breaks off before settlement or a matching failed or incomplete Responses
