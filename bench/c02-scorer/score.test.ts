@@ -391,9 +391,10 @@ test("one millisecond above the exact primary threshold qualifies", () => {
     expect(report.bootstrap.primaryBelowTargetDraws).toBe(0);
 });
 
-test("revision 6 amends the exact revision 5 bytes and freezes one token per byte", () => {
-    expect(protocol.revision).toBe(6);
-    expect(protocol.amends_sha256).toBe("9eb7ef1b30b15826ca2a13136622abd6e3eda0867d70c4004206caec89f2161a");
+test("revision 7 amends the exact revision 6 bytes and changes the relay policy", () => {
+    expect(protocol.revision).toBe(7);
+    expect(protocol.amends_sha256).toBe("30ccceac76170b0ccb13406fc8a065d5a01d6073e0817bfdb80814de3f81e1d8");
+    expect(relayPolicySha256).not.toBe("ace79eaa114ac636ce7dde6b472f85e3b0d8ac40c58e4b1ef371ac7cf27f9b10");
     expect(protocol.controller.inputBytesPerToken).toBe(1);
     expect(() => policySha256({ ...tariff, inputBytesPerToken: 2 })).toThrow();
 });
@@ -463,12 +464,53 @@ test("unpriced cache writes invalidate settled and estimated calls independently
     }
 });
 
-test("failed HTTP calls, timeout estimates and cache writes retain exact ledger totals", () => {
+test("partial and complete scoring reject unknown estimates and unreceipted HTTP failures even with exact totals", () => {
+    const input = example();
+    const row = input.observations[0]!;
+    row.outcome = "error";
+    const call = row.relay.calls[0]!;
+    const reservation = { requestBytes: 85, outputLimit: 20, tariff };
+    const estimate = { ...call, inputTokens: 85, outputTokens: 20, costMicros: 27, estimated: true, reservation };
+    const billed = { ...call, failed: true, httpStatus: 503, inputTokens: 7, costMicros: 2, reservation };
+    const zero = { ...call, failed: true, inputTokens: 0, costMicros: 0 };
+    for (const score of [validatePartialRun, scoreEvaluation]) {
+        for (const bad of [
+            { ...estimate, unknownUsage: true }, { ...estimate, failed: true }, { ...estimate, httpStatus: 200 },
+            { ...estimate, failed: true, httpStatus: 502 }, { ...billed, unknownUsage: true },
+            { ...zero, httpStatus: 429 }, { ...zero, httpStatus: 503 }, { ...zero, httpStatus: 429, reservation },
+            { ...billed, reservation: undefined }, { ...billed, failed: false }, { ...billed, httpStatus: 200 },
+            { ...billed, costMicros: 1 }, { ...billed, inputTokens: 86, costMicros: 18 },
+            { ...billed, reservation: { ...reservation, tariff: { ...tariff, model: "different" } } },
+        ]) {
+            row.relay.calls = [bad];
+            row.tokens = bad.inputTokens + bad.outputTokens;
+            row.costMicros = bad.costMicros;
+            expect(() => score(input)).toThrow(/calls\[0\]/);
+        }
+        row.relay.calls = [estimate];
+        row.tokens = 105;
+        row.costMicros = 27;
+        score(input);
+        row.relay.calls = [billed];
+        row.tokens = 7;
+        row.costMicros = 2;
+        score(input);
+        row.outcome = "pass";
+        expect(() => score(input)).toThrow(/root relay call/);
+        row.outcome = "error";
+    }
+});
+
+test("billed HTTP calls, timeout estimates and cache writes retain exact ledger totals", () => {
     const input = example();
     const row = input.observations[0]!;
     const call = row.relay.calls[0]!;
-    const failed = { ...call, callId: "http-error", failed: true, httpStatus: 429, inputTokens: 0, costMicros: 0 };
+    const failed = { ...call, callId: "http-error", failed: true, httpStatus: 429, inputTokens: 10,
+        cachedInputTokens: 5, outputTokens: 2, costMicros: 2, reservation: { requestBytes: 90, outputLimit: 10, tariff } };
     row.relay.calls = [{ ...call, cachedInputTokens: 30, cacheWriteTokens: 70 }, failed];
+    row.tokens += 12;
+    row.costMicros += 2;
+    validatePartialRun(input);
     expect(scoreEvaluation(input).arms.prime.relaySummary.failedCalls).toBe(1);
     for (const bad of [
         { ...failed, inputTokens: 1 }, { ...failed, httpStatus: 200 }, { ...failed, failed: "true" },
@@ -485,7 +527,7 @@ test("failed HTTP calls, timeout estimates and cache writes retain exact ledger 
     row.relay.refusedCallsAfterCutoff = 2;
     const report = scoreEvaluation(input);
     expect(report.guards.budgetCompliant).toBe(true);
-    expect(report.arms.prime).toMatchObject({ totalTokens: "400", totalCostMicros: "100",
+    expect(report.arms.prime).toMatchObject({ totalTokens: "412", totalCostMicros: "102",
         relaySummary: { failedCalls: 1, estimatedCalls: 1, refusedCallsAfterCutoff: 2 } });
     row.relay.refusedCallsAfterCutoff = -1;
     expect(() => scoreEvaluation(input)).toThrow(/refusedCallsAfterCutoff/);

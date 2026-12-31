@@ -74,7 +74,6 @@ function hasOutput(value: any) {
 const lineBreak = /\r\n|[\r\n]/;
 
 type Decode = (payload: string | Uint8Array, stream: boolean) => any;
-type MeteredCall = RelayCall & { unknownUsage?: true };
 class StreamFault extends Error {}
 
 function eventData(lines: string[]) {
@@ -90,20 +89,26 @@ function foreignCounters(usage: any, chat: boolean) {
 }
 
 function errorUsage(bytes: Uint8Array, decode: Decode, chat: boolean, audit: (usage: any) => void) {
-    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    // One bad UTF-8 sequence must not hide later events. Only strict JSON can settle.
+    const text = new TextDecoder().decode(bytes);
     const events = text.replace(/\r\n?/g, "\n").split("\n\n").map(block => eventData(block.split("\n")))
         .filter(data => data !== undefined);
     // An error stream is provisional. Retain readable counters for audit only.
     if (events.length) {
+        let firstFault: unknown;
         for (const part of events) {
             if (part === "[DONE]") continue;
-            const value = decode(part, true);
-            audit(value?.usage);
-            audit(value?.response?.usage);
+            try {
+                const value = decode(part, true);
+                audit(value?.usage);
+                audit(value?.response?.usage);
+            } catch (error) {
+                firstFault ??= error;
+            }
         }
-        throw new Error("missing HTTP error bill");
+        throw firstFault ?? new Error("missing HTTP error bill");
     }
-    const value = decode(text, false);
+    const value = decode(bytes, false);
     const usage = value?.usage;
     if (!record(usage) || foreignCounters(usage, chat) || generated(value) || generated(value.error) ||
         (value.status != null && value.status !== "failed" && value.status !== "incomplete")) {
@@ -371,7 +376,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
         return { deadline, closed: false, timedOut: false, refused: false, refusedCallsAfterCutoff: 0,
             capacityRefusals: 0, waiting, wake, tokens: 0, costMicros: 0, dispatched: 0, stopped: 0,
             issues, violate, timer: undefined as ReturnType<typeof setTimeout> | undefined,
-            calls: [] as MeteredCall[], pending: new Map<Promise<void>, () => void>() };
+            calls: [] as RelayCall[], pending: new Map<Promise<void>, () => void>() };
     }
 
     const server = Bun.serve({
@@ -451,7 +456,9 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
             const abort = new AbortController();
             const done = Promise.withResolvers<void>();
             entry.dispatched++;
-            let bill: MeteredCall | undefined;
+            let bill: RelayCall | undefined;
+            let httpStatus: number | undefined;
+            const proof = { requestBytes: bytes, outputLimit: output, tariff };
             let seenResponseId: string | undefined;
             let seenInProgress = false;
             let seenUsage: ReturnType<typeof receipt> | undefined;
@@ -472,12 +479,12 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 }
             };
             // A rejected payload can raise the audit floor, never settle the call.
-            const auditUsage = (usage: any, ambiguousLifetime = false) => {
+            const auditUsage = (usage: any, ambiguousLifetime?: number) => {
                 if (!record(usage)) return;
                 const count = (n: number) => Number.isSafeInteger(n) && n >= 0 ? n : 0;
                 let inputTokens = Math.max(count(usage.input_tokens), count(usage.prompt_tokens));
                 const outputTokens = Math.max(count(usage.output_tokens), count(usage.completion_tokens));
-                let extended = ambiguousLifetime ? Math.max(input, inputTokens, extendedWrites) : 0;
+                let extended = ambiguousLifetime === undefined ? 0 : Math.max(input, inputTokens, ambiguousLifetime);
                 for (const source of cacheSources(usage)) {
                     const split = source.cache_write_tokens_details;
                     if (split === undefined) continue;
@@ -515,7 +522,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     const raw = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
                     const ambiguous = raw.replace(/\\u([a-f0-9]{4})/gi, (_, hex) =>
                         String.fromCharCode(parseInt(hex, 16))).includes("ttl_12h_tokens");
-                    for (const usage of usages) auditUsage(usage, ambiguous);
+                    for (const usage of usages) auditUsage(usage, ambiguous ? reported : undefined);
                     throw new StreamFault("duplicate JSON member");
                 });
                 const source = chat || !stream ? value : value?.response;
@@ -558,10 +565,12 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 if (!bill) {
                     if (!estimate) entry.violate("missing provider usage");
                     if (!cost) entry.violate("invalid zero-cost reservation");
-                    bill = { scope, callId, cachedInputTokens: 0, estimated: true,
-                        reservation: { requestBytes: bytes, outputLimit: output, tariff },
-                        ...floor };
-                    if (!estimate) bill.unknownUsage = true;
+                    bill = { scope, callId, cachedInputTokens: 0, estimated: true, reservation: proof, ...floor };
+                    if (!estimate) {
+                        bill.unknownUsage = true;
+                        bill.failed = true;
+                        if (httpStatus !== undefined) bill.httpStatus = httpStatus;
+                    }
                 }
                 // A large reservation can cover the charge without making the tariff valid.
                 if (extendedWrites) bill.ttl_12h_tokens = extendedWrites;
@@ -598,6 +607,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                 const options = { method: "POST", headers, body: payload, redirect: "error", timeout: false,
                     signal: abort.signal } as const;
                 const response = await fetch(upstream.replace(/\/$/, "") + match[3], options);
+                httpStatus = response.status;
                 if (!response.ok) {
                     const bytes = await response.bytes();
                     receiving = false;
@@ -609,7 +619,7 @@ export function startRelay({ upstream, keyVariable, tariff: supplied, drainMs = 
                     const { reasoningTokens, ...actual } = charge;
                     if (!(actual.inputTokens + actual.outputTokens)) throw new Error("unattested zero usage");
                     account(actual);
-                    bill = { callId, scope, failed: true, httpStatus: response.status, ...actual };
+                    bill = { callId, scope, failed: true, httpStatus, reservation: proof, ...actual };
                     finish(true);
                     if (cutoff()) return new Response(null, { status: 502 });
                     return settlement(response.status, [actual.inputTokens, actual.outputTokens, actual.costMicros]);

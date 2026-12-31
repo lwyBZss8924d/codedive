@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { env } from "node:process";
 import protocol from "../c02-scorer/protocol.json";
-import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, type RunManifest, type RunRole, type ScoreInput } from "../c02-scorer/score";
+import { ARMS, LIMITS, PROTOCOL, scoreEvaluation, validatePartialRun,
+    type Observation, type RunManifest, type RunRole, type ScoreInput } from "../c02-scorer/score";
 import { cohortSha256, manifestSha256, measureThresholds, type HeldOutEvidence } from "../c02-scorer/check";
 import { policySha256, sha256, startRelay, type Tariff } from "./relay";
 import { verifyTrajectory } from "./atif";
@@ -2139,6 +2140,25 @@ test("crashes, missing exports and unmetered pass claims cannot earn credit", as
 const receiptType = "application/vnd.codedive.billing+json";
 const serial = { "x-codedive-receipt-serial": "17" };
 
+// Score the relay's own ledger without the controller's separate audit or journal.
+function errorMatrix(relay: Observation["relay"]): ScoreInput {
+    const pilot = manifest("diagnostic");
+    pilot.relayPolicySha256 = relay.policySha256;
+    const tasks = pilot.tasks.slice(0, 2);
+    const observations = tasks.flatMap(({ taskId, stratum }) => ARMS.map((arm): Observation => ({
+        ...slot, runId: pilot.runId, environmentId: pilot.environmentId, taskId, stratum, arm,
+        outcome: "error", timeMs: 1, tokens: 0, costMicros: 0,
+        relay: { policySha256: pilot.relayPolicySha256, enforcedCostCapMicros: LIMITS.costMicros, calls: [] },
+    })));
+    const row = observations[0]!;
+    row.relay = relay;
+    for (const call of relay.calls) {
+        row.tokens += call.inputTokens + call.outputTokens;
+        row.costMicros += call.costMicros;
+    }
+    return { manifest: { ...pilot, tasks }, observations };
+}
+
 test("only bound local validation, cutoff and capacity denials attest no charge", async () => {
     let hits = 0;
     const mock = upstreamMock(() => { hits++; return Response.json({}); });
@@ -2170,7 +2190,12 @@ test("only bound local validation, cutoff and capacity denials attest no charge"
         const late = await post(a.childUrl + "/responses", {}, serial);
         expect(late.status).toBe(410);
         expect(await late.json()).toEqual(["no_charge", 1, a.id, "child", 17, 410, "cutoff"]);
-        expect((await a.finish()).relay).toMatchObject({ calls: [], capacityRefusals: 2, refusedCallsAfterCutoff: 1 });
+        const { relay: ledger } = await a.finish();
+        expect(ledger).toMatchObject({ calls: [], capacityRefusals: 2, refusedCallsAfterCutoff: 1 });
+        const input = errorMatrix(ledger);
+        validatePartialRun(input);
+        expect(scoreEvaluation(input).arms.prime).toMatchObject({ totalTokens: "0", totalCostMicros: "0",
+            relaySummary: { failedCalls: 0, capacityRefusals: 2, refusedCallsAfterCutoff: 1 } });
         expect(hits).toBe(0);
     } finally { await relay.stop(); await mock.stop(true); }
 });
@@ -2200,6 +2225,10 @@ test("billed 503 and 429 settle real input, cache and output with a relay-only r
             { scope: "root", failed: true, httpStatus: 429, inputTokens: 12, cachedInputTokens: 6, outputTokens: 5, costMicros: 30 },
         ]);
         expect(forwarded).toEqual([null, null]);
+        const input = errorMatrix(result.relay);
+        validatePartialRun(input);
+        expect(scoreEvaluation(input).arms.prime).toMatchObject({ totalTokens: "24", totalCostMicros: "44",
+            relaySummary: { failedCalls: 2, estimatedCalls: 0 } });
     } finally { await relay.stop(); await mock.stop(true); }
 });
 
@@ -2285,13 +2314,54 @@ test("unattested errors and forged provider proofs poison waiters before releasi
     }
 });
 
+test("a bad HTTP 503 event cannot hide later SSE usage in either order", async () => {
+    const incompatible = frame({ response: { error: "busy" } });
+    const usage = frame({ error: "busy", usage: { prompt_tokens: 350, completion_tokens: 0 } });
+    const extended = frame({ usage: { ...extendedWrites, prompt_tokens: 128, completion_tokens: 50 } });
+    const duplicate = 'data: {"usage":{"completion_tokens":100,"cache_write_tokens_details":{"ttl_12h_tokens":0}},"usage":{}}\n\n';
+    for (const [events, expected] of [
+        [[incompatible, usage], { inputTokens: 350, outputTokens: 20, costMicros: 700 }],
+        [[incompatible, "data: {\n\n", extended, usage],
+            { inputTokens: 350, outputTokens: 50, costMicros: 790, ttl_12h_tokens: 128 }],
+        [[extended, duplicate], { inputTokens: 128, outputTokens: 100, costMicros: 800, ttl_12h_tokens: 128 }],
+    ] as const) for (const body of [events.join(""), [...events].reverse().join("")]) {
+        let hits = 0;
+        const mock = upstreamMock(() => {
+            hits++;
+            return new Response(body, { status: 503, headers: { "content-type": "text/event-stream" } });
+        });
+        const relay = startRelay({ upstream: mock.url.origin, tariff });
+        try {
+            const a = relay.openAttempt();
+            const reply = await post(a.rootUrl + "/chat/completions", { input: "x".repeat(100), stream: true }, serial);
+            expect(reply.status).toBe(502);
+            expect(reply.headers.get("content-type")).not.toBe(receiptType);
+            expect(await reply.text()).toBe("");
+            const blocked = await post(a.childUrl + "/responses", {}, serial);
+            expect(blocked.status).toBe(429);
+            expect(await blocked.text()).toBe("");
+            const result = await a.finish();
+            expect(hits).toBe(1);
+            expect(result.relay.calls).toHaveLength(1);
+            expect(result.relay.calls[0]).toMatchObject(expected);
+            expect(result.relay.calls[0]).toMatchObject({ estimated: true, unknownUsage: true, failed: true, httpStatus: 503 });
+            expect(result.violations).toContain("reservation exceeded");
+            if ("ttl_12h_tokens" in expected) expect(result.violations).toContain(extendedFault);
+            else expect(result.violations).toContain(envelopeFault);
+        } finally { await relay.stop(); await mock.stop(true); }
+    }
+});
+
 test("dropped upstream replies return unproved 502 and record exactly one conservative charge", async () => {
     for (const status of [0, 503, 200]) {
         let hits = 0;
         const upstream = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: {
             data(socket) {
                 hits++;
-                socket.end(status ? "HTTP/1.1 " + status + " Error\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}" : "");
+                if (!status) return socket.end();
+                // Let fetch expose the actual status before breaking the body.
+                socket.write("HTTP/1.1 " + status + " Error\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}");
+                setTimeout(() => socket.end(), 50);
             },
         } });
         const relay = startRelay({ upstream: "http://127.0.0.1:" + upstream.port, tariff });
@@ -2305,6 +2375,10 @@ test("dropped upstream replies return unproved 502 and record exactly one conser
             expect(result.violations).toContain("missing provider usage");
             expect(result.relay.calls).toMatchObject([{ scope: "root", estimated: true, unknownUsage: true,
                 inputTokens: 100, outputTokens: 20, costMicros: 260 }]);
+            const input = errorMatrix(result.relay);
+            for (const score of [validatePartialRun, scoreEvaluation]) expect(() => score(input)).toThrow(/unknownUsage/);
+            expect(result.relay.calls[0]!.failed).toBe(true);
+            expect(result.relay.calls[0]!.httpStatus).toBe(status || undefined);
             expect(result.providerStoppedByCutoff).toBe(false);
             expect(hits).toBe(1);
         } finally { await relay.stop(); upstream.stop(true); }
@@ -2752,7 +2826,7 @@ test("standalone scoring refuses covered 12h cache writes in journal observation
         const call = observations[47].relay.calls[0];
         expect(call).toMatchObject({ estimated: true, costMicros: 250_000, ttl_12h_tokens: 2048 });
         delete call.ttl_12h_tokens;
-        expect(scoreEvaluation(input).guards.budgetCompliant).toBe(true);
+        expect(() => scoreEvaluation(input)).toThrow(/unknownUsage/);
         await expect(runMatrix(plan)).rejects.toThrow(/journal/);
         expect(hits).toBe(48);
     } finally {
@@ -3213,7 +3287,7 @@ test("generated output in an HTTP error cannot become a free failed receipt", as
     }
 });
 
-test("billed and unverified provider errors survive journal refusal without another dispatch", async () => {
+test("restore keeps billed errors without repeating them and stops on unknown usage", async () => {
     for (const billed of [true, false]) {
         let count = 0;
         const mock = upstreamMock(req => {
@@ -3225,20 +3299,33 @@ test("billed and unverified provider errors survive journal refusal without anot
         try {
             const plan = config("diagnostic", mock.url.origin);
             plan.resumeJournal = join(dir, "journal.jsonl");
-            await expect(runMatrix(plan)).rejects.toThrow(billed ? /compatible scoring protocol/ : /missing provider usage/);
+            if (billed) {
+                await expect(runMatrix(plan, undefined, () => { throw new Error("interrupt after bill"); }))
+                    .rejects.toThrow("interrupt after bill");
+            } else {
+                await expect(runMatrix(plan)).rejects.toThrow(/missing provider usage/);
+            }
             const { observation } = JSON.parse(await Bun.file(plan.resumeJournal).text());
             expect(observation.relay.calls).toMatchObject([billed
                 ? { failed: true, httpStatus: 429, costMicros: 30 }
-                : { estimated: true, outputTokens: 20 }]);
+                : { estimated: true, unknownUsage: true, failed: true, httpStatus: 429, outputTokens: 20 }]);
             expect(observation.costMicros).toBe(observation.relay.calls[0].costMicros);
-            await expect(runMatrix(plan)).rejects.toThrow(/journal/);
-            expect(count).toBe(1);
+            if (billed) {
+                const { input, gate } = await runMatrix(plan);
+                expect(input.observations[0]).toEqual(observation);
+                expect(gate.report.arms.prime).toMatchObject({ passes: 0, totalTokens: "204", totalCostMicros: "360",
+                    relaySummary: { failedCalls: 12 } });
+                expect(count).toBe(48);
+            } else {
+                await expect(runMatrix(plan)).rejects.toThrow(/journal/);
+                expect(count).toBe(1);
+            }
         } finally {
             await mock.stop(true);
             await rm(dir, { recursive: true, force: true });
         }
     }
-});
+}, 20_000);
 
 test("a journaled invalid bill cannot be silently retried", async () => {
     let count = 0;

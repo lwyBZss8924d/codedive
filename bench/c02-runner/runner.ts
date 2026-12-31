@@ -288,8 +288,6 @@ export async function runMatrix(config: RunConfig, evidence?: HeldOutEvidence, r
                     digest !== sha256(JSON.stringify([binding, index, observation, audit])) ||
                     Object.entries(slot).some(([key, value]) => observation[key] !== value) ||
                     !Array.isArray(audit.violations) || audit.violations.length || audit.finalReceiptMs !== observation.timeMs ||
-                    !Array.isArray(observation.relay?.calls) ||
-                    observation.relay.calls.some((call: { failed?: boolean; unknownUsage?: boolean }) => call.failed || call.unknownUsage) ||
                     audit.cutoff !== (observation.outcome === "timeout") ||
                     ((observation.outcome === "pass" || observation.postCutoffWork === false) &&
                         (!audit.providerStoppedByCutoff || !/^[a-f0-9]{64}$/.test(audit.trajectory?.contentSha256)))) {
@@ -325,10 +323,6 @@ export async function runMatrix(config: RunConfig, evidence?: HeldOutEvidence, r
                     if (observations[index]) continue;
                     const slot = slots[index]!;
                     const attempt = await runPlannedAttempt(relay, slot, plans[ARMS.indexOf(slot.arm)]!, LIMITS.timeMs);
-                    // The current scorer accepts failed HTTP rows only at zero. Preserve the bill and stop here.
-                    if (attempt.observation.relay.calls.some(call => call.failed)) {
-                        attempt.audit.violations.push("billed HTTP error requires a compatible scoring protocol");
-                    }
                     // A terminal violation must block resume instead of becoming a paid retry.
                     if (journal !== undefined) {
                         const digest = sha256(JSON.stringify([binding, index, attempt.observation, attempt.audit]));

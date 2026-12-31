@@ -65,7 +65,7 @@ Example synthetic tariff in integer microdollars per million tokens
 }
 ```
 
-Revision 6 changes the policy digest. Set `manifest.relayPolicySha256` to
+Revision 7 changes the policy digest. Set `manifest.relayPolicySha256` to
 the output of the first command before
 freezing manifests. Run each authorized stage separately. Preserve the exact
 pilot and primary stdout bytes, including the trailing newline. Obtain both
@@ -288,7 +288,7 @@ exceed the reported write total and supplies it when omitted. Repeated
 counts must agree. Any positive `ttl_12h_tokens`, even on an interim or
 failed response, blocks dispatch and scoring. The audit retains at least
 the reservation and prices those tokens at 2.5 times the ordinary input
-rate, counting each once. The protocol v6 tariff stays unchanged.
+rate, counting each once. The scoring tariff excludes extended writes.
 For each affected call the journal records the highest reported count in
 `observation.relay.calls[].ttl_12h_tokens`. The standalone scorer rejects
 positive or malformed counts even if the reservation covered the charge.
@@ -313,22 +313,23 @@ usage. The literal reasons are `validation`, `cutoff` and `capacity`.
 Local rejections create no provider call row. Unbound requests, aborted
 requests and attempts blocked by an accounting violation get no proof.
 
-A complete upstream 400–599 JSON bill with positive token usage is
-metered under the configured tariff, including input-only bills with
-explicit zero output. The call keeps `failed: true`, its `httpStatus`
-and actual counters. The relay discards provider-supplied proof headers
-and bodies. A bare status, a zero bill, incomplete counters, contradictory
-evidence or a lost reply cannot release a hold. The relay blocks new
-dispatches before waking waiters and records one `unknownUsage: true`
-estimate at the reservation or higher observed floor. A missing reply
-returns an empty 502. Timeout drain and Rule G retain their separate
-semantics.
+Revision 7 replaces the earlier zero-usage rule for provider errors.
+A complete upstream 400–599 JSON bill with positive token usage keeps
+`failed: true`, the actual `httpStatus`, counters and `reservation`.
+Restore and offline scoring verify the tariff against the policy digest,
+check both token ceilings and recompute the exact charge, including
+input-only bills with explicit zero output. Count each bill once. A pass
+still requires a separate successful billed root call.
 
-The frozen v6 scorer accepts failed HTTP rows only at zero. The runner
-journals billed failures at their actual amounts and stops the matrix
-before scoring. Restore rejects failed HTTP rows, including legacy free
-errors, and unknown usage. A compatible scorer and policy revision are
-needed before scoring such failures.
+The relay discards provider-supplied proof headers and bodies. A bare
+status, zero bill, incomplete counters, contradictory evidence or lost
+reply blocks further dispatch. The relay records one `failed: true`,
+`unknownUsage: true` estimate with the upstream status when available.
+For a buffered HTTP error stream, audit every readable event even after
+a fault. Keep the maximum of the reservation and observed values for
+each input, output and cost counter independently. Return an empty 502.
+Restore and scoring reject unknown usage and legacy failed rows without
+the reservation proof. Timeout drain and Rule G remain separate.
 
 ## Stream interruption and cutoff
 
