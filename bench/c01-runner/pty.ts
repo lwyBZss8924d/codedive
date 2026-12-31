@@ -12,6 +12,7 @@ export type Client = {
   client_args?: Partial<Record<Scenario, string[]>>;
   paint?: string;
   ready?: string;
+  switchReady?: string;
   prompt?: string;
   roster?: string;
   clear?: string;
@@ -960,7 +961,11 @@ export async function drive(
       } else if (scenario === "switch") {
         const marker = "corpus switch marker ";
         const tail = (letter: string) => new RegExp(marker + letter + " " + seed.toString(16) + "\\b");
-        await screen.wait(frame => tail("a").test(frame));
+        // A client may paint the saved transcript before its worker has
+        // attached. Require that client's live prompt on the same frame
+        // before opening the roster. The timed action still begins at Enter.
+        await screen.wait(frame => tail("a").test(frame) &&
+          (client.switchReady === undefined || frame.includes(client.switchReady)));
         verifyAttachments([screen]);
         await pick(screen, "target zqmark", "switch target zqmark");
         attached = verifyAttachments([screen]);

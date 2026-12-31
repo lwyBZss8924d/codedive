@@ -14,6 +14,29 @@ bun bench/c01-scorer/cli.ts observations.json
 
 Use fresh output paths. The runner writes `codedive.c01-observations.v3` before the optional report. Exit 0 means scored, including a miss on the 10× target. Exit 1 means invalid observations. If trial directory allocation or process cleanup fails, the runner saves the completed prefix, the failure and remaining `not_run` rows. Exit 2 indicates an invocation, initial configuration or I/O error. Preserve the input manifest, fixture tree, adapter sources, binaries and outputs together.
 
+## Exercise the native client
+
+Run the Codedive arm once per scenario before starting a paired series.
+Use a disposable Linux x86-64 PID namespace with an init process, a writable
+private temporary directory, network access limited to loopback, PTYs,
+procfs and the process and Unix socket visibility described below.
+The smoke process must be a direct child of init. Run the following as a
+single command, with the executable, the intact release catalog and the
+source tree ID used to build the executable.
+
+```sh
+bun --no-env-file bench/c01-runner/codedive-smoke.ts "$bin" "$bundle" "$tree_id"
+```
+
+The check opens the terminal with `--sync --catalog`, starts the session
+manager with `--socket {socket} serve {state}` on warm trials and uses a
+private configuration with a loopback endpoint. No inference is required.
+The disposable profile permits shell jobs. Only reconnect invokes one.
+It starts `!sleep 777` and verifies the original process identity after
+reattachment. Check each JSON row and the process exit status. This small
+corpus tests the adapter. The 33-block comparison still requires matched
+medium corpora, both verified packages and functional parity.
+
 ## Input
 
 The commands in this example stand for local, instrumented launchers for the two products. Supply your own commands, medium corpus and actual source revision. Leave `functional_parity_passed` false until executable parity has been established separately.
@@ -38,12 +61,32 @@ The commands in this example stand for local, instrumented launchers for the two
       "reconnect": ["--daemon-socket", "{socket}", "--resume", "{state}/sessions/reconnect.jsonl"]
     }
   },
-  "codedive": { "command": ["./codedive-observer"] }
+  "codedive": {
+    "command": ["./codedive"],
+    "ready": "0 (0%)",
+    "switchReady": "ready>",
+    "paint": "Codedive",
+    "prompt": "ready>",
+    "roster": "Sessions",
+    "clear": "\u0015",
+    "jobCommand": "!sleep 777",
+    "jobProcess": "sleep",
+    "daemon_args": ["--socket", "{socket}", "serve", "{state}", "--offline", "--thinking", "medium"],
+    "client_args": {
+      "cold": ["--socket", "{socket}", "ui", "{state}", "--sync", "--catalog"],
+      "tui": ["--socket", "{socket}", "ui", "{state}", "--sync", "--catalog"],
+      "switch": ["--socket", "{socket}", "ui", "{state}", "--sync", "--catalog", "--resume", "{state}/sessions/switch-a.jsonl"],
+      "reconnect": ["--socket", "{socket}", "ui", "{state}", "--sync", "--catalog", "--resume", "{state}/sessions/reconnect.jsonl"],
+      "throughput": ["--socket", "{socket}", "ui", "{state}", "--sync", "--catalog"]
+    }
+  }
 }
 ```
 
 Paths are relative to the invoking directory. Commands are trusted argument arrays, executed without a shell. The runner resolves the executable before switching to the isolated project directory. Additional command arguments must make sense from that directory. Both arms support the same options.
 
+* To preserve absolute project paths in saved v3 headers, set the optional `trial_parent` to the same dedicated directory for both arms. Create it first with mode 0700. Use its absolute canonical path, with no trailing slash or symlinks. Before freezing both state trees, give every corresponding session the same `cwd` of `<trial_parent>/trial/project`. Keep all fixtures outside this directory. The runner creates `trial` exclusively for each trial. A pre-existing trial blocks the run. Each arm receives fresh copies, and the runner never edits a session header. Omitting the setting retains random temporary paths.
+* Configure `switchReady` for clients that preview saved history before their worker is attached. The runner waits for the starting tail and this live marker in one complete frame. It still measures from Enter on the filtered destination.
 * Prepare `project/` with a visible `src/` match and `prime/` and `codedive/` with equivalent client state under the fixture root. Use regular files and directories only. Include onboarding settings, switch transcripts, the durable reconnect job and the 100 indexed sessions. Omit generated cache and proof files. Each trial gets a fresh copy of the project and its own arm's state.
 * By default the runner appends `--daemon-socket {socket}` to the client command. A scenario entry in `client_args` replaces those arguments. Outside cold start, the runner launches the same command with `daemon_args` defaulting to `["--mode","daemon","--daemon-socket","{socket}"]` and waits for its Unix socket. Both argument lists expand `{socket}` and `{state}`.
 * Use `exec` in client launchers so each PTY process owns its socket. Both ends of a live Unix connection must still permit reads and writes. For a prestarted daemon the server socket must belong to that daemon or a live descendant. Linux requires access to the trial processes' socket descriptors and peer and shutdown information via `NETLINK_SOCK_DIAG`. macOS uses socket handles and state flags from libproc. Missing peer or shutdown evidence invalidates the connection.

@@ -32,4 +32,10 @@ The table above tracks full parity. Use the smaller checks below to locate failu
 
 ## Assembled CLI controls
 
-Run `bash crates/codedive-cli/test.sh`, `bash crates/codedive-cli/session.sh` and `bash crates/codedive-cli/daemon.sh` with the absolute path to the unified executable as the only argument. Keep the compiled binary digest, exit codes, fixture outputs and cleanup results. The daemon suite uses an isolated local socket and kills only its own test process. Independent native execution and a real provider task are still required.
+Follow the [native test instructions](../README.md#build-and-test). Run
+`offline.ts` for fixed-input replay and corruption, `init03.ts` for a
+recorded tool result after two exits, and `files-pty.ts` for completion in
+the selected project. Run the [C01 smoke check](../bench/c01-runner/README.md#exercise-the-native-client)
+for real terminal, manager and process continuity. Keep the compiled binary
+digest, exit codes, fixture outputs and cleanup results. Independent native
+execution, real provider tasks and matched comparisons remain separate.

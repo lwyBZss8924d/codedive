@@ -2,6 +2,22 @@
 
 Codedive is a coding agent client written in Rattle. Run a single foreground chat turn or keep a local chat open for multiple clients. Both modes use an OpenAI-compatible HTTP server. Print mode reads a prompt, piped text and files you select. The answer goes to standard output. Diagnostics go to standard error.
 
+## Check an installation offline
+
+Use an empty private directory on Linux. The first command asks the built-in
+`echo` tool to return the input and records the result. The second command
+checks the saved events and returns the same JSON result and SHA-256 digest.
+
+```sh
+state="$(mktemp -d)"
+codedive run --state-dir "$state" --task init03-smoke --input hello
+codedive resume --state-dir "$state" --task init03-smoke --verify
+```
+
+This check runs without a model, network or daemon. The directory holds one
+`init03-smoke.jsonl`. Use a new directory for a different input. See the
+[offline task contract](SPEC.md#first-public-interface) for recovery limits.
+
 ## Try a local model
 
 Start a trusted chat completions server on your machine. Replace `example-model` with its model ID and change the port as needed. The CLI appends `/chat/completions` to the API root.
@@ -72,6 +88,26 @@ Press Left at the start of your draft, or use `/resume`, `/list` or `/switch`. T
 Use `codedive agents`, `codedive list`, `codedive sessions` or a piped `codedive --resume` for the same text inventory. `codedive sessions --json` includes paths and worker status. These listings can include conversation titles or the beginning of a prompt. Treat their output as private. The separate `codedive list --json` management command reports only live workers and may start a missing manager.
 
 The picker rescans while open. It reuses unchanged titles in memory and writes no index. It skips unreadable files and invalid headers, and reports a filename for inspection. Verify damaged histories before resuming. A nonresponsive worker may briefly appear as saved. The session lease still applies.
+
+### Complete a file name
+
+Type `@` at the beginning of a word or after `=`. Type part of a path and
+choose a row with Up or Down. Enter or Tab inserts the selected path. A
+directory keeps the menu open. Escape closes it and leaves the draft intact.
+If the menu has no selected row, Enter submits the draft.
+
+The menu searches the selected chat's project. A saved preview opened from
+a different directory still uses its own project. The search runs in the
+background and marks incomplete results as partial. It follows non-cyclic
+links. Explicit directory prefixes such as `@../`, `@~/` or an ignored
+directory can show names beyond the default index. The terminal screen
+receives only the absolute `HOME` and `XDG_CONFIG_HOME` paths for home
+lookups and Git excludes.
+
+In a chat, completion adds path text to the draft. It attaches no bytes and
+grants no tool permission. Inspect a path before passing it as a startup
+`@file` argument, which reads the file. In a shell line the command itself
+determines what it reads.
 
 ### Use commands in the terminal
 
@@ -254,6 +290,8 @@ bin="$PWD/bazel-bin/crates/codedive-cli/codedive"
 Bun 1.3.14 runs the external, loopback-only integration tests. They use synthetic replies and require no account. The optional extended runs cover interrupted writes, contention, long requests and live reconnects.
 
 ```sh
+bun crates/codedive-cli/probe/offline.ts "$bin"
+bun crates/codedive-cli/probe/init03.ts "$bin"
 bun crates/codedive-cli/probe/print.ts "$bin"
 bun crates/codedive-cli/probe/print-wire.ts "$bin"
 bun crates/codedive-cli/probe/session.ts "$bin"
@@ -311,9 +349,13 @@ bun crates/codedive-cli/probe/list-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 bun crates/codedive-cli/probe/list-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts" --extended
 bun crates/codedive-cli/probe/choose.ts "$bin"
 bun crates/codedive-cli/probe/switch.ts "$bin"
+bun crates/codedive-cli/probe/files-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts" --extended
 ```
 
 The probes require Linux process descriptors and a private writable temporary directory. They interrupt only the manager or worker they started and verify request counts at a loopback provider. A separate writable tmpfs at `/other` exercises cross-filesystem recovery. The additional `capacity.ts` probe takes the same executable path and requires an empty disposable 4 MiB tmpfs at `/budget`. It fills that filesystem on purpose. For Linux glibc requirements and the system interface checks, see [process and terminal support](crates/codedive-sys/README.md).
+
+For a functional replay of all five client scenarios with the pinned model
+catalog, run the [C01 smoke check](bench/c01-runner/README.md#exercise-the-native-client).
 
 To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.
 

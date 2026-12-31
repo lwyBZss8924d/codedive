@@ -1,0 +1,144 @@
+//! A fixed, offline installation check. The result and its checkpoint
+//! share one immutable journal, so readers never see a partial publication.
+
+use crate::host;
+use codedive_json::{Document, quote};
+use codedive_session::checksum;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const TASK: &str = "init03-smoke";
+const LIMIT: u64 = 96 * 1024;
+// Linux O_DIRECTORY and O_NOFOLLOW. Never open a pipe as a journal.
+const DIRECTORY: i32 = 0o200000;
+const NO_FOLLOW: i32 = 0o400000;
+const NONBLOCK: i32 = 0o4000;
+
+fn damaged() -> io::Error { io::Error::new(ErrorKind::InvalidData, "invalid offline task journal") }
+
+fn input_ok(text: &str) -> bool { !text.is_empty() && text.len() <= 4096 && !text.contains('\0') }
+
+fn response(text: &str) -> String {
+    format!("{{\"result\":{},\"sha256\":\"{}\"}}", quote(text), checksum(text))
+}
+
+// Canonical reconstruction checks the full event order, echo invariant,
+// original output bytes and checkpoint. Verification never invokes a tool.
+fn journal(text: &str, result: &str) -> String {
+    let mut body = format!("{{\"type\":\"input\",\"task\":\"{}\",\"text\":{}}}\n", TASK, quote(text));
+    body.push_str("{\"type\":\"operation\",\"name\":\"echo\"}\n");
+    body.push_str(&format!("{{\"type\":\"output\",\"value\":{}}}\n", result));
+    let digest = checksum(&body);
+    body.push_str(&format!("{{\"type\":\"checkpoint\",\"events\":3,\"sha256\":\"{}\"}}\n", digest));
+    body
+}
+
+fn verify(body: &str, requested: Option<&str>) -> io::Result<String> {
+    let (first, _) = body.split_once('\n').ok_or_else(damaged)?;
+    let doc = Document::parse(first).map_err(|_| damaged())?;
+    let text = doc.root().get("text").and_then(|v| v.text()).filter(|s| input_ok(s)).ok_or_else(damaged)?;
+    let expected = response(&text);
+    if journal(&text, &expected) != body { return Err(damaged()); }
+    if requested.is_some_and(|s| s != text) {
+        return Err(io::Error::new(ErrorKind::AlreadyExists, "offline task already has a different input"));
+    }
+    Ok(expected)
+}
+
+fn open_root(path: &Path) -> io::Result<File> {
+    let root = OpenOptions::new().read(true).custom_flags(DIRECTORY | NO_FOLLOW).open(path)?;
+    let meta = root.metadata()?;
+    if !meta.is_dir() || meta.mode() & 0o777 != 0o700 || meta.uid() != fs::metadata("/proc/self")?.uid() {
+        return Err(io::Error::other("use an owned private state directory with mode 0700"));
+    }
+    root.try_lock().map_err(|_| io::Error::other("offline task directory is busy"))?;
+    Ok(root)
+}
+
+fn existing(path: &Path, input: Option<&str>) -> io::Result<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() > LIMIT || meta.mode() & 0o077 != 0
+        || meta.uid() != fs::metadata("/proc/self")?.uid() { return Err(damaged()); }
+    let file = OpenOptions::new().read(true).custom_flags(NO_FOLLOW | NONBLOCK).open(path)?;
+    let now = file.metadata()?;
+    if !now.is_file() || now.ino() != meta.ino() || now.dev() != meta.dev() { return Err(damaged()); }
+    let mut body = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut body)?;
+    if body.len() as u64 != meta.len() { return Err(damaged()); }
+    verify(&body, input).map(Some)
+}
+
+fn stage(base: &Path) -> io::Result<(PathBuf, File)> {
+    for slot in 0..32 {
+        let path = base.join(format!(".init03-{}-{}.tmp", std::process::id(), slot));
+        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("unable to stage offline result"))
+}
+
+fn execute(dir: &Path, input: Option<&str>) -> io::Result<String> {
+    let root = open_root(dir)?;
+    let base = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()));
+    let path = base.join("init03-smoke.jsonl");
+    if let Some(result) = existing(&path, input)? { return Ok(result); }
+    let text = input.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no saved offline task"))?;
+    let args = Document::parse(&format!("{{\"text\":{}}}", quote(text))).map_err(|_| damaged())?;
+    let output = host::call(&base, &[], "echo", args.root())?;
+    let value = Document::parse(&output).map_err(|_| damaged())?;
+    let echoed = value.root().get("text").and_then(|v| v.text()).ok_or_else(damaged)?;
+    let body = journal(text, &response(&echoed));
+    let result = verify(&body, Some(text))?;
+    let (temp, mut file) = stage(&base)?;
+    let published = (|| {
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        fs::hard_link(&temp, &path)
+    })();
+    let removed = fs::remove_file(&temp);
+    published?;
+    root.sync_all()?;
+    removed?;
+    Ok(result)
+}
+
+pub fn run(command: &str, args: &[String]) -> io::Result<()> {
+    let usage = || io::Error::other("expected a private --state-dir and --task init03-smoke, see codedive help run");
+    let [flag, dir, task, name, rest @ ..] = args else { return Err(usage()); };
+    if flag != "--state-dir" || task != "--task" || name != TASK { return Err(usage()); }
+    let input = match rest {
+        [key, text] if command == "run" && key == "--input" && input_ok(text) => Some(text.as_str()),
+        [key] if command == "resume" && key == "--verify" => None,
+        _ => return Err(usage()),
+    };
+    let result = execute(Path::new(dir), input)?;
+    writeln!(io::stdout(), "{}", result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_checks_the_result_even_with_a_consistent_new_checkpoint() {
+        let text = "hello\n雪";
+        let answer = response(text);
+        let bytes = journal(text, &answer);
+        assert_eq!(verify(&bytes, None).unwrap(), answer);
+        assert!(verify(&bytes, Some("other")).is_err());
+        assert!(verify(&journal(text, &response("changed")), None).is_err());
+        assert!(verify(bytes.trim_end(), None).is_err());
+        assert!(verify(&format!("{}{}", bytes, bytes), None).is_err());
+        assert!(verify(&bytes.replace("echo", "other"), None).is_err());
+    }
+}
