@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
-use crate::{Error, Result, object};
+use crate::{Error, Result, codec, object};
 use codedive_json::{Document, Kind, Value, quote};
+use codedive_mcp_policy::{self as policy, Edit};
 use codedive_sys::Program;
 use std::collections::BTreeMap;
 use std::env;
@@ -16,9 +17,9 @@ pub const CALL_MS: u64 = 60_000;
 const SETTINGS_LIMIT: usize = 4 * 1024 * 1024;
 type Map = BTreeMap<String, String>;
 
-fn name_ok(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+fn name_ok(name: &str, adding: bool) -> bool {
+    policy::server_name(name.len(), name.bytes().enumerate().all(|(i, b)| policy::name_byte(b, i == 0)),
+        adding, matches!(name, "linear" | "notion"))
 }
 
 fn variable(name: &str) -> bool {
@@ -54,49 +55,13 @@ fn encode(map: &Map) -> String {
     out
 }
 
-// Comments occupy whitespace, including between adjacent JSON tokens.
-// Leave quotes, slashes and escapes inside strings untouched.
 fn jsonc(source: &str) -> Result<Document> {
-    let mut bytes = source.as_bytes().to_vec();
-    if source.starts_with('\u{feff}') { bytes[..3].fill(b' '); }
-    let mut i = 0;
-    let mut quoted = false;
-    let mut comma = None;
-    let mut previous = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if quoted {
-            if c == b'\\' { i += 2; continue; }
-            if c == b'"' { quoted = false; }
-        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
-            continue;
-        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
-            if i + 1 >= bytes.len() { return Err(Error::Config); }
-            i += 2;
-            bytes[start..i].fill(b' ');
-            continue;
-        } else if !c.is_ascii_whitespace() {
-            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err(Error::Config); }
-            if let Some(index) = comma {
-                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
-            }
-            comma = if c == b',' { Some(i) } else { None };
-            previous = c;
-            if c == b'"' { quoted = true; }
-        }
-        i += 1;
-    }
-    let doc = Document::parse_bytes(&bytes).map_err(|_| Error::Config)?;
-    object(doc.root()).map_err(|_| Error::Config)?;
+    let doc = codec::jsonc(source).map_err(|_| Error::Config)?;
     if let Some(entries) = servers(&doc) {
         object(entries).map_err(|_| Error::Config)?;
         for (name, entry) in entries.members() {
             object(entry).map_err(|_| Error::Config)?;
-            if !remote(entry) && !name_ok(&name) { return Err(Error::Config); }
+            if !remote(entry) && !name_ok(&name, false) { return Err(Error::Config); }
         }
     }
     Ok(doc)
@@ -152,12 +117,17 @@ fn edit(source: &mut String, doc: &Document, name: &str, data: Option<&str>, for
         source.insert_str(base+1, &format!("{}{comma}", field(data.ok_or(Error::NotFound)?)));
         return Ok(false);
     };
-    if remote(old) { return Err(Error::Unsupported); }
     let end = pos + old.raw().len();
-    if let Some(raw) = data {
-        if !force { return Err(Error::Exists); }
-        source.replace_range(base+pos..base+end, raw.trim());
-    } else if map.len() == 1 {
+    match policy::edit(remote(old), data.is_some(), force) {
+        Edit::Foreign => return Err(Error::Unsupported),
+        Edit::Exists => return Err(Error::Exists),
+        Edit::Replace => {
+            source.replace_range(base+pos..base+end, data.ok_or(Error::Config)?.trim());
+            return Ok(true);
+        }
+        Edit::Remove => (),
+    }
+    if map.len() == 1 {
         source.replace_range(base..base+map.raw().len(), "{}");
     } else {
         // Ignore punctuation inside comments and strings when removing a separator.
@@ -249,8 +219,8 @@ impl Server {
     }
 
     pub(super) fn allows(&self, name: &str) -> bool {
-        !self.disabled_tools.iter().any(|s| s == name)
-            && self.enabled_tools.as_ref().is_none_or(|list| list.iter().any(|s| s == name))
+        policy::allowed(self.enabled, self.disabled_tools.iter().any(|s| s == name),
+            self.enabled_tools.is_some(), self.enabled_tools.as_ref().is_some_and(|list| list.iter().any(|s| s == name)))
     }
 
     pub(super) fn program(&self, workspace: &Path) -> Result<Program> {
@@ -368,7 +338,7 @@ impl Registry {
     }
 
     pub(super) fn entry(&self, name: &str) -> Result<String> {
-        if !name_ok(name) { return Err(Error::Name); }
+        if !name_ok(name, false) { return Err(Error::Name); }
         let (_, doc) = self.read()?;
         let entry = servers(&doc).and_then(|map| map.get(name)).ok_or(Error::NotFound)?;
         if remote(entry) { return Err(Error::Unsupported); }
@@ -390,7 +360,6 @@ impl Registry {
     }
 
     fn update(&self, name: &str, data: Option<&str>, force: bool) -> Result<bool> {
-        if !name_ok(name) { return Err(Error::Name); }
         self.check_scope()?;
         fs::create_dir_all(&self.dir).map_err(|_| Error::SettingsIo)?;
         let _lock = writer_lock(&self.dir)?;
@@ -414,13 +383,14 @@ impl Registry {
 
     /// Returns true on replacement. Opaque future fields are preserved.
     pub fn mcp_add(&self, name: &str, config_json: &str, force: bool) -> Result<bool> {
-        if matches!(name, "linear" | "notion") { return Err(Error::Name); }
+        if !name_ok(name, true) { return Err(Error::Name); }
         if config_json.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
         Server::parse(config_json)?;
         self.update(name, Some(config_json), force)
     }
 
     pub fn mcp_remove(&self, name: &str) -> Result<()> {
+        if !name_ok(name, false) { return Err(Error::Name); }
         self.update(name, None, false).map(|_| ())
     }
 }

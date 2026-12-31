@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use codedive_json::{Document, Kind, Value, quote};
-use codedive_settings_policy::forbidden;
+use codedive_settings_policy::{Overlay, Scope, forbidden, overlay, scope};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -333,14 +333,17 @@ fn merge(user: Value<'_>, project: BTreeMap<String, Value<'_>>, out: &mut String
     out.push('{');
     let mut first = true;
     for (key, val) in project {
-        if val.kind() == Kind::Null { continue; }
+        let old = base.get(&key).copied();
+        let action = overlay(val.kind() == Kind::Null,
+            old.is_some_and(|v| v.kind() == Kind::Object), val.kind() == Kind::Object);
+        if action == Overlay::Inherit { continue; }
+        base.remove(&key);
         if !first { out.push(','); }
         first = false;
         out.push_str(&quote(&key));
         out.push(':');
-        match base.remove(&key) {
-            Some(old) if old.kind() == Kind::Object && val.kind() == Kind::Object =>
-                merge(old, val.members().collect(), out),
+        match (action, old) {
+            (Overlay::Recurse, Some(v)) => merge(v, val.members().collect(), out),
             _ => out.push_str(val.raw()),
         }
     }
@@ -374,15 +377,20 @@ impl Store {
         let mut diagnostics = Vec::new();
         let raw = load(&self.user.join("settings.json"), None, &mut diagnostics).unwrap_or_else(empty);
         let user = normalize(raw.root(), false);
-        for dir in [".codedive", ".pi"] {
+        let mut dir = ".codedive";
+        let doc = loop {
             let path = self.project.join(dir).join("settings.json");
-            let Some(doc) = load(&path, Some(&self.project), &mut diagnostics) else { continue };
-            let project = normalize(doc.root(), true);
-            let mut merged = String::new();
-            merge(user.root(), project.root().members().collect(), &mut merged);
-            return Snapshot { settings: Document::parse(&merged).unwrap(), diagnostics };
-        }
-        Snapshot { settings: user, diagnostics }
+            let doc = load(&path, Some(&self.project), &mut diagnostics);
+            match (scope(dir == ".codedive", doc.is_some()), doc) {
+                (Scope::Project, Some(doc)) => break doc,
+                (Scope::Legacy, _) => dir = ".pi",
+                _ => return Snapshot { settings: user, diagnostics },
+            }
+        };
+        let project = normalize(doc.root(), true);
+        let mut merged = String::new();
+        merge(user.root(), project.root().members().collect(), &mut merged);
+        Snapshot { settings: Document::parse(&merged).unwrap(), diagnostics }
     }
 
     pub(crate) fn models(&self, issues: &mut Vec<Diagnostic>) -> (PathBuf, Document) {

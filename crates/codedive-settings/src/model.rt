@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 use crate::store::invalid;
+use codedive_settings_policy as policy;
 use crate::{Diagnostic, Issue, Store};
 use codedive_json::{Document, Kind, Value, quote};
 use std::collections::BTreeMap;
@@ -12,7 +13,6 @@ pub const APIS: [&str; 9] = [
     "google-vertex", "mistral-conversations", "bedrock-converse-stream",
 ];
 const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const TIERS: [&str; 4] = ["auto", "default", "flex", "priority"];
 
 #[derive(Clone)]
 pub struct Model {
@@ -30,7 +30,7 @@ pub struct Model {
 }
 
 fn label(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control)
+    policy::label(s.len(), s.trim().len(), s.chars().any(char::is_control))
 }
 
 fn identity_valid(provider: &str, id: &str, api: &str) -> bool {
@@ -69,14 +69,13 @@ impl Model {
 
     pub fn clamp_effort(&self, requested: &str) -> &'static str {
         if !self.supports_thinking() { return "off"; }
-        let start = EFFORTS.iter().position(|&s| s == requested).unwrap_or(3);
+        let start = policy::effort(requested).unwrap_or(3);
         for i in (start..EFFORTS.len()).chain((0..start).rev()) {
             let level = EFFORTS[i];
-            let supported = match self.thinking_level_map.get(level) {
-                Some(mapping) => mapping.is_some(),
-                None => !matches!(level, "xhigh" | "max"),
-            };
-            if supported { return level; }
+            let mapping = self.thinking_level_map.get(level);
+            if policy::supported(i, mapping.is_some(), mapping.is_some_and(Option::is_some)) {
+                return level;
+            }
         }
         "off"
     }
@@ -91,7 +90,7 @@ impl Model {
             if map.kind() != Kind::Object { return Err(invalid()); }
             if !patch { self.thinking_level_map.clear(); }
             for (level, wire) in map.members() {
-                if !EFFORTS.contains(&level.as_str()) { continue; }
+                if policy::effort(&level).is_none() { continue; }
                 let value = if wire.kind() == Kind::Null { None } else { Some(wire.text().ok_or_else(invalid)?) };
                 self.thinking_level_map.insert(level, value);
             }
@@ -181,12 +180,11 @@ impl Catalog {
                     let id = item.get("id").and_then(Value::text).ok_or_else(invalid)?;
                     let identity = key(&provider, &id);
                     let old = next.entries.get(&identity);
-                    let mut wire = api.clone();
+                    let mut wire = String::new();
                     string(item, "api", &mut wire)?;
                     let inherited = self.entries.get(&identity).or(defaults);
-                    let mut model = Model::new(&provider, &id, if wire.is_empty() {
-                        &inherited.ok_or_else(invalid)?.api
-                    } else { &wire })?;
+                    let installed = inherited.map_or("", |m| m.api.as_str());
+                    let mut model = Model::new(&provider, &id, policy::model_api(&wire, &api, installed))?;
                     model.base_url = if url.is_empty() {
                         inherited.map(|m| m.base_url.clone()).unwrap_or_default()
                     } else { url.clone() };
@@ -294,7 +292,7 @@ impl Catalog {
             .or_else(|| available().find(|m| preferred(&m.provider) == m.id))
             .or_else(|| available().next())?;
         let effort = root.get("defaultThinkingLevel").and_then(Value::text)
-            .filter(|s| EFFORTS.contains(&s.as_str())).unwrap_or_else(|| "medium".to_string());
+            .unwrap_or_default();
         Some(Choice {
             model: model.clone(),
             effort: model.clamp_effort(&effort).to_string(),
@@ -342,7 +340,8 @@ fn count(n: u64) -> String {
 
 fn tier(doc: &Document) -> String {
     doc.root().get("defaultServiceTier").and_then(Value::text)
-        .filter(|s| TIERS.contains(&s.as_str())).unwrap_or_else(|| "default".to_string())
+        .map(|s| s.trim().to_lowercase()).filter(|s| policy::tier(s, true))
+        .unwrap_or_else(|| "default".to_string())
 }
 
 pub struct Choice {
@@ -388,8 +387,8 @@ impl Store {
         let arg = argument.trim();
         match command {
             "/model" => self.select(catalog, arg),
-            "/effort" if EFFORTS.contains(&arg) => self.set("defaultThinkingLevel", &quote(arg)),
-            "/tier" if TIERS.contains(&arg) => self.set("defaultServiceTier", &quote(arg)),
+            "/effort" if policy::effort(arg).is_some() => self.set("defaultThinkingLevel", &quote(arg)),
+            "/tier" if policy::tier(arg, false) => self.set("defaultServiceTier", &quote(arg)),
             "/fast" => self.transaction(|doc| {
                 let fast = match arg {
                     "" => tier(doc) != "priority",
