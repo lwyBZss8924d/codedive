@@ -4,9 +4,10 @@ import { inputSchema, primeReference, scenarios, score } from "./score";
 
 type Arm = "prime" | "codedive";
 
-test("the trial protocol pins the public cached catalog for this release", () => {
-  expect(protocol.version).toBe(3);
-  expect(protocol.amends_sha256).toBe("c5940611ff5df8e6a6af42c7f1672e5e145288d3e37fd99084640c830477aa0f");
+test("the amended protocol retains the cached catalog and leaves the target unset", () => {
+  expect(protocol.version).toBe(4);
+  expect(protocol.amends_sha256).toBe("c2c3a401710fc527a2759f89d6cff72e445e076d54bd4c7e2cb576855c5d7077");
+  expect(protocol.acceptance).toEqual({ target_status: "unfrozen", target_ratio: null });
   expect(protocol.reference.cached_catalog_required).toBe(true);
   expect(protocol.reference.catalog).toMatchObject({
     layout: "cached-catalog", scope: "public", bundled_bytes: 718759, max_age_ms_exclusive: 3600000,
@@ -148,23 +149,85 @@ test("matches the frozen bootstrap percentiles on heterogeneous blocks", () => {
   expect(report.interval95.upper).toBeCloseTo(17.12748531266213, 12);
 });
 
-test("compares the 10x boundary without granting a rounded score", () => {
+test("compares the version 1 reference exactly without deciding an unfrozen target", () => {
   const exact = scoredFixture(fixture((_, arm) => arm === "prime" ? 10 : 1));
-  expect(exact.meets_point_target).toBe(true);
-  const below = scoredFixture(fixture((_, arm, scenario) => {
+  expect(exact).toMatchObject({
+    reference_v1: { threshold: 10, gating: false },
+    meets_reference_v1: true,
+    threshold: 10,
+    meets_point_target: true,
+    target_status: "unfrozen",
+    target_ratio: null,
+    meets_frozen_target: null,
+    independent_acceptance: "UNVERIFIED",
+  });
+  const input = fixture((_, arm, scenario) => {
     if (scenario === "cold" || scenario === "tui") {
       return arm === "codedive" ? 10_000_000_000 : 100_000_000_000 + (scenario === "cold" ? 1 : -1);
     }
     return arm === "prime" ? 10 : 1;
-  }));
+  });
+  const below = scoredFixture(input);
   expect(below.point_estimate).toBeCloseTo(10, 12);
+  expect(below.meets_reference_v1).toBe(false);
   expect(below.meets_point_target).toBe(false);
+  expect(below.meets_frozen_target).toBeNull();
+  expect(scoreWithAcceptance(input, {
+    target_status: "frozen",
+    target_ratio: { numerator: exact.reference_v1.threshold, denominator: 1 },
+  })).toMatchObject({ meets_frozen_target: false });
   const slowTui = scoredFixture(fixture((_, arm, scenario) => {
     if (scenario === "tui") return arm === "prime" ? 25 : 50;
     return arm === "prime" ? 100 : 10;
   }));
   expect(slowTui.scenarios[1]).toMatchObject({ regression: true, paired_ratio_p50: 0.5 });
   expect(slowTui.scenarios[0].regression).toBe(false);
+});
+
+function scoreWithAcceptance(input: ReturnType<typeof fixture>, acceptance: unknown) {
+  const original = protocol.acceptance;
+  try {
+    Object.assign(protocol, { acceptance });
+    return score(input);
+  } finally {
+    protocol.acceptance = original;
+  }
+}
+
+test("compares both sides of a frozen ratio independently of the reference", () => {
+  // Derive test boundaries from the mock timings in both directions.
+  const [primeNs, codediveNs] = fixture().blocks[3].arms.map(arm => arm.trials[0].elapsed_ns);
+  for (const [numerator, denominator] of [[primeNs, codediveNs], [codediveNs, primeNs]]) {
+    const target_ratio = { numerator, denominator };
+    for (const offset of [-1, 0, 1]) {
+      const input = fixture((_, arm) => arm === "prime" ? numerator + offset : denominator);
+      const report = scoreWithAcceptance(input, { target_status: "frozen", target_ratio });
+      expect(report).toMatchObject({
+        status: "scored",
+        target_status: "frozen",
+        target_ratio,
+        meets_frozen_target: offset >= 0,
+        meets_reference_v1: numerator === primeNs,
+        independent_acceptance: "UNVERIFIED",
+      });
+    }
+  }
+});
+
+test("rejects invalid protocol targets before scoring", () => {
+  const input = fixture();
+  for (const acceptance of [
+    { target_status: "unknown", target_ratio: null },
+    { target_status: "unfrozen", target_ratio: {} },
+    { target_status: "frozen", target_ratio: null },
+    { target_status: "frozen", target_ratio: { numerator: 1, denominator: 0 } },
+    { target_status: "frozen", target_ratio: { numerator: 0.5, denominator: 1 } },
+    { target_status: "frozen", target_ratio: { numerator: 1, denominator: Number.MAX_SAFE_INTEGER + 1 } },
+  ]) {
+    const report = scoreWithAcceptance(input, acceptance);
+    expect(report).toMatchObject({ status: "invalid", independent_acceptance: "UNVERIFIED" });
+    expect(report).not.toHaveProperty("point_estimate");
+  }
 });
 
 test("accepts a successful observation at the frozen deadline", () => {
@@ -340,7 +403,13 @@ test("the CLI reports JSON on stdin and assigns separate invalid and usage statu
   const result = execute(["-"], JSON.stringify(input));
   expect(result.exitCode).toBe(0);
   expect(JSON.parse(result.stdout.toString())).toMatchObject({
+    schema: "codedive.c01-report.v4",
+    metric: "codedive.client-metric.v4",
     status: "scored",
+    target_status: "unfrozen",
+    target_ratio: null,
+    meets_frozen_target: null,
+    meets_reference_v1: true,
     independent_acceptance: "UNVERIFIED",
   });
 

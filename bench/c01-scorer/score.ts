@@ -1,7 +1,7 @@
 import protocol from "./protocol.json";
 
 export const inputSchema = "codedive.c01-observations.v3";
-export const reportSchema = "codedive.c01-report.v3";
+export const reportSchema = "codedive.c01-report.v4";
 export const metricSchema = protocol.schema;
 const catalog = protocol.reference.catalog;
 
@@ -19,7 +19,7 @@ const weight = 0.20;
 const deadlineNs = 120_000_000_000;
 const bootstrapIterations = 10_000;
 const bootstrapSeed = 12_345;
-const threshold = 10;
+const referenceV1 = protocol.scoring.reference_v1;
 const completions = 100;
 
 type Scenario = (typeof scenarios)[number];
@@ -62,6 +62,20 @@ function integer(value: unknown, at: string, min: number, max = Number.MAX_SAFE_
     at + " must be a safe integer from " + min + " through " + max,
   );
   return value;
+}
+
+function frozenTarget() {
+  const { target_status, target_ratio } = object(protocol.acceptance, "acceptance");
+  if (target_status === "unfrozen") {
+    requireObservation(target_ratio === null, "unfrozen target_ratio must be null");
+    return null;
+  }
+  requireObservation(target_status === "frozen", "unrecognized target_status");
+  const ratio = object(target_ratio, "target_ratio");
+  return {
+    numerator: integer(ratio.numerator, "target_ratio.numerator", 1),
+    denominator: integer(ratio.denominator, "target_ratio.denominator", 1),
+  };
 }
 
 function digest(value: unknown, length: number, at: string): string {
@@ -266,7 +280,9 @@ const reportIdentity = {
 
 export function score(input: unknown) {
   let paired: Block[];
+  let target;
   try {
+    target = frozenTarget();
     paired = validate(input);
   } catch (error) {
     if (!(error instanceof InvalidObservation)) throw error;
@@ -283,14 +299,16 @@ export function score(input: unknown) {
   const medians = sortedRatios.map((ratios) => ratios[Math.ceil(measuredBlocks * 0.50) - 1]);
   const point = Math.exp(medians.reduce((log, ratio) => log + weight * Math.log(ratioValue(ratio)), 0));
 
-  // With equal weights the gate is a comparison of products of exact
-  // rational numbers. This avoids rounding at the 10x boundary.
+  // Equal weights let us compare the product to each ratio raised to the fifth power.
   let numerator = 1n;
-  let denominator = BigInt(threshold) ** BigInt(scenarios.length);
+  let denominator = 1n;
   for (const ratio of medians) {
     numerator *= BigInt(ratio.primeElapsed);
     denominator *= BigInt(ratio.codediveElapsed);
   }
+  const power = BigInt(medians.length);
+  const meets = (n: number, d: number) => numerator * BigInt(d) ** power >= denominator * BigInt(n) ** power;
+  const meetsReference = meets(referenceV1.threshold, 1);
 
   return {
     ...reportIdentity,
@@ -298,8 +316,14 @@ export function score(input: unknown) {
     warmup_blocks: warmupBlocks,
     measured_blocks: measuredBlocks,
     point_estimate: point,
-    threshold,
-    meets_point_target: numerator >= denominator,
+    target_status: protocol.acceptance.target_status,
+    target_ratio: target,
+    meets_frozen_target: target === null ? null : meets(target.numerator, target.denominator),
+    reference_v1: { ...referenceV1 },
+    meets_reference_v1: meetsReference,
+    // Older readers use these two fields for the version 1 comparison.
+    threshold: referenceV1.threshold,
+    meets_point_target: meetsReference,
     interval95: bootstrap(sortedRatios),
     scenarios: scenarios.map((id, index) => ({
       id,

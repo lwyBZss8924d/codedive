@@ -18,6 +18,8 @@ test("validates the public GoalContract and permits order-independent additions"
 
 test("requires each of the ten acceptance gates independently", () => {
     expect(publicContract.required_gates).toHaveLength(10);
+    expect(publicContract.required_gates).toContain("speed-target-frozen-and-met");
+    expect(publicContract.required_gates).toContain("swarm-score-ge-1.30-no-quality-loss");
     for (const missing of publicContract.required_gates) {
         const errors = validateGoalContract({
             ...publicContract,

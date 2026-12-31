@@ -32,6 +32,12 @@ Run the five scenario intervals in each arm sequentially. Overlapping scenarios 
 
 For each paired block divide Prime latency by Codedive latency. Divide Codedive throughput by Prime throughput. For each scenario take the nearest-rank median of the 30 ratios. The score is the exponential of the mean of the five log medians. Keep unrounded values. Equal weights avoid guessing a usage distribution. Resample whole paired blocks together, with replacement, across all five scenarios. Use 10,000 replicates from Mulberry32 seed 12345 and report nearest-rank percentiles 2.5 and 97.5.
 
-Require functional parity, a fully Rattle product source and dependency review, and a score of at least 10.0 in both the primary run and an independent run using identical frozen inputs. Report all raw samples, p50, p95, tree-wide peak RSS and CPU time, idle cost, uncertainty, per-scenario regressions and the independent observations. Report model-backed end-to-end time and usage separately. Paging, first-paint and additional corpus sizes are useful secondary diagnostics. They do not change these weights.
+Require functional parity and a source and dependency review confirming a fully Rattle product. Both the primary run and an independent rerun on identical frozen inputs must meet the score target frozen in `C01-METRICS-FREEZE`. Report the version 1 reference of 10.0× without gating.
+
+Report all raw samples, p50, p95, tree-wide peak RSS and CPU time, idle cost, uncertainty, per-scenario regressions and the independent observations. Report model-backed end-to-end time and usage separately. Paging, first-paint and additional corpus sizes are useful secondary diagnostics. They do not change these weights.
 
 Neither a compilation time, one PTY peak, a historical CI number nor the scorer's synthetic fixtures can establish this outcome.
+
+### Target amendment
+
+Prime Agent v0.10.10 is already a Rust build. The project withdrew the fixed speed requirement so the team can set a target from measurements of that baseline. Revision 4 leaves the target unfrozen. The team must freeze it in `C01-METRICS-FREEZE` before any scored candidate trial. Any later change requires a new revision. Preserve the previous revision, apply the change only to later runs and never reinterpret a finished run.

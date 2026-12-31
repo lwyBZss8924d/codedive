@@ -8,11 +8,11 @@ bun bench/c01-scorer/cli.ts - < observations.json > report.json
 bun test bench/c01-scorer/score.test.ts
 ```
 
-Exit `0` means a complete run was scored, including a run that missed the point target. Exit `1` gives an `invalid` JSON report with the validation reason and raw input. Exit `2` means an input file, JSON parse or usage error. Read `meets_point_target` to check the numeric result.
+Exit `0` means scoring completed, even when the target is unfrozen or the score misses it. Read `meets_frozen_target` for the comparison. Exit `1` gives an `invalid` JSON report with the validation reason and raw input. Exit `2` means an input file, JSON parse or usage error.
 
 ## Input
 
-The root object uses `schema` equal to `codedive.c01-observations.v3`, plus `manifest` and `blocks`. The standalone scorer keeps the parsed input, including any additional evidence fields, under `raw_input`. Preserve v1 and v2 observations with their original scorers. Revision 3 requires snapshot identity on every trial.
+The root object uses `schema` equal to `codedive.c01-observations.v3`, plus `manifest` and `blocks`. The standalone scorer keeps the parsed input, including any additional evidence fields, under `raw_input`. Preserve v1 and v2 observations with their original scorers. Revision 3 requires snapshot identity on every trial. Observations produced under revision 3 remain valid with that revision. Revision 4 changes the metric and report while keeping the observation format. Never apply a later target to a finished run.
 
 | Manifest field | Required value |
 | --- | --- |
@@ -54,8 +54,12 @@ Run scenarios serially within each arm, including warmups. Trial intervals use a
 
 For throughput, the slow tail is p5 and the fast tail is p95. Latencies use p95 for the slow tail. Both tails are diagnostic and leave the paired score unchanged.
 
-The scorer excludes exactly the three warmups from the estimate. It takes the nearest-rank p50 of the 30 paired ratios per scenario, using Prime divided by Codedive latency and Codedive divided by Prime throughput. Throughput uses 100 verified completions and the arm elapsed time. The point estimate is the geometric mean with five weights of 0.20. The threshold is exactly 10×. The gate compares exact ratio products, even when floating-point display cannot distinguish a value just below the threshold.
+The scorer excludes exactly the three warmups from the estimate. It takes the nearest-rank p50 of the 30 paired ratios per scenario, using Prime divided by Codedive latency and Codedive divided by Prime throughput. Throughput uses 100 verified completions and the arm elapsed time. The point estimate is the geometric mean with five weights of 0.20. Both comparisons use exact ratio products, even when the displayed estimate rounds to the boundary.
+
+The `codedive.c01-report.v4` report reads the target from `acceptance` in [protocol.json](protocol.json). While `target_status` is `"unfrozen"`, both `target_ratio` and `meets_frozen_target` are `null`. Before any scored candidate trial, freeze the target in a new `C01-METRICS-FREEZE` revision. Set `target_status` to `"frozen"` and supply `target_ratio` as an object with positive safe integers `numerator` and `denominator`. Then `meets_frozen_target` is true when the point estimate equals or exceeds that ratio.
+
+Every scored report includes `reference_v1.threshold` (10.0× against Prime Agent v0.10.10) and `meets_reference_v1`. The legacy fields `threshold` and `meets_point_target` mirror that reference comparison for older readers. These fields never determine acceptance.
 
 `interval95` uses 10,000 resamples of whole paired blocks with replacement and a shared index draw across scenarios. It uses Mulberry32 seed 12345 and nearest-rank percentiles at 2.5% and 97.5%. Each scenario reports its paired median ratio, regression flag, both arms' p50 and p95, CPU quantiles, and peak RSS. The report retains all measured and warmup observations with their manifest.
 
-`independent_acceptance` always reads `UNVERIFIED`. A scored report establishes the calculation from the supplied records. Runnable parity evidence, the 100% Rattle product source and dependency review, matched conditions, and a separate independent run on the frozen inputs still require review. Both point estimates must reach 10×. Keep real-model end-to-end performance and usage in a separate report.
+`independent_acceptance` always reads `UNVERIFIED`. Acceptance requires functional parity, a source and dependency review confirming a fully Rattle product, and both the primary run and an independent rerun meeting the frozen target on identical frozen inputs. Keep real-model end-to-end performance and usage in a separate report.

@@ -59,7 +59,7 @@ const requiredLists = {
             "prime-baseline",
             "replay",
             "pure-rattle-parity",
-            "speed-geomean-ge-10",
+            "speed-target-frozen-and-met",
             "swarm-score-ge-1.30-no-quality-loss",
             "four-distinct-seats",
             "clean-build-and-delivery",
