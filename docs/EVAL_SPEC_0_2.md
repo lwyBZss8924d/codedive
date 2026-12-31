@@ -82,11 +82,24 @@ match. Retain detailed usage and pricing evidence outside the scoring report.
 Cap concurrent work against the remaining attempt budgets. Stop before any
 cap would be exceeded. An overrun fails the attempt and invalidates the run's
 numerical eligibility. Retain paid usage from overruns, canceled work and
-other failures. An HTTP 4xx or 5xx reply without generated output is a failed
-call with zero usage, zero cost and the actual HTTP status. Forward the
-status and body and release its reservation. A malformed 2xx receipt,
-invalid reasoning subset or contradictory terminal lifecycle still blocks
-scoring. Estimates are limited to Rule G and controller timeouts. Under the proposed limits, the
+other failures.
+
+**[BL-04](../SPEC.md#02-follows-the-bitter-lesson) takes precedence over
+`provider_errors` in the [historical protocol](../bench/c02-scorer/protocol.json).**
+For every non-2xx response, including 429 and all 400–599 statuses, record
+the failed call and forward the actual status and body. Bill any reported
+usage, including partial or input-only usage. The driver and runner may
+record zero usage and zero cost only with an explicit authoritative relay
+no-charge receipt for that call. Neither the status nor an empty output
+proves zero charge. If a dropped request or ambiguous receipt leaves the
+upstream charge unknown, halt with unknown usage and withhold the reservation.
+
+The driver and runner relay still infer zero usage from HTTP errors. Before
+any live evaluation, both must enforce BL-04 and pass tests for confirmed
+no-charge receipts, billed partial usage and refusal on missing or ambiguous
+charge evidence. A malformed 2xx receipt, invalid reasoning subset or
+contradictory terminal lifecycle still blocks scoring. Estimates are limited
+to Rule G and controller timeouts. Under the proposed limits, the
 model-only worst case is USD 24 for the pilot, USD 1,340 for one held-out run
 and USD 2,680 for its primary and independent replay together. Compute,
 storage and network require separate accounting. None of these ceilings

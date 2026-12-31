@@ -5,23 +5,82 @@ const forbidden = /harbor|prime[-_]envs|evoeval|swe-?bench|terminal-bench/i;
 const driver = "crates/codedive-ultra-driver/";
 const roles = ["PLAN", "AGENT", "REDUCE"];
 
-// Read Rattle literals as units so comments and JSON inside raw strings cannot
-// supply declarations. Reject expressions whose static byte length is unknown.
+function lex(source: string) {
+  const tokens: string[] = [];
+  const atom = /[bc]?r(#{0,255})"|(?:r#)?\p{XID_Continue}+|\s+|./suy;
+  const charOrLifetime = /'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\\n])'|'[_\p{XID_Start}]\p{XID_Continue}*/uy;
+  for (let i = 0; i < source.length;) {
+    if (source.startsWith("//", i)) {
+      i = source.indexOf("\n", i + 2);
+      if (i < 0) break;
+      continue;
+    }
+    if (source.startsWith("/*", i)) {
+      let depth = 1;
+      i += 2;
+      // Only block delimiters have meaning inside a Rust block comment.
+      while (depth && i < source.length) {
+        if (source.startsWith("/*", i)) { depth += 1; i += 2; }
+        else if (source.startsWith("*/", i)) { depth -= 1; i += 2; }
+        else i++;
+      }
+      if (depth) throw Error("BL-03 unclosed block comment");
+      continue;
+    }
+    if (source.startsWith("*/", i) && source[i + 2] !== "*" && source[i + 2] !== "/") {
+      throw Error("BL-03 unexpected block comment close");
+    }
+    const start = i;
+    if (source[i] === '"') {
+      i++;
+      while (i < source.length && source[i] !== '"') i += source[i] === "\\" ? 2 : 1;
+      if (i >= source.length) throw Error("BL-03 unclosed string");
+      i++;
+    } else if (source[i] === "'") {
+      charOrLifetime.lastIndex = i;
+      if (!charOrLifetime.test(source)) throw Error("BL-03 invalid character literal");
+      i = charOrLifetime.lastIndex;
+    } else {
+      atom.lastIndex = i;
+      const [token, hashes] = atom.exec(source)!;
+      i = atom.lastIndex;
+      if (/^\s/.test(token)) continue;
+      if (hashes !== undefined) {
+        const end = source.indexOf('"' + hashes, i);
+        if (end < 0) throw Error("BL-03 unclosed raw string");
+        i = end + 1 + hashes.length;
+      }
+    }
+    tokens.push(source.slice(start, i));
+  }
+  return tokens;
+}
+
 function collectPrompts(source: string, prompts: Set<string>) {
-  const tokens = source.replaceAll("\r\n", "\n")
-    .match(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:\\.|[^'\\])'|\br(#{0,255})"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|\w+|\S/g)
-    ?.filter(t => !t.startsWith("//") && !t.startsWith("/*")) ?? [];
+  const tokens = lex(source.replaceAll("\r\n", "\n"));
   let bytes = 0;
+  let macroDepth = 0;
   for (let i = 0; i < tokens.length; i++) {
-    const role = tokens[i + 1];
-    if ((tokens[i] !== "const" && tokens[i] !== "static") || !roles.includes(role)) continue;
+    const token = tokens[i];
+    if (["(", "[", "{"].includes(token) &&
+        (macroDepth || tokens[i - 1] === "!" || (tokens[i - 3] === "macro_rules" && tokens[i - 2] === "!"))) {
+      macroDepth++;
+    } else if (macroDepth && [")", "]", "}"].includes(token)) macroDepth--;
+    if (token !== "const" && token !== "static") continue;
+    const role = tokens[i + 1]?.replace(/^r#/, "");
+    if (!roles.includes(role)) continue;
     const [colon, ref, type, equals, literal, end] = tokens.slice(i + 2, i + 8);
-    if (prompts.has(role) || colon !== ":" || ref !== "&" || type !== "str" || equals !== "=" ||
+    if (macroDepth || prompts.has(role) || colon !== ":" || ref !== "&" || type !== "str" || equals !== "=" ||
         end !== ";" || !/^(?:r#*)?"/.test(literal)) {
       throw Error("BL-03 requires one static string literal per role");
     }
     const quote = literal.indexOf('"');
-    const value = quote ? literal.slice(quote + 1, -quote) : JSON.parse(literal);
+    let value: string;
+    try {
+      value = quote ? literal.slice(quote + 1, -quote) : JSON.parse(literal);
+    } catch {
+      throw Error("BL-03 requires a raw string or JSON-compatible escapes");
+    }
     bytes += Buffer.byteLength(value, "utf8");
     prompts.add(role);
   }
@@ -42,7 +101,9 @@ export function checkBitterLesson(files: Iterable<readonly [string, string]>) {
   }
   if (!hasDriver) return null;
   if (prompts.size !== roles.length) throw Error("BL-03 missing PLAN, AGENT or REDUCE");
-  if (bytes > 1500) throw Error("BL-03 combined prompts exceed 1500 UTF-8 bytes");
+  if (bytes > 1500) {
+    throw Error("BL-03 combined prompts exceed 1500 UTF-8 bytes (" + bytes.toLocaleString("en-US") + " > 1,500)");
+  }
   return bytes;
 }
 
