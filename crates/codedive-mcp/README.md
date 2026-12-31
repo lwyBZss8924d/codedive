@@ -100,13 +100,48 @@ Only configure programs trusted to run with the user's privileges.
 
 ## Verification
 
+Both transports use `codedive_mcp_codec` for JSONC, handshake and frame decoding,
+inventory and output. The codec has a checked Rattle theorem. The stronger
+behavioral guarantees apply to the `#[total]` functions in `codedive_mcp_policy`.
+Their AnTT contracts cover the exact four revisions, numeric ID correlation,
+reply and method classification, edit conflicts, server and tool admission,
+and reflection and bearer guards. Callers supply parsed fields, map membership
+and byte-match facts. The codec checks collisions before insertion.
+
 The hosted targets depend on glibc through `codedive-sys` and disable proof
 claims. The integration binary handles monitor mode and starts real Rattle
 echo and stall fixtures. Supply these two synthetic variables to test mapping
 and isolation. It also uses GNU timeout as a foreground process-group wrapper.
 
 ```sh
+bazel test //crates/codedive-mcp/policy:mcp_policy_test //crates/codedive-mcp:mcp_codec_test
 bazel test //crates/codedive-mcp:mcp_test
 MCP_UNLISTED=fixture VISIBLE_SOURCE=allowed bazel run //crates/codedive-mcp:mcp_integration
 bazel run //crates/codedive-mcp:mcp_cli -- mcp list --json
 ```
+
+### Policy mutation checks
+
+Use the pinned Linux x86-64 Stage-5 compiler and the checked core from the
+same build. In Bash, `stage` is the compiler's `build/stage5` directory,
+`core` is the path to `core.contracts`, and `logic` is the directory produced
+by the compiler's `logic` step. Pass that step's original `--logic-hashes FILE`
+and ordered `--logic NAME=FOLDER` pairs in the `logic_flags` array. Use
+absolute paths. The runner also needs GNU coreutils and rustup with
+`nightly-2025-09-03`.
+
+```bash
+out=$(mktemp -d)
+for unit in mcp settings; do
+    bash crates/codedive-mcp/policy/mutations.sh "crates/codedive-$unit/policy" \
+        "$stage" "$core" "$logic" "$out/$unit" "${logic_flags[@]}" || exit 1
+done
+```
+
+Each matrix names the function, polarity, original body fragment and
+replacement. The runner checks a fresh baseline theorem and its MIR typing,
+then reuses only the contracts for each edited body. Every case gets a new
+output directory. Both the dialect control and Stage-5 bodies must compile.
+Only a failure on the named function's return postcondition counts. Each
+family produces `receipt.sha256` binding the inputs, baseline and case hashes.
+The test executables are separate from these library theorem checks.

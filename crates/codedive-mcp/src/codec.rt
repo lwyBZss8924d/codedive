@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+//! Shared JSON adapter. The transport owns framing, credentials and I/O.
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_mcp_policy::{self as policy, Reply};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const INIT: &str = r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codedive","version":"0.1.0"}}"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { Protocol, Unsupported, Rpc(i64), Limit, ToolFailed }
+type Result<T> = std::result::Result<T, Error>;
+
+pub fn object(value: Value<'_>) -> Result<()> {
+    if value.kind() != Kind::Object { return Err(Error::Protocol); }
+    let mut seen = BTreeSet::new();
+    for (key, _) in value.members() {
+        if !seen.insert(key) { return Err(Error::Protocol); }
+    }
+    Ok(())
+}
+
+// Comments occupy whitespace, including between adjacent JSON tokens.
+// Leave quotes, slashes and escapes inside strings untouched.
+pub fn jsonc(source: &str) -> Result<Document> {
+    let mut bytes = source.as_bytes().to_vec();
+    if source.starts_with('\u{feff}') { bytes[..3].fill(b' '); }
+    let mut i = 0;
+    let mut quoted = false;
+    let mut comma = None;
+    let mut previous = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quoted {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'"' { quoted = false; }
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
+            continue;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 >= bytes.len() { return Err(Error::Protocol); }
+            i += 2;
+            bytes[start..i].fill(b' ');
+            continue;
+        } else if !c.is_ascii_whitespace() {
+            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err(Error::Protocol); }
+            if let Some(index) = comma {
+                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
+            }
+            comma = if c == b',' { Some(i) } else { None };
+            previous = c;
+            if c == b'"' { quoted = true; }
+        }
+        i += 1;
+    }
+    let doc = Document::parse_bytes(&bytes).map_err(|_| Error::Protocol)?;
+    object(doc.root())?;
+    Ok(doc)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Negotiated {
+    pub version: String,
+    pub tools: bool,
+}
+
+pub fn negotiate(result: Value<'_>, missing: Error) -> Result<Negotiated> {
+    object(result)?;
+    let version = result.get("protocolVersion").and_then(|v| v.text()).ok_or(missing)?;
+    if !policy::version(&version) {
+        return Err(Error::Unsupported);
+    }
+    let caps = result.get("capabilities").ok_or(Error::Protocol)?;
+    object(caps)?;
+    let tools = caps.get("tools");
+    if let Some(value) = tools { object(value)?; }
+    let info = result.get("serverInfo").ok_or(Error::Protocol)?;
+    object(info)?;
+    if !info.get("name").is_some_and(|v| v.kind() == Kind::String) ||
+        info.get("version").is_some_and(|v| v.kind() != Kind::String) {
+        return Err(Error::Protocol);
+    }
+    Ok(Negotiated { version, tools: tools.is_some() })
+}
+
+/// Return the peer method, or None for the one successful correlated response.
+pub fn frame(root: Value<'_>, expected: Option<u64>, answered: bool, stdio: bool) -> Result<Option<String>> {
+    object(root)?;
+    if root.get("jsonrpc").and_then(|v| v.text()).as_deref() != Some("2.0") { return Err(Error::Protocol); }
+    let id = root.get("id");
+    let result = root.get("result");
+    let error = root.get("error");
+    if let Some(method) = root.get("method") {
+        let name = method.text().ok_or(Error::Protocol)?;
+        let valid = root.get("params").is_none_or(|v| matches!(v.kind(), Kind::Array | Kind::Object));
+        if !policy::method(stdio, id.is_some(), !name.is_empty(), valid, result.is_some(), error.is_some()) {
+            return Err(Error::Protocol);
+        }
+        return Ok(Some(name));
+    }
+    match policy::reply(expected, id.and_then(|v| v.unsigned()), answered, result.is_some(), error.is_some()) {
+        Reply::Invalid => Err(Error::Protocol),
+        Reply::Success => {
+            object(result.ok_or(Error::Protocol)?)?;
+            Ok(None)
+        }
+        Reply::Failure => {
+            let e = error.ok_or(Error::Protocol)?;
+            object(e)?;
+            let code = e.get("code").and_then(|v| v.raw().parse::<i64>().ok()).ok_or(Error::Protocol)?;
+            if e.get("message").and_then(|v| v.text()).is_none() { return Err(Error::Protocol); }
+            Err(Error::Rpc(code))
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Inventory {
+    tools: BTreeMap<String, String>,
+    cursors: BTreeSet<String>,
+    bytes: usize,
+}
+
+impl Inventory {
+    pub fn has(&self, name: &str) -> bool { self.tools.contains_key(name) }
+
+    pub fn json(&self) -> String {
+        let items: Vec<_> = self.tools.values().map(|s| s.as_str()).collect();
+        format!("[{}]", items.join(","))
+    }
+
+    pub fn page(&mut self, result: Value<'_>, limit: usize, allows: impl Fn(&str) -> bool) -> Result<Option<String>> {
+        self.bytes = self.bytes.checked_add(result.raw().len()).ok_or(Error::Limit)?;
+        if self.bytes > limit { return Err(Error::Limit); }
+        let list = result.get("tools").filter(|v| v.kind() == Kind::Array).ok_or(Error::Protocol)?;
+        for item in list.items() {
+            object(item)?;
+            let name = item.get("name").and_then(|v| v.text()).ok_or(Error::Protocol)?;
+            if !policy::admit(name.trim().len(), self.tools.contains_key(&name)) { return Err(Error::Protocol); }
+            if !allows(&name) { continue; }
+            let schema = match item.get("inputSchema") {
+                None => "{}",
+                Some(s) => { object(s)?; s.raw() }
+            };
+            let description = item.get("description").and_then(|v| v.text()).unwrap_or_default();
+            let json = format!(r#"{{"name":{},"description":{},"inputSchema":{schema}}}"#, quote(&name), quote(&description));
+            self.tools.insert(name, json);
+        }
+        let Some(cursor) = result.get("nextCursor").filter(|c| c.kind() != Kind::Null) else { return Ok(None); };
+        let value = cursor.text().filter(|s| !s.is_empty()).ok_or(Error::Protocol)?;
+        if self.cursors.len() >= 24 { return Err(Error::Limit); }
+        if !self.cursors.insert(value.clone()) { return Err(Error::Protocol); }
+        Ok(Some(value))
+    }
+}
+
+/// Return a JSON value to either host. Structured content wins even if empty.
+pub fn output(value: Value<'_>) -> Result<String> {
+    if let Some(flag) = value.get("isError") {
+        if flag.boolean().ok_or(Error::Protocol)? { return Err(Error::ToolFailed); }
+    }
+    if let Some(data) = value.get("structuredContent").filter(|v| v.kind() != Kind::Null) {
+        return Ok(data.raw().to_string());
+    }
+    let blocks = value.get("content").filter(|v| v.kind() == Kind::Array).ok_or(Error::Protocol)?;
+    if blocks.is_empty() { return Ok(value.raw().to_string()); }
+    let mut texts = Vec::new();
+    for item in blocks.items() {
+        object(item)?;
+        let kind = item.get("type").and_then(|v| v.text()).ok_or(Error::Protocol)?;
+        if kind == "text" {
+            texts.push(item.get("text").and_then(|v| v.text()).ok_or(Error::Protocol)?);
+        }
+    }
+    if texts.len() == blocks.len() { Ok(quote(&texts.join("\n"))) } else { Ok(blocks.raw().to_string()) }
+}
+
+#[cfg(test)]
+#[test]
+fn collision_preserves_the_first_definition() {
+    let first = Document::parse(r#"{"tools":[{"name":"x","description":"first"}]}"#).unwrap();
+    let other = Document::parse(r#"{"tools":[{"name":"x","description":"other"}]}"#).unwrap();
+    let mut inventory = Inventory::default();
+    inventory.page(first.root(), 512, |_| true).unwrap();
+    let before = inventory.json();
+    assert_eq!(inventory.page(other.root(), 512, |_| true), Err(Error::Protocol));
+    let blank = Document::parse(r#"{"tools":[{"name":"  "}]}"#).unwrap();
+    assert_eq!(inventory.page(blank.root(), 512, |_| false), Err(Error::Protocol));
+    assert_eq!(inventory.json(), before);
+}

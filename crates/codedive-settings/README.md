@@ -16,7 +16,7 @@ Use `Catalog::models` for the Ctrl+L picker and pass the selected model's `refer
 
 - Resolution tries a qualified reference, a unique bare ID, then a substring of the ID or display name. Aliases outrank date-suffixed matches. Use a qualified name for ambiguous IDs.
 - `/effort` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A wired `thinkingLevelMap` enables controls even without `reasoning`. Null disables a level. The two highest levels require an explicit mapping. The effective choice searches up then down without altering the preference.
-- `/tier` accepts `auto`, `default`, `flex` and `priority`. `/fast` toggles priority with an empty argument and accepts `on` or `off` explicitly.
+- `/tier` accepts `auto`, `default`, `flex` and `priority`. Saved service tiers also accept `scale`, ignore surrounding whitespace and case, and fall back to `default` for unknown values. `/fast` toggles priority with an empty argument and accepts `on` or `off` explicitly.
 - `Catalog::list` supplies the plain table for `codedive model list`. A custom provider can specify `baseUrl`, `api`, `models` and per-ID `modelOverrides`. Each model can override its own endpoint and wire format. Custom API names, optional nulls and video inputs are accepted. The transport decides which APIs it implements.
 
 ## Persistence and trust boundary
@@ -25,7 +25,9 @@ Use `Catalog::models` for the Ctrl+L picker and pass the selected model's `refer
 
 Both files accept line and block comments and trailing commas. Edits keep the original comments and untouched bytes. Legacy queue, transport, skill, retry and telemetry fields are normalized in memory before merging. Only user settings can set `allowedModels` and `rlmMaxDepth`. Projects may disable telemetry or block images. They cannot opt into telemetry, change its notice or lift image blocking.
 
-The policy subcrate uses plain Rattle contracts. AnTT checks the runtime predicate against its UTF-8 specification and proves a rejection lemma for each forbidden key. The loader calls it on every decoded top-level project key before merging, including duplicate and escaped names. Warnings name the blocked key and omit its value. Tests cover decoding, merge, filesystem operations and model selection outside the proof boundary.
+The policy subcrate uses total Rattle functions. AnTT checks the decoded key predicate against its UTF-8 specification and proves a rejection lemma for each forbidden key. The loader calls it on every decoded top-level project key before merging, including duplicate and escaped names. Warnings name the blocked key and omit its value.
+
+The same subcrate decides which project root to consult, when to inherit, replace or recurse, label admission, model API precedence, effort rank and support, and tier admission. The host supplies decoded strings, Unicode trim and control facts, file presence and JSON kinds. It performs the reads, applies the merge and searches the effort ladder.
 
 Global dotfiles may be links. A project target must resolve within the project root. Use a stable directory hierarchy during reads. Atomic replacement updates the canonical target of a symlink. Other hard links keep their previous snapshot.
 
@@ -37,9 +39,11 @@ From the repository root with the pinned compiler available, run
 
 ```sh
 bazel build //crates/codedive-settings/policy:codedive_settings_policy
-bazel test //crates/codedive-settings:settings_test
+bazel test //crates/codedive-settings/policy:settings_policy_test //crates/codedive-settings:settings_test
 bazel build //crates/codedive-settings/probe:settings_writer
 ```
+
+The [mutation gate](../codedive-mcp/README.md#policy-mutation-checks) replays two semantic changes per new settings contract from [the settings matrix](policy/mutations.tsv).
 
 For the process race, run the following in Bash on Linux. Every writer waits for the others, publishes eight keys and checks the final value of every key.
 

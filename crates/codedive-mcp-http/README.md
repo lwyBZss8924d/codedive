@@ -96,6 +96,10 @@ and JSON-escaped credential reflections. A snapshot contains only flags.
 
 Run `bazel test //crates/codedive-mcp-http:mcp_http_test` with the pinned
 Rattle toolchain and OpenSSL 3. The hosted targets use `proved = False`.
+Both transports use the [shared codec and total policies](../codedive-mcp/README.md#verification).
+The HTTP adapter checks literal and decoded strings, supplies match facts to
+the reflection guard and uses the bearer guard before emitting a header.
+The adapter still owns byte searches, header assembly, TLS and I/O.
 The TLS crate owns all OpenSSL bindings. The default tests use a scripted
 stream at the HTTP boundary and a real TLS client facing a handshake alert.
 The hosted test target links the TLS dependency transitively.

@@ -1,35 +1,15 @@
 #![dialect(Rust)]
 
-use crate::{Config, Error, Result, object};
-use codedive_json::{Document, Kind, Value, quote};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::{Error, Result, codec};
+use codedive_json::{Document, Kind, Value};
+use codedive_mcp_policy::reflected;
+pub use codedive_mcp_codec::{INIT, Inventory, Negotiated, output};
 
-pub const INIT: &str = r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codedive","version":"0.1.0"}}"#;
 pub const READY: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#;
 pub const LIMIT: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct Negotiated {
-    pub version: String,
-    pub tools: bool,
-}
-
 pub fn negotiate(result: Value<'_>) -> Result<Negotiated> {
-    let version = result.get("protocolVersion").and_then(|v| v.text()).ok_or(Error::Protocol)?;
-    if !matches!(version.as_str(), "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25") {
-        return Err(Error::Unsupported);
-    }
-    let caps = result.get("capabilities").ok_or(Error::Protocol)?;
-    object(caps)?;
-    let tools = caps.get("tools");
-    if let Some(value) = tools { object(value)?; }
-    let info = result.get("serverInfo").ok_or(Error::Protocol)?;
-    object(info)?;
-    if !info.get("name").is_some_and(|v| v.kind() == Kind::String) ||
-        info.get("version").is_some_and(|v| v.kind() != Kind::String) {
-        return Err(Error::Protocol);
-    }
-    Ok(Negotiated { version, tools: tools.is_some() })
+    Ok(codec::negotiate(result, codec::Error::Protocol)?)
 }
 
 // Inspect decoded strings as well as wire bytes. A peer may escape a reflected credential.
@@ -43,8 +23,11 @@ fn contains(value: Value<'_>, secret: &str) -> bool {
 }
 
 pub fn protect(doc: &Document, secrets: &[String]) -> Result<()> {
+    if secrets.is_empty() { return Ok(()); }
+    let escaped = doc.raw().contains('\\');
     for s in secrets {
-        if doc.raw().contains(s) || (doc.raw().contains('\\') && contains(doc.root(), s)) {
+        let literal = doc.raw().contains(s);
+        if reflected(literal, !literal && escaped && contains(doc.root(), s)) {
             return Err(Error::Credential);
         }
     }
@@ -58,89 +41,6 @@ pub fn message(bytes: &[u8], id: u64, secrets: &[String]) -> Result<Option<Docum
         if e.offset() == bytes.len() { Error::Transport } else { Error::Protocol }
     })?;
     protect(&doc, secrets)?;
-    let v = doc.root();
-    object(v)?;
-    if v.get("jsonrpc").and_then(|s| s.text()).as_deref() != Some("2.0") { return Err(Error::Protocol); }
-    let result = v.get("result");
-    let error = v.get("error");
-    if let Some(method) = v.get("method") {
-        if v.get("id").is_some() || result.is_some() || error.is_some()
-            || !method.text().is_some_and(|s| !s.is_empty())
-            || v.get("params").is_some_and(|p| !matches!(p.kind(), Kind::Object | Kind::Array)) {
-            return Err(Error::Protocol);
-        }
-        return Ok(None);
-    }
-    if v.get("id").and_then(|n| n.unsigned()) != Some(id) || result.is_some() == error.is_some() {
-        return Err(Error::Protocol);
-    }
-    if let Some(err) = error {
-        object(err)?;
-        err.get("code").and_then(|v| v.raw().parse::<i64>().ok()).ok_or(Error::Protocol)?;
-        err.get("message").and_then(|v| v.text()).ok_or(Error::Protocol)?;
-        return Err(Error::Rpc);
-    }
-    object(result.ok_or(Error::Protocol)?)?;
+    if codec::frame(doc.root(), Some(id), false, false)?.is_some() { return Ok(None); }
     Ok(Some(doc))
-}
-
-#[derive(Default)]
-pub struct Inventory {
-    tools: BTreeMap<String, String>,
-    cursors: BTreeSet<String>,
-    bytes: usize,
-}
-
-impl Inventory {
-    pub fn has(&self, name: &str) -> bool { self.tools.contains_key(name) }
-
-    pub fn json(&self) -> String {
-        let items: Vec<_> = self.tools.values().map(|s| s.as_str()).collect();
-        format!("[{}]", items.join(","))
-    }
-
-    pub fn page(&mut self, result: Value<'_>, config: &Config) -> Result<Option<String>> {
-        self.bytes += result.raw().len();
-        if self.bytes > LIMIT { return Err(Error::Limit); }
-        let list = result.get("tools").filter(|v| v.kind() == Kind::Array).ok_or(Error::Protocol)?;
-        for item in list.items() {
-            object(item)?;
-            let name = item.get("name").and_then(|v| v.text())
-                .filter(|s| !s.trim().is_empty()).ok_or(Error::Protocol)?;
-            if !config.allows(&name) { continue; }
-            let schema = match item.get("inputSchema") {
-                None => "{}",
-                Some(s) => { object(s)?; s.raw() }
-            };
-            let description = item.get("description").and_then(|v| v.text()).unwrap_or_default();
-            let json = format!(r#"{{"name":{},"description":{},"inputSchema":{schema}}}"#, quote(&name), quote(&description));
-            if self.tools.insert(name, json).is_some() { return Err(Error::Protocol); }
-        }
-        let Some(cursor) = result.get("nextCursor").filter(|c| c.kind() != Kind::Null) else { return Ok(None); };
-        let value = cursor.text().filter(|s| !s.is_empty()).ok_or(Error::Protocol)?;
-        if self.cursors.len() + 1 >= 25 { return Err(Error::Limit); }
-        if !self.cursors.insert(value.clone()) { return Err(Error::Protocol); }
-        Ok(Some(value))
-    }
-}
-
-/// Return a JSON value to either host. Structured content wins even if empty.
-pub fn output(value: Value<'_>) -> Result<String> {
-    if let Some(flag) = value.get("isError") {
-        if flag.boolean().ok_or(Error::Protocol)? { return Err(Error::ToolFailed); }
-    }
-    if let Some(data) = value.get("structuredContent").filter(|v| v.kind() != Kind::Null) {
-        return Ok(data.raw().to_string());
-    }
-    let blocks = value.get("content").filter(|v| v.kind() == Kind::Array).ok_or(Error::Protocol)?;
-    if blocks.is_empty() { return Ok(value.raw().to_string()); }
-    let mut texts = Vec::new();
-    for item in blocks.items() {
-        object(item)?;
-        let kind = item.get("type").and_then(|v| v.text()).ok_or(Error::Protocol)?;
-        if kind == "text" {
-            texts.push(item.get("text").and_then(|v| v.text()).ok_or(Error::Protocol)?);
-        }
-    }
-    if texts.len() == blocks.len() { Ok(quote(&texts.join("\n"))) } else { Ok(blocks.raw().to_string()) }
 }
