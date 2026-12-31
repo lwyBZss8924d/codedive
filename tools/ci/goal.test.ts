@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import publicContract from "../../workspace/harness-config/goal-contract.json";
+import milestones from "../../workspace/harness-config/milestones.json";
 import { validateGoalContract } from "./goal";
 
 const cli = fileURLToPath(new URL("./goal.ts", import.meta.url));
@@ -27,6 +28,16 @@ test("requires each of the ten acceptance gates independently", () => {
         });
         expect(errors).toContain(`required_gates must include "${missing}".`);
     }
+});
+
+test("milestones cover the contract gates and the 0.1 target and parity cards", () => {
+    const gates = milestones.sprints.flatMap(sprint => Object.keys(sprint.gate_cards));
+    expect(gates.sort()).toEqual([...publicContract.required_gates].sort());
+    const cards = milestones.sprints.find(sprint => sprint.scope === "codedive-0-1")!.gate_cards;
+    expect(cards["speed-target-frozen-and-met"]).toEqual([
+        "C01-METRICS-FREEZE", "C01-TARGET-PROPOSAL", "C01-BENCH-GATE",
+    ]);
+    expect(cards["pure-rattle-parity"]).toContain("C01-PROTOCOL-PARITY");
 });
 
 test("rejects malformed, ambiguous and unrecognized schema fields", () => {

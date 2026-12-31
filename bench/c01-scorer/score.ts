@@ -64,17 +64,27 @@ function integer(value: unknown, at: string, min: number, max = Number.MAX_SAFE_
   return value;
 }
 
-function frozenTarget() {
-  const { target_status, target_ratio } = object(protocol.acceptance, "acceptance");
+function rational(value: unknown, at: string) {
+  const ratio = object(value, at);
+  return {
+    numerator: integer(ratio.numerator, at + ".numerator", 1),
+    denominator: integer(ratio.denominator, at + ".denominator", 1),
+  };
+}
+
+function frozenTarget(acceptance: unknown) {
+  const { target_status, target_ratio, scenario_floors } = object(acceptance, "acceptance");
   if (target_status === "unfrozen") {
     requireObservation(target_ratio === null, "unfrozen target_ratio must be null");
+    requireObservation(scenario_floors === null, "unfrozen scenario_floors must be null");
     return null;
   }
   requireObservation(target_status === "frozen", "unrecognized target_status");
-  const ratio = object(target_ratio, "target_ratio");
+  const floors = object(scenario_floors, "scenario_floors");
+  requireObservation(Object.keys(floors).length === scenarios.length, "expected one floor per scenario");
   return {
-    numerator: integer(ratio.numerator, "target_ratio.numerator", 1),
-    denominator: integer(ratio.denominator, "target_ratio.denominator", 1),
+    ratio: rational(target_ratio, "target_ratio"),
+    floors: Object.fromEntries(scenarios.map(id => [id, rational(floors[id], "scenario_floors." + id)])),
   };
 }
 
@@ -115,7 +125,7 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
   return { start, end, initialAge, finalAge, fetchedAt, snapshot, elapsed, cpu, rss };
 }
 
-function validate(input: unknown): Block[] {
+function validate(input: unknown) {
   const run = object(input, "input");
   requireObservation(run.schema === inputSchema, "unrecognized input schema");
   const manifest = object(run.manifest, "manifest");
@@ -194,7 +204,7 @@ function validate(input: unknown): Block[] {
     }
     if (!warmup) measured.push(byArm as Block);
   }
-  return measured;
+  return { paired: measured, protocolParityPassed: manifest.protocol_parity_passed === true };
 }
 
 function nearestRank(sorted: readonly number[], fraction: number): number {
@@ -278,17 +288,18 @@ const reportIdentity = {
   real_model_e2e_included: false,
 } as const;
 
-export function score(input: unknown) {
-  let paired: Block[];
+export function score(input: unknown, metric: { acceptance: unknown } = protocol) {
+  let observations;
   let target;
   try {
-    target = frozenTarget();
-    paired = validate(input);
+    target = frozenTarget(metric.acceptance);
+    observations = validate(input);
   } catch (error) {
     if (!(error instanceof InvalidObservation)) throw error;
     return { ...reportIdentity, status: "invalid" as const, reason: error.message, raw_input: input };
   }
 
+  const { paired, protocolParityPassed } = observations;
   // Throughput is 100 completions divided by elapsed time. Its Codedive/Prime
   // ratio is therefore also Prime elapsed / Codedive elapsed.
   const sortedRatios = scenarios.map((scenario) => paired.map((block, index): Ratio => ({
@@ -309,6 +320,14 @@ export function score(input: unknown) {
   const power = BigInt(medians.length);
   const meets = (n: number, d: number) => numerator * BigInt(d) ** power >= denominator * BigInt(n) ** power;
   const meetsReference = meets(referenceV1.threshold, 1);
+  const meetsFrozenTarget = target === null ? null :
+    protocolParityPassed && meets(target.ratio.numerator, target.ratio.denominator) &&
+    scenarios.every((id, index) => {
+      const floor = target.floors[id];
+      const median = medians[index];
+      return BigInt(median.primeElapsed) * BigInt(floor.denominator) >=
+        BigInt(median.codediveElapsed) * BigInt(floor.numerator);
+    });
 
   return {
     ...reportIdentity,
@@ -316,9 +335,11 @@ export function score(input: unknown) {
     warmup_blocks: warmupBlocks,
     measured_blocks: measuredBlocks,
     point_estimate: point,
-    target_status: protocol.acceptance.target_status,
-    target_ratio: target,
-    meets_frozen_target: target === null ? null : meets(target.numerator, target.denominator),
+    target_status: target === null ? "unfrozen" : "frozen",
+    target_ratio: target?.ratio ?? null,
+    scenario_floors: target?.floors ?? null,
+    protocol_parity_passed: protocolParityPassed,
+    meets_frozen_target: meetsFrozenTarget,
     reference_v1: { ...referenceV1 },
     meets_reference_v1: meetsReference,
     // Older readers use these two fields for the version 1 comparison.

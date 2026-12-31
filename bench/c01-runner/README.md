@@ -41,6 +41,8 @@ medium corpora, both verified packages and functional parity.
 
 The commands in this example stand for local, instrumented launchers for the two products. Supply your own commands, medium corpus and actual source revision. Leave `functional_parity_passed` false until executable parity has been established separately.
 
+The runner does not yet record the separate daemon protocol check. Its reports cannot pass a frozen gate without `manifest.protocol_parity_passed` set to boolean `true` in the [scorer input](../c01-scorer/README.md#input).
+
 ```json
 {
   "environment_id": "matched-linux-01",

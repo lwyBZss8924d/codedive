@@ -32,7 +32,7 @@ Run the five scenario intervals in each arm sequentially. Overlapping scenarios 
 
 For each paired block divide Prime latency by Codedive latency. Divide Codedive throughput by Prime throughput. For each scenario take the nearest-rank median of the 30 ratios. The score is the exponential of the mean of the five log medians. Keep unrounded values. Equal weights avoid guessing a usage distribution. Resample whole paired blocks together, with replacement, across all five scenarios. Use 10,000 replicates from Mulberry32 seed 12345 and report nearest-rank percentiles 2.5 and 97.5.
 
-Require functional parity and a source and dependency review confirming a fully Rattle product. Both the primary run and an independent rerun on identical frozen inputs must meet the score target frozen in `C01-METRICS-FREEZE`. Report the version 1 reference of 10.0× without gating.
+Require functional parity, daemon protocol parity and a source and dependency review confirming a fully Rattle product. Both the primary run and an independent rerun on identical frozen inputs must meet the composite target and every scenario floor frozen in `C01-METRICS-FREEZE`. Report the version 1 reference of 10.0× without gating.
 
 Report all raw samples, p50, p95, tree-wide peak RSS and CPU time, idle cost, uncertainty, per-scenario regressions and the independent observations. Report model-backed end-to-end time and usage separately. Paging, first-paint and additional corpus sizes are useful secondary diagnostics. They do not change these weights.
 
@@ -41,3 +41,5 @@ Neither a compilation time, one PTY peak, a historical CI number nor the scorer'
 ### Target amendment
 
 Prime Agent v0.10.10 is already a Rust build. The project withdrew the fixed speed requirement so the team can set a target from measurements of that baseline. Revision 4 leaves the target unfrozen. The team must freeze it in `C01-METRICS-FREEZE` before any scored candidate trial. Any later change requires a new revision. Preserve the previous revision, apply the change only to later runs and never reinterpret a finished run.
+
+Each scenario floor must be at least 1.0× unless an external limit independent of the candidate bounds it, and once any matched post-freeze trial starts, the team may only tighten the target or floors unless the project owner orders otherwise in writing or a platform change requires a new baseline.

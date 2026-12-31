@@ -7,7 +7,8 @@ type Arm = "prime" | "codedive";
 test("the amended protocol retains the cached catalog and leaves the target unset", () => {
   expect(protocol.version).toBe(4);
   expect(protocol.amends_sha256).toBe("c2c3a401710fc527a2759f89d6cff72e445e076d54bd4c7e2cb576855c5d7077");
-  expect(protocol.acceptance).toEqual({ target_status: "unfrozen", target_ratio: null });
+  expect(protocol.measurements_admitted).toBe(false);
+  expect(protocol.acceptance).toEqual({ target_status: "unfrozen", target_ratio: null, scenario_floors: null });
   expect(protocol.reference.cached_catalog_required).toBe(true);
   expect(protocol.reference.catalog).toMatchObject({
     layout: "cached-catalog", scope: "public", bundled_bytes: 718759, max_age_ms_exclusive: 3600000,
@@ -32,6 +33,7 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
       codedive_source_sha: "2".repeat(40),
       codedive_build_sha256: "3".repeat(64),
       functional_parity_passed: true,
+      protocol_parity_passed: true,
       profile: "medium",
       pty: [120, 36],
     },
@@ -158,6 +160,7 @@ test("compares the version 1 reference exactly without deciding an unfrozen targ
     meets_point_target: true,
     target_status: "unfrozen",
     target_ratio: null,
+    scenario_floors: null,
     meets_frozen_target: null,
     independent_acceptance: "UNVERIFIED",
   });
@@ -172,10 +175,8 @@ test("compares the version 1 reference exactly without deciding an unfrozen targ
   expect(below.meets_reference_v1).toBe(false);
   expect(below.meets_point_target).toBe(false);
   expect(below.meets_frozen_target).toBeNull();
-  expect(scoreWithAcceptance(input, {
-    target_status: "frozen",
-    target_ratio: { numerator: exact.reference_v1.threshold, denominator: 1 },
-  })).toMatchObject({ meets_frozen_target: false });
+  expect(score(input, frozenProtocol({ numerator: exact.reference_v1.threshold, denominator: 1 }, equalTime)))
+    .toMatchObject({ meets_frozen_target: false });
   const slowTui = scoredFixture(fixture((_, arm, scenario) => {
     if (scenario === "tui") return arm === "prime" ? 25 : 50;
     return arm === "prime" ? 100 : 10;
@@ -184,47 +185,78 @@ test("compares the version 1 reference exactly without deciding an unfrozen targ
   expect(slowTui.scenarios[0].regression).toBe(false);
 });
 
-function scoreWithAcceptance(input: ReturnType<typeof fixture>, acceptance: unknown) {
-  const original = protocol.acceptance;
-  try {
-    Object.assign(protocol, { acceptance });
-    return score(input);
-  } finally {
-    protocol.acceptance = original;
-  }
+const [primeNs, codediveNs] = fixture().blocks[3].arms.map(arm => arm.trials[0].elapsed_ns);
+const equalTime = { numerator: codediveNs, denominator: codediveNs };
+function frozenProtocol(target_ratio: typeof equalTime, floor = target_ratio) {
+  const scenario_floors = Object.fromEntries(scenarios.map(id => [id, floor]));
+  return { acceptance: { target_status: "frozen", target_ratio, scenario_floors } };
 }
 
-test("compares both sides of a frozen ratio independently of the reference", () => {
-  // Derive test boundaries from the mock timings in both directions.
-  const [primeNs, codediveNs] = fixture().blocks[3].arms.map(arm => arm.trials[0].elapsed_ns);
-  for (const [numerator, denominator] of [[primeNs, codediveNs], [codediveNs, primeNs]]) {
-    const target_ratio = { numerator, denominator };
+test("compares below, at and above a fractional target independently of the reference", () => {
+  for (const denominator of [codediveNs, codediveNs + 1, codediveNs + 3]) {
+    const target_ratio = { numerator: primeNs, denominator };
     for (const offset of [-1, 0, 1]) {
-      const input = fixture((_, arm) => arm === "prime" ? numerator + offset : denominator);
-      const report = scoreWithAcceptance(input, { target_status: "frozen", target_ratio });
+      const input = fixture((_, arm) => arm === "prime" ? primeNs + offset : denominator);
+      const report = score(input, frozenProtocol(target_ratio, equalTime));
       expect(report).toMatchObject({
         status: "scored",
         target_status: "frozen",
         target_ratio,
         meets_frozen_target: offset >= 0,
-        meets_reference_v1: numerator === primeNs,
+        meets_reference_v1: primeNs + offset >= protocol.scoring.reference_v1.threshold * denominator,
         independent_acceptance: "UNVERIFIED",
       });
     }
   }
 });
 
-test("rejects invalid protocol targets before scoring", () => {
+test("a single missed median floor vetoes a passing composite even when the displayed ratios tie", () => {
+  const d = 10_000_000_000;
+  const median = { numerator: d + 1, denominator: d };
+  const higher = { numerator: d, denominator: d - 1 };
+  expect(median.numerator / median.denominator).toBe(higher.numerator / higher.denominator);
+  const input = fixture((block, arm, id) => {
+    if (id === "throughput" && block <= 15) return arm === "prime" ? median.numerator : median.denominator;
+    return arm === "prime" ? primeNs : codediveNs;
+  });
+  const frozen = frozenProtocol(median);
+  expect(score(input, frozen)).toMatchObject({ meets_frozen_target: true });
+  frozen.acceptance.scenario_floors.throughput = higher;
+  expect(score(input, frozen)).toMatchObject({ status: "scored", meets_frozen_target: false });
+});
+
+test("only an explicit daemon protocol parity pass can satisfy a frozen target", () => {
   const input = fixture();
-  for (const acceptance of [
-    { target_status: "unknown", target_ratio: null },
-    { target_status: "unfrozen", target_ratio: {} },
-    { target_status: "frozen", target_ratio: null },
-    { target_status: "frozen", target_ratio: { numerator: 1, denominator: 0 } },
-    { target_status: "frozen", target_ratio: { numerator: 0.5, denominator: 1 } },
-    { target_status: "frozen", target_ratio: { numerator: 1, denominator: Number.MAX_SAFE_INTEGER + 1 } },
+  const frozen = frozenProtocol(equalTime);
+  for (const flag of [false, undefined, "true", 1]) {
+    const manifest = { ...input.manifest, protocol_parity_passed: flag };
+    if (flag === undefined) Reflect.deleteProperty(manifest, "protocol_parity_passed");
+    const observation = { ...input, manifest };
+    expect(score(observation)).toMatchObject({ meets_frozen_target: null, meets_reference_v1: true });
+    expect(score(observation, frozen)).toMatchObject({
+      status: "scored", meets_frozen_target: false, meets_reference_v1: true, meets_point_target: true,
+    });
+  }
+});
+
+test("rejects invalid protocol targets and incomplete or malformed floors before scoring", () => {
+  const input = fixture();
+  const { acceptance } = frozenProtocol(equalTime);
+  const floors = acceptance.scenario_floors;
+  for (const invalid of [
+    { ...protocol.acceptance, target_status: "unknown" },
+    { ...protocol.acceptance, target_ratio: {} },
+    { ...protocol.acceptance, scenario_floors: floors },
+    { ...acceptance, target_ratio: null },
+    { ...acceptance, target_ratio: { numerator: 1, denominator: 0 } },
+    { ...acceptance, target_ratio: { numerator: 0.5, denominator: 1 } },
+    { ...acceptance, target_ratio: { numerator: 1, denominator: Number.MAX_SAFE_INTEGER + 1 } },
+    { ...acceptance, scenario_floors: null },
+    { ...acceptance, scenario_floors: {} },
+    { ...acceptance, scenario_floors: { ...floors, extra: equalTime } },
+    { ...acceptance, scenario_floors: { ...floors, switch: { numerator: 1, denominator: 1.5 } } },
   ]) {
-    const report = scoreWithAcceptance(input, acceptance);
+    const report = score(input, { acceptance: invalid });
     expect(report).toMatchObject({ status: "invalid", independent_acceptance: "UNVERIFIED" });
     expect(report).not.toHaveProperty("point_estimate");
   }

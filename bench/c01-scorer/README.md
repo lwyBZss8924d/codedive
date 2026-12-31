@@ -24,6 +24,7 @@ The root object uses `schema` equal to `codedive.c01-observations.v3`, plus `man
 | `codedive_build_sha256` | 64 lowercase hex digits for the tested Codedive build |
 | `profile`, `pty` | `"medium"` and `[120, 36]` |
 | `functional_parity_passed` | `true` as recorded by the benchmark runner |
+| `protocol_parity_passed` | Only boolean `true` records a passing daemon protocol check. A missing or non-true value prevents a frozen pass but leaves earlier observations readable. |
 | `catalog` | Match `reference.catalog` in [protocol.json](protocol.json) on `layout`, `scope`, `url`, `bundled_sha256` and `bundled_bytes` |
 
 Provide exactly 33 `blocks`. Each object has `block` numbered from 1 through 33, `phase`, and an `arms` array in actual execution order. Blocks 1–3 have phase `warmup`. Blocks 4–33 have phase `measured`. Alternate the order throughout the series. Odd blocks begin with `codedive` and even blocks begin with `prime`, so the first measured block starts with `prime`. Arms and blocks execute without overlap.
@@ -56,7 +57,9 @@ For throughput, the slow tail is p5 and the fast tail is p95. Latencies use p95 
 
 The scorer excludes exactly the three warmups from the estimate. It takes the nearest-rank p50 of the 30 paired ratios per scenario, using Prime divided by Codedive latency and Codedive divided by Prime throughput. Throughput uses 100 verified completions and the arm elapsed time. The point estimate is the geometric mean with five weights of 0.20. Both comparisons use exact ratio products, even when the displayed estimate rounds to the boundary.
 
-The `codedive.c01-report.v4` report reads the target from `acceptance` in [protocol.json](protocol.json). While `target_status` is `"unfrozen"`, both `target_ratio` and `meets_frozen_target` are `null`. Before any scored candidate trial, freeze the target in a new `C01-METRICS-FREEZE` revision. Set `target_status` to `"frozen"` and supply `target_ratio` as an object with positive safe integers `numerator` and `denominator`. Then `meets_frozen_target` is true when the point estimate equals or exceeds that ratio.
+The `codedive.c01-report.v4` report reads `acceptance` from [protocol.json](protocol.json). While `target_status` is `"unfrozen"`, `target_ratio`, `scenario_floors` and `meets_frozen_target` are `null`. Before any scored candidate trial, merge a reviewed `C01-METRICS-FREEZE` revision into `dev`. Set `target_status` to `"frozen"` and supply `target_ratio` and a `scenario_floors` object keyed by all five scenario IDs. Each ratio has positive safe integers `numerator` and `denominator`.
+
+`meets_frozen_target` then requires a passing daemon protocol check, a point estimate at or above the target and a paired median at or above its floor for every scenario. The scorer compares each median by exact cross multiplication.
 
 Every scored report includes `reference_v1.threshold` (10.0× against Prime Agent v0.10.10) and `meets_reference_v1`. The legacy fields `threshold` and `meets_point_target` mirror that reference comparison for older readers. These fields never determine acceptance.
 
