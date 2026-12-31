@@ -23,6 +23,7 @@ git diff --no-ext-diff --check "$base" "$head_sha" >/dev/null || {
     exit 1
 }
 bun tools/ci/public.ts "$head_sha"
+bun tools/ci/bitter-lesson.ts "$head_sha"
 bun tools/ci/goal.ts workspace/harness-config/goal-contract.json
 bun test tools/ci
 
@@ -47,4 +48,15 @@ for name in c01 c02; do
         printf '%s suite absent on both revisions. No scorer result.\n' "$name"
     fi
 done
+
+runner=bench/c01-runner/runner.test.ts
+candidate_type=$(git ls-tree --format='%(objecttype)' "$head_sha" -- "$runner")
+base_type=$(git ls-tree --format='%(objecttype)' "$base" -- "$runner")
+if [[ "$candidate_type" = blob && -f "$runner" && ! -L "$runner" ]]; then
+    bun test "$runner"
+    printf 'c01 runner suite passed on %s\n' "$head_sha"
+elif [[ -n "$candidate_type" || -n "$base_type" ]]; then
+    echo "Candidate removed or replaced the c01 runner suite." >&2
+    exit 1
+fi
 check_candidate

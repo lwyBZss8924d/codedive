@@ -1,6 +1,6 @@
 # C01 paired client runner 0.1
 
-Run the [measurement protocol](../c01-scorer/protocol.json) with Bun 1.3.14 and native PTYs. Freeze the speed target in `C01-METRICS-FREEZE` before any scored candidate trial. The harness uses only Bun and operating system facilities. Use Linux x86-64 for matched measurements. macOS is useful for development and replay.
+Run the [measurement protocol](../c01-scorer/protocol.json) with Bun 1.3.14 and native PTYs. Register each series before block 1. Freeze the targets in `C01-METRICS-FREEZE-V5` before any scored candidate trial. The harness uses only Bun and operating system facilities. Use Linux x86-64 for matched measurements. macOS is useful for development and replay.
 
 The tests compile a small mock client once in a temporary directory with `cc`. They use CommonCrypto on macOS and OpenSSL development headers and `libcrypto` on Linux. Tests run sequentially, including two full 33-block comparisons with real PTYs and fresh processes. Only these comparisons inject latency. The slower mock Prime waits 160 ms for cold start and 16 ms for warm actions. The slower mock Codedive waits 4 ms. Throughput divides that delay across 25 selections per client.
 
@@ -41,7 +41,7 @@ medium corpora, both verified packages and functional parity.
 
 The commands in this example stand for local, instrumented launchers for the two products. Supply your own commands, medium corpus and actual source revision. Leave `functional_parity_passed` false until executable parity has been established separately.
 
-The runner does not yet record the separate daemon protocol check. Its reports cannot pass a frozen gate without `manifest.protocol_parity_passed` set to boolean `true` in the [scorer input](../c01-scorer/README.md#input).
+The current runner supplies diagnostic observations. It does not yet collect the [five Pillar 1 receipts and renderer measurements](../c01-scorer/README.md#input). Its cold usage marker and reconnect transcript checks alone cannot establish scripted editor acceptance or zero duplicate provider POSTs. Its reports therefore withhold a frozen pass.
 
 ```json
 {

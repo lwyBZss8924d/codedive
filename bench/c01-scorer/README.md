@@ -24,7 +24,8 @@ The root object uses `schema` equal to `codedive.c01-observations.v3`, plus `man
 | `codedive_build_sha256` | 64 lowercase hex digits for the tested Codedive build |
 | `profile`, `pty` | `"medium"` and `[120, 36]` |
 | `functional_parity_passed` | `true` as recorded by the benchmark runner |
-| `protocol_parity_passed` | Only boolean `true` records a passing daemon protocol check. A missing or non-true value prevents a frozen pass but leaves earlier observations readable. |
+| `rattle_proof_completeness_passed`, `proof_mutation_gate_passed`, `protocol_parity_passed`, `dogfood_passed`, `parity_rows_67_passed` | Each must be boolean `true` for a frozen pass. Preserve the checked receipts for independent review. The scorer cannot authenticate these declarations. |
+| `renderer_rss` | For a frozen pass provide `messages: 5000`, `pages: 156` and positive safe integers `tail_bytes`, `middle_bytes` and `top_bytes` from the separate Codedive scroll test. |
 | `catalog` | Match `reference.catalog` in [protocol.json](protocol.json) on `layout`, `scope`, `url`, `bundled_sha256` and `bundled_bytes` |
 
 Provide exactly 33 `blocks`. Each object has `block` numbered from 1 through 33, `phase`, and an `arms` array in actual execution order. Blocks 1–3 have phase `warmup`. Blocks 4–33 have phase `measured`. Alternate the order throughout the series. Odd blocks begin with `codedive` and even blocks begin with `prime`, so the first measured block starts with `prime`. Arms and blocks execute without overlap.
@@ -40,7 +41,8 @@ Run scenarios serially within each arm, including warmups. Trial intervals use a
 | `started_ns` | Nonnegative integer nanoseconds from one monotonic origin for the run. Keep values and computed end times in the JSON safe-integer range. |
 | `elapsed_ns` | Positive integer time to the verified observable result. The deadline is 120,000,000,000 ns. |
 | `cpu_ns` | Nonnegative integer CPU time including descendants |
-| `peak_rss_bytes` | Positive integer peak RSS in bytes including descendants |
+| `peak_rss_bytes` | Positive integer peak of simultaneous RSS sums across the process tree, including descendants |
+| `tree_samples` | A frozen pass requires a positive safe integer number of tree samples in every measured trial of both arms. |
 | `catalog_sha256` | Digest of the source catalog used to seed the verified logical payload in either client |
 | `catalog_cache_hit`, `catalog_refresh_or_fallback` | Respectively `true` and `false`, including warmup trials |
 | `catalog_fetched_at_ms` | Nonnegative integer Unix milliseconds. Mint one snapshot at the start of each block and use its timestamp for all ten trials. Block timestamps may stay equal or increase. |
@@ -53,16 +55,16 @@ Run scenarios serially within each arm, including warmups. Trial intervals use a
 
 ## Report
 
-For throughput, the slow tail is p5 and the fast tail is p95. Latencies use p95 for the slow tail. Both tails are diagnostic and leave the paired score unchanged.
+For throughput, the slow tail is p05 (reported as `p5`) and the fast tail is p95. Latencies use p95 for the slow tail. The [resource and tail guards](../../docs/BENCHMARK_SPEC_0_1.md#calculation-and-acceptance) apply separately to each scenario.
 
 The scorer excludes exactly the three warmups from the estimate. It takes the nearest-rank p50 of the 30 paired ratios per scenario, using Prime divided by Codedive latency and Codedive divided by Prime throughput. Throughput uses 100 verified completions and the arm elapsed time. The point estimate is the geometric mean with five weights of 0.20. Both comparisons use exact ratio products, even when the displayed estimate rounds to the boundary.
 
-The `codedive.c01-report.v4` report reads `acceptance` from [protocol.json](protocol.json). While `target_status` is `"unfrozen"`, `target_ratio`, `scenario_floors` and `meets_frozen_target` are `null`. Before any scored candidate trial, merge a reviewed `C01-METRICS-FREEZE` revision into `dev`. Set `target_status` to `"frozen"` and supply `target_ratio` and a `scenario_floors` object keyed by all five scenario IDs. Each ratio has positive safe integers `numerator` and `denominator`.
+The `codedive.c01-report.v4` report reads `acceptance` from [protocol.json](protocol.json). Revision 4 keeps `measurements_admitted` false, `target_status` unfrozen and `target_ratio` and `scenario_floors` null. Before any scored trial, merge `C01-METRICS-FREEZE-V5` into `dev` with `target_status` frozen, a target ≥ 5/4 and a floor ≥ 1/1 for each of the five scenario IDs. Each ratio uses positive safe integers `numerator` and `denominator`. An optional higher `lcb_floor` uses the same format.
 
-`meets_frozen_target` then requires a passing daemon protocol check, a point estimate at or above the target and a paired median at or above its floor for every scenario. The scorer compares each median by exact cross multiplication.
+`meets_frozen_target` is `true` only with explicit protocol admission, a valid freeze, five passing receipts, a passing composite and LCB, all five median floors, all tree RSS and slow-tail checks and renderer spread strictly below 10 MiB. Every other outcome gives `null`, including invalid observations. A scored report can still provide diagnostics with missing receipts.
 
 Every scored report includes `reference_v1.threshold` (10.0× against Prime Agent v0.10.10) and `meets_reference_v1`. The legacy fields `threshold` and `meets_point_target` mirror that reference comparison for older readers. These fields never determine acceptance.
 
-`interval95` uses 10,000 resamples of whole paired blocks with replacement and a shared index draw across scenarios. It uses Mulberry32 seed 12345 and nearest-rank percentiles at 2.5% and 97.5%. Each scenario reports its paired median ratio, regression flag, both arms' p50 and p95, CPU quantiles, and peak RSS. The report retains all measured and warmup observations with their manifest.
+`interval95` uses 10,000 resamples of whole paired blocks with replacement and shared indices across scenarios. It uses Mulberry32 seed 12345. Alongside the two-sided 2.5% and 97.5% endpoints, `one_sided_lower` reports the nearest-rank 5th percentile. The exact 500th ordered estimate must be strictly above 1.00× and meet any tighter frozen floor. Each scenario reports its paired median, regression flag, both arms' p50 and p95, CPU quantiles and peak RSS. The report retains all measured and warmup observations with their manifest.
 
 `independent_acceptance` always reads `UNVERIFIED`. Acceptance requires functional parity, a source and dependency review confirming a fully Rattle product, and both the primary run and an independent rerun meeting the frozen target on identical frozen inputs. Keep real-model end-to-end performance and usage in a separate report.

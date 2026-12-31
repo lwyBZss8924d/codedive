@@ -7,6 +7,13 @@ type Arm = "prime" | "codedive";
 test("the amended protocol retains the cached catalog and leaves the target unset", () => {
   expect(protocol.version).toBe(4);
   expect(protocol.amends_sha256).toBe("c2c3a401710fc527a2759f89d6cff72e445e076d54bd4c7e2cb576855c5d7077");
+  expect(protocol.card).toBe("C01-METRICS-FREEZE-V5");
+  expect(new Set(protocol.owner_directives_sha256).size).toBe(2);
+  expect(protocol.excluded_diagnostics_sha256.map(digest => digest.slice(0, 8)))
+    .toEqual(["9b11d05d", "fa1501e1", "6205dfaa", "94e49a28"]);
+  for (const digest of [...protocol.owner_directives_sha256, ...protocol.excluded_diagnostics_sha256]) {
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  }
   expect(protocol.measurements_admitted).toBe(false);
   expect(protocol.acceptance).toEqual({ target_status: "unfrozen", target_ratio: null, scenario_floors: null });
   expect(protocol.reference.cached_catalog_required).toBe(true);
@@ -33,7 +40,12 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
       codedive_source_sha: "2".repeat(40),
       codedive_build_sha256: "3".repeat(64),
       functional_parity_passed: true,
+      rattle_proof_completeness_passed: true,
+      proof_mutation_gate_passed: true,
       protocol_parity_passed: true,
+      dogfood_passed: true,
+      parity_rows_67_passed: true,
+      renderer_rss: { messages: 5000, pages: 156, tail_bytes: 4096, middle_bytes: 8192, top_bytes: 2048 },
       profile: "medium",
       pty: [120, 36],
     },
@@ -69,6 +81,7 @@ function fixture(duration: Duration = (_, arm) => arm === "prime" ? 120 : 10) {
               elapsed_ns: elapsed,
               cpu_ns: 10,
               peak_rss_bytes: 4096,
+              tree_samples: 1,
               ...(scenario === "reconnect" ? { session_integrity_passed: true } : {}),
               ...(scenario === "throughput" ? {
                 verified_completions_per_client: [25, 25, 25, 25],
@@ -148,6 +161,7 @@ test("matches the frozen bootstrap percentiles on heterogeneous blocks", () => {
   // Reference values from explicitly drawing 30 indices per estimate and
   // sorting their ratios, instead of counting block frequencies.
   expect(report.interval95.lower).toBeCloseTo(12.331205531917208, 12);
+  expect(report.interval95.one_sided_lower).toBeCloseTo(12.717299356359131, 12);
   expect(report.interval95.upper).toBeCloseTo(17.12748531266213, 12);
 });
 
@@ -176,7 +190,7 @@ test("compares the version 1 reference exactly without deciding an unfrozen targ
   expect(below.meets_point_target).toBe(false);
   expect(below.meets_frozen_target).toBeNull();
   expect(score(input, frozenProtocol({ numerator: exact.reference_v1.threshold, denominator: 1 }, equalTime)))
-    .toMatchObject({ meets_frozen_target: false });
+    .toMatchObject({ meets_frozen_target: null });
   const slowTui = scoredFixture(fixture((_, arm, scenario) => {
     if (scenario === "tui") return arm === "prime" ? 25 : 50;
     return arm === "prime" ? 100 : 10;
@@ -187,9 +201,10 @@ test("compares the version 1 reference exactly without deciding an unfrozen targ
 
 const [primeNs, codediveNs] = fixture().blocks[3].arms.map(arm => arm.trials[0].elapsed_ns);
 const equalTime = { numerator: codediveNs, denominator: codediveNs };
-function frozenProtocol(target_ratio: typeof equalTime, floor = target_ratio) {
+const minimum = { numerator: 5, denominator: 4 };
+function frozenProtocol(target_ratio = minimum, floor = equalTime) {
   const scenario_floors = Object.fromEntries(scenarios.map(id => [id, floor]));
-  return { acceptance: { target_status: "frozen", target_ratio, scenario_floors } };
+  return { measurements_admitted: true, acceptance: { target_status: "frozen", target_ratio, scenario_floors } };
 }
 
 test("compares below, at and above a fractional target independently of the reference", () => {
@@ -202,7 +217,7 @@ test("compares below, at and above a fractional target independently of the refe
         status: "scored",
         target_status: "frozen",
         target_ratio,
-        meets_frozen_target: offset >= 0,
+        meets_frozen_target: offset >= 0 ? true : null,
         meets_reference_v1: primeNs + offset >= protocol.scoring.reference_v1.threshold * denominator,
         independent_acceptance: "UNVERIFIED",
       });
@@ -219,35 +234,125 @@ test("a single missed median floor vetoes a passing composite even when the disp
     if (id === "throughput" && block <= 15) return arm === "prime" ? median.numerator : median.denominator;
     return arm === "prime" ? primeNs : codediveNs;
   });
-  const frozen = frozenProtocol(median);
+  const frozen = frozenProtocol(minimum, median);
   expect(score(input, frozen)).toMatchObject({ meets_frozen_target: true });
   frozen.acceptance.scenario_floors.throughput = higher;
-  expect(score(input, frozen)).toMatchObject({ status: "scored", meets_frozen_target: false });
+  expect(score(input, frozen)).toMatchObject({ status: "scored", meets_frozen_target: null });
 });
 
-test("only an explicit daemon protocol parity pass can satisfy a frozen target", () => {
+test("admission and every Pillar 1 receipt require a literal true even above the reference", () => {
   const input = fixture();
-  const frozen = frozenProtocol(equalTime);
+  const frozen = frozenProtocol();
+  expect(score(input, frozen)).toMatchObject({ meets_frozen_target: true });
+  expect(score(input, { ...protocol, measurements_admitted: true }).meets_frozen_target).toBeNull();
+  expect(score(input, { acceptance: frozen.acceptance }).meets_frozen_target).toBeNull();
   for (const flag of [false, undefined, "true", 1]) {
-    const manifest = { ...input.manifest, protocol_parity_passed: flag };
-    if (flag === undefined) Reflect.deleteProperty(manifest, "protocol_parity_passed");
-    const observation = { ...input, manifest };
-    expect(score(observation)).toMatchObject({ meets_frozen_target: null, meets_reference_v1: true });
-    expect(score(observation, frozen)).toMatchObject({
-      status: "scored", meets_frozen_target: false, meets_reference_v1: true, meets_point_target: true,
-    });
+    expect(score(input, { ...frozen, measurements_admitted: flag }).meets_frozen_target).toBeNull();
+    for (const key of ["rattle_proof_completeness_passed", "proof_mutation_gate_passed",
+      "protocol_parity_passed", "dogfood_passed", "parity_rows_67_passed"]) {
+      const manifest = { ...input.manifest, [key]: flag };
+      if (flag === undefined) Reflect.deleteProperty(manifest, key);
+      expect(score({ ...input, manifest }, frozen)).toMatchObject({
+        status: "scored", meets_frozen_target: null, meets_reference_v1: true, meets_point_target: true,
+      });
+    }
+  }
+});
+
+test("the point and the one-sided 95% lower bound must independently pass", () => {
+  const constant = fixture((_, arm) => arm === "prime" ? 5 : 4);
+  const frozen = frozenProtocol();
+  expect(score(constant, frozen)).toMatchObject({ meets_frozen_target: true, meets_reference_v1: false });
+  const withFloor = (numerator: number) => ({ ...frozen, acceptance: {
+    ...frozen.acceptance, lcb_floor: { numerator, denominator: 4 },
+  } });
+  expect(score(constant, withFloor(5)).meets_frozen_target).toBe(true);
+  expect(score(constant, withFloor(6)).meets_frozen_target).toBeNull();
+  const stable = fixture((block, arm) => arm === "prime" && block > 10 ? 2 : 1);
+  expect(score(stable, frozen)).toMatchObject({
+    interval95: { lower: 1, one_sided_lower: 2 }, meets_frozen_target: true,
+  });
+  const volatile = fixture((block, arm) => arm === "prime" && block > 14 ? 2 : 1);
+  expect(score(volatile, frozen)).toMatchObject({
+    point_estimate: 2, interval95: { one_sided_lower: 1 }, meets_frozen_target: null,
+  });
+});
+
+test("a bootstrap lower bound of exactly one cannot pass through floating-point rounding", () => {
+  const input = fixture((block, arm, id) => {
+    if (block > 14) return arm === "prime" ? 100 : 1;
+    // 88 × (1/4) × (1/22) is exactly one even if log summation rounds upward.
+    if (id === "cold") return arm === "prime" ? 88 : 1;
+    if (id === "tui") return arm === "prime" ? 1 : 4;
+    if (id === "switch") return arm === "prime" ? 1 : 22;
+    return 1;
+  });
+  expect(score(input, frozenProtocol())).toMatchObject({
+    interval95: { lcb_passed: false }, meets_frozen_target: null,
+  });
+});
+
+test("peak tree RSS needs samples in both arms and cannot regress in any workload", () => {
+  const input = fixture();
+  const [prime, codedive] = input.blocks[3].arms;
+  prime.trials[1].peak_rss_bytes *= 2;
+  const row = codedive.trials[0];
+  row.peak_rss_bytes++;
+  expect(score(input, frozenProtocol()).meets_frozen_target).toBeNull();
+  row.peak_rss_bytes--;
+  expect(score(input, frozenProtocol()).meets_frozen_target).toBe(true);
+  for (const tree_samples of [0, undefined, -1, 1.5]) {
+    Object.assign(row, { tree_samples });
+    expect(score(input, frozenProtocol()).meets_frozen_target).toBeNull();
+  }
+  row.tree_samples = 1;
+  prime.trials[0].tree_samples = 0;
+  expect(score(input, frozenProtocol()).meets_frozen_target).toBeNull();
+});
+
+test("renderer spread uses all three positions at 5000 messages and is strictly below 10 MiB", () => {
+  const input = fixture();
+  const rss = input.manifest.renderer_rss;
+  rss.middle_bytes = rss.top_bytes + 10_485_759;
+  expect(score(input, frozenProtocol())).toMatchObject({
+    renderer_rss_spread_bytes: 10_485_759, meets_frozen_target: true,
+  });
+  for (const renderer_rss of [undefined, null, { ...rss, messages: 4999 }, { ...rss, pages: 155 },
+    { ...rss, middle_bytes: rss.middle_bytes + 1 }, { ...rss, top_bytes: 0 },
+    { ...rss, tail_bytes: "4096" }, { ...rss, middle_bytes: undefined }]) {
+    const manifest = { ...input.manifest, renderer_rss };
+    expect(score({ ...input, manifest }, frozenProtocol()).meets_frozen_target).toBeNull();
+  }
+});
+
+test("latency p95 uses the larger allowance and throughput p05 includes equality", () => {
+  for (const [id, prime, candidate, limit] of [
+    ["cold", 100_000_000, 50_000_000, 105_000_000],
+    ["reconnect", 20_000_000, 10_000_000, 25_000_000],
+    ["throughput", 19, 10, 20],
+  ] as const) {
+    for (const extra of [0, 1]) {
+      const input = fixture((block, arm, scenario) => {
+        if (arm === "prime") return prime;
+        return scenario === id && block <= 2 ? limit + extra : candidate;
+      });
+      expect(score(input, frozenProtocol()).meets_frozen_target).toBe(extra ? null : true);
+    }
   }
 });
 
 test("rejects invalid protocol targets and incomplete or malformed floors before scoring", () => {
   const input = fixture();
-  const { acceptance } = frozenProtocol(equalTime);
+  const { acceptance } = frozenProtocol();
   const floors = acceptance.scenario_floors;
   for (const invalid of [
     { ...protocol.acceptance, target_status: "unknown" },
     { ...protocol.acceptance, target_ratio: {} },
     { ...protocol.acceptance, scenario_floors: floors },
     { ...acceptance, target_ratio: null },
+    { ...acceptance, target_ratio: { numerator: 124, denominator: 100 } },
+    { ...acceptance, lcb_floor: { numerator: 99, denominator: 100 } },
+    { ...acceptance, scenario_floors: { ...floors, cold: { numerator: 99, denominator: 100 } } },
     { ...acceptance, target_ratio: { numerator: 1, denominator: 0 } },
     { ...acceptance, target_ratio: { numerator: 0.5, denominator: 1 } },
     { ...acceptance, target_ratio: { numerator: 1, denominator: Number.MAX_SAFE_INTEGER + 1 } },
@@ -256,8 +361,8 @@ test("rejects invalid protocol targets and incomplete or malformed floors before
     { ...acceptance, scenario_floors: { ...floors, extra: equalTime } },
     { ...acceptance, scenario_floors: { ...floors, switch: { numerator: 1, denominator: 1.5 } } },
   ]) {
-    const report = score(input, { acceptance: invalid });
-    expect(report).toMatchObject({ status: "invalid", independent_acceptance: "UNVERIFIED" });
+    const report = score(input, { measurements_admitted: true, acceptance: invalid });
+    expect(report).toMatchObject({ status: "invalid", meets_frozen_target: null, independent_acceptance: "UNVERIFIED" });
     expect(report).not.toHaveProperty("point_estimate");
   }
 });

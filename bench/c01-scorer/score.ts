@@ -35,6 +35,7 @@ type Trial = Readonly<{
   elapsed: number;
   cpu: number;
   rss: number;
+  sampledTree: boolean;
 }>;
 type Samples = Record<Scenario, Trial>;
 type Block = Record<Arm, Samples>;
@@ -66,24 +67,27 @@ function integer(value: unknown, at: string, min: number, max = Number.MAX_SAFE_
 
 function rational(value: unknown, at: string) {
   const ratio = object(value, at);
-  return {
-    numerator: integer(ratio.numerator, at + ".numerator", 1),
-    denominator: integer(ratio.denominator, at + ".denominator", 1),
-  };
+  const numerator = integer(ratio.numerator, at + ".numerator", 1);
+  const denominator = integer(ratio.denominator, at + ".denominator", 1);
+  requireObservation(numerator >= denominator, at + " must be at least 1/1");
+  return { numerator, denominator };
 }
 
 function frozenTarget(acceptance: unknown) {
-  const { target_status, target_ratio, scenario_floors } = object(acceptance, "acceptance");
+  const { target_status, target_ratio, scenario_floors, lcb_floor } = object(acceptance, "acceptance");
   if (target_status === "unfrozen") {
     requireObservation(target_ratio === null, "unfrozen target_ratio must be null");
     requireObservation(scenario_floors === null, "unfrozen scenario_floors must be null");
     return null;
   }
   requireObservation(target_status === "frozen", "unrecognized target_status");
+  const ratio = rational(target_ratio, "target_ratio");
+  requireObservation(4n * BigInt(ratio.numerator) >= 5n * BigInt(ratio.denominator), "target_ratio must be at least 5/4");
   const floors = object(scenario_floors, "scenario_floors");
   requireObservation(Object.keys(floors).length === scenarios.length, "expected one floor per scenario");
   return {
-    ratio: rational(target_ratio, "target_ratio"),
+    ratio,
+    lcb: lcb_floor === undefined ? { numerator: 1, denominator: 1 } : rational(lcb_floor, "lcb_floor"),
     floors: Object.fromEntries(scenarios.map(id => [id, rational(floors[id], "scenario_floors." + id)])),
   };
 }
@@ -122,7 +126,8 @@ function trial(value: unknown, arm: string, scenario: Scenario): Trial {
     requireObservation(successful.every((count) => count === 25), at + " requires 25 verified completions per client");
     requireObservation(row.wrong_session_checks_passed === true, at + " must pass wrong-session checks");
   }
-  return { start, end, initialAge, finalAge, fetchedAt, snapshot, elapsed, cpu, rss };
+  const sampledTree = typeof row.tree_samples === "number" && Number.isSafeInteger(row.tree_samples) && row.tree_samples > 0;
+  return { start, end, initialAge, finalAge, fetchedAt, snapshot, elapsed, cpu, rss, sampledTree };
 }
 
 function validate(input: unknown) {
@@ -204,7 +209,16 @@ function validate(input: unknown) {
     }
     if (!warmup) measured.push(byArm as Block);
   }
-  return { paired: measured, protocolParityPassed: manifest.protocol_parity_passed === true };
+  return { paired: measured, manifest };
+}
+
+function rendererSpread(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { messages, pages, tail_bytes, middle_bytes, top_bytes } = value as JsonObject;
+  const samples = [tail_bytes, middle_bytes, top_bytes];
+  if (messages !== 5000 || pages !== 156 ||
+      !samples.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0)) return null;
+  return Math.max(...samples) - Math.min(...samples);
 }
 
 function nearestRank(sorted: readonly number[], fraction: number): number {
@@ -236,33 +250,60 @@ function mulberry32(initialSeed: number) {
   };
 }
 
-function bootstrap(sortedRatios: readonly Ratio[][]) {
+function composite(medians: readonly Ratio[]) {
+  let numerator = 1n;
+  let denominator = 1n;
+  let log = 0;
+  for (const ratio of medians) {
+    numerator *= BigInt(ratio.primeElapsed);
+    denominator *= BigInt(ratio.codediveElapsed);
+    log += weight * Math.log(ratioValue(ratio));
+  }
+  return { numerator, denominator, estimate: Math.exp(log) };
+}
+
+// With equal weights compare products against the fifth power, before rounding.
+function threshold({ numerator, denominator }: ReturnType<typeof rational>) {
+  const power = BigInt(scenarios.length);
+  const n = BigInt(numerator) ** power;
+  const d = BigInt(denominator) ** power;
+  return (point: ReturnType<typeof composite>) => point.numerator * d >= point.denominator * n;
+}
+
+function bootstrap(sortedRatios: readonly Ratio[][], floor?: ReturnType<typeof rational>) {
   const draw = mulberry32(bootstrapSeed);
   const frequencies = new Uint8Array(measuredBlocks);
   const estimates: number[] = [];
+  const meetsFloor = floor && threshold(floor);
+  let misses = 0;
   const medianRank = Math.ceil(measuredBlocks * 0.50);
   for (let iteration = 0; iteration < bootstrapIterations; iteration++) {
     frequencies.fill(0);
     for (let repeat = 0; repeat < measuredBlocks; repeat++) {
       frequencies[Math.floor(draw() * measuredBlocks)]++;
     }
-    let weightedLog = 0;
+    const medians: Ratio[] = [];
     for (const ratios of sortedRatios) {
       let count = 0;
       for (const ratio of ratios) {
         count += frequencies[ratio.block];
         if (count >= medianRank) {
-          weightedLog += weight * Math.log(ratioValue(ratio));
+          medians.push(ratio);
           break;
         }
       }
     }
-    estimates.push(Math.exp(weightedLog));
+    const point = composite(medians);
+    estimates.push(point.estimate);
+    if (point.numerator <= point.denominator || (meetsFloor && !meetsFloor(point))) misses++;
   }
   estimates.sort((left, right) => left - right);
   return {
     lower: nearestRank(estimates, 0.025),
     upper: nearestRank(estimates, 0.975),
+    one_sided_lower: nearestRank(estimates, 0.05),
+    // The 500th draw clears both bounds iff fewer than 500 draws miss either.
+    lcb_passed: misses < Math.ceil(bootstrapIterations * 0.05),
     iterations: bootstrapIterations,
     seed: bootstrapSeed,
     generator: "Mulberry32",
@@ -281,6 +322,16 @@ function armSummary(samples: readonly Trial[], scenario: Scenario) {
   };
 }
 
+function tailPassed(paired: readonly Block[], id: Scenario, prime: ReturnType<typeof armSummary>,
+                    codedive: ReturnType<typeof armSummary>) {
+  if (id !== "throughput") {
+    return 20 * codedive.p95 <= 21 * prime.p95 || codedive.p95 <= codedive.p50 + 15_000_000;
+  }
+  // The 5th percentile of a fixed count per second uses descending elapsed times.
+  const slow = (arm: Arm) => nearestRank(paired.map(b => b[arm][id].elapsed).sort((a, b) => b - a), 0.05);
+  return 20 * slow("prime") >= 19 * slow("codedive");
+}
+
 const reportIdentity = {
   schema: reportSchema,
   metric: metricSchema,
@@ -288,7 +339,7 @@ const reportIdentity = {
   real_model_e2e_included: false,
 } as const;
 
-export function score(input: unknown, metric: { acceptance: unknown } = protocol) {
+export function score(input: unknown, metric: { acceptance: unknown; measurements_admitted?: unknown } = protocol) {
   let observations;
   let target;
   try {
@@ -296,10 +347,10 @@ export function score(input: unknown, metric: { acceptance: unknown } = protocol
     observations = validate(input);
   } catch (error) {
     if (!(error instanceof InvalidObservation)) throw error;
-    return { ...reportIdentity, status: "invalid" as const, reason: error.message, raw_input: input };
+    return { ...reportIdentity, status: "invalid" as const, meets_frozen_target: null, reason: error.message, raw_input: input };
   }
 
-  const { paired, protocolParityPassed } = observations;
+  const { paired, manifest } = observations;
   // Throughput is 100 completions divided by elapsed time. Its Codedive/Prime
   // ratio is therefore also Prime elapsed / Codedive elapsed.
   const sortedRatios = scenarios.map((scenario) => paired.map((block, index): Ratio => ({
@@ -308,53 +359,60 @@ export function score(input: unknown, metric: { acceptance: unknown } = protocol
     codediveElapsed: block.codedive[scenario].elapsed,
   })).sort(compareRatios));
   const medians = sortedRatios.map((ratios) => ratios[Math.ceil(measuredBlocks * 0.50) - 1]);
-  const point = Math.exp(medians.reduce((log, ratio) => log + weight * Math.log(ratioValue(ratio)), 0));
-
-  // Equal weights let us compare the product to each ratio raised to the fifth power.
-  let numerator = 1n;
-  let denominator = 1n;
-  for (const ratio of medians) {
-    numerator *= BigInt(ratio.primeElapsed);
-    denominator *= BigInt(ratio.codediveElapsed);
-  }
-  const power = BigInt(medians.length);
-  const meets = (n: number, d: number) => numerator * BigInt(d) ** power >= denominator * BigInt(n) ** power;
-  const meetsReference = meets(referenceV1.threshold, 1);
-  const meetsFrozenTarget = target === null ? null :
-    protocolParityPassed && meets(target.ratio.numerator, target.ratio.denominator) &&
-    scenarios.every((id, index) => {
-      const floor = target.floors[id];
-      const median = medians[index];
-      return BigInt(median.primeElapsed) * BigInt(floor.denominator) >=
-        BigInt(median.codediveElapsed) * BigInt(floor.numerator);
-    });
+  const point = composite(medians);
+  const meetsReference = threshold({ numerator: referenceV1.threshold, denominator: 1 })(point);
+  const interval95 = bootstrap(sortedRatios, target?.lcb);
+  const receipts = {
+    rattle_proof_completeness_passed: manifest.rattle_proof_completeness_passed === true,
+    proof_mutation_gate_passed: manifest.proof_mutation_gate_passed === true,
+    protocol_parity_passed: manifest.protocol_parity_passed === true,
+    dogfood_passed: manifest.dogfood_passed === true,
+    parity_rows_67_passed: manifest.parity_rows_67_passed === true,
+  };
+  const spread = rendererSpread(manifest.renderer_rss);
+  const summaries = scenarios.map((id, index) => {
+    const prime = armSummary(paired.map(block => block.prime[id]), id);
+    const codedive = armSummary(paired.map(block => block.codedive[id]), id);
+    const median = medians[index];
+    const floor = target?.floors[id];
+    return {
+      id, weight, prime, codedive,
+      unit: id === "throughput" ? "verified completions/s" : "ns",
+      paired_ratio_p50: ratioValue(median),
+      regression: median.primeElapsed < median.codediveElapsed,
+      floor_passed: floor ? BigInt(median.primeElapsed) * BigInt(floor.denominator) >=
+        BigInt(median.codediveElapsed) * BigInt(floor.numerator) : null,
+      peak_rss_passed: paired.every(block => block.prime[id].sampledTree && block.codedive[id].sampledTree)
+        && codedive.peak_rss_bytes <= prime.peak_rss_bytes,
+      tail_passed: tailPassed(paired, id, prime, codedive),
+    };
+  });
+  const admitted = metric.measurements_admitted === true;
+  const passed = admitted && target !== null && Object.values(receipts).every(Boolean)
+    && threshold(target.ratio)(point) && interval95.lcb_passed && spread !== null && spread < 10_485_760
+    && summaries.every(s => s.floor_passed && s.peak_rss_passed && s.tail_passed);
 
   return {
     ...reportIdentity,
     status: "scored" as const,
     warmup_blocks: warmupBlocks,
     measured_blocks: measuredBlocks,
-    point_estimate: point,
+    point_estimate: point.estimate,
+    measurements_admitted: admitted,
     target_status: target === null ? "unfrozen" : "frozen",
     target_ratio: target?.ratio ?? null,
     scenario_floors: target?.floors ?? null,
-    protocol_parity_passed: protocolParityPassed,
-    meets_frozen_target: meetsFrozenTarget,
+    lcb_floor: target?.lcb ?? null,
+    ...receipts,
+    renderer_rss_spread_bytes: spread,
+    meets_frozen_target: passed ? true : null,
     reference_v1: { ...referenceV1 },
     meets_reference_v1: meetsReference,
     // Older readers use these two fields for the version 1 comparison.
     threshold: referenceV1.threshold,
     meets_point_target: meetsReference,
-    interval95: bootstrap(sortedRatios),
-    scenarios: scenarios.map((id, index) => ({
-      id,
-      weight,
-      unit: id === "throughput" ? "verified completions/s" : "ns",
-      paired_ratio_p50: ratioValue(medians[index]),
-      regression: medians[index].primeElapsed < medians[index].codediveElapsed,
-      prime: armSummary(paired.map((block) => block.prime[id]), id),
-      codedive: armSummary(paired.map((block) => block.codedive[id]), id),
-    })),
+    interval95,
+    scenarios: summaries,
     raw_input: input,
   };
 }

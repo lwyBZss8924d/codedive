@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,7 +19,11 @@ function run(failure: string) {
     };
     init(["init", "-q", "--template="]);
     writeFileSync(join(cwd, "tracked"), "one\n");
-    init(["add", "tracked"]);
+    if (failure === "runner") {
+      mkdirSync(join(cwd, "bench/c01-runner"), { recursive: true });
+      writeFileSync(join(cwd, "bench/c01-runner/runner.test.ts"), "");
+    }
+    init(["add", "tracked", ...(failure === "runner" ? ["bench"] : [])]);
     const tree = init(["write-tree"]);
     const head = init(["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit-tree", tree, "-m", "fixture"]);
     init(["update-ref", "HEAD", head]);
@@ -41,6 +45,8 @@ exec "$REAL_GIT" "$@"
 `, { mode: 0o700 });
     writeFileSync(join(cwd, "bun"), `#!/bin/sh
 if [ "$1" = --version ]; then echo 1.3.14; fi
+if [ "$1" = tools/ci/bitter-lesson.ts ] && [ "$FAILURE" = bitter ]; then exit 31; fi
+if [ "$*" = "test bench/c01-runner/runner.test.ts" ]; then exit 32; fi
 `, { mode: 0o700 });
     const env: Record<string, string> = {
       ...clean, PATH: cwd + ":" + clean.PATH, FAILURE: failure, REAL_GIT: git,
@@ -60,6 +66,11 @@ test("genuine absence on both sides succeeds", () => {
   const result = run("none");
   expect(result.exitCode).toBe(0);
   expect(result.stdout.toString().match(/absent on both revisions/g)).toHaveLength(2);
+});
+
+test("the candidate check propagates Bitter Lesson and present runner failures", () => {
+  expect(run("bitter").exitCode).toBe(31);
+  expect(run("runner").exitCode).toBe(32);
 });
 
 for (const failure of ["first", "final", "index", "dirty", "discovery", "previous"]) {
