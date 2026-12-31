@@ -1,0 +1,466 @@
+//! Native checkpoint payloads. Call on the interpreter thread with its GIL held.
+use crate::python::{self, Py, Raw};
+use crate::trusted::Trusted;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_NAME_BYTES: usize = 256;
+const MAX_NAMES: usize = 4096;
+const MAX_GLOBALS: usize = 16384;
+const MAX_DEPTH: usize = 64;
+const VALUE_NODES: usize = 65536;
+const TOTAL_NODES: usize = 1048576;
+const NONE: u8 = 0;
+const FALSE: u8 = 1;
+const TRUE: u8 = 2;
+const INT: u8 = 3;
+const FLOAT: u8 = 4;
+const TEXT: u8 = 5;
+const BYTES: u8 = 6;
+const LIST: u8 = 7;
+const TUPLE: u8 = 8;
+const DICT: u8 = 9;
+const DILL: &[u8] = b"\x0aCPython-311:dill-0.4.1:p4\0";
+
+fn corrupt() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid checkpoint record") }
+
+fn py<T>(result: python::Result<T>) -> io::Result<T> {
+    result.map_err(|()| {
+        python::clear_error();
+        io::Error::other("CPython checkpoint operation failed")
+    })
+}
+
+pub struct Omitted { pub name: String, pub reason: &'static str }
+
+pub struct Codec {
+    types: [Py; 7],
+    none: Py,
+    no: Py,
+    yes: Py,
+    reserved: BTreeSet<String>,
+    trusted: Option<Trusted>,
+    unavailable: bool,
+    // Opaque records are never deserialized while the setting is disabled
+    // or the optional package is missing. A new binding replaces its record.
+    inactive: RefCell<BTreeMap<String, Vec<u8>>>,
+}
+
+impl Codec {
+    /// Capture the original bridge globals after installation, before user code.
+    pub fn new(globals: &Py, allow_dill: bool) -> io::Result<Self> {
+        let trusted = if allow_dill {
+            match Trusted::new() {
+                Ok(codec) => Some(codec),
+                Err(()) => { python::clear_error(); None }
+            }
+        } else { None };
+        let builtin = |name| py(Py::builtin(name));
+        let mut result = Self {
+            types: [builtin(b"int\0")?, builtin(b"float\0")?, builtin(b"str\0")?, builtin(b"bytes\0")?,
+                    builtin(b"list\0")?, builtin(b"tuple\0")?, builtin(b"dict\0")?],
+            none: builtin(b"None\0")?, no: builtin(b"False\0")?, yes: builtin(b"True\0")?,
+            inactive: RefCell::new(BTreeMap::new()),
+            reserved: BTreeSet::new(), unavailable: allow_dill && trusted.is_none(), trusted,
+        };
+        result.reserved = result.variables(globals)?.into_iter().map(|(name, _)| name).collect();
+        Ok(result)
+    }
+
+    pub fn unavailable(&self) -> bool { self.unavailable }
+
+    fn exact(&self, value: &Py, tag: u8) -> python::Result<bool> {
+        Ok(value.object_type()?.0 == self.types[(tag - INT) as usize].0)
+    }
+
+    fn tag(&self, value: &Py) -> EncodeResult<u8> {
+        if value.0 == self.none.0 { return Ok(NONE); }
+        if value.0 == self.no.0 { return Ok(FALSE); }
+        if value.0 == self.yes.0 { return Ok(TRUE); }
+        let class = value.object_type().map_err(|()| "value-error")?;
+        self.types.iter().position(|ty| ty.0 == class.0).map(|n| n as u8 + INT).ok_or("unsupported-type")
+    }
+
+    fn permitted(&self, name: &str) -> bool {
+        !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.starts_with('_') && !self.reserved.contains(name)
+    }
+
+    fn check_dict(&self, globals: &Py) -> io::Result<()> {
+        if !py(self.exact(globals, DICT))? || py(globals.dict_len())? > MAX_GLOBALS {
+            return Err(io::Error::other("checkpoint namespace exceeds its dictionary limit"));
+        }
+        Ok(())
+    }
+
+    fn variables(&self, globals: &Py) -> io::Result<Vec<(String, Py)>> {
+        self.check_dict(globals)?;
+        let mut cursor = 0;
+        let mut rows = Vec::new();
+        while let Some((key, value)) = py(globals.dict_next(&mut cursor))? {
+            if !py(self.exact(&key, TEXT))? || py(key.unicode_len())? > MAX_NAME_BYTES ||
+               !py(key.is_identifier())? { continue; }
+            let name = py(key.unicode())?;
+            if !self.permitted(name) { continue; }
+            if rows.len() == MAX_NAMES { return Err(io::Error::other("too many checkpoint names")); }
+            rows.push((name.to_string(), value));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows)
+    }
+
+    /// Stream one encoded value at a time. The sink borrows bytes until it returns.
+    /// Aggregate bytes include each UTF-8 name and value payload.
+    pub fn save(&self, globals: &Py, max_bytes: usize, max_variable_bytes: usize,
+                mut emit: impl FnMut(&str, &[u8]) -> io::Result<()>) -> io::Result<Vec<Omitted>> {
+        let item = max_variable_bytes.min(MAX_VALUE_BYTES);
+        let mut remaining = max_bytes.min(MAX_TOTAL_BYTES);
+        let mut work = MAX_TOTAL_BYTES;
+        let mut nodes = TOTAL_NODES;
+        let mut bytes = Vec::new();
+        let mut omitted = Vec::new();
+        let active = self.variables(globals)?;
+        {
+            let mut inactive = self.inactive.borrow_mut();
+            for (name, _) in &active { inactive.remove(name); }
+            if active.len() + inactive.len() > MAX_NAMES {
+                return Err(io::Error::other("too many checkpoint names"));
+            }
+            for (name, data) in inactive.iter() {
+                let size = name.len() + data.len();
+                if size > remaining || data.len() > item { return Err(corrupt()); }
+                emit(name, data)?;
+                remaining -= size;
+                work -= data.len();
+                nodes -= 1;
+            }
+        }
+        for (name, value) in active {
+            bytes.clear();
+            let room = remaining.saturating_sub(name.len());
+            let (limit, reason) = if room < item { (room, "snapshot-limit") } else { (item, "variable-limit") };
+            let (limit, reason) = if work < limit { (work, "work-limit") } else { (limit, reason) };
+            let available = nodes.min(VALUE_NODES);
+            let mut encoder = Encoder { bytes: &mut bytes, limit, reason, nodes: available, parents: Vec::new() };
+            let mut result = encoder.value(self, &value);
+            nodes -= available - encoder.nodes;
+            work -= bytes.len();
+            // Never use an external serializer to bypass a size or work cap.
+            if let (Some(dill), Err("unsupported-type" | "unsupported-integer" | "unsupported-key" | "cycle")) =
+                (&self.trusted, result) {
+                python::clear_error();
+                let bound = limit.min(work);
+                bytes.clear();
+                result = (|| {
+                    if bound <= DILL.len() { return Err(reason); }
+                    let limit = bound - DILL.len();
+                    let saved = dill.save(&value, limit, reason, &mut work)?;
+                    let payload = saved.binary().map_err(|()| "dill-save")?;
+                    if payload.len() > limit { return Err(reason); }
+                    work = work.saturating_sub(DILL.len() - 1);
+                    bytes.extend_from_slice(DILL);
+                    bytes.extend_from_slice(payload);
+                    Ok(())
+                })();
+            }
+            match result {
+                Ok(()) => {
+                    emit(&name, &bytes)?;
+                    remaining -= name.len() + bytes.len();
+                }
+                Err(reason) => {
+                    python::clear_error();
+                    omitted.push(Omitted { name, reason });
+                }
+            }
+        }
+        Ok(omitted)
+    }
+
+    pub fn restore(&self, max_bytes: usize, max_variable_bytes: usize) -> Restore<'_> {
+        Restore { codec: self, remaining: max_bytes.min(MAX_TOTAL_BYTES), item: max_variable_bytes.min(MAX_VALUE_BYTES),
+                  nodes: TOTAL_NODES, names: BTreeSet::new(), rows: Vec::new(),
+                  inactive: BTreeMap::new(), valid: true }
+    }
+}
+
+type EncodeResult<T> = Result<T, &'static str>;
+
+struct Encoder<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+    reason: &'static str,
+    nodes: usize,
+    parents: Vec<Raw>,
+}
+
+impl Encoder<'_> {
+    fn room(&self) -> usize { self.limit - self.bytes.len() }
+
+    fn put(&mut self, bytes: &[u8]) -> EncodeResult<()> {
+        if bytes.len() > self.room() { return Err(self.reason); }
+        let next = self.bytes.len() + bytes.len();
+        if next > self.bytes.capacity() {
+            let target = self.bytes.capacity().saturating_mul(2).max(next).min(self.limit);
+            self.bytes.try_reserve_exact(target - self.bytes.len()).map_err(|_| "value-memory-limit")?;
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn size(&mut self, count: usize) -> EncodeResult<()> {
+        self.put(&u32::try_from(count).map_err(|_| self.reason)?.to_be_bytes())
+    }
+
+    fn blob(&mut self, bytes: &[u8]) -> EncodeResult<()> {
+        self.size(bytes.len())?;
+        self.put(bytes)
+    }
+
+    fn text(&mut self, value: &Py) -> EncodeResult<()> {
+        let count = value.unicode_len().map_err(|()| "unsupported-encoding")?;
+        if self.room() < 4 || count > self.room() - 4 { return Err(self.reason); }
+        if count <= (self.room() - 4) / 4 {
+            return self.blob(value.unicode().map_err(|()| "unsupported-encoding")?.as_bytes());
+        }
+        // Avoid asking CPython to allocate a whole UTF-8 conversion near the cap.
+        let start = self.bytes.len();
+        self.size(0)?;
+        for index in 0..count {
+            let ch = value.unicode_char(index).map_err(|()| "unsupported-encoding")?;
+            self.put(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
+        }
+        let bytes = (self.bytes.len() - start - 4) as u32;
+        self.bytes[start..start + 4].copy_from_slice(&bytes.to_be_bytes());
+        Ok(())
+    }
+
+    fn node(&mut self) -> EncodeResult<()> {
+        if self.nodes == 0 { return Err("structure-limit"); }
+        self.nodes -= 1;
+        Ok(())
+    }
+
+    fn value(&mut self, codec: &Codec, value: &Py) -> EncodeResult<()> {
+        if self.parents.len() >= MAX_DEPTH { return Err("structure-limit"); }
+        self.node()?;
+        let tag = codec.tag(value)?;
+        self.put(&[tag])?;
+        match tag {
+            NONE | TRUE | FALSE => Ok(()),
+            INT => self.put(&value.integer().map_err(|()| "unsupported-integer")?.to_be_bytes()),
+            FLOAT => self.put(&value.float_value().map_err(|()| "value-error")?.to_bits().to_be_bytes()),
+            TEXT => self.text(value),
+            BYTES => self.blob(value.binary().map_err(|()| "value-error")?),
+            _ => {
+                if self.parents.contains(&value.0) { return Err("cycle"); }
+                self.parents.push(value.0);
+                let result = self.container(codec, value, tag);
+                self.parents.pop();
+                result
+            }
+        }
+    }
+
+    fn container(&mut self, codec: &Codec, value: &Py, tag: u8) -> EncodeResult<()> {
+        let error = |()| "value-error";
+        let count = match tag { DICT => value.dict_len(), TUPLE => value.argc(), _ => value.count() }.map_err(error)?;
+        let (width, nodes) = if tag == DICT { (5, 2) } else { (1, 1) };
+        if count > self.nodes / nodes { return Err("structure-limit"); }
+        if self.room() < 4 || count > (self.room() - 4) / width { return Err(self.reason); }
+        self.size(count)?;
+        if tag == DICT {
+            let mut position = 0;
+            while let Some((key, item)) = value.dict_next(&mut position).map_err(error)? {
+                if !codec.exact(&key, TEXT).map_err(error)? { return Err("unsupported-key"); }
+                self.node()?;
+                self.text(&key)?;
+                self.value(codec, &item)?;
+            }
+        } else {
+            for index in 0..count {
+                let entry = if tag == TUPLE { value.arg(index) } else { value.at(index) }.map_err(error)?;
+                self.value(codec, &entry)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Decoder<'a> { input: &'a [u8], nodes: usize }
+
+impl<'a> Decoder<'a> {
+    fn take(&mut self, size: usize) -> io::Result<&'a [u8]> {
+        if size > self.input.len() { return Err(corrupt()); }
+        let (data, rest) = self.input.split_at(size);
+        self.input = rest;
+        Ok(data)
+    }
+
+    fn size(&mut self) -> io::Result<usize> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| corrupt())?) as usize)
+    }
+
+    fn blob(&mut self) -> io::Result<&'a [u8]> {
+        let size = self.size()?;
+        self.take(size)
+    }
+
+    fn text(&mut self) -> io::Result<Py> {
+        let text = std::str::from_utf8(self.blob()?).map_err(|_| corrupt())?;
+        py(Py::string(text))
+    }
+
+    fn node(&mut self) -> io::Result<()> {
+        if self.nodes == 0 { return Err(corrupt()); }
+        self.nodes -= 1;
+        Ok(())
+    }
+
+    fn value(&mut self, codec: &Codec, depth: usize) -> io::Result<Py> {
+        if depth >= MAX_DEPTH { return Err(corrupt()); }
+        self.node()?;
+        match self.take(1)?[0] {
+            NONE => py(Py::borrow(codec.none.0)),
+            FALSE => py(Py::borrow(codec.no.0)),
+            TRUE => py(Py::borrow(codec.yes.0)),
+            INT => py(Py::number(i64::from_be_bytes(self.take(8)?.try_into().map_err(|_| corrupt())?))),
+            FLOAT => py(Py::from_float(f64::from_bits(u64::from_be_bytes(self.take(8)?.try_into().map_err(|_| corrupt())?)))),
+            TEXT => self.text(),
+            BYTES => py(Py::bytes(self.blob()?)),
+            tag @ (LIST | TUPLE | DICT) => self.container(codec, tag, depth + 1),
+            _ => Err(corrupt()),
+        }
+    }
+
+    fn container(&mut self, codec: &Codec, tag: u8, depth: usize) -> io::Result<Py> {
+        let count = self.size()?;
+        let (width, nodes) = if tag == DICT { (5, 2) } else { (1, 1) };
+        if count > self.nodes / nodes || count > self.input.len() / width { return Err(corrupt()); }
+        if tag == DICT {
+            let value = py(Py::dict())?;
+            for _ in 0..count {
+                self.node()?;
+                let key = self.text()?;
+                if py(value.dict_value(&key))?.is_some() { return Err(corrupt()); }
+                let item = self.value(codec, depth)?;
+                py(value.item(&key, &item))?;
+            }
+            return Ok(value);
+        }
+        let list = py(Py::list())?;
+        for _ in 0..count {
+            let item = self.value(codec, depth)?;
+            py(list.push(&item))?;
+        }
+        if tag == TUPLE { py(list.list_tuple()) } else { Ok(list) }
+    }
+}
+
+struct Row { name: String, key: Py, value: Py, trusted: bool }
+
+pub struct Restore<'a> {
+    codec: &'a Codec,
+    remaining: usize,
+    item: usize,
+    nodes: usize,
+    names: BTreeSet<String>,
+    rows: Vec<Row>,
+    inactive: BTreeMap<String, Vec<u8>>,
+    valid: bool,
+}
+
+impl Restore<'_> {
+    pub fn omitted(&mut self, name: &str) -> io::Result<()> {
+        if !self.codec.permitted(name) || !py(py(Py::string(name))?.is_identifier())? ||
+           !self.names.insert(name.to_string()) { return Err(corrupt()); }
+        Ok(())
+    }
+
+    /// Any rejected record poisons this transaction. Decode touches no live globals.
+    pub fn push(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let valid = std::mem::replace(&mut self.valid, false);
+        if !valid || self.names.len() >= MAX_NAMES || !self.codec.permitted(name) || self.names.contains(name) ||
+           bytes.len() > self.item || name.len() > self.remaining || bytes.len() > self.remaining - name.len() {
+            return Err(corrupt());
+        }
+        let key = py(Py::string(name))?;
+        if !py(key.is_identifier())? { return Err(corrupt()); }
+        self.remaining -= name.len() + bytes.len();
+        self.names.insert(name.to_string());
+        let trusted = bytes.starts_with(DILL);
+        let value = if trusted {
+            // Retain inert bytes until the entire checkpoint has been verified.
+            if bytes.len() <= DILL.len() || self.nodes == 0 { return Err(corrupt()); }
+            self.nodes -= 1;
+            if self.codec.trusted.is_none() {
+                self.inactive.insert(name.to_owned(), bytes.to_vec());
+                self.valid = true;
+                return Ok(());
+            }
+            py(Py::bytes(&bytes[DILL.len()..]))?
+        } else {
+            let available = self.nodes.min(VALUE_NODES);
+            let mut decoder = Decoder { input: bytes, nodes: available };
+            let value = decoder.value(self.codec, 0)?;
+            if !decoder.input.is_empty() { return Err(corrupt()); }
+            self.nodes -= available - decoder.nodes;
+            value
+        };
+        self.rows.push(Row { name: name.to_string(), key, value, trusted });
+        self.valid = true;
+        Ok(())
+    }
+
+    /// Merge after the caller verifies the entire checkpoint. Keep old values
+    /// alive until commit so rollback can restore their original identities.
+    pub fn apply(mut self, globals: &Py, skipped: &mut Vec<Omitted>) -> io::Result<usize> {
+        if !self.valid { return Err(corrupt()); }
+        let codec = self.codec;
+        for name in self.inactive.keys() {
+            let reason = if codec.unavailable { "dill-unavailable" } else { "dill-disabled" };
+            skipped.push(Omitted { name: name.clone(), reason });
+        }
+        *codec.inactive.borrow_mut() = self.inactive;
+        self.rows.retain_mut(|row| {
+            if !row.trusted { return true; }
+            if let Some(dill) = &codec.trusted {
+                if let Ok(value) = dill.load(&row.value) { row.value = value; return true; }
+                python::clear_error();
+            }
+            // A reducer that already failed may have had side effects.
+            // Never retry it automatically on a later launch.
+            skipped.push(Omitted { name: row.name.clone(), reason: "dill-load" });
+            false
+        });
+        if self.rows.is_empty() { return Ok(0); }
+        self.codec.check_dict(globals)?;
+        let mut cursor = 0;
+        while let Some((key, _)) = py(globals.dict_next(&mut cursor))? {
+            // Insertion into an exact dict with exact Unicode keys invokes no user hash/equality.
+            if !py(self.codec.exact(&key, TEXT))? {
+                return Err(io::Error::other("restore needs a namespace with plain string keys"));
+            }
+        }
+        let mut previous = Vec::new();
+        for row in &self.rows { previous.push(py(globals.dict_value(&row.key))?); }
+        for (index, row) in self.rows.iter().enumerate() {
+            if globals.item(&row.key, &row.value).is_ok() { continue; }
+            python::clear_error();
+            let mut failed = false;
+            for undo in (0..=index).rev() {
+                let key = &self.rows[undo].key;
+                let result = match &previous[undo] {
+                    Some(value) => globals.item(key, value),
+                    None => globals.dict_value(key).and_then(|value| if value.is_some() { globals.delete(key) } else { Ok(()) }),
+                };
+                if result.is_err() { python::clear_error(); failed = true; }
+            }
+            let reason = if failed { "checkpoint rollback failed; retire interpreter" } else { "checkpoint insertion failed" };
+            return Err(io::Error::other(reason));
+        }
+        Ok(self.rows.len())
+    }
+}

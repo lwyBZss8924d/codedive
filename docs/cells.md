@@ -40,9 +40,31 @@ A trailing expression produces its `repr` unless the value is `None`. The name `
 
 If you also enable [shell commands](shell.md) and allow all three shell functions, `bash` and `rlm.bash` start supervised commands. Codedive enables this binding with the additional child flag `-X codedive-bash=1`. A cell can use `result = await bash("printf ok")` and inspect `result.output`, `result.exit_code`, `result.duration` and `result.running`. Keep the handle from `job = bash("...")` for `job.pid`, `job.running`, `job.output()`, `job.poll()` or `job.kill()`. A poll returns `None` while the job runs. Waiting can block the interpreter for the host's 30-second foreground window. Keep the handle for long jobs. A running snapshot contains the output so far. There is no persistent shell environment across calls.
 
-A model result keeps 65,536 Unicode characters across the streams, result and error. For long output the first 49,152 and last 16,384 surround a marker with the omitted UTF-8 byte count. The interpreter caps the representation and error fields separately before transport at 1,048,576 characters. Large representations can consume memory before truncation. Traceback source lines come from a bounded cache. A failed cell can have changed variables and files. An interpreter crash ends the outstanding request and the session asks its supervisor to stop shell jobs started by that interpreter. Direct shell jobs remain separate. The next operation gets a fresh namespace. Only saved conversation events survive a restart. The native runner does not yet save Python variables to disk.
+A model result keeps 65,536 Unicode characters across the streams, result and error. For long output the first 49,152 and last 16,384 surround a marker with the omitted UTF-8 byte count. The interpreter caps the representation and error fields separately before transport at 1,048,576 characters. Large representations can consume memory before truncation. Traceback source lines come from a bounded cache. A failed cell can have changed variables and files. An interpreter crash ends the outstanding request and the session asks its supervisor to stop shell jobs started by that interpreter. Direct shell jobs remain separate. The next operation after a forced reset gets a fresh namespace. Ordinary session restarts can [recover variables](#recover-python-variables).
 
 To disable Python, remove the `cell` entry and start a fresh session. After any existing sessions have stopped, remove both generated links and their empty directories. Keep user-installed Python intact.
+
+## Recover Python variables
+
+Saved live sessions keep a private checkpoint for each journal. For example, set `answer = 41` in a successful cell, stop the session, reopen the same journal, then run `answer + 1`. The first cell in the new interpreter should return `42` without rerunning the assignment. A fresh chat, a copied journal or print mode starts without this state.
+
+The interpreter syncs a new checkpoint before acknowledging a successful cell. After 1.5 seconds of quiet it checks for changes from asynchronous code. An orderly shutdown checks again, including changes made after that timer fired. The final check requires a successful cell in this interpreter, no running cells and no later failed or interrupted cell. Opening a checkpoint and closing it without running code leaves the file untouched.
+
+A crash can lose changes since the last completed save. A running task, a file descriptor, a shell and an external effect cannot be reconstructed by replaying a variable. Check effects before retrying a cell that reports a save error. A startup failure before code admission can retry the existing checkpoint. A forced interpreter reset after code admission starts empty.
+
+By default, the extension saves data only. It supports `None`, booleans, signed 64-bit integers, floats, Unicode text, bytes, lists, tuples and dictionaries with string keys. The default codec restores values by copy, including repeated references. It skips unsupported values, cycles, internal bridge names and names starting with an underscore. It never calls a user-defined pickle reducer.
+
+- Each encoded variable can occupy up to 16 MiB. The entire file can occupy up to 256 MiB, including framing and a reserve for names and omissions. Up to 4,096 public identifiers of at most 256 UTF-8 bytes each can be tracked. Nesting and node limits also apply.
+- The first restored cell reports skipped names and reasons in a bounded notice. A model turn adds that notice to the conversation before the next provider request. A socket client can inspect `variables` on the `started` event. A damaged file gives a warning and an empty namespace.
+- The data lives below `checkpoints/` in the private state directory, keyed by journal identity. It can contain sensitive data even if the conversation only contains a short answer. Keep the directory private. To discard saved variables, stop the session and remove its `variables.bin`. Never replace a live checkpoint or reuse files from another account.
+
+### Optional trusted objects
+
+**Loading a pickle can run code.** Leave this option off for shared, imported or untrusted state. Enable it only when you trust the entire session, its interpreter, the model's code and everyone who can write to its state. Checkpoints have a corruption check. It cannot identify who wrote them.
+
+In a dedicated CPython 3.11 environment with a user-installed `dill==0.4.1`, add `"trustedDill": true` to the private `cell` object above. Restart the session. Ordinary data keeps its default encoding. Other supported values, including functions, closures and instances, can now use a bounded protocol-4 record. The bridge declines standard file-handle reconstruction. Custom reducers and their side effects remain the user's responsibility. Each variable is serialized independently.
+
+Set `trustedDill` to false or omit it to disable object loading. A missing or incompatible package also disables it and produces a warning. In either case, previous object records stay inert until the name is replaced or the user opts back in with the supported package. A failed object load is reported and omitted from the next successful save. Never enable this option to import a pickle or a snapshot from another client.
 
 ## Let a cell finish in the background
 
@@ -98,10 +120,15 @@ bun crates/codedive-sys/cpython/probe/cell-print.ts "$bin" "$python_bin" "$libra
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/background.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/notice-recovery.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$library" --extended
 "$python_bin" -I -S -B tests/cell/async-bridge.py "$python_bin" "$library"
+"$python_bin" -I -S -B tests/cell/variables-fd3.py "$python_bin" "$library" --extended
 ```
 
 Run each Bun probe directly under the container init. The background probe checks two cells exchanging a value through an async event, a completion with no terminal, invalid requests, cleanup before a cooperative stop returns and state loss after a forced stop.
+
+The variable probe checks a clean shutdown, a failed interpreter startup, named omissions, corrupt state and no replay. Its extended run kills eight session processes immediately after their durable tool result. Use `--trusted-dill` with the supported package to check object recovery, revocation and file preservation. Use `--missing-dill` in a clean environment without it. The direct variable test checks writer exclusion, delayed changes, folder binding and data limits. Its extended run needs 550 MiB of free scratch space.
 
 The notice recovery probe kills a test worker between persistence and admission of a background result. It checks that a replacement admits the result once and that reopening the conversation never reruns the cell. The external Python test drives the extension protocol on an isolated socket. It checks independent completion order, callback ownership and cancellation during asynchronous cleanup.
 

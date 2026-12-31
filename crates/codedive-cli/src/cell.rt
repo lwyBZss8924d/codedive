@@ -119,14 +119,19 @@ impl Options {
         let mut env = vec![(String::from("PATH"), String::from("/usr/bin:/bin")),
                            (String::from("LANG"), String::from("C.UTF-8"))];
         let (path, args, available) = if spec.get("python").is_some() {
-            names(spec, &["python", "library", "deny"]).map_err(|_| settings_error())?;
+            names(spec, &["python", "library", "deny", "trustedDill"]).map_err(|_| settings_error())?;
+            let trusted_dill = spec.get("trustedDill").map(|v| v.boolean().ok_or_else(settings_error)).transpose()?;
             if trusted(root, true)?.root().raw() != doc.root().raw() { return Err(settings_error()); }
             let exe = location(spec, "python")?;
             let dir = location(spec, "library")?;
             env.push(("PYTHONPATH".into(), dir.to_str().ok_or_else(settings_error)?.to_string()));
             // Safe path, no user site, no bytecode cache. No Python source
             // is passed in argv. The Rattle extension owns the v3 protocol.
-            let mut args = ["-P", "-s", "-B", "-X", "codedive-cell=3"].iter().map(|s| s.to_string()).collect();
+            let mut args: Vec<String> = ["-P", "-s", "-B", "-X", "codedive-cell=3"].iter().map(|s| s.to_string()).collect();
+            if trusted_dill == Some(true) {
+                args.push("-X".into());
+                args.push("codedive-trusted-dill=1".into());
+            }
             let present = python_present(&exe, &dir, &mut args)?;
             if let Some(bin) = exe.parent().and_then(Path::to_str).filter(|s| !s.contains(':')) {
                 env[0].1 = format!("{}:/usr/bin:/bin", bin);
@@ -150,7 +155,9 @@ pub struct Cells {
     options: Option<Options>,
     runtime: Option<Runtime>,
     sequence: u64,
+    reset: bool,
     fenced: bool,
+    persistent: bool,
 }
 
 struct Request {
@@ -174,11 +181,12 @@ struct Runtime {
 
 impl Cells {
     pub fn new(journal: &Path) -> Self {
-        Self { files: crate::files::Files::default(), base: journal.to_path_buf(), options: None, runtime: None, sequence: 0, fenced: false }
+        Self { files: crate::files::Files::default(), base: journal.to_path_buf(), options: None, runtime: None, sequence: 0, reset: false, fenced: false, persistent: false }
     }
 
     // Pin the same program and permission set across the tool loop.
-    pub fn configure(&mut self, denied: &mut Vec<String>, shell: bool) -> io::Result<bool> {
+    pub fn configure(&mut self, denied: &mut Vec<String>, shell: bool, persistent: bool) -> io::Result<bool> {
+        self.persistent = persistent;
         let mut selected = Options::load(&config::session_dir()?)?;
         for name in &selected.deny {
             if !denied.contains(name) { denied.push(name.clone()); }
@@ -279,6 +287,31 @@ impl Cells {
         self.begin(req, secret, false)
     }
 
+    fn launch(&self, options: &Options) -> io::Result<Wire> {
+        let value = &options.program;
+        if !self.persistent || !options.native { return Wire::start(value); }
+        let journal = fs::symlink_metadata(&self.base)?;
+        if !journal.is_file() || journal.nlink() != 1 { return Err(settings_error()); }
+        let name = self.base.file_name().and_then(|n| n.to_str()).ok_or_else(settings_error)?;
+        let key = codedive_session::checksum(&format!("{}:{}:{}", journal.dev(), journal.ino(), name));
+        let parent = config::session_dir()?.join("checkpoints");
+        codedive_session::private_dir(&parent)?;
+        let folder = parent.join(key);
+        codedive_session::private_dir(&folder)?;
+        let mut args = value.args.clone();
+        args.push("-X".into());
+        args.push(format!("codedive-variables={}", folder.to_str().ok_or_else(settings_error)?));
+        // The first kernel in a replacement session may recover its
+        // predecessor. A forced in-session reset promises a fresh namespace.
+        if self.reset {
+            args.push("-X".into());
+            args.push("codedive-reset=1".into());
+        }
+        Wire::start(&Program {
+            path: value.path.clone(), cwd: value.cwd.clone(), env: value.env.clone(), args, timeout: value.timeout,
+        })
+    }
+
     pub fn begin(&mut self, req: Value<'_>, secret: &str, timed: bool) -> io::Result<String> {
         let name = req.get("action").and_then(Value::text).ok_or_else(bad)?;
         let action = name.as_str();
@@ -320,7 +353,7 @@ impl Cells {
         if timed { wire.pop(); wire.push_str(",\"background\":true}"); }
         if self.runtime.is_none() {
             self.runtime = Some(Runtime {
-                wire: Wire::start(&options.program)?, ready: false, pending: None, shell: None,
+                wire: self.launch(options)?, ready: false, pending: None, shell: None,
                 detached: None, overlap: false, retiring: None,
             });
         }
@@ -357,17 +390,21 @@ impl Cells {
                 _ => self.fenced = true,
             }
         }
+        // A startup failure (for example, a busy writer lock) did not
+        // admit any code. Let the next interpreter retry the saved state.
+        if options.native && state.ready { self.reset = true; }
         for job in [state.pending.take(), state.detached.take()].into_iter().flatten() {
             let mut reason = if job.interrupted { String::from("cell interrupted") } else { cause.clone() };
             if options.native {
                 reason.push_str(". Python session ended.");
                 if self.fenced { reason.push_str(" Cleanup unconfirmed. Further execution is disabled."); }
-                else { reason.push_str(" The next cell will restart in a new interpreter without the previous variables."); }
+                else if self.reset { reason.push_str(" The next cell will restart in a new interpreter without the previous variables."); }
+                else { reason.push_str(" No cell started. The next interpreter will retry variable recovery."); }
                 reason.push_str(" Check effects before retrying.");
             }
             emitted.push((job.id.clone(), format!(
                 "{{\"event\":\"done\",\"id\":{},\"status\":\"error\",\"reason\":{},\"stateLost\":{}}}",
-                quote(&job.id), quote(&reason), options.native)));
+                quote(&job.id), quote(&reason), options.native && self.reset)));
         }
         self.runtime = None;
         emitted
@@ -455,7 +492,7 @@ impl Runtime {
             let obj = doc.root();
             let kind = string(obj, "event")?;
             // Never let a conflicting second id or status reinterpret a frame.
-            for name in ["event", "id", "data", "status", "protocol", "cell_id", "background", "stateLost"] {
+            for name in ["event", "id", "data", "status", "protocol", "cell_id", "background", "stateLost", "variables"] {
                 if obj.members().filter(|(key, _)| key == name).count() > 1 { return Err(invalid()); }
             }
             if !self.ready {
@@ -469,7 +506,13 @@ impl Runtime {
                 self.wire.send(job.payload.take().ok_or_else(invalid)?)?;
                 job.deadline = Instant::now() + if job.timed { STARTUP } else { EXECUTION };
                 self.ready = true;
-                out.push((job.id.clone(), format!("{{\"event\":\"started\",\"pid\":{}}}", self.wire.pid())));
+                let recovery = if options.native {
+                    obj.get("variables").and_then(Value::text).unwrap_or_default()
+                } else { String::new() };
+                if recovery.len() > 16 * 1024 { return Err(invalid()); }
+                let detail = if recovery.is_empty() { String::new() }
+                    else { format!(",\"variables\":{}", quote(&recovery)) };
+                out.push((job.id.clone(), format!("{{\"event\":\"started\",\"pid\":{}{}}}", self.wire.pid(), detail)));
                 continue;
             }
             // Unattributed background output cannot complete or supply a

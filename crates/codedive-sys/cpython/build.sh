@@ -25,6 +25,10 @@ cd "$scratch"
 gcc -x c -I"$headers" -fsyntax-only - <<'CHECK'
 #include <Python.h>
 #include <stddef.h>
+#include <fcntl.h>
+#include <unistd.h>
+_Static_assert(sizeof(off_t) == 8 && sizeof(uid_t) == 4, "file lock ABI");
+_Static_assert(F_TLOCK == 2 && O_NOFOLLOW == 0400000 && O_NONBLOCK == 04000 && O_DIRECTORY == 0200000, "file flags");
 #if defined(Py_TRACE_REFS) || defined(Py_DEBUG)
 #error use a standard CPython build
 #endif
@@ -41,6 +45,8 @@ CHECK
 mkdir -p codedive-json/src codedive-python/src
 cp -- "$src"/../../codedive-json/src/*.rt codedive-json/src/
 cp -- "$src"/src/*.rt codedive-python/src/
+# Share the existing Rattle byte-digest implementation with file editing.
+cp -- "$src"/../../codedive-edit/src/digest.rt codedive-python/src/digest.rt
 rt="$R/build/rattle"
 std="$R/build/stage5"
 flags=(--library-crates core,os,access,heap,global,alloc,std)

@@ -1,0 +1,250 @@
+//! Publish a bounded snapshot before acknowledging a finished cell, then
+//! capture late asynchronous changes after a quiet period. The last
+//! committed generation remains intact if staging is interrupted.
+use crate::{digest, python::Py, values::{Codec, MAX_TOTAL_BYTES, MAX_VALUE_BYTES}};
+use std::cell::Cell;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const MAGIC: &[u8; 8] = b"CDVARS1\n";
+const PUBLISHED: &str = "variables.bin";
+const FLAGS: i32 = 0o404000; // Linux O_NOFOLLOW | O_NONBLOCK
+const DIRECTORY: i32 = 0o200000;
+const DELAY: Duration = Duration::from_millis(1500);
+const MAX_NAMES: usize = 4096;
+// Reserve space for a bounded omission list, frame headers and digest.
+const PAYLOAD: usize = MAX_TOTAL_BYTES - 2 * 1024 * 1024;
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+    fn lockf(fd: i32, command: i32, length: i64) -> i32;
+}
+
+fn invalid() -> io::Error { io::Error::other("invalid private variable checkpoint") }
+
+fn private(file: &File, directory: bool) -> io::Result<()> {
+    let m = file.metadata()?;
+    if m.uid() != unsafe { geteuid() } || m.mode() & 0o077 != 0 ||
+       (if directory { !m.is_dir() } else { !m.is_file() || m.nlink() != 1 }) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn plain(file: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { geteuid() } &&
+            meta.mode() & 0o077 == 0 => Ok(true),
+        Ok(_) => Err(invalid()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn sum(data: &[u8]) -> [u8; 32] {
+    let mut out = [0; 32];
+    for (i, word) in digest::checksum(data).iter().enumerate() {
+        out[4*i..4*i+4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+// Cover the order, frame lengths, names and exact encoded contents without
+// allocating another copy of the namespace. The digest detects corruption.
+fn extend(previous: &[u8; 32], header: &[u8; 7], name: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut frame = Vec::with_capacity(71 + name.len());
+    frame.extend_from_slice(previous);
+    frame.extend_from_slice(header);
+    frame.extend_from_slice(name);
+    frame.extend_from_slice(&sum(data));
+    sum(&frame)
+}
+
+#[derive(Clone, Copy)]
+enum FollowUp {
+    Inactive,
+    Waiting(Instant),
+    Quiet,
+}
+
+pub struct Store {
+    dir: File,
+    _lock: File,
+    root: PathBuf,
+    identity: String,
+    codec: Codec,
+    follow_up: Cell<FollowUp>,
+    last: Cell<Option<[u8; 32]>>,
+}
+
+impl Store {
+    pub fn open(path: &Path, globals: &Py, clear: bool, trusted: bool) -> io::Result<(Self, String)> {
+        let identity = path.file_name().and_then(|s| s.to_str()).filter(|s|
+            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(invalid)?.to_owned();
+        if !path.is_absolute() { return Err(invalid()); }
+        let dir = OpenOptions::new().read(true).custom_flags(FLAGS | DIRECTORY).open(path)?;
+        private(&dir, true)?;
+        let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let lock = OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(FLAGS)
+            .open(root.join("writer"))?;
+        private(&lock, false)?;
+        // F_TLOCK from offset zero. Record locks do not pass to forked children.
+        let until = Instant::now() + Duration::from_secs(2);
+        while unsafe { lockf(lock.as_raw_fd(), 2, 0) } != 0 {
+            let error = crate::raw::errno();
+            if !matches!(error.raw_os_error(), Some(4 | 11 | 13)) || Instant::now() >= until {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let store = Self { dir, _lock: lock, root, identity, codec: Codec::new(globals, trusted)?,
+            follow_up: Cell::new(FollowUp::Inactive), last: Cell::new(None) };
+        let warning = if store.codec.unavailable() {
+            "The requested dill package is unavailable or incompatible. Only ordinary Python data can be saved."
+        } else { "" };
+        let published = store.root.join(PUBLISHED);
+        if clear {
+            if plain(&published)? { fs::remove_file(published)?; }
+            store.dir.sync_all()?;
+            return Ok((store, warning.to_owned()));
+        }
+        let message = match store.restore(&published, globals) {
+            Ok(message) => message,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData =>
+                String::from("Variable checkpoint is damaged or incompatible. Started with an empty Python namespace."),
+            Err(error) => return Err(error),
+        };
+        let message = if warning.is_empty() { message } else { format!("{} {}", warning, message) };
+        Ok((store, message))
+    }
+
+    fn restore(&self, path: &Path, globals: &Py) -> io::Result<String> {
+        if !plain(path)? { return Ok(String::new()); }
+        let file = OpenOptions::new().read(true).custom_flags(FLAGS).open(path)?;
+        private(&file, false)?;
+        let meta = file.metadata()?;
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "corrupt variables");
+        if meta.len() > MAX_TOTAL_BYTES as u64 { return Err(bad()); }
+        let mut source = BufReader::new(file);
+        let mut read = |dst: &mut [u8]| source.read_exact(dst).map_err(|_| bad());
+        let mut magic = [0; 8];
+        read(&mut magic)?;
+        if magic != *MAGIC { return Err(bad()); }
+        let mut chain = sum(self.identity.as_bytes());
+        let mut decoded = self.codec.restore(PAYLOAD, MAX_VALUE_BYTES);
+        let mut omissions = String::new();
+        let mut count = 0;
+        let mut total = MAGIC.len();
+        loop {
+            let mut head = [0; 7];
+            read(&mut head)?;
+            total += head.len();
+            if head == [0; 7] { break; }
+            count += 1;
+            let length = u16::from_be_bytes([head[1], head[2]]) as usize;
+            let size = u32::from_be_bytes([head[3], head[4], head[5], head[6]]) as usize;
+            if count > MAX_NAMES || length == 0 || length > 256 || size > MAX_VALUE_BYTES ||
+                (head[0] == 2 && size > 64) || !matches!(head[0], 1 | 2) { return Err(bad()); }
+            total += length + size;
+            if total > meta.len() as usize { return Err(bad()); }
+            let mut name = vec![0; length];
+            read(&mut name)?;
+            let mut data = vec![0; size];
+            read(&mut data)?;
+            chain = extend(&chain, &head, &name, &data);
+            let name = std::str::from_utf8(&name).map_err(|_| bad())?;
+            if head[0] == 1 {
+                decoded.push(name, &data).map_err(|_| bad())?;
+            } else {
+                decoded.omitted(name).map_err(|_| bad())?;
+                let reason = std::str::from_utf8(&data).map_err(|_| bad())?;
+                if !reason.bytes().all(|c| c.is_ascii_lowercase() || c == b'-') ||
+                    name.chars().any(char::is_control) { return Err(bad()); }
+                if omissions.len() < 8192 { omissions.push_str(&format!(" {} ({}).", name, reason)); }
+            }
+        }
+        let mut expected = [0; 32];
+        read(&mut expected)?;
+        if expected != chain || total + expected.len() != meta.len() as usize { return Err(bad()); }
+        let current = fs::symlink_metadata(path)?;
+        if (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()) !=
+           (current.dev(), current.ino(), current.len(), current.mtime(), current.mtime_nsec()) {
+            return Err(bad());
+        }
+        let mut skipped = Vec::new();
+        let restored = decoded.apply(globals, &mut skipped)?;
+        for row in skipped {
+            if omissions.len() < 8192 { omissions.push_str(&format!(" {} ({}).", row.name, row.reason)); }
+        }
+        self.last.set(Some(chain));
+        if omissions.is_empty() { return Ok(String::new()); }
+        Ok(format!("Restored {} Python variable{}. Skipped{}", restored,
+                   if restored == 1 { "" } else { "s" }, omissions))
+    }
+
+    fn write(&self, globals: &Py, quiet: bool) -> io::Result<()> {
+        let path = self.root.join("writing.tmp");
+        if plain(&path)? { fs::remove_file(&path)?; }
+        let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let mut writer = BufWriter::new(file);
+        let result = (|| -> io::Result<()> {
+            writer.write_all(MAGIC)?;
+            let mut chain = sum(self.identity.as_bytes());
+            let mut bytes = MAGIC.len() + 7 + chain.len();
+            let mut put = |kind: u8, name: &str, data: &[u8]| -> io::Result<()> {
+                bytes += 7 + name.len() + data.len();
+                if bytes > MAX_TOTAL_BYTES || name.len() > 256 || data.len() > MAX_VALUE_BYTES { return Err(invalid()); }
+                let mut header = [0u8; 7];
+                header[0] = kind;
+                header[1..3].copy_from_slice(&(name.len() as u16).to_be_bytes());
+                header[3..].copy_from_slice(&(data.len() as u32).to_be_bytes());
+                chain = extend(&chain, &header, name.as_bytes(), data);
+                writer.write_all(&header)?;
+                writer.write_all(name.as_bytes())?;
+                writer.write_all(data)
+            };
+            let omitted = self.codec.save(globals, PAYLOAD, MAX_VALUE_BYTES, |name, data| put(1, name, data))?;
+            for row in &omitted { put(2, &row.name, row.reason.as_bytes())?; }
+            let current = self.root.join(PUBLISHED);
+            if plain(&current)? && quiet && self.last.get() == Some(chain) {
+                return fs::remove_file(&path);
+            }
+            writer.write_all(&[0; 7])?;
+            writer.write_all(&chain)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            fs::rename(&path, current)?;
+            self.dir.sync_all()?;
+            self.last.set(Some(chain));
+            Ok(())
+        })();
+        if result.is_err() { let _ = fs::remove_file(path); }
+        result
+    }
+
+    pub fn stage(&self, globals: &Py) -> io::Result<()> {
+        self.write(globals, false)?;
+        self.follow_up.set(FollowUp::Waiting(Instant::now() + DELAY));
+        Ok(())
+    }
+
+    pub fn disarm(&self) { self.follow_up.set(FollowUp::Inactive); }
+
+    pub fn publish(&self, globals: &Py, shutdown: bool) -> io::Result<()> {
+        // Only a successful cell arms the final save. A read-only open
+        // must preserve the original file even after a partial restore.
+        match self.follow_up.get() {
+            FollowUp::Inactive => return Ok(()),
+            FollowUp::Waiting(due) if !shutdown && Instant::now() < due => return Ok(()),
+            FollowUp::Quiet if !shutdown => return Ok(()),
+            _ => {}
+        }
+        self.write(globals, true)?;
+        self.follow_up.set(FollowUp::Quiet);
+        Ok(())
+    }
+}
