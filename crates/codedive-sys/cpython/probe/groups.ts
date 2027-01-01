@@ -642,6 +642,10 @@ try {
   }
   assert(report, "parent context stayed busy");
   const lines = report.body?.split("\n") ?? [];
+  const peakLine = lines.find(line => /^Child collection peak acquisition \(us\)  \d+$/.test(line));
+  assert(peakLine, "missing collection acquisition timing");
+  const peakAcquireUs = Number(peakLine.split("  ")[1]);
+  assert(Number.isSafeInteger(peakAcquireUs) && peakAcquireUs > 0);
   for (const line of ["Total tokens  " + parentTokens, "Child tasks  10", "Child tokens reported  " + childTokens,
     "Child tasks with incomplete usage  0", "Child tasks pending  0"]) assert(lines.includes(line), "parent usage report: " + line);
   peer.close();
@@ -706,7 +710,7 @@ try {
     ...(pagedCollect ? { pagedCollect, contextBusyMs } : {}), largeResults, posts,
     handles: handles.length, childRequests: started.length, peak,
     overflow: started.slice(8), directNotices: noticed.size, childTokens, parentTokens, cancelledChildPosts,
-    snapshotMs: snap.ms, waitAnyMs: any.ms, timeoutMs: timed.ms, cleanup: "reaped" }));
+    peakAcquireUs, snapshotMs: snap.ms, waitAnyMs: any.ms, timeoutMs: timed.ms, cleanup: "reaped" }));
 } finally {
   closing = true;
   dropAbandonedReply.resolve();

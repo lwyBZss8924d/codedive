@@ -55,6 +55,10 @@ fn decode(line: &str) -> Option<Session> {
 
 fn read(root: &Path) -> io::Result<(Vec<Session>, u32)> {
     let data = fs::read_to_string(root.join("tree"))?;
+    decode_tree(&data)
+}
+
+fn decode_tree(data: &str) -> io::Result<(Vec<Session>, u32)> {
     let (header, body) = data.split_once('\n').ok_or_else(invalid)?;
     let mut fields = header.split_whitespace();
     if fields.next() != Some("subagents.v1") { return Err(invalid()); }
@@ -138,19 +142,39 @@ impl Store {
         }
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 { return Err(invalid()); }
-        let lock = File::open(path)?;
-        lock.try_lock().map_err(lock_error)?;
-        let store = Self { root: fs::canonicalize(path)?, lock };
-        let (rows, depth) = match read(&store.root) {
+        let root = fs::canonicalize(path)?;
+        let acquire = || -> io::Result<File> {
+            let file = File::open(&root)?;
+            file.try_lock().map_err(lock_error)?;
+            let locked = file.metadata()?;
+            if (meta.dev(), meta.ino()) != (locked.dev(), locked.ino()) { return Err(invalid()); }
+            Ok(file)
+        };
+        let mut lock = acquire()?;
+        let file = root.join("tree");
+        let data = match fs::read_to_string(&file) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
+                let store = Self { root, lock };
                 let initial = vec![Session::root()];
                 store.publish(&initial, DEFAULT_DEPTH)?;
                 store.sync()?;
-                (initial, DEFAULT_DEPTH)
+                return Ok((store, initial, DEFAULT_DEPTH));
             }
             other => other?,
         };
-        Ok((store, rows, depth))
+        // Parsing and checking the canonical spelling of every saved answer
+        // can dominate the lease. Only speculate on a private copy. No pool
+        // action or permit may run until the locked bytes match again.
+        let (rows, depth) = if data.len() > 256 * 1024 {
+            drop(lock);
+            let decoded = decode_tree(&data)?;
+            lock = acquire()?;
+            let current = fs::read_to_string(file)?;
+            if current == data { decoded } else { decode_tree(&current)? }
+        } else {
+            decode_tree(&data)?
+        };
+        Ok((Self { root, lock }, rows, depth))
     }
 
     pub fn write_task(&self, id: usize, text: &str) -> io::Result<()> {
