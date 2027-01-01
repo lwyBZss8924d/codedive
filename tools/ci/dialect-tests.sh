@@ -113,6 +113,7 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         cli_core render_core compact json message session tui
         cli_core session_core compact files http json message session tui
         cli_core state_core json session tui
+        cli_core ui_core tui
     fi
     if [[ $unit == cli ]]; then
         if [[ $(uname -sm) == "Linux x86_64" ]]; then

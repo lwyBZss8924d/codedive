@@ -1,0 +1,366 @@
+//! Decisions at the chat poll boundary. A snapshot contains observations
+//! from one poll. Read it again after any operation that can start a turn.
+
+use crate::{Admission, AfterTools, AnswerIssue, CancelAction, PromptGate};
+
+/// `cell` tracks the foreground cell. A detached result reserves a queue
+/// slot independently and does not keep the foreground busy.
+#[derive(Clone, Copy)]
+pub struct Activity {
+    pub side_write: bool,
+    pub feed: bool,
+    pub checkpoint: bool,
+    pub saving: bool,
+    pub batch: bool,
+    pub shell: bool,
+    pub cell: bool,
+}
+
+/// Cell control messages must still reach a running cell. Only another
+/// foreground owner or a closing session can block that dispatch.
+#[total]
+pub fn cell_busy(a: Activity, closing: bool) -> bool
+    ensures busy { (result ≡ true) ↔ ((closing ≡ true) ⊎ (a.side_write ≡ true) ⊎ (a.feed ≡ true) ⊎ (a.checkpoint ≡ true) ⊎ (a.saving ≡ true) ⊎ (a.batch ≡ true) ⊎ (a.shell ≡ true)) }
+{
+    closing | a.side_write | a.feed | a.checkpoint | a.saving | a.batch | a.shell
+}
+
+#[total]
+pub fn idle(a: Activity) -> bool
+    ensures free { (result ≡ true) ↔ ((a.side_write ≡ false) × (a.feed ≡ false) × (a.checkpoint ≡ false) × (a.saving ≡ false) × (a.batch ≡ false) × (a.shell ≡ false) × (a.cell ≡ false)) }
+{
+    !cell_busy(a, false) & !a.cell
+}
+
+/// Visible wire state intentionally omits side writes and direct cell
+/// control. The active cell has its own snapshot field.
+#[total]
+pub fn snapshot_state(a: Activity, summary: bool, cancelled: bool) -> &'static str
+    ensures compacting { summary ≡ true → result.now ≡ [ 99, 111, 109, 112, 97, 99, 116, 105, 110, 103 ] }
+    ensures saving { summary ≡ false → ((a.saving ≡ true) ⊎ (a.checkpoint ≡ true)) → result.now ≡ [ 115, 97, 118, 105, 110, 103 ] }
+    ensures stopping { summary ≡ false → a.saving ≡ false → a.checkpoint ≡ false → a.shell ≡ true → cancelled ≡ true → result.now ≡ [ 115, 116, 111, 112, 112, 105, 110, 103 ] }
+    ensures running { summary ≡ false → a.saving ≡ false → a.checkpoint ≡ false → ((a.shell ≡ false) ⊎ (cancelled ≡ false)) → ((a.feed ≡ true) ⊎ (a.batch ≡ true) ⊎ (a.shell ≡ true)) → result.now ≡ [ 114, 117, 110, 110, 105, 110, 103 ] }
+    ensures idle { summary ≡ false → a.saving ≡ false → a.checkpoint ≡ false → a.shell ≡ false → a.feed ≡ false → a.batch ≡ false → result.now ≡ [ 105, 100, 108, 101 ] }
+{
+    if summary { "compacting" }
+    else if a.saving | a.checkpoint { "saving" }
+    else if a.shell & cancelled { "stopping" }
+    else if a.feed | a.batch | a.shell { "running" }
+    else { "idle" }
+}
+
+/// A shutdown request also checks the waiting queue. Management can use
+/// this result separately to decide whether a worker can be stopped.
+#[total]
+pub fn quiescent(idle: bool, background: bool, sides_idle: bool) -> bool
+    ensures quiet { (result ≡ true) ↔ ((idle ≡ true) × (background ≡ false) × (sides_idle ≡ true)) }
+{
+    idle & !background & sides_idle
+}
+
+/// Job and child notifications compete for the next turn. User work and a
+/// previously promised cell completion take precedence over both.
+#[total]
+pub fn notice_ready(idle: bool, parked: bool, closing: bool, queued: usize, background: bool) -> bool
+    ensures ready { (result ≡ true) ↔ ((idle ≡ true) × (parked ≡ false) × (closing ≡ false) × (queued ≡ 0) × (background ≡ false)) }
+{
+    idle & !parked & !closing & (queued == 0) & !background
+}
+
+/// Used only after neither a writer retry nor a batch deadline supplied
+/// the next wake time. A parked queue alone must never spin the poller.
+#[total]
+pub fn wake_now(
+    saving: bool, checkpoint: bool, idle: bool, dirty: bool, parked: bool,
+    queued: usize, batch_ready: bool,
+) -> bool
+    ensures wake { (result ≡ true) ↔ ((saving ≡ true) ⊎ (checkpoint ≡ true) ⊎ (batch_ready ≡ true) ⊎ ((idle ≡ true) × ((dirty ≡ true) ⊎ ((parked ≡ false) × (0 < queued))))) }
+{
+    saving | checkpoint | (idle & (dirty | (!parked & (queued != 0)))) | batch_ready
+}
+
+#[total]
+pub fn save_side(writing: bool, dirty: bool, idle: bool) -> bool
+    ensures save { (result ≡ true) ↔ ((writing ≡ true) ⊎ ((dirty ≡ true) × (idle ≡ true))) }
+{
+    writing | (dirty & idle)
+}
+
+/// A due retry clears the previous warning even if the queue was emptied
+/// during the delay. Only the second flag allows draining waiting tickets.
+#[total]
+pub fn advance(idle: bool, parked: bool, queued: usize, retry: bool) -> (bool, bool)
+    ensures clear { (result.0 ≡ true) ↔ ((idle ≡ true) × (retry ≡ true)) }
+    ensures drain { (result.1 ≡ true) ↔ ((idle ≡ true) × (parked ≡ false) × (0 < queued)) }
+{
+    (idle & retry, idle & !parked & (queued != 0))
+}
+
+/// After a failed begin, restore the entire group first. Only ENOSPC,
+/// EROFS and EDQUOT schedule a retry. Other failures park the group.
+#[total]
+pub fn retry_storage(error: Option<i32>) -> bool
+    ensures transient { (result ≡ true) ↔ ((error ≡ Some (pos 28)) ⊎ (error ≡ Some (pos 30)) ⊎ (error ≡ Some (pos 122))) }
+{
+    match error {
+        Some(code) => (code == 28) | (code == 30) | (code == 122),
+        None => false,
+    }
+}
+
+/// A request with requireBusy can decline quietly before the busy error
+/// for a caller that also disallowed queuing.
+#[total]
+pub fn prompt_gate(
+    require_busy: bool, queue: bool, idle: bool, parked: bool, queued: usize,
+) -> PromptGate
+    ensures decline { (result ≡ types.DeclineBusyOnly) ↔ ((require_busy ≡ true) × ((idle ≡ true) ⊎ (parked ≡ true))) }
+    ensures refuse { ((require_busy ≡ false) ⊎ ((idle ≡ false) × (parked ≡ false))) → queue ≡ false → ((idle ≡ false) ⊎ (0 < queued)) → result ≡ types.RefuseBusy }
+    ensures admit { ((require_busy ≡ false) ⊎ ((idle ≡ false) × (parked ≡ false))) → ((queue ≡ true) ⊎ ((idle ≡ true) × (queued ≡ 0))) → result ≡ types.AdmitPrompt }
+{
+    if require_busy & (idle | parked) { PromptGate::DeclineBusyOnly }
+    else if !queue & (!idle | (queued != 0)) { PromptGate::RefuseBusy }
+    else { PromptGate::AdmitPrompt }
+}
+
+/// Validate the prompt before calling this. Reserve a detached cell's
+/// ticket before testing turn exhaustion, including on the immediate path.
+#[total]
+pub fn admit(queued: usize, background: bool, next: u64, idle: bool) -> Admission
+    ensures capacity { (result ≡ types.QueueFull) ↔ ((32 ≤ queued) ⊎ ((background ≡ true) × (31 ≤ queued))) }
+    ensures exhausted { queued < 32 → ((background ≡ false) ⊎ (queued < 31)) → next ≡ 18446744073709551615 → result ≡ types.TurnExhausted }
+    ensures begin { (result ≡ types.BeginTurn) ↔ ((idle ≡ true) × (queued ≡ 0) × (next < 18446744073709551615)) }
+    ensures wait { queued < 32 → ((background ≡ false) ⊎ (queued < 31)) → next < 18446744073709551615 → ((idle ≡ false) ⊎ (0 < queued)) → result ≡ types.EnqueueTurn }
+{
+    let capacity = if background { 31 } else { 32 };
+    if queued >= capacity { Admission::QueueFull }
+    else if next == u64::MAX { Admission::TurnExhausted }
+    else if idle & (queued == 0) { Admission::BeginTurn }
+    else { Admission::EnqueueTurn }
+}
+
+/// Returns the new parked bit, whether a layout write is required and
+/// whether a successful write should clear the current warning.
+#[total]
+pub fn park(previous: bool, requested: bool, queued: usize, idle: bool) -> (bool, bool, bool)
+    ensures retained { (result.0 ≡ true) ↔ ((requested ≡ true) × (0 < queued)) }
+    ensures write { (result.1 ≡ true) ↔ (previous ≢ result.0) }
+    ensures clear { (result.2 ≡ true) ↔ ((previous ≡ true) × (result.0 ≡ false) × (idle ≡ true)) }
+{
+    let parked = requested & (queued != 0);
+    let changed = previous != parked;
+    (parked, changed, changed & !parked & idle)
+}
+
+/// Both lanes are contiguous. The first follow-up is the only index at
+/// which moving up crosses lanes. The same edge blocks a downward move.
+#[total]
+pub fn move_to(at: usize, down: bool, steering: usize, queued: usize) -> Option<usize>
+    ensures missing { queued ≤ at → result ≡ None }
+    ensures start { down ≡ false → ((at ≡ 0) ⊎ (at ≡ steering)) → result ≡ None }
+    ensures end { down ≡ true → ((queued ≤ at + 1) ⊎ (at + 1 ≡ steering)) → result ≡ None }
+    ensures up { down ≡ false → at < queued → 0 < at → (at ≢ steering) → result ≡ Some (at - 1) }
+    ensures down { down ≡ true → at + 1 < queued → (at + 1 ≢ steering) → result ≡ Some (at + 1) }
+{
+    if at >= queued { return None; }
+    if down {
+        let other = at + 1;
+        if (other == queued) | (other == steering) { None } else { Some(other) }
+    } else if (at == 0) | (at == steering) {
+        None
+    } else {
+        Some(at - 1)
+    }
+}
+
+/// `queued` means an explicit cancel found its own waiting ticket. That
+/// lookup wins before any active group identity or worker is considered.
+#[total]
+pub fn cancel(
+    queued: bool, id: u64, current: u64, grouped: bool, a: Activity,
+    shell_finished: bool, summary: bool,
+) -> CancelAction
+    ensures ticket { queued ≡ true → result ≡ types.RemoveQueued }
+    ensures stale { queued ≡ false → (id ≢ current) → grouped ≡ false → result ≡ types.NoTarget }
+    ensures empty { queued ≡ false → a.shell ≡ false → a.feed ≡ false → a.batch ≡ false → a.cell ≡ false → result ≡ types.NoTarget }
+    ensures exited { queued ≡ false → ((id ≡ current) ⊎ (grouped ≡ true)) → a.shell ≡ true → shell_finished ≡ true → result ≡ types.AlreadyExited }
+    ensures shell { queued ≡ false → ((id ≡ current) ⊎ (grouped ≡ true)) → a.shell ≡ true → shell_finished ≡ false → result ≡ types.StopShell }
+    ensures summary { queued ≡ false → ((id ≡ current) ⊎ (grouped ≡ true)) → a.shell ≡ false → a.feed ≡ true → summary ≡ true → result ≡ types.StopSummary }
+    ensures feed { queued ≡ false → ((id ≡ current) ⊎ (grouped ≡ true)) → a.shell ≡ false → a.feed ≡ true → summary ≡ false → result ≡ types.StopFeed }
+    ensures batch { queued ≡ false → ((id ≡ current) ⊎ (grouped ≡ true)) → a.shell ≡ false → a.feed ≡ false → a.batch ≡ true → result ≡ types.StopBatch }
+    ensures cell { queued ≡ false → ((id ≡ current) ⊎ (grouped ≡ true)) → a.shell ≡ false → a.feed ≡ false → a.batch ≡ false → a.cell ≡ true → result ≡ types.StopCell }
+{
+    if queued { return CancelAction::RemoveQueued; }
+    if (id != current) & !grouped { return CancelAction::NoTarget; }
+    if a.shell {
+        if shell_finished { CancelAction::AlreadyExited } else { CancelAction::StopShell }
+    } else if a.feed {
+        if summary { CancelAction::StopSummary } else { CancelAction::StopFeed }
+    } else if a.batch {
+        CancelAction::StopBatch
+    } else if a.cell {
+        CancelAction::StopCell
+    } else {
+        CancelAction::NoTarget
+    }
+}
+
+/// A completed detached cell consumes its own reserved ticket. It does
+/// not need to leave another slot free for a second background operation.
+#[total]
+pub fn cell_notice(queued: usize, next: u64) -> bool
+    ensures ticket { (result ≡ true) ↔ ((queued < 32) × (next < 18446744073709551615)) }
+{
+    (queued < 32) & (next != u64::MAX)
+}
+
+/// Run after settling all complete frames. The first flag consumes the
+/// deadline even if no cell remains. The second permits a detach attempt.
+/// An expired, running cell without room must be interrupted by the caller.
+#[total]
+pub fn cell_timeout(
+    cancelled: bool, expired: bool, running: bool, background: bool, queued: usize,
+) -> (bool, bool)
+    ensures consume { (result.0 ≡ true) ↔ ((cancelled ≡ false) × (expired ≡ true)) }
+    ensures attempt { (result.1 ≡ true) ↔ ((result.0 ≡ true) × (running ≡ true) × (background ≡ false) × (queued < 32)) }
+{
+    let consume = !cancelled & expired;
+    let available = !background & (queued < 32);
+    (consume, consume & running & available)
+}
+
+/// Only after all tool results are durable may a steering turn replace
+/// the normal provider continuation, even at the request limit.
+#[total]
+pub fn after_tools(
+    cancelled: bool, parked: bool, steering: bool, rounds: usize, requests: usize,
+) -> AfterTools
+    ensures aborted { cancelled ≡ true → result ≡ types.SaveCancellation }
+    ensures steer { cancelled ≡ false → parked ≡ false → steering ≡ true → result ≡ types.TakeSteering }
+    ensures spent { cancelled ≡ false → ((parked ≡ true) ⊎ (steering ≡ false)) → requests ≤ rounds → result ≡ types.RequestExhausted }
+    ensures resume { cancelled ≡ false → ((parked ≡ true) ⊎ (steering ≡ false)) → rounds < requests → result ≡ types.ContinueProvider }
+{
+    if cancelled { AfterTools::SaveCancellation }
+    else if !parked & steering { AfterTools::TakeSteering }
+    else if rounds >= requests { AfterTools::RequestExhausted }
+    else { AfterTools::ContinueProvider }
+}
+
+#[total]
+pub fn recover_overflow(overflow: bool, text: &str, thinking: &str, recovered: bool) -> bool
+    ensures retry { (result ≡ true) ↔ ((overflow ≡ true) × (length text.now ≡ 0) × (length thinking.now ≡ 0) × (recovered ≡ false)) }
+{
+    overflow & text.is_empty() & thinking.is_empty() & !recovered
+}
+
+/// Zero total is authoritative. Combine the two components only when
+/// total is absent and the exact sum fits the wire counter.
+#[total]
+pub fn tokens(total: Option<u64>, prompt: Option<u64>, completion: Option<u64>) -> Option<u64>
+    ensures reported { (n : ℕ) → total ≡ Some n → result ≡ Some n }
+    ensures prompt { total ≡ None → prompt ≡ None → result ≡ None }
+    ensures completion { total ≡ None → completion ≡ None → result ≡ None }
+    ensures sum { (p : ℕ) → (c : ℕ) → total ≡ None → prompt ≡ Some p → completion ≡ Some c → p + c ≤ 18446744073709551615 → result ≡ Some (p + c) }
+    ensures overflow { (p : ℕ) → (c : ℕ) → total ≡ None → prompt ≡ Some p → completion ≡ Some c → 18446744073709551615 < p + c → result ≡ None }
+{
+    if let Some(n) = total { return Some(n); }
+    let Some(p) = prompt else { return None; };
+    let Some(c) = completion else { return None; };
+    let sum = p as u128 + c as u128;
+    if sum > u64::MAX as u128 { None } else { Some(sum as u64) }
+}
+
+/// Truncation is by byte budget. The caller rounds down to the nearest
+/// UTF-8 boundary before appending any shell output.
+#[total]
+pub fn shell_preview(used: usize, incoming: usize) -> usize
+    ensures full { 262144 ≤ used → result ≡ 0 }
+    ensures entire { used + incoming ≤ 262144 → result ≡ incoming }
+    ensures cut { used < 262144 → 262144 < used + incoming → used + result ≡ 262144 }
+{
+    if used >= 262144 { return 0; }
+    let remaining = 262144 - used;
+    if incoming < remaining { incoming } else { remaining }
+}
+
+/// A streamed secret match latches until the sanitized final answer.
+/// Completion may extend an exact prefix, never a stale preview. The
+/// result carries the retained latch and permission to emit more bytes.
+#[total]
+pub fn preview(matched: bool, complete: bool, contains_key: bool, same_prefix: bool) -> (bool, bool)
+    ensures latched { (result.0 ≡ true) ↔ ((matched ≡ true) ⊎ ((complete ≡ false) × (contains_key ≡ true))) }
+    ensures final { complete ≡ true → result.1 ≡ same_prefix }
+    ensures stream { complete ≡ false → ((result.1 ≡ true) ↔ ((matched ≡ false) × (contains_key ≡ false))) }
+{
+    if complete { (matched, same_prefix) }
+    else if matched | contains_key { (true, false) }
+    else { (false, true) }
+}
+
+/// Exclude any suffix that could still be the start of a credential.
+/// The sanitized final answer is always eligible in full.
+#[total]
+pub fn preview_end(bytes: usize, partial: usize, complete: bool) -> usize
+    ensures final { complete ≡ true → result ≡ bytes }
+    ensures held { complete ≡ false → partial ≤ bytes → result + partial ≡ bytes }
+    ensures invalid { complete ≡ false → bytes < partial → result ≡ 0 }
+{
+    if complete { bytes }
+    else if partial > bytes { 0 }
+    else { bytes - partial }
+}
+
+/// Candidate end before UTF-8 adjustment and queue publication. A very
+/// large offset must not wrap to the start of the stream.
+#[total]
+pub fn chunk_end(sent: usize, end: usize) -> usize
+    ensures last { end ≤ sent + 32768 → result ≡ end }
+    ensures next { sent + 32768 < end → result ≡ sent + 32768 }
+{
+    if sent >= end { return end; }
+    if end - sent <= 32768 { end } else { sent + 32768 }
+}
+
+/// The first call must answer visibly. A continuation after tools can
+/// legitimately end without text unless the provider hit a token limit.
+#[total]
+pub fn answer_issue(
+    calls: bool, error: bool, text: &str, thinking: &str, first: bool, limited: bool,
+) -> AnswerIssue
+    ensures tools { calls ≡ true → result ≡ types.NoIssue }
+    ensures provider { calls ≡ false → error ≡ true → result ≡ types.ProviderError }
+    ensures visible { calls ≡ false → error ≡ false → 0 < length text.now → result ≡ types.NoIssue }
+    ensures limit { calls ≡ false → error ≡ false → length text.now ≡ 0 → limited ≡ true → result ≡ types.TokenLimit }
+    ensures continuation { calls ≡ false → error ≡ false → limited ≡ false → first ≡ false → result ≡ types.NoIssue }
+    ensures thinking { calls ≡ false → error ≡ false → length text.now ≡ 0 → limited ≡ false → first ≡ true → 0 < length thinking.now → result ≡ types.ThinkingOnly }
+    ensures empty { calls ≡ false → error ≡ false → length text.now ≡ 0 → limited ≡ false → first ≡ true → length thinking.now ≡ 0 → result ≡ types.NoVisibleText }
+{
+    if calls { AnswerIssue::NoIssue }
+    else if error { AnswerIssue::ProviderError }
+    else if !text.is_empty() { AnswerIssue::NoIssue }
+    else if limited { AnswerIssue::TokenLimit }
+    else if !first { AnswerIssue::NoIssue }
+    else if !thinking.is_empty() { AnswerIssue::ThinkingOnly }
+    else { AnswerIssue::NoVisibleText }
+}
+
+/// Use the same decision for the final thinking and text fields. Preserve
+/// the exact stream on failure, including any partial answer shown so far.
+#[total]
+pub fn replace_stream(failed: bool, streamed: &str, answer: &str) -> bool
+    ensures replace { (result ≡ true) ↔ ((failed ≡ false) × (streamed.now ≢ answer.now)) }
+{
+    !failed && !streamed.cmp(answer).is_eq()
+}
+
+/// Only automatic summaries belong to a pending turn. Once the checkpoint
+/// is durable, return the event name and whether to resume that turn.
+#[total]
+pub fn saved_summary(manual: bool, success: bool) -> (&'static str, bool)
+    ensures saved { success ≡ true → result.0.now ≡ [ 99, 111, 109, 112, 97, 99, 116, 101, 100 ] }
+    ensures failed { success ≡ false → result.0.now ≡ [ 99, 111, 109, 112, 97, 99, 116, 70, 97, 105, 108, 101, 100 ] }
+    ensures resume { (result.1 ≡ true) ↔ ((manual ≡ false) × (success ≡ true)) }
+{
+    let event = if success { "compacted" } else { "compactFailed" };
+    (event, !manual & success)
+}
