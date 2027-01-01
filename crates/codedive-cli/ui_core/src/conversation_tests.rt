@@ -1,0 +1,311 @@
+use crate::conversation::*;
+use crate::{Admission, AfterTools, AnswerIssue, CancelAction, PromptGate};
+
+fn activity(mask: usize) -> Activity {
+    Activity {
+        side_write: mask & 1 != 0,
+        feed: mask & 2 != 0,
+        checkpoint: mask & 4 != 0,
+        saving: mask & 8 != 0,
+        batch: mask & 16 != 0,
+        shell: mask & 32 != 0,
+        cell: mask & 64 != 0,
+    }
+}
+
+#[test]
+fn visible_state_and_foreground_ownership_are_distinct() {
+    for mask in 0..128 {
+        let a = activity(mask);
+        assert_eq!(idle(a), mask == 0);
+        assert_eq!(cell_busy(a, false), mask & 63 != 0);
+        assert!(cell_busy(a, true));
+        for summary in [false, true] {
+            for cancelled in [false, true] {
+                let expected = if summary { "compacting" }
+                    else if mask & 12 != 0 { "saving" }
+                    else if cancelled && mask & 32 != 0 { "stopping" }
+                    else if mask & 50 != 0 { "running" }
+                    else { "idle" };
+                assert_eq!(snapshot_state(a, summary, cancelled), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn child_and_job_delivery_wait_for_user_work() {
+    for mask in 0..32 {
+        let idle = mask & 1 == 0;
+        let parked = mask & 2 != 0;
+        let closing = mask & 4 != 0;
+        let queued = mask & 8;
+        let background = mask & 16 != 0;
+        assert_eq!(notice_ready(idle, parked, closing, queued, background), mask == 0);
+        for sides_idle in [false, true] {
+            assert_eq!(quiescent(idle, background, sides_idle), sides_idle && mask & 17 == 0);
+        }
+    }
+}
+
+#[test]
+fn polling_wakes_for_durability_and_active_batches() {
+    for mask in 0..128 {
+        let saving = mask & 1 != 0;
+        let checkpoint = mask & 2 != 0;
+        let idle = mask & 4 != 0;
+        let dirty = mask & 8 != 0;
+        let parked = mask & 16 != 0;
+        let queued = mask & 32;
+        let batch = mask & 64 != 0;
+        let next = saving || checkpoint || (idle && (dirty || (!parked && queued != 0))) || batch;
+        assert_eq!(wake_now(saving, checkpoint, idle, dirty, parked, queued, batch), next);
+        for writing in [false, true] {
+            assert_eq!(save_side(writing, dirty, idle), writing || (dirty && idle));
+        }
+        for retry in [false, true] {
+            let attempt = idle && ((!parked && queued != 0) || retry);
+            assert_eq!(advance(idle, parked, queued, retry), (attempt && retry, attempt && !parked && queued != 0));
+        }
+    }
+}
+
+#[test]
+fn disk_errors_retry_other_begin_failures_park() {
+    assert!(!retry_storage(None));
+    for code in -128..=128 {
+        assert_eq!(retry_storage(Some(code)), matches!(code, 28 | 30 | 122));
+    }
+    assert!(!retry_storage(Some(i32::MAX)));
+    assert!(!retry_storage(Some(i32::MIN)));
+}
+
+#[test]
+fn require_busy_is_checked_before_queue_if_busy() {
+    for mask in 0..32 {
+        let required = mask & 1 != 0;
+        let queue = mask & 2 != 0;
+        let idle = mask & 4 != 0;
+        let parked = mask & 8 != 0;
+        let queued = mask & 16;
+        let expected = match (required, idle || parked, queue, idle && queued == 0) {
+            (true, true, _, _) => PromptGate::DeclineBusyOnly,
+            (_, _, false, false) => PromptGate::RefuseBusy,
+            _ => PromptGate::AdmitPrompt,
+        };
+        assert_eq!(prompt_gate(required, queue, idle, parked, queued), expected);
+    }
+}
+
+#[test]
+fn promised_cell_can_take_the_last_slot_without_overwriting_a_prompt() {
+    for queued in 0..=33 {
+        for next in [0, 1, u64::MAX - 1, u64::MAX] {
+            assert_eq!(cell_notice(queued, next), queued < 32 && next != u64::MAX);
+            for background in [false, true] {
+                for idle in [false, true] {
+                    let expected = if queued + usize::from(background) >= 32 { Admission::QueueFull }
+                        else if next == u64::MAX { Admission::TurnExhausted }
+                        else if idle && queued == 0 { Admission::BeginTurn }
+                        else { Admission::EnqueueTurn };
+                    assert_eq!(admit(queued, background, next, idle), expected);
+                }
+            }
+        }
+    }
+    assert_eq!(admit(usize::MAX, true, 1, false), Admission::QueueFull);
+    assert!(!cell_notice(usize::MAX, 1));
+}
+
+#[test]
+fn resume_only_clears_a_warning_after_a_layout_change_while_idle() {
+    for mask in 0..16 {
+        let previous = mask & 1 != 0;
+        let requested = mask & 2 != 0;
+        let queued = mask & 4;
+        let idle = mask & 8 != 0;
+        let parked = requested && queued != 0;
+        let changed = previous != parked;
+        assert_eq!(park(previous, requested, queued, idle), (parked, changed, changed && !parked && idle));
+    }
+}
+
+#[test]
+fn moves_preserve_lane_and_reject_both_outer_edges() {
+    for queued in 0usize..=32 {
+        for steering in 0..=queued {
+            let lanes: Vec<_> = (0..queued).map(|i| i < steering).collect();
+            for at in 0..=queued {
+                for down in [false, true] {
+                    let other = if down { Some(at + 1) } else { at.checked_sub(1) };
+                    let expected = other.filter(|&i| at < queued && lanes.get(i) == lanes.get(at));
+                    assert_eq!(move_to(at, down, steering, queued), expected);
+                }
+            }
+        }
+    }
+    assert_eq!(move_to(usize::MAX, true, 0, usize::MAX), None);
+    assert_eq!(move_to(usize::MAX - 1, true, 0, usize::MAX), None);
+}
+
+#[test]
+fn cancellation_targets_only_the_selected_ticket_or_active_group() {
+    use CancelAction::*;
+    for mask in 0..4096 {
+        let a = activity(mask);
+        let queued = mask & 128 != 0;
+        let grouped = mask & 256 != 0;
+        let id = if mask & 512 == 0 { 17 } else { 91 };
+        let finished = mask & 1024 != 0;
+        let summary = mask & 2048 != 0;
+        let expected = match (queued, id == 17 || grouped, a.shell, a.feed, a.batch, a.cell) {
+            (true, _, _, _, _, _) => RemoveQueued,
+            (_, false, _, _, _, _) => NoTarget,
+            (_, _, true, _, _, _) if finished => AlreadyExited,
+            (_, _, true, _, _, _) => StopShell,
+            (_, _, _, true, _, _) if summary => StopSummary,
+            (_, _, _, true, _, _) => StopFeed,
+            (_, _, _, _, true, _) => StopBatch,
+            (_, _, _, _, _, true) => StopCell,
+            _ => NoTarget,
+        };
+        assert_eq!(cancel(queued, id, 17, grouped, a, finished, summary), expected);
+    }
+}
+
+#[test]
+fn timeout_consumes_the_deadline_once_even_if_the_cell_just_finished() {
+    for mask in 0..16 {
+        let cancelled = mask & 1 != 0;
+        let expired = mask & 2 != 0;
+        let running = mask & 4 != 0;
+        let background = mask & 8 != 0;
+        for queued in [0, 1, 31, 32, 33, usize::MAX] {
+            let expected = if cancelled || !expired { (false, false) }
+                else if !running || background || queued >= 32 { (true, false) }
+                else { (true, true) };
+            assert_eq!(cell_timeout(cancelled, expired, running, background, queued), expected);
+        }
+    }
+}
+
+#[test]
+fn tool_completion_checks_cancellation_then_steering_then_budget() {
+    for mask in 0..8 {
+        let cancelled = mask & 1 != 0;
+        let parked = mask & 2 != 0;
+        let steering = mask & 4 != 0;
+        for rounds in [0, 1, 2, usize::MAX] {
+            for requests in [0, 1, 2, usize::MAX] {
+                let expected = match (cancelled, !parked && steering, rounds < requests) {
+                    (true, _, _) => AfterTools::SaveCancellation,
+                    (_, true, _) => AfterTools::TakeSteering,
+                    (_, _, false) => AfterTools::RequestExhausted,
+                    _ => AfterTools::ContinueProvider,
+                };
+                assert_eq!(after_tools(cancelled, parked, steering, rounds, requests), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_silent_first_overflow_can_start_recovery() {
+    for mask in 0..16 {
+        let overflow = mask & 1 != 0;
+        let text = if mask & 2 == 0 { "" } else { " " };
+        let thinking = if mask & 4 == 0 { "" } else { "x" };
+        let recovered = mask & 8 != 0;
+        assert_eq!(recover_overflow(overflow, text, thinking, recovered), mask == 1);
+    }
+    assert_eq!(saved_summary(true, true), ("compacted", false));
+    assert_eq!(saved_summary(true, false), ("compactFailed", false));
+    assert_eq!(saved_summary(false, true), ("compacted", true));
+    assert_eq!(saved_summary(false, false), ("compactFailed", false));
+}
+
+#[test]
+fn token_total_takes_precedence_over_missing_or_overflowing_components() {
+    let counters = [None, Some(0_u64), Some(1), Some(2), Some(u64::MAX - 1), Some(u64::MAX)];
+    for total in counters {
+        for prompt in counters {
+            for completion in counters {
+                let expected = total.or_else(|| prompt?.checked_add(completion?));
+                assert_eq!(tokens(total, prompt, completion), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_budget_and_transfer_chunks_hold_at_boundaries() {
+    let offsets = [0, 1, 32767, 32768, 32769, 262143, 262144, 262145, usize::MAX - 1, usize::MAX];
+    for a in offsets {
+        for b in offsets {
+            assert_eq!(shell_preview(a, b), (256usize * 1024).saturating_sub(a).min(b));
+            assert_eq!(chunk_end(a, b), b.min(a.saturating_add(32768)));
+            assert_eq!(preview_end(a, b, false), a.saturating_sub(b));
+            assert_eq!(preview_end(a, b, true), a);
+        }
+    }
+}
+
+#[test]
+fn matched_key_stays_hidden_until_a_sanitized_prefix_arrives() {
+    for mask in 0..16 {
+        let matched = mask & 1 != 0;
+        let complete = mask & 2 != 0;
+        let key = mask & 4 != 0;
+        let prefix = mask & 8 != 0;
+        let expected = if complete { (matched, prefix) }
+            else if matched { (true, false) }
+            else { (key, !key) };
+        assert_eq!(preview(matched, complete, key, prefix), expected);
+    }
+    let key = "aab";
+    let mut sent = String::new();
+    let mut matched = false;
+    for text in ["say ", "say a", "say aa", "say aab", "say aab rest"] {
+        let (next, publish) = preview(matched, false, text[sent.len()..].contains(key), true);
+        matched = next;
+        if publish {
+            let partial = (1..key.len()).rev().find(|&i| text.ends_with(&key[..i])).unwrap_or(0);
+            let end = preview_end(text.len(), partial, false);
+            sent.push_str(&text[sent.len()..end]);
+        }
+        assert_eq!(sent, "say ");
+    }
+    assert!(matched);
+    assert!(preview(matched, true, false, "say [redacted] rest".starts_with(&sent)).1);
+    assert!(!preview(matched, true, false, "replacement".starts_with(&sent)).1);
+}
+
+#[test]
+fn final_reply_replaces_only_successful_changed_streams() {
+    for failed in [false, true] {
+        for streamed in ["", "abc", "é", "e\u{301}"] {
+            for answer in ["", "abc", "é", "e\u{301}"] {
+                assert_eq!(replace_stream(failed, streamed, answer), !failed && streamed != answer);
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_answer_diagnostics_respect_tools_and_continuations() {
+    for mask in 0..64 {
+        let calls = mask & 1 != 0;
+        let error = mask & 2 != 0;
+        let text = if mask & 4 == 0 { "" } else { " " };
+        let thinking = if mask & 8 == 0 { "" } else { "reason" };
+        let first = mask & 16 != 0;
+        let limited = mask & 32 != 0;
+        let expected = if !calls && error { AnswerIssue::ProviderError }
+            else if text.is_empty() && !calls && (first || limited) {
+                if limited { AnswerIssue::TokenLimit }
+                else if !thinking.is_empty() { AnswerIssue::ThinkingOnly }
+                else { AnswerIssue::NoVisibleText }
+            } else { AnswerIssue::NoIssue };
+        assert_eq!(answer_issue(calls, error, text, thinking, first, limited), expected);
+    }
+}
