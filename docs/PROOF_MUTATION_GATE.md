@@ -1,6 +1,6 @@
 # Stage-5 proof mutation gate
 
-Wave 3B checks 85 proved functions with two independent changes to each body. The [manifest](../tools/proofs/mutants.v1.json) gives a concrete input and expected results before and after each change. The Rust dialect control runs both witnesses. Stage 5 uses the original Rattle declarations, AnTT specifications and proofs.
+Wave 3B checks 88 proved functions with two independent changes to each body. The [manifest](../tools/proofs/mutants.v1.json) gives a concrete input and expected results before and after each change. The Rust dialect control runs both witnesses. Stage 5 uses the original Rattle declarations, AnTT specifications and proofs.
 
 ## Run offline
 
@@ -34,7 +34,7 @@ Use the obligation printed by the pinned compiler. For example, relaxing the str
 | Family | Mandatory target | Paired functions | Mutants |
 | --- | --- | --- | ---: |
 | K1 | CLI and daemon | resume_verify_admitted, v7_attach_classify, v7_epoch_fenced, daemon_frame_admitted, tool_dispatch_admitted, persistent_counter_valid | 12 |
-| K2 | Session | link, walk, owns, tail_bytes, retain, checkpoint, ticket, rank, parked, revision | 20 |
+| K2 | Session | link, walk, owns, tail_bytes, retain, checkpoint, ticket, rank, parked, revision, typed, record | 24 |
 | K3 | MCP authentication | ipv4, ipv6, bound | 6 |
 | K3 | MCP protocol and registry | reply, method, edit, allowed, admit, server_name, bearer | 14 |
 | K4 | OAuth | needs_refresh, valid_state, grant_expiry, reusable, redirect, header_size | 12 |
@@ -42,14 +42,14 @@ Use the obligation printed by the pinned compiler. For example, relaxing the str
 | K5 | Settings | label, model_api, supported, tier, scope, overlay | 12 |
 | K6 | TLS origin | pin, label | 4 |
 | K6 | Process | record_size, header, fits, stop, env_key | 10 |
-| K6 | Service environment | session_key, user_key, profile_key, tool_key, shell_key, git_key, azure_key, vertex_key, bedrock_key, service_key | 20 |
+| K6 | Service environment | session_key, user_key, profile_key, tool_key, shell_key, git_key, azure_key, vertex_key, bedrock_key, proxy_key, service_key | 22 |
 | K7a | JSON | whitespace, descend, frame, arguments | 8 |
 | K7b | TUI | boundary, clamp, advance, window | 8 |
 | K8 | Ultra swarm | edge, commit, wave_cancelled, fits, fallback, settle, predict | 14 |
 
-These 71 mandatory functions account for 142 mutations. Wave 1's 14 adjacent functions contribute another 28. They cover ACP, RPC, schedule, update, logs, keys, goals and MCP authentication's `callback` and `permit`. The two earlier authentication pairs retain their adjacent classification. The PKCE pair checks alphabet selection only.
+These 74 mandatory functions account for 148 mutations. Wave 1's 14 adjacent functions contribute another 28. They cover ACP, RPC, schedule, update, logs, keys, goals and MCP authentication's `callback` and `permit`. The two earlier authentication pairs retain their adjacent classification. The PKCE pair checks alphabet selection only.
 
-The TLS witnesses check offline refusal of a non-loopback route and the SNI decision for a DNS name. Each of the nine service key groups admits an extra name in one mutant and loses a permitted name in the other. Another pair changes the combined service decision. The unit tests compare all 53 literal names with the bytes in the AnTT specification.
+The TLS witnesses check offline refusal of a non-loopback route and the SNI decision for a DNS name. Each of the ten service key groups admits an extra name in one mutant and loses a permitted name in the other. Another pair changes the combined service decision. The unit tests compare all 61 case-sensitive names, including both spellings of the four proxy variables, with the bytes in the AnTT specification.
 
 The JSON witnesses check the whitespace set, the depth limit, a trailing byte, retention of outer whitespace and the exact `INVALID_JSON` marker and bytes. Dropping byte 255 from a refused input must fail even when the marker is unchanged.
 

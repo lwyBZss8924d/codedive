@@ -26,6 +26,7 @@ bun tools/ci/public.ts "$head_sha"
 bun tools/ci/bitter-lesson.ts "$head_sha"
 bun tools/ci/goal.ts workspace/harness-config/goal-contract.json
 bun test tools/ci
+bun test tools/proofs/mutation-gate.test.ts
 
 for name in c01 c02; do
     dir="bench/$name-scorer"

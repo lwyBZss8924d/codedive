@@ -9,8 +9,8 @@ const p = plan(rows);
 const edge = p.cases[0];
 
 test("each contract has two different single-site edits in one total function", () => {
-  expect(rows.length).toBeGreaterThanOrEqual(85);
-  expect(p.cases.filter(c => c.critical).length).toBeGreaterThanOrEqual(142);
+  expect(rows.length).toBeGreaterThanOrEqual(88);
+  expect(p.cases.filter(c => c.critical).length).toBeGreaterThanOrEqual(148);
   expect(p.cases.filter(c => !c.critical).length).toBe(28);
   for (const family of ["K3", "K4", "K5"]) {
     expect(p.cases.some(c => c.critical && c.family === family && !["valid_state", "needs_refresh"].includes(c.fn))).toBe(true);
@@ -34,16 +34,26 @@ test("CLI, session and TUI cover every total policy function in both directions"
   }
 });
 
-test("every group in the 53-name service allowlist has an extra and a dropped key", () => {
+test("session witnesses distinguish equal lengths from equal words and keep the inclusive record limit", () => {
+  const [guard, state] = p.cases.filter(c => c.fn === "typed");
+  expect(witness(guard, true)).toContain('typed("old", String::from("new"))');
+  expect(witness(guard, true)).toContain('Some("new")');
+  expect(witness(state, false)).toContain('Some("same")');
+  expect(() => mutate(guard.t.source, guard.fn, { ...guard.edit, args: '"old", String::from(call())' })).toThrow("invalid witness");
+  expect(p.cases.filter(c => c.fn === "record").map(c => [c.edit.args, c.edit.before, c.edit.after]))
+    .toEqual([["1048577", "false", "true"], ["1048576", "true", "false"]]);
+});
+
+test("every group in the 61-name service allowlist has an extra and a dropped key", () => {
   const sys = p.targets.find(t => t.target === "codedive_sys_policy")!;
-  const keys = [...sys.source.matchAll(/key\.cmp\("([A-Z_]+)"\)\.is_eq\(\)/g)].map(m => m[1]);
+  const keys = [...sys.source.matchAll(/key\.cmp\("([A-Za-z_]+)"\)\.is_eq\(\)/g)].map(m => m[1]);
   const spec = sys.specs.find(s => s.name === "Lib.antt")!;
   const names = [...spec.text.matchAll(/text_eq key \[ ([\d, ]+) \]/g)]
     .map(m => String.fromCharCode(...m[1].split(", ").map(Number)));
-  expect(new Set(keys).size).toBe(53);
+  expect(new Set(keys).size).toBe(61);
   expect(keys.sort()).toEqual(names.sort());
   const groups = [...sys.source.matchAll(/^fn (\w+_key)\(key: &str\)/gm)].map(m => m[1]);
-  expect(groups.length).toBe(9);
+  expect(groups.length).toBe(10);
   for (const fn of [...groups, "service_key"]) {
     const [guard, state] = p.cases.filter(c => c.t === sys && c.fn === fn);
     expect(keys).not.toContain(JSON.parse(guard.edit.args));
@@ -266,12 +276,21 @@ test("one survivor fails the wave, missing stages and baseline failures invalida
 });
 
 test("the default floor cannot substitute other families or adjacent pairs for a missing policy", () => {
-  const cases = p.cases.map(c => c.fn === "walk" ? { ...c, family: "K1" } : c);
+  const cases = p.cases.map(c => ["walk", "typed", "record"].includes(c.fn) ? { ...c, family: "K1" } : c);
   const r = receipt({ ...p, cases }, evidence);
-  expect(r.critical_killed_by_proof).toBe(142);
+  expect(r.critical_killed_by_proof).toBe(148);
   expect(r.wave_2_passed).toBe(true);
   expect(r.wave_3a_passed).toBe(false);
   expect(exitCode(r, false)).toBe(1);
+});
+
+test("Wave 3B requires the new session and proxy pairs even when the milestone is met", () => {
+  for (const fn of ["typed", "record", "proxy_key"]) {
+    const cases = p.cases.filter(c => c.fn !== fn);
+    const r = receipt({ ...p, cases }, { ...evidence, mutants: cases.map(killed) });
+    expect(r.milestone_72_gate_met).toBe(true);
+    expect(r.wave_3b_passed).toBe(false);
+  }
 });
 
 test("one half of TLS/system or JSON/TUI cannot cover the other in Wave 3B", () => {
@@ -290,9 +309,9 @@ test("receipt binds current sources, manifest, proof evidence and milestone tota
   expect(r.wave_3a_passed).toBe(true);
   expect(r.wave_3b_passed).toBe(true);
   expect(r.critical_families).toEqual(["K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"]);
-  expect(r.critical_functions).toBe(71);
-  expect(r.critical_killed_by_proof).toBe(142);
-  expect(r.killed_by_proof).toBe(170);
+  expect(r.critical_functions).toBe(74);
+  expect(r.critical_killed_by_proof).toBe(148);
+  expect(r.killed_by_proof).toBe(176);
   expect(r.critical_killed_by_proof + r.adjacent_killed_by_proof).toBe(r.killed_by_proof);
   expect(exitCode(r, false)).toBe(0);
   expect(r.milestone_72_gate_met).toBe(true);

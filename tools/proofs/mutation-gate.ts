@@ -28,7 +28,7 @@ const adjacent: Record<string, string[]> = {
 };
 const wave3aPairs = { K1: 6, K2: 10, K3: 10, K4: 7, K5: 6, K7: 4, K8: 7 };
 // Both halves of K6 and K7 must contribute, even if one alone meets a family floor.
-const wave3bPairs = { codedive_tls_policy: 2, codedive_sys_policy: 15, codedive_json: 4, tui_policy: 4 };
+const wave3bPairs = { session_policy: 12, codedive_tls_policy: 2, codedive_sys_policy: 16, codedive_json: 4, tui_policy: 4 };
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message);
@@ -105,6 +105,7 @@ function literalList(text: string) {
 
 function argumentsOnly(args: string) {
   return literalList(args) || /^&\[\d+\](?:, (?:true|false), (?:true|false))?$/.test(args) ||
+    /^"[a-z]+", String::from\("[a-z]+"\)$/.test(args) ||
     /^"[a-z]+", (?:true|false), (?:true|false), IpAddr::from\(\[(?:\d{1,3}, ){3}\d{1,3}\]\)$/.test(args);
 }
 
@@ -122,7 +123,7 @@ export function mutate(source: string, fn: string, edit: Edit) {
   check(Object.values(edit).every(v => typeof v === "string" && v.trim() && v.length <= 256) &&
     argumentsOnly(args) && resultPattern(before) && resultPattern(after) && before !== after,
     `invalid witness for ${fn}`);
-  check([from, to].every(s => /^[\w (),.:&|!<>=+*-]+$/.test(s.replace(/"[A-Z_]*"|b' '/g, "x"))) &&
+  check([from, to].every(s => /^[\w (),.:&|!<>=+*-]+$/.test(s.replace(/"[A-Za-z_]*"|b' '/g, "x"))) &&
     from.replaceAll(" ", "") !== to.replaceAll(" ", ""), `invalid edit for ${fn}`);
   check(/^[a-z][a-z_0-9]*$/.test(fn), "invalid function");
   const starts = [...source.matchAll(new RegExp(`^(?:pub )?fn ${fn}(?:<'[a-z]+>)?\\(`, "gm"))];
@@ -191,7 +192,7 @@ type Case = Plan["cases"][number];
 
 export function witness(c: Case, baseline: boolean) {
   const { args, before, after } = c.edit;
-  // Match borrowed slices of the ancestry vector or retained JSON frame.
+  // Borrow the contents of optional vectors and strings for literal matching.
   const slice = [before, after].some(s => /^Some\((?:\[|")/.test(s)) ? "let observed = observed.as_deref();" : "";
   return `let observed = ${c.fn}(${args}); ${slice} assert!(matches!(observed, ${baseline ? before : after}));` +
     (baseline ? "" : ` assert!(!matches!(observed, ${before}));`);
