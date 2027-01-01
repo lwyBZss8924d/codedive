@@ -1,0 +1,294 @@
+//! Serialize provider-facing session messages as a comma-terminated OpenAI history.
+
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::{BlockKind, Content, Message, Role, StopReason};
+use codedive_message::SessionRow;
+use std::io;
+
+const MISSING: &str = "Tool completion is unknown after interruption.";
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid provider history message")
+}
+
+/// Reduce the selected journal branch and project its effective messages.
+pub fn history(rows: &[SessionRow], leaf: Option<&str>) -> io::Result<String> {
+    let effective = codedive_compact::messages(rows, leaf);
+    project(&effective.list())
+}
+
+/// Project a provider-facing list, such as the output of SideQuestion::list.
+/// The ordinary transport supplies its configured system message separately.
+pub fn project(rows: &[Message<'_>]) -> io::Result<String> {
+    let mut out = String::new();
+    let mut open = Vec::new();
+
+    for &message in rows {
+        match message.role() {
+            Some(Role::User) => {
+                finish(&mut out, &mut open);
+                prompt(&mut out, "user", message)?;
+            }
+            Some(Role::Other(role)) if role == "system" => {
+                finish(&mut out, &mut open);
+                prompt(&mut out, "system", message)?;
+            }
+            Some(Role::Assistant) => {
+                finish(&mut out, &mut open);
+                match message.stop_reason() {
+                    Some(StopReason::ToolUse) => calls(&mut out, &mut open, message)?,
+                    Some(StopReason::Stop | StopReason::Length | StopReason::Aborted) => {
+                        let text = message.text().ok_or_else(invalid)?;
+                        if !text.is_empty() {
+                            out.push_str(&format!(r#"{{"role":"assistant","content":{}}},"#, quote(&text)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(Role::ToolResult) => result(&mut out, &mut open, message),
+            Some(Role::BashExecution | Role::BranchSummary | Role::CompactionSummary | Role::Custom) => {
+                return Err(invalid());
+            }
+            _ => {}
+        }
+    }
+    finish(&mut out, &mut open);
+    Ok(out)
+}
+
+fn prompt(out: &mut String, role: &str, message: Message<'_>) -> io::Result<()> {
+    let content = message.value().get("content").ok_or_else(invalid)?;
+    let converted;
+    let text = if content.kind() == Kind::String {
+        content.raw()
+    } else {
+        let Some(Content::Blocks(blocks)) = message.content() else { return Err(invalid()) };
+        if blocks.is_empty() { return Err(invalid()); }
+        let mut parts = Vec::new();
+        for block in blocks.iter() {
+            let part = match block.kind() {
+                BlockKind::Text => {
+                    let text = block.text().ok_or_else(invalid)?;
+                    format!(r#"{{"type":"text","text":{}}}"#, quote(&text))
+                }
+                BlockKind::Image if role == "user" => {
+                    let image = block.image().ok_or_else(invalid)?;
+                    let mime = image.mime_type().ok_or_else(invalid)?;
+                    let data = image.data().ok_or_else(invalid)?;
+                    let url = format!("data:{mime};base64,{data}");
+                    format!(r#"{{"type":"image_url","image_url":{{"url":{}}}}}"#, quote(&url))
+                }
+                _ => return Err(invalid()),
+            };
+            parts.push(part);
+        }
+        converted = format!("[{}]", parts.join(","));
+        &converted
+    };
+    out.push_str(&format!(r#"{{"role":"{role}","content":{text}}},"#));
+    Ok(())
+}
+
+fn identity(text: &str) -> bool {
+    !text.trim().is_empty() && !text.chars().any(char::is_control)
+}
+
+fn object(text: &str) -> bool {
+    Document::parse(text).is_ok_and(|document| document.root().kind() == Kind::Object)
+}
+
+fn calls(out: &mut String, open: &mut Vec<(String, String)>, message: Message<'_>) -> io::Result<()> {
+    let Some(Content::Blocks(blocks)) = message.content() else { return Err(invalid()) };
+    let mut encoded = Vec::new();
+    for block in blocks.iter() {
+        let Some(call) = block.tool_call() else { continue };
+        let id = call.id().filter(|text| identity(text)).ok_or_else(invalid)?;
+        let name = call.name().filter(|text| identity(text)).ok_or_else(invalid)?;
+        if open.iter().any(|(previous, _)| previous == &id) {
+            return Err(invalid());
+        }
+        let raw = block.value().get("rawArguments").and_then(Value::text).filter(|text| object(text));
+        let arguments = raw.or_else(|| call.arguments().map(|value| value.raw().to_string()))
+            .ok_or_else(invalid)?;
+        encoded.push(format!(concat!(
+            "{{\"id\":{},\"type\":\"function\",",
+            "\"function\":{{\"name\":{},\"arguments\":{}}}}}"),
+            quote(&id), quote(&name), quote(&arguments)));
+        open.push((id, name));
+    }
+    if encoded.is_empty() { return Err(invalid()); }
+    let text = message.text().ok_or_else(invalid)?;
+    let content = if text.is_empty() { "null".to_string() } else { quote(&text) };
+    out.push_str(&format!(r#"{{"role":"assistant","content":{},"tool_calls":[{}]}},"#,
+        content, encoded.join(",")));
+    Ok(())
+}
+
+#[total]
+fn same_call(call: &str, tool: &str, id: &str, name: &str) -> bool
+    ensures bound { (result ≡ true) ↔ specs.SameCall call.now tool.now id.now name.now }
+{
+    call.cmp(id).is_eq() && tool.cmp(name).is_eq()
+}
+
+fn result(out: &mut String, open: &mut Vec<(String, String)>, message: Message<'_>) {
+    let Some(result) = message.tool_result() else { return };
+    let (Some(id), Some(name), Some(blocks)) =
+        (result.tool_call_id(), result.tool_name(), result.content()) else { return };
+    let Some(index) = open.iter().position(|(call, tool)| same_call(call, tool, &id, &name)) else {
+        return;
+    };
+    let text: Vec<_> = blocks.iter().filter_map(|block| block.text()).collect();
+    tool(out, &id, &text.join("\n"));
+    open.remove(index);
+}
+
+fn finish(out: &mut String, open: &mut Vec<(String, String)>) {
+    for (id, _) in open.drain(..) {
+        tool(out, &id, MISSING);
+    }
+}
+
+fn tool(out: &mut String, id: &str, text: &str) {
+    out.push_str(&format!(r#"{{"role":"tool","tool_call_id":{},"content":{}}},"#,
+        quote(id), quote(text)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, parent: Option<&str>, message: &str) -> SessionRow {
+        let parent = parent.map(quote).unwrap_or_else(|| "null".to_string());
+        SessionRow::parse(&format!(r#"{{"type":"message","id":{},"parentId":{},"message":{message}}}"#,
+            quote(id), parent)).unwrap()
+    }
+
+    fn direct(rows: &[SessionRow]) -> io::Result<String> {
+        let messages: Vec<_> = rows.iter().map(|row| row.message().unwrap()).collect();
+        project(&messages)
+    }
+
+    fn array(fragment: &str) -> Document {
+        assert!(fragment.ends_with(','));
+        Document::parse(&format!("[{}]", fragment.strip_suffix(',').unwrap())).unwrap()
+    }
+
+    #[test]
+    fn system_visible_response_and_inline_image_use_openai_shapes() {
+        let rows = [
+            row("s", None, r#"{"role":"system","content":"local instructions"}"#),
+            row("u", Some("s"), r#"{"role":"user","content":[{"type":"text","text":"look 文"},{"type":"image","mimeType":"image/gif","data":"R0lGODlh"}]}"#),
+            row("a", Some("u"), r#"{"role":"assistant","stopReason":"length","content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"one "},{"type":"text","text":"two"}]}"#),
+        ];
+        assert_eq!(direct(&rows).unwrap(), concat!(
+            r#"{"role":"system","content":"local instructions"},"#,
+            r#"{"role":"user","content":[{"type":"text","text":"look 文"},{"type":"image_url","image_url":{"url":"data:image/gif;base64,R0lGODlh"}}]},"#,
+            r#"{"role":"assistant","content":"one two"},"#));
+        let saved = history(&rows, None).unwrap();
+        assert!(!saved.contains("local instructions"));
+        assert!(!saved.contains("hidden"));
+        assert!(!saved.contains("\"system\""));
+        assert!(saved.contains("data:image/gif;base64,R0lGODlh"));
+        assert_eq!(project(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn calls_bind_name_and_id_and_keep_raw_valid_arguments() {
+        let rows = [
+            row("a", None, concat!(
+                r#"{"role":"assistant","stopReason":"toolUse","content":["#,
+                r#"{"type":"toolCall","id":"one","name":"peek","arguments":{"x":1},"rawArguments":" { \"x\":1 }\n"},"#,
+                r#"{"type":"toolCall","id":"two","name":"list","arguments":{},"rawArguments":"{\"half\":"},"#,
+                r#"{"type":"toolCall","id":"three","name":"list","arguments":{}}]}"#)),
+            row("b", Some("a"), r#"{"role":"toolResult","toolCallId":"two","toolName":"wrong","content":[{"type":"text","text":"wrong-name result"}]}"#),
+            row("c", Some("b"), r#"{"role":"toolResult","toolCallId":"two","toolName":"list","isError":true,"content":[{"type":"text","text":"denied"},{"type":"text","text":"no access"}]}"#),
+            row("d", Some("c"), r#"{"role":"toolResult","toolCallId":"two","toolName":"list","content":[{"type":"text","text":"duplicate"}]}"#),
+            row("e", Some("d"), r#"{"role":"toolResult","toolCallId":"one","toolName":"peek","content":[{"type":"text","text":"result one"}]}"#),
+            row("u", Some("e"), r#"{"role":"user","content":"next"}"#),
+        ];
+        let fragment = direct(&rows).unwrap();
+        let doc = array(&fragment);
+        assert_eq!(doc.root().len(), 5);
+        let get = |index, key| doc.root().at(index).unwrap().get(key).unwrap();
+        assert_eq!(get(0, "content").kind(), Kind::Null);
+        let arguments = |index| get(0, "tool_calls").at(index).unwrap().get("function").unwrap()
+            .get("arguments").unwrap().text().unwrap();
+        assert_eq!(arguments(0), " { \"x\":1 }\n");
+        assert_eq!(arguments(1), "{}");
+        for (index, id, text) in [(1, "two", "denied\nno access"), (2, "one", "result one"), (3, "three", MISSING)] {
+            assert_eq!(get(index, "tool_call_id").text().as_deref(), Some(id));
+            assert_eq!(get(index, "content").text().as_deref(), Some(text));
+        }
+        assert_eq!(get(4, "content").text().as_deref(), Some("next"));
+        assert!(!fragment.contains("wrong-name result") && !fragment.contains("duplicate"));
+    }
+
+    #[test]
+    fn journal_recap_keeps_selected_suffix_and_shell_observation() {
+        let rows = [
+            row("old", None, r#"{"role":"user","content":"retired marker"}"#),
+            row("keep", Some("old"), r#"{"role":"user","content":"retained marker"}"#),
+            SessionRow::parse(r#"{"type":"compaction","id":"compact","parentId":"keep","firstKeptEntryId":"keep","summary":"remembered α","tokensBefore":80}"#).unwrap(),
+            row("shell", Some("compact"), r#"{"role":"bashExecution","command":"printf local","output":"there are ``` here","exitCode":5,"truncated":true}"#),
+            row("excluded", Some("shell"), r#"{"role":"bashExecution","command":"excluded command","output":"excluded output","excludeFromContext":true}"#),
+            row("next", Some("excluded"), r#"{"role":"user","content":"continue"}"#),
+            row("fork", Some("old"), r#"{"role":"user","content":"other branch"}"#),
+        ];
+        let fragment = history(&rows, Some("next")).unwrap();
+        let doc = array(&fragment);
+        assert_eq!(doc.root().len(), 4);
+        let content = |index| doc.root().at(index).unwrap().get("content").unwrap().text().unwrap();
+        assert!(content(0).contains("[compaction-summary]") && content(0).contains("remembered α"));
+        assert_eq!(content(1), "retained marker");
+        assert_eq!(content(2), "Ran `printf local`\n````\nthere are ``` here\n````\n\nCommand exited with code 5\n\n[Output truncated.]");
+        assert_eq!(content(3), "continue");
+        for omitted in ["retired marker", "excluded", "other branch"] {
+            assert!(!fragment.contains(omitted));
+        }
+    }
+
+    #[test]
+    fn journal_supplies_missing_result_and_omits_the_orphan() {
+        let rows = [
+            row("call", None, r#"{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"owned","name":"peek","arguments":{}}]}"#),
+            row("orphan", Some("call"), r#"{"role":"toolResult","toolCallId":"other","toolName":"peek","content":[{"type":"text","text":"orphan"}]}"#),
+            row("next", Some("orphan"), r#"{"role":"user","content":"continue"}"#),
+        ];
+        let projected = history(&rows, None).unwrap();
+        assert_eq!(array(&projected).root().len(), 3);
+        assert!(projected.contains(r#"{"role":"tool","tool_call_id":"owned","content":"No result provided"}"#));
+        assert!(!projected.contains("orphan"));
+    }
+
+    #[test]
+    fn side_snapshot_retains_earlier_side_exchanges() {
+        let rows = [row("u", None, r#"{"role":"user","content":"main task"}"#)];
+        let earlier = [codedive_compact::Exchange { question: "previous side".into(), answer: "side answer".into() }];
+        let question = codedive_compact::SideQuestion::new(&rows, None, &earlier, "new side");
+        let wire = project(&question.list()).unwrap();
+        let doc = array(&wire);
+        assert_eq!(doc.root().len(), 4);
+        assert!(wire.contains("previous side") && wire.contains("side answer") && wire.contains("new side"));
+        assert_eq!(history(&rows, None).unwrap(), r#"{"role":"user","content":"main task"},"#);
+    }
+
+    #[test]
+    fn stopped_text_can_project_without_saving_thought_or_tool_fragments() {
+        let rows = [
+            row("a", None, r#"{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"visible"},{"type":"thinking","thinking":"hidden"},{"type":"toolCall","id":"unfinished","name":"peek","arguments":{}}]}"#),
+            row("b", Some("a"), r#"{"role":"assistant","stopReason":"error","content":[{"type":"text","text":"error text"}]}"#),
+        ];
+        assert_eq!(direct(&rows).unwrap(), r#"{"role":"assistant","content":"visible"},"#);
+    }
+
+    #[test]
+    fn malformed_calls_and_prompt_blocks_return_data_errors() {
+        let duplicate = row("a", None, r#"{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"same","name":"one","arguments":{}},{"type":"toolCall","id":"same","name":"two","arguments":{}}]}"#);
+        let malformed = row("u", None, r#"{"role":"user","content":[{"type":"image","mimeType":"image/png"}]}"#);
+        for invalid_row in [duplicate, malformed] {
+            assert_eq!(direct(&[invalid_row]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+    }
+}
