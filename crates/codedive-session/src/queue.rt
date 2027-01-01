@@ -2,7 +2,7 @@
 //! together by rename. Explicit swaps checkpoint the order of ticket slots,
 //! never the prompts themselves. A move to another lane gets a fresh slot.
 
-use crate::{Session, Transcript, broken, checksum, nonce, private_dir, regular, rows};
+use crate::{Prompt, Session, Transcript, broken, checksum, nonce, private_dir, regular, rows};
 use codedive_json::{Document, Kind, Value, quote};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -24,7 +24,7 @@ impl Lane {
 
 pub struct Waiting {
     pub turn: u64,
-    pub text: String,
+    pub prompt: Prompt,
     pub lane: Lane,
     slot: u64,
     pub(super) ticket: String,
@@ -60,9 +60,9 @@ fn checked_layout(doc: &Document) -> io::Result<Value<'_>> {
 fn read(path: &Path) -> io::Result<Document> {
     let file = regular(path)?;
     let meta = file.metadata()?;
-    if meta.mode() & 0o077 != 0 || meta.len() > 1024 * 1024 { return Err(invalid()); }
+    if meta.mode() & 0o077 != 0 || !session_policy::record(meta.len()) { return Err(invalid()); }
     let mut bytes = Vec::new();
-    file.take(1024 * 1024).read_to_end(&mut bytes)?;
+    file.take(meta.len()).read_to_end(&mut bytes)?;
     Document::parse_bytes(&bytes).map_err(|_| invalid())
 }
 
@@ -114,6 +114,7 @@ impl Session {
             let number = |name| root.get(name).and_then(|v| v.unsigned()).ok_or_else(invalid);
             let turn = number("turn")?;
             let text = root.get("text").and_then(|v| v.text()).ok_or_else(invalid)?;
+            let typed = root.get("typed").map(|v| v.text().ok_or_else(invalid)).transpose()?;
             // Earlier tickets had just a FIFO turn number.
             let lane = match root.get("lane") {
                 None => Lane::FollowUp,
@@ -133,7 +134,7 @@ impl Session {
                 return Err(io::Error::other("waiting prompts require the original provider, model and settings"));
             }
             if !turns.insert(turn) || !slots.insert(slot) { return Err(invalid()); }
-            queue.push(Waiting { turn, text, ticket, lane, slot });
+            queue.push(Waiting { turn, prompt: Prompt::saved(text, typed), ticket, lane, slot });
         }
         let parked = session_policy::parked(parked, queue.len());
         if queue.is_empty() { self.remove("layout")?; }
@@ -186,12 +187,13 @@ impl Session {
     }
 
     fn save_ticket(&self, route: &str, item: Waiting, replace: bool) -> io::Result<Waiting> {
-        if !session_policy::ticket(item.turn, item.slot, 0) || item.text.trim().is_empty() { return Err(invalid()); }
+        if !session_policy::ticket(item.turn, item.slot, 0) || item.prompt.text.trim().is_empty() { return Err(invalid()); }
         let meta = self.file.metadata()?;
         let body = format!(concat!("{{\"turn\":{},\"ticket\":{},\"route\":{},",
-            "\"device\":{},\"inode\":{},\"lane\":\"{}\",\"slot\":{},\"text\":{}}}\n"),
+            "\"device\":{},\"inode\":{},\"lane\":\"{}\",\"slot\":{},\"text\":{}{}}}\n"),
             item.turn, quote(&item.ticket), quote(route), meta.dev(), meta.ino(),
-            item.lane.name(), item.slot, quote(&item.text));
+            item.lane.name(), item.slot, quote(&item.prompt.text), rows::original(item.prompt.typed().as_deref()));
+        if !session_policy::record(body.len() as u64) { return Err(io::Error::other("a waiting prompt with its skills can hold 1 MiB")); }
         self.publish(&item.ticket, &body, replace)?;
         Ok(item)
     }
@@ -248,8 +250,8 @@ impl Transcript {
         log.publish("layout", &layout, true)
     }
 
-    pub fn queue_prompt(&self, route: &str, turn: u64, text: String, lane: Lane) -> io::Result<Waiting> {
-        self.durable()?.save_ticket(route, Waiting { turn, text, lane, slot: turn, ticket: nonce()? }, false)
+    pub fn queue_prompt(&self, route: &str, turn: u64, prompt: Prompt, lane: Lane) -> io::Result<Waiting> {
+        self.durable()?.save_ticket(route, Waiting { turn, prompt, lane, slot: turn, ticket: nonce()? }, false)
     }
 
     /// A prepared notification already has its own durable record. It
@@ -273,14 +275,14 @@ impl Transcript {
             return Ok(None);
         }
         if session.folder()?.join(ticket).try_exists()? { return Err(invalid()); }
-        Ok(Some(Waiting { turn, text: text.to_string(), lane: Lane::FollowUp,
+        Ok(Some(Waiting { turn, prompt: text.into(), lane: Lane::FollowUp,
                           slot: turn, ticket: ticket.to_string() }))
     }
 
-    pub fn revise(&self, route: &str, item: &Waiting, text: String, lane: Lane, next: u64) -> io::Result<Waiting> {
+    pub fn revise(&self, route: &str, item: &Waiting, prompt: Prompt, lane: Lane, next: u64) -> io::Result<Waiting> {
         let slot = session_policy::revision(lane == item.lane, item.slot, next).ok_or_else(invalid)?;
         self.durable()?.save_ticket(route, Waiting {
-            turn: item.turn, ticket: item.ticket.clone(), text, lane, slot,
+            turn: item.turn, ticket: item.ticket.clone(), prompt, lane, slot,
         }, true)
     }
 
@@ -295,7 +297,7 @@ impl Transcript {
         let mut data = String::new();
         for item in group {
             if log.history.users.contains(&item.ticket) || !ids.insert(item.ticket.as_str()) { return Err(invalid()); }
-            let entry = rows::user_ticket(parent, &quote(&item.text), Some(&item.ticket))?;
+            let entry = rows::user_ticket(parent, &quote(&item.prompt.text), item.prompt.typed().as_deref(), Some(&item.ticket))?;
             data.push_str(&entry.data);
             parent = Some(&item.ticket);
         }
@@ -305,8 +307,8 @@ impl Transcript {
 
     pub fn waiting(&self, route: &str) -> io::Result<VecDeque<Waiting>> { Ok(self.restore_queue(route)?.0) }
 
-    pub fn enqueue(&self, route: &str, turn: u64, text: String) -> io::Result<Waiting> {
-        self.queue_prompt(route, turn, text, Lane::FollowUp)
+    pub fn enqueue(&self, route: &str, turn: u64, prompt: Prompt) -> io::Result<Waiting> {
+        self.queue_prompt(route, turn, prompt, Lane::FollowUp)
     }
 
     pub fn promote(&mut self, item: &Waiting) -> io::Result<()> {
