@@ -209,13 +209,11 @@ async function command(ready: Ready, type: "prompt" | "shutdown", text?: string)
   const peer = createConnection({ path: ready.socket });
   const decoder = new TextDecoder("utf-8", { fatal: true });
   try {
-    await bounded(new Promise<void>((resolve, reject) => {
+    return await bounded(new Promise<number>((resolve, reject) => {
       let pending = "";
+      let snapshotBytes = 0;
       peer.once("error", reject);
       peer.once("close", () => reject(new Error("socket closed before " + type)));
-      peer.once("connect", () => peer.write(JSON.stringify({ type, text }) + "\n", (error) => {
-        if (error) reject(error);
-      }));
       const accepted = type === "prompt" ? "accepted" : "closing";
       peer.on("data", (bytes: Uint8Array) => {
         try {
@@ -223,8 +221,17 @@ async function command(ready: Ready, type: "prompt" | "shutdown", text?: string)
           assert(pending.length <= 1024 * 1024);
           const rows = pending.split("\n");
           pending = rows.pop()!;
-          for (const row of rows.map(value => JSON.parse(value))) {
-            if (row.seq === undefined && row.type === accepted) resolve();
+          for (const raw of rows) {
+            const row = JSON.parse(raw);
+            // A snapshot can span several flushes. Send exactly once, only
+            // after decoding the initial frame from the intended worker.
+            if (!snapshotBytes) {
+              assert(row.type === "snapshot" && row.pid === ready.pid && row.id === ready.id);
+              snapshotBytes = Buffer.byteLength(raw) + 1;
+              peer.write(JSON.stringify({ type, text }) + "\n", error => { if (error) reject(error); });
+              continue;
+            }
+            if (row.seq === undefined && row.type === accepted) resolve(snapshotBytes);
             else if (row.seq === undefined && ["error", "queued"].includes(row.type))
               throw new Error("fixture socket rejected " + type);
           }
@@ -284,8 +291,9 @@ async function start(id?: string) {
   return { child, ready };
 }
 async function stop(worker: { child: Worker["child"]; ready: Ready }) {
-  await command(worker.ready, "shutdown");
+  const bytes = await command(worker.ready, "shutdown");
   assert.equal(await bounded(worker.child.exited, "graceful worker shutdown", 7500), 0);
+  return bytes;
 }
 function release(which: "a" | "b" | BoundarySlot | "boundary-extra") {
   try { writeFileSync(join(project, "release-" + which), "", flags); }
@@ -462,7 +470,8 @@ async function boundaryCase() {
       "bash_poll"), finished[slot], slot === "boundary-overflow");
   }
   await quiet(16);
-  await stop(reopenedCompleted);
+  const finalSnapshotBytes = await stop(reopenedCompleted);
+  assert(finalSnapshotBytes > 64 * 1024, "expected a multi-flush shutdown snapshot");
   assert.equal(posts, 16);
   assert.equal(inode(journal), inodeBefore);
   assert(readFileSync(journal).subarray(0, prefix.length).equals(prefix));
@@ -470,7 +479,7 @@ async function boundaryCase() {
   assert(owners.every(owner => !sameBirth(owner)));
   return { providerPosts: posts, shellLaunches: 2, cap: boundaryCap, exactBytes: finished["boundary-exact"].raw,
     overflowBytes: finished["boundary-overflow"].raw, markers: [0, 1], retainedSha256: boundaryDigest,
-    liveRediscovery: true, completeReopen: true, directModelView: true };
+    liveRediscovery: true, completeReopen: true, directModelView: true, finalSnapshotBytes };
 }
 
 let complete = false;
