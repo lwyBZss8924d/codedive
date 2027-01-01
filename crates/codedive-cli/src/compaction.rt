@@ -1,0 +1,170 @@
+//! One bounded summary transaction. The chat owns the provider feed, the
+//! journal lease and the request budget. No provider call holds a file lock.
+use crate::actions::Policy;
+use crate::config::{self, Settings};
+use crate::turn::Reply;
+use crate::{projection, side, transport};
+use codedive_compact::{Plan, Refusal, Room, context_tokens, is_due, plan, text_tokens};
+use codedive_json::{Kind, Value};
+use codedive_message::Role;
+use codedive_session::Transcript;
+use std::borrow::Cow;
+use std::io;
+
+type Preferences = codedive_compact::Settings;
+fn invalid() -> io::Error { io::Error::other("invalid compaction settings") }
+
+pub fn read(value: Option<Value<'_>>) -> io::Result<Preferences> {
+    let mut p = Preferences::default();
+    let Some(v) = value else { return Ok(p) };
+    if v.kind() != Kind::Object { return Err(invalid()); }
+    if let Some(x) = config::single(v, "enabled")? {
+        p.enabled = x.boolean().ok_or_else(invalid)?;
+    }
+    if let Some(x) = config::single(v, "thresholdPercent")? {
+        p.threshold_percent = x.raw().parse::<f64>().ok()
+            .filter(|n| (1.0..=100.0).contains(n)).ok_or_else(invalid)?;
+    }
+    let count = |v: Value<'_>| v.unsigned().filter(|n| *n <= u32::MAX as u64).ok_or_else(invalid);
+    if let Some(x) = config::single(v, "reserveTokens")? {
+        p.reserve_tokens = count(x)?;
+        if p.reserve_tokens == 0 { return Err(invalid()); }
+    }
+    if let Some(x) = config::single(v, "keepRecentTokens")? { p.keep_recent_tokens = count(x)?; }
+    Ok(p)
+}
+
+pub fn history(log: &Transcript) -> io::Result<Cow<'_, str>> {
+    if !log.stats().compacted { return Ok(Cow::Borrowed(log.context())); }
+    Ok(Cow::Owned(projection::history(&log.committed()?, None)?))
+}
+
+pub fn body(log: &Transcript, model: &Settings, policy: &Policy) -> io::Result<String> {
+    transport::request(model, &history(log)?, None, Some(&policy.schema))
+}
+
+pub enum Trigger<'a> {
+    Manual(&'a str),
+    Threshold,
+    Overflow,
+}
+
+pub struct Job {
+    task: Plan,
+    index: usize,
+    position: u64,
+    pub manual: bool,
+}
+
+pub struct Done {
+    pub manual: bool,
+    pub result: Result<String, String>,
+}
+
+impl Job {
+    pub fn start(log: &Transcript, model: &Settings, policy: &Policy, reason: Trigger<'_>,
+                 group: usize) -> io::Result<Option<Self>> {
+        let settings = &policy.compaction;
+        let manual = matches!(reason, Trigger::Manual(_));
+        let automatic = matches!(reason, Trigger::Threshold);
+        if !manual && (!settings.enabled || log.storage_fd().is_none()) { return Ok(None); }
+        if automatic && model.window == 0 { return Ok(None); }
+        let fd = log.storage_fd().ok_or_else(|| io::Error::other("a saved session is required"))?;
+        codedive_sys::require_space(fd)?;
+        let mut room = Room {
+            window: model.window, max_output: model.max_tokens,
+            overhead: text_tokens(&model.system).saturating_add(text_tokens(&policy.schema)),
+        };
+        let rows = log.committed()?;
+        if automatic && !is_due(context_tokens(&rows, None, room.overhead), &room, settings) {
+            return Ok(None);
+        }
+        let instructions = if let Trigger::Manual(focus) = reason { Some(focus) } else { None };
+        // A group admitted together must stay together. Make the first
+        // unanswered prompt the tip during planning. The planner retains
+        // that prompt and finish() preserves the rows that follow it.
+        let end = if !manual && group > 1 {
+            let (head, _) = rows.iter().enumerate().rev().filter(|(_, r)|
+                r.message().is_some_and(|m| m.role() == Some(Role::User))).nth(group - 1)
+                .ok_or_else(|| io::Error::other("missing grouped prompt"))?;
+            for row in &rows[head + 1..] {
+                room.overhead = room.overhead.saturating_add(text_tokens(row.raw()));
+            }
+            head + 1
+        } else { rows.len() };
+        let task = match plan(&rows[..end], None, &room, settings, instructions, !automatic) {
+            Ok(task) => task,
+            Err(Refusal::TooShort | Refusal::AlreadyCompacted) if automatic => return Ok(None),
+            Err(e) => return Err(io::Error::other(e.to_string())),
+        };
+        Ok(Some(Self { task, index: 0, position: log.position(), manual }))
+    }
+
+    pub fn request(&self, model: &Settings, remaining: usize) -> io::Result<String> {
+        // An automatic plan must leave a request for the actual user.
+        let needed = self.task.requests().len() - self.index + usize::from(!self.manual);
+        if remaining < needed { return Err(io::Error::other("compaction request budget exhausted")); }
+        let req = self.task.requests().get(self.index).ok_or_else(|| io::Error::other("missing summary request"))?;
+        transport::summary(model, req)
+    }
+
+    pub fn answered(&mut self, reply: &Reply) -> io::Result<bool> {
+        let answer = side::assistant(reply)?;
+        if self.task.answer(self.index, &answer).map_err(|e| io::Error::other(e.to_string()))? {
+            self.index += 1;
+        }
+        Ok(self.index == self.task.requests().len())
+    }
+
+    // The outcome is not publishable until needs_flush() is false. On a
+    // short write the journal retains the exact original bytes and row ID.
+    pub fn finish(self, log: &mut Transcript, model: &Settings, error: Option<String>) -> Done {
+        let mut result = match error {
+            Some(reason) => Err(reason),
+            None => Ok(String::new()),
+        };
+        if result.is_ok() {
+            let recorded = log.committed().and_then(|rows| {
+                log.append_metadata(self.position, |id, _, at| {
+                    let done = self.task.finish(&rows, None, id, at)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    result = Ok(done.notice);
+                    Ok(done.row)
+                })
+            });
+            if let Err(reason) = recorded {
+                if !log.needs_flush() { result = Err(reason.to_string()); }
+            }
+        }
+        if let Err(why) = &result {
+            let cost = |id: &str, parent: Option<&str>, time: &str|
+                self.task.cost_row(&model.provider, &model.model, id, parent, time);
+            if cost("usage", None, "").is_some() {
+                let written = log.append_metadata(log.position(), |id, parent, at| {
+                    cost(id, parent, at).ok_or_else(|| io::Error::other("invalid summary usage"))
+                });
+                if let Err(reason) = written {
+                    if !log.needs_flush() { result = Err(format!("{}. Usage write failed: {}", why, reason)); }
+                }
+            }
+        }
+        Done { manual: self.manual, result }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codedive_json::Document;
+
+    #[test]
+    fn preferences_reject_ambiguous_switches_and_impossible_budgets() {
+        let read_config = |json: &str| read(Some(Document::parse(json).unwrap().root()));
+        let prefs = read_config(r#"{"enabled":false,"reserveTokens":2048,"keepRecentTokens":0}"#).unwrap();
+        assert!(!prefs.enabled && prefs.reserve_tokens == 2048 && prefs.keep_recent_tokens == 0);
+        for text in [r#"{"enabled":true,"enabled":false}"#, r#"{"enabled":0}"#,
+                     r#"{"reserveTokens":0}"#, r#"{"thresholdPercent":101}"#, r#"{"keepRecentTokens":-1}"#] {
+            assert!(read_config(text).is_err());
+        }
+    }
+}

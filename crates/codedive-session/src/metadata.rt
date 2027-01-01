@@ -1,0 +1,153 @@
+//! Metadata shares the writer lease and physical append protocol with turns.
+//! A retry flushes the original bytes, without contacting a provider again.
+use crate::{Transcript, broken, log, nonce, rows, stamp};
+use codedive_json::{Kind, Value};
+use codedive_message::SessionRow;
+use std::collections::BTreeSet;
+use std::io;
+
+pub(super) fn reported(body: Value<'_>) -> u64 {
+    body.get("usage").and_then(|u| u.get("totalTokens")).and_then(Value::unsigned).unwrap_or(0)
+}
+
+fn valid_object(value: Value<'_>) -> bool {
+    let mut names = BTreeSet::new();
+    value.kind() == Kind::Object && value.members().all(|(key, _)| names.insert(key))
+}
+
+fn valid_usage(row: Value<'_>) -> bool {
+    let Some(data) = row.get("data").filter(|data| valid_object(*data)) else { return false };
+    row.get("customType").and_then(Value::text).as_deref() == Some("model_usage")
+        && matches!(data.get("source").and_then(Value::text).as_deref(),
+                    Some("side_question" | "compaction_discarded"))
+        && ["provider", "modelId"].iter().all(|key|
+            data.get(key).and_then(Value::text).is_some_and(|s| !s.trim().is_empty()))
+        && data.get("usage").is_some_and(valid_object) && reported(data) > 0
+}
+
+impl Transcript {
+    /// Project only committed rows on the selected branch. The private draft
+    /// and any unsynced suffix of a pending record are outside this boundary.
+    pub fn committed(&self) -> io::Result<Vec<SessionRow>> {
+        let saved = self.saved.as_ref().ok_or_else(broken)?;
+        saved.lease.check()?;
+        let (_, data) = log::tail(&saved.file, saved.end, usize::MAX)?;
+        let rows = rows::committed(&saved.path, &data)?;
+        if rows.last().and_then(SessionRow::id) != saved.history.parent { return Err(broken()); }
+        Ok(rows)
+    }
+
+    /// Generate the identity at the confirmed writer position. Only a summary
+    /// or a usage receipt can be appended. Never interleave with tool results.
+    /// If sync failed with needs_flush() true, call flush() before continuing.
+    pub fn append_metadata(&mut self, position: u64,
+                           create: impl FnOnce(&str, Option<&str>, &str) -> io::Result<SessionRow>) -> io::Result<()> {
+        let saved = self.saved.as_ref().ok_or_else(broken)?;
+        if saved.pending.is_some() || saved.end != position || !saved.history.settled() {
+            return Err(broken());
+        }
+        let id = nonce()?;
+        let timestamp = stamp()?;
+        let parent = saved.history.parent.as_deref();
+        let row = create(&id, parent, &timestamp)?;
+        let value = row.value();
+        if !valid_object(value) || row.raw().contains(['\r', '\n'])
+            || row.id().as_deref() != Some(id.as_str()) || row.parent_id().as_deref() != parent
+            || value.get("parentId").is_none_or(|v| parent.is_none() && v.kind() != Kind::Null)
+            || row.timestamp().as_deref() != Some(timestamp.as_str()) { return Err(broken()); }
+        match row.kind().as_deref() {
+            Some("compaction") if parent.is_some() => {
+                let first = value.get("firstKeptEntryId").and_then(Value::text).ok_or_else(broken)?;
+                if value.get("summary").and_then(Value::text).is_none_or(|s| s.trim().is_empty())
+                    || value.get("tokensBefore").and_then(Value::unsigned).is_none()
+                    || (first != id && !self.committed()?.iter().any(|r| r.id().as_deref() == Some(first.as_str()))) {
+                    return Err(broken());
+                }
+            }
+            Some("custom") if valid_usage(value) => {}
+            _ => return Err(broken()),
+        }
+        let data = format!("{}\n", row.raw());
+        let saved = self.saved.as_mut().ok_or_else(broken)?;
+        saved.pending = Some(log::Pending { id, data });
+        saved.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Assistant, Session, ToolCall};
+    use std::fs;
+    use std::os::unix::fs::FileExt;
+
+    fn usage(id: &str, parent: Option<&str>, at: &str) -> io::Result<SessionRow> {
+        let parent = parent.map(codedive_json::quote).unwrap_or_else(|| "null".into());
+        SessionRow::parse(&format!(concat!(
+            "{{\"type\":\"custom\",\"id\":\"{}\",\"parentId\":{},\"timestamp\":\"{}\",",
+            "\"customType\":\"model_usage\",\"data\":{{\"source\":\"side_question\",\"provider\":\"p\",",
+            "\"modelId\":\"m\",\"usage\":{{\"totalTokens\":19}}}}}}"), id, parent, at)).map_err(|_| broken())
+    }
+
+    #[test]
+    fn marker_retry_keeps_one_identity_and_never_enters_main_context() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("codedive-marker-{}", nonce()?));
+        let result = (|| {
+            let mut log = Transcript::new(Some(Session::open(&root, None, false)?));
+            let path = log.path().unwrap().to_path_buf();
+            let old = log.position();
+            log.admit("\"prompt\"")?;
+            let response = Assistant { provider: "p", model: "m", text: "", thinking: "", usage: None,
+                                       truncated: false, error: None };
+            log.push_calls(&response, &[ToolCall { id: "a".into(), name: "echo".into(), arguments: "{}".into() }])?;
+            assert!(log.append_metadata(log.position(), usage).is_err());
+            log.push_result("a", "echo", "output", false)?;
+            assert!(log.append_metadata(old, usage).is_err());
+            let start = log.position();
+            assert!(log.append_metadata(start, |_, parent, at| usage("wrong", parent, at)).is_err());
+            assert!(log.append_metadata(start, |id, _, at| usage(id, None, at)).is_err());
+            assert_eq!(log.position(), start);
+            let expected = log.context().to_string();
+            let before = fs::read(&path)?;
+            let alias = root.join("held-link");
+            fs::hard_link(&path, &alias)?;
+            assert!(log.append_metadata(start, usage).is_err());
+            fs::remove_file(alias)?;
+            assert!(log.needs_flush());
+            let saved = log.saved.as_ref().unwrap();
+            let pending = saved.pending.as_ref().unwrap();
+            let bytes = pending.data.clone();
+            saved.file.write_all_at(&bytes.as_bytes()[..16], start)?;
+            assert_eq!(log.committed()?.len(), 3);
+            assert!(log.append_metadata(start, usage).is_err());
+            assert_eq!(log.stats().side_tokens, 0);
+            log.flush()?;
+            log.flush()?;
+            assert_eq!(fs::read(&path)?, [before, bytes.into_bytes()].concat());
+            assert_eq!(log.context(), expected);
+            assert_eq!(log.stats().side_tokens, 19);
+            assert_eq!(log.stats().last_tokens, None);
+            let mark = |first: &str, id: &str, parent: Option<&str>, at: &str| {
+                SessionRow::parse(&format!(concat!(
+                    "{{\"type\":\"compaction\",\"id\":\"{}\",\"parentId\":\"{}\",\"timestamp\":\"{}\",",
+                    "\"firstKeptEntryId\":\"{}\",\"summary\":\"older turns\",\"tokensBefore\":100,",
+                    "\"usage\":{{\"totalTokens\":11}}}}"), id, parent.unwrap(), at, first)).map_err(|_| broken())
+            };
+            let pos = log.position();
+            assert!(log.append_metadata(pos, |id, parent, at| mark("absent", id, parent, at)).is_err());
+            let first = log.committed()?[0].id().unwrap();
+            log.append_metadata(pos, |id, parent, at| mark(&first, id, parent, at))?;
+            assert!(log.stats().compacted);
+            assert_eq!(log.stats().summary_tokens, 11);
+            drop(log);
+            let log = Transcript::new(Some(Session::open(&root, path.to_str(), false)?));
+            assert_eq!(log.context(), expected);
+            assert_eq!(log.stats().side_tokens, 19);
+            assert_eq!(log.stats().summary_tokens, 11);
+            assert!(log.stats().compacted);
+            assert_eq!(log.committed()?.len(), 5);
+            Ok(())
+        })();
+        result.and(fs::remove_dir_all(&root))
+    }
+}

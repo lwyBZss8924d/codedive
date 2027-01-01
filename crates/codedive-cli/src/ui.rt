@@ -414,6 +414,7 @@ struct Ui {
     clipboard: Option<String>,
     interrupted: Option<String>,
     replies: VecDeque<Reply>,
+    side_active: bool,
     deadline: Option<Instant>,
     keys: VecDeque<Action>,
     sequence: Option<u64>,
@@ -431,7 +432,7 @@ impl Ui {
             switching: None, switch_sent: false, clipboard: None,
             picker: roster::Picker::default(), reading: None, selecting: None,
             parked: std::collections::BTreeMap::new(), initial_picker: false, current: None, draft_key: None,
-            replies: VecDeque::new(), deadline: None, keys: VecDeque::new(), sequence: None,
+            replies: VecDeque::new(), side_active: false, deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
     }
@@ -489,6 +490,7 @@ impl Ui {
         self.interrupted = None;
         self.clear_pending();
         self.replies.clear();
+        self.side_active = false;
         self.stop = None;
         self.abort_requested = None;
         // Keep typeahead editable. Never run a buffered submission after
@@ -600,6 +602,49 @@ impl Ui {
                     self.view.notice = format!("incomplete: {}", error);
                     self.view.scroll.append("notice", "[incomplete]\n");
                 }
+            }
+            Some("compactStarted") if sequence.is_none() && self.take_reply(Reply::Info("compact")) => {
+                self.clear_pending();
+                self.acknowledge_draft();
+                self.view.notice = String::from("summarizing older turns");
+            }
+            Some("compacting") if sequence.is_some() => {
+                if event.get("manual").and_then(Value::boolean) == Some(true) {
+                    self.turn = turn;
+                    self.abort_requested = None;
+                }
+                self.view.running = true;
+                self.view.notice = String::from("summarizing older turns");
+            }
+            Some("compacted" | "compactFailed") if sequence.is_some() => {
+                if event.get("manual").and_then(Value::boolean) == Some(true) {
+                    self.view.running = false;
+                    self.abort_requested = None;
+                }
+                self.view.notice = string(event, "message").unwrap_or_default();
+                self.view.scroll.append("notice", &format!("{}\n", self.view.notice));
+            }
+            Some("sideStarted") if sequence.is_none() && self.take_reply(Reply::Info("btw")) => {
+                self.clear_pending();
+                self.side_sent();
+                self.side_active = true;
+                self.view.notice = String::from("side question running");
+            }
+            Some("sideClosed") if sequence.is_none() && self.take_reply(Reply::Info("btw_close")) => {
+                self.clear_pending();
+                self.side_sent();
+                self.side_active = false;
+                self.view.notice = String::from("side thread closed");
+            }
+            Some("sideResult") if sequence.is_none() && self.side_active => {
+                self.side_active = false;
+                let error = string(event, "error");
+                if error.as_deref() == Some("cancelled") && self.take_reply(Reply::Info("btw_cancel")) {
+                    self.clear_pending();
+                    self.side_sent();
+                }
+                if let Some(reason) = error { self.view.notice = format!("side question: {}", reason); }
+                else { self.panel("Side answer", string(event, "text").ok_or_else(bad)?); }
             }
             Some("info") if sequence.is_none() => self.info(event)?,
             Some("shell_started") if sequence.is_none() && self.take_reply(Reply::Shell) => {
@@ -771,6 +816,12 @@ impl Ui {
         }
     }
 
+    fn side_sent(&mut self) {
+        // Leave private questions out of the regular Up-arrow history.
+        self.draft.complete(String::new(), 0);
+        self.acknowledge_draft();
+    }
+
     fn panel(&mut self, title: &str, body: String) {
         self.view.panel = Some((title.to_string(), crate::scroll::Scroll::panel(body)));
         self.view.notice.clear();
@@ -841,6 +892,16 @@ impl Ui {
             Panel(title, body) => {
                 self.acknowledge_draft();
                 self.panel(title, body);
+            }
+            Remote("compact", argument) => self.prepare(Reply::Info("compact"),
+                format!("{{\"type\":\"compact\",\"instructions\":{}}}", quote(&argument))),
+            Remote("btw", argument) => {
+                let (op, data) = match argument.as_str() {
+                    "--cancel" => ("btw_cancel", String::new()),
+                    "--close" => ("btw_close", String::new()),
+                    text => ("btw", format!(",\"text\":{}", quote(text))),
+                };
+                self.prepare(Reply::Info(op), format!("{{\"type\":{}{}}}", quote(op), data));
             }
             Remote(name, argument) => self.inspect(name, &argument, Reply::Info(name)),
             New(request) => {
@@ -1461,6 +1522,53 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn side_ack_leaves_normal_recall_and_later_drafts_untouched() {
+        let mut ui = running();
+        ui.draft.apply(Paste("public draft".into()));
+        ui.draft.acknowledge();
+        ui.actions(vec![Paste("/side private draft".into()), Enter]);
+        let frame = sent(&mut ui);
+        assert_eq!(string(frame.root(), "type").as_deref(), Some("btw"));
+        assert_eq!(string(frame.root(), "text").as_deref(), Some("private draft"));
+        event(&mut ui, r#"{"type":"sideStarted"}"#);
+        ui.actions(vec![Paste("typing ahead".into())]);
+        event(&mut ui, r#"{"type":"sideResult","text":"only here","error":null}"#);
+        assert!(ui.view.panel.is_some());
+        ui.actions(vec![Stop]);
+        assert_eq!(ui.draft.text(), "typing ahead");
+        ui.actions(vec![Up]);
+        assert_eq!(ui.draft.text(), "public draft");
+        ui.actions(vec![Down]);
+        assert_eq!(ui.draft.text(), "typing ahead");
+        assert!(ui.view.running && ui.abort_requested.is_none());
+    }
+
+    #[test]
+    fn escape_targets_the_manual_summary_after_reopening_a_chat() {
+        let mut ui = running();
+        event(&mut ui, r#"{"type":"snapshot","seq":6,"turn":0,"state":"idle","queued":0,"queue":{"steering":[],"followUp":[],"parked":false}}"#);
+        ui.draft_key = Some("same".into());
+        ui.draft = Editor::with_text("older draft".into());
+        ui.parked.insert("same".into(), Editor::with_text("/compact focus".into()));
+        ui.draft = ui.select_draft("same", true).unwrap();
+        ui.draft_key = Some("same".into());
+        ui.submit(Lane::Steering);
+        assert_eq!(string(sent(&mut ui).root(), "type").as_deref(), Some("compact"));
+        event(&mut ui, r#"{"type":"compactStarted"}"#);
+        event(&mut ui, r#"{"type":"compacting","seq":7,"turn":1,"manual":true}"#);
+        ui.actions(vec![Stop]);
+        assert_eq!(ui.stop.take(), Some(1));
+        ui.actions(vec![Stop]);
+        assert!(ui.stop.is_none());
+        event(&mut ui, r#"{"type":"compactFailed","seq":8,"turn":1,"manual":true,"message":"cancelled"}"#);
+        assert!(!ui.view.running && ui.abort_requested.is_none());
+        assert_eq!(ui.draft.text(), "older draft");
+        event(&mut ui, r#"{"type":"compacting","seq":9,"turn":2,"manual":true}"#);
+        ui.actions(vec![Interrupt]);
+        assert_eq!(ui.stop, Some(2));
     }
 
     #[test]

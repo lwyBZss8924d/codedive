@@ -18,8 +18,9 @@ const socket = join(state, "door.sock"), sessions = join(state, "sessions"), mod
 const env = { HOME: home, CODEDIVE_HOME: state, TMPDIR: root, XDG_RUNTIME_DIR: root,
   PI_OFFLINE: "1", PATH: "/usr/bin:/bin", LC_ALL: "C", TERM: "xterm-256color" };
 const system = "Synthetic system note for the slash fixture";
-const expected = ["/zzzz hello", "first words"], name = "Test Name";
-const replies = ["Clipboard fixture Ω\nSecond assistant line", "New conversation reply marker"];
+const expected = ["/zzzz hello", "first words", "public main", "question one", "question two", "focus on the result"], name = "Test Name";
+const replies = ["Clipboard fixture Ω\nSecond assistant line", "New conversation reply marker", "main end", "private response one", "private response two"];
+let release: (() => void) | undefined;
 const usage = { prompt_tokens: 321, completion_tokens: 45, total_tokens: 366 };
 const faults: unknown[] = [], posted: string[] = [];
 let allowed = 0, contacts = 0, revision = 0, grid = "", raw = "", bytesSeen = 0;
@@ -138,10 +139,42 @@ try {
         new URL(request.url).pathname === "/v1/chat/completions" && !request.headers.has("authorization") &&
         !request.headers.has("proxy-authorization"), "unexpected provider contact");
       const body = await request.json();
+      if (index === 5) {
+        assert(body.model === model && body.stream === true && body.messages[0].content.includes("You write summaries."));
+        assert.deepEqual(body.tools, []);
+        assert(body.messages[1].content.includes(expected[index]) && body.messages[1].content.includes(expected[2]));
+        assert(!/question one|question two|private response/.test(JSON.stringify(body)));
+        posted.push(expected[index]);
+        return answer("Public context compressed");
+      }
       assert(body.model === model && body.stream === true && body.messages[0]?.role === "system" &&
         typeof body.messages[0].content === "string" && body.messages[0].content.includes(system));
-      assert.deepEqual(body.messages.slice(1), [{ role: "user", content: expected[index] }], "wrong raw prompt or inherited chat history");
+      if (index <= 2) {
+        assert.deepEqual(body.messages.slice(1), [{ role: "user", content: expected[index] }], "wrong raw prompt or inherited chat history");
+      } else {
+        assert.deepEqual(body.tools, []);
+        const history = body.messages.slice(1).map((m: any) => [m.role,
+          typeof m.content === "string" ? m.content : m.content.map((b: any) => b.text).join("")]);
+        assert.deepEqual(history[0], ["user", expected[2]]);
+        assert.equal(history[1][0], "user");
+        assert(history[1][1].endsWith("\n" + expected[3] + "\n</side_question>"));
+        if (index === 3) assert.equal(history.length, 2);
+        else assert.deepEqual(history.slice(2), [["assistant", replies[3]], ["user", "<side_question>\n" + expected[4] + "\n</side_question>"]]);
+      }
       posted.push(expected[index]);
+      if (index === 2) {
+        return new Response(new ReadableStream({ start(controller) {
+          const write = (content: string) => controller.enqueue(new TextEncoder().encode("data: " +
+            JSON.stringify({ choices: [{ index: 0, delta: { content } }] }) + "\n\n"));
+          write("main prefix ");
+          release = () => {
+            write(replies[2]);
+            controller.enqueue(new TextEncoder().encode("data: " + JSON.stringify({
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n"));
+            controller.close();
+          };
+        } }), { headers: { "content-type": "text/event-stream" } });
+      }
       return answer(replies[index]);
     } catch (error) { faults.push(error); return new Response(null, { status: 400 }); }
   } });
@@ -177,16 +210,26 @@ try {
   // Pin the public spellings independently of the command implementation.
   // None of these requests is allowed to fall through to a provider.
   const pending = [
-    "settings", "effort", "fast", "tier", "export", "import", "share", "btw", "logs",
+    "settings", "effort", "fast", "tier", "export", "import", "share", "logs",
     "traces", "telemetry", "update", "nightly", "fork", "clone", "tree", "login",
-    "logout", "mcp", "plugins", "compact", "refine", "goal", "autonomous", "rlm-max-depth",
+    "logout", "mcp", "plugins", "refine", "goal", "autonomous", "rlm-max-depth",
     "heartbeat", "heartbeats", "factory", "reload", "speed",
   ];
-  const recognized = pending.map(name => [name, name]).concat([["thinking", "effort"], ["side", "btw"]]);
+  const recognized = pending.map(name => [name, name]).concat([["thinking", "effort"]]);
   for (const [typed, canonical] of recognized) {
     await action("/" + typed + "\r", "recognized /" + typed, value =>
       ready(value) && value.includes("/" + canonical + " is not available in this build"));
     countPosts(0);
+  }
+  await action("/compact\r", "nothing to compact yet", view =>
+    ready(view, "/compact") && view.includes("too short to compact"));
+  await empty();
+  countPosts(0);
+  for (const name of ["btw", "side"]) {
+    await action("/" + name + "\r", "empty side question refused", value =>
+      ready(value, "/" + name) && value.includes("Use /btw QUESTION"));
+    countPosts(0);
+    await empty();
   }
   for (const name of ["resume", "list", "switch"]) {
     await action("/" + name + "\r", "session picker via /" + name,
@@ -240,6 +283,31 @@ try {
   same(original);
   same(next);
   countPosts(2);
+  allowed = 3;
+  await action(expected[2] + "\r", "held main answer", view => view.includes("main prefix") && !idle(view));
+  for (const [cmd, i] of [["btw", 3], ["side", 4]] as const) {
+    allowed = i + 1;
+    await action("/" + cmd + " " + expected[i] + "\r", "private side answer", view =>
+      panelOpen(view) && view.includes("Side answer") && view.includes(replies[i]));
+    countPosts(allowed);
+    await action("\x1b", "back to held answer", view => !panelOpen(view) && view.includes("main prefix") &&
+      !view.includes("private response") && !idle(view));
+  }
+  await action("/btw --close\r", "close side conversation", view => view.includes("side thread closed"));
+  countPosts(5);
+  assert(release);
+  release();
+  await drawn("original answer completed", view => ready(view) && idle(view) && view.includes("main prefix main end"));
+  const finished = logs().find(row => row.id === cleared.id);
+  assert(finished && !/private response|question one|question two/.test(finished.bytes.toString()));
+  assert.deepEqual(finished.messages, [["user", expected[2]], ["assistant", "main prefix main end"]]);
+  allowed = 6;
+  await action("/compact " + expected[5] + "\r", "summary success notice", view => ready(view) && idle(view) &&
+    view.includes("A summary has replaced"));
+  countPosts(6);
+  const compacted = logs().find(row => row.id === cleared.id);
+  assert(compacted?.bytes.toString().includes("Public context compressed"));
+  assert.deepEqual(compacted.messages, finished.messages);
   send("/quit\r");
   assert.equal(await bounded(ui.exited, "slash quit"), 0);
   assert(!ui.signalCode && alive(door), "quit must detach the display and leave the manager up");
@@ -266,5 +334,5 @@ finally {
   rmSync(root, { recursive: true, force: true });
 }
 if (faults.length) throw faults[0];
-countPosts(2);
-console.log(JSON.stringify({ providerPosts: posted.length, localPanels: 10, clipboardRequests: 1, freshSessions: 2 }));
+countPosts(6);
+console.log(JSON.stringify({ providerPosts: posted.length, summaries: 1, heldMainSidePanels: 2, localPanels: 10, clipboardRequests: 1, freshSessions: 2 }));
