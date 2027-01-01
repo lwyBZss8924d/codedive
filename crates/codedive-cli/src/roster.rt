@@ -2,63 +2,17 @@
 //! A thread scans the directory only while the picker is on screen. It
 //! never takes a writer lease, starts a worker or contacts the provider.
 
-use crate::{registry, viewport::{draft_rows, notice_rows}};
+use crate::registry;
+pub use codedive_cli_render_core::roster::Row;
+use codedive_cli_render_core::roster::{clean, filter, frame_lines, move_focus};
 use codedive_json::quote;
-use codedive_session::{Listing, Shelf};
+use codedive_session::Shelf;
 use codedive_tui::{editor::Editor, keys::Action, render::{Frame, Renderer}};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc::{self, TryRecvError}};
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
-
-fn clean(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
-}
-
-#[derive(Clone)]
-pub struct Row {
-    pub item: Arc<Listing>,
-    pub pid: Option<i32>,
-    state: &'static str,
-}
-
-impl Row {
-    fn rank(&self, key: &str) -> Option<usize> {
-        if key.is_empty() { return Some(0); }
-        let saved = &self.item.saved;
-        let dir = Path::new(saved.project());
-        let label = if key.contains('/') { saved.project() }
-            else { dir.file_name().and_then(|s| s.to_str()).unwrap_or("") };
-        if self.item.title.to_lowercase().contains(key) { Some(0) }
-        else if label.to_lowercase().contains(key) { Some(1) }
-        else if saved.id.to_lowercase().contains(key) { Some(2) }
-        else { None }
-    }
-
-    fn json(&self) -> String {
-        let saved = &self.item.saved;
-        let pid = self.pid.map_or_else(|| "null".into(), |v| v.to_string());
-        format!(concat!("{{\"id\":{},\"name\":{},\"state\":\"{}\",\"pid\":{},",
-            "\"cwd\":{},\"path\":{}}}"), quote(&saved.id), quote(&self.item.title), self.state, pid,
-            quote(saved.project()), quote(&saved.path.to_string_lossy()))
-    }
-
-    fn label(&self) -> String {
-        let saved = &self.item.saved;
-        format!("{:7} {}  {}  {}", self.state, self.item.title, saved.id, clean(saved.project()))
-    }
-
-    fn terminal(&self, width: usize) -> String {
-        let saved = &self.item.saved;
-        let short = saved.id.char_indices().rev().nth(7).map_or(0, |(at, _)| at);
-        let id = if width >= 72 && saved.id.len() <= width / 2 { &saved.id } else { &saved.id[short..] };
-        let budget = width.saturating_sub(12 + id.len()).max(5);
-        let title = notice_rows(&self.item.title, budget, 1).pop().unwrap_or_default();
-        let dir = Path::new(saved.project()).file_name().and_then(|s| s.to_str()).unwrap_or(saved.project());
-        format!("{:7} {}  {}  {}", self.state, title, id, clean(dir))
-    }
-}
 
 #[derive(Default)]
 struct Table {
@@ -84,13 +38,7 @@ fn table(root: &Path, cache: &mut Shelf) -> io::Result<Table> {
                 rooms.iter().find(|room| room.uses(&channel))
             }
         };
-        let state = match room.map(|v| v.idle) {
-            None => "saved",
-            Some(Some(true)) => "idle",
-            Some(Some(false)) => "running",
-            Some(None) => "live",
-        };
-        rows.push(Row { state, pid: room.map(|v| v.pid), item });
+        rows.push(Row::new(item, room.map(|v| (v.pid, v.idle))));
     }
     rows.sort_by_key(|row| std::cmp::Reverse((row.pid.is_some(), row.item.modified)));
     Ok(Table { rows, skipped })
@@ -136,7 +84,7 @@ pub struct Picker {
     reader: Option<Reader>,
     due: Option<Instant>,
     table: Table,
-    search: Option<Editor>,
+    search: Editor,
     hits: Vec<usize>,
     focus: usize,
     moved: bool,
@@ -151,7 +99,7 @@ impl Picker {
         self.stale = self.reader.as_ref().is_some_and(|r| r.pending);
         self.open = true;
         self.changed = false;
-        self.search = Some(Editor::with_text(query));
+        self.search = Editor::with_text(query);
         self.hits.clear();
         self.focus = 0;
         self.moved = false;
@@ -162,7 +110,7 @@ impl Picker {
 
     pub fn close(&mut self) {
         self.open = false;
-        self.search = None;
+        self.search = Editor::default();
     }
 
     pub fn chosen(&self) -> Option<Row> {
@@ -172,33 +120,21 @@ impl Picker {
     pub fn filter(&mut self) {
         if !self.changed || self.waiting || !self.open { return; }
         self.changed = false;
-        let key = self.search.as_ref().unwrap().text().trim().to_lowercase();
-        let mut groups = [Vec::new(), Vec::new(), Vec::new()];
-        for (i, row) in self.table.rows.iter().enumerate() {
-            if let Some(rank) = row.rank(&key) { groups[rank].push(i); }
-        }
-        self.hits = groups.into_iter().flatten().collect();
+        self.hits = filter(&self.table.rows, self.search.text());
         self.focus = 0;
     }
 
     pub fn key(&mut self, action: Action) {
         if matches!(action, Action::Up | Action::Down | Action::PageUp | Action::PageDown) { self.filter(); }
-        let last = self.hits.len().saturating_sub(1);
-        match action {
-            Action::Up => self.focus = self.focus.saturating_sub(1),
-            Action::Down => self.focus = (self.focus + 1).min(last),
-            Action::PageUp => self.focus = self.focus.saturating_sub(10),
-            Action::PageDown => self.focus = (self.focus + 10).min(last),
-            _ => {
-                self.search.as_mut().unwrap().apply(action);
-                // A paste or one terminal read can carry hundreds of keys.
-                // Filter once at display time, or before acting on a row.
-                self.changed = true;
-                self.moved = false;
-                return;
-            }
+        if let Some(focus) = move_focus(&action, self.focus, self.hits.len()) {
+            self.focus = focus;
+            self.moved = true;
+        } else {
+            self.search.apply(action);
+            // Batch pasted keys until paint or the next navigation action.
+            self.changed = true;
+            self.moved = false;
         }
-        self.moved = true;
     }
 
     pub fn error(&mut self, error: io::Error) {
@@ -255,28 +191,10 @@ impl Picker {
 
     pub fn draw(&self, render: &mut Renderer, out: &mut Vec<u8>, size: (u16, u16)) -> io::Result<()> {
         let (rows, columns) = size;
-        let (height, width) = (rows as usize, columns as usize);
-        if height < 5 || width < 16 {
-            render.present(out, Frame { rows, columns, lines: &["window too small"], cursor: (0, 0) })?;
-            return Ok(());
-        }
-        let query = self.search.as_ref().unwrap();
-        let (input, (at, col)) = draft_rows("search> ", query.text(), query.cursor_byte(), width);
-        let mut lines = vec![format!("Sessions  {}   Enter open   Esc return", self.hits.len()), input[at].clone()];
-        let count = height - 3;
-        let start = (self.focus + 1).saturating_sub(count);
-        if self.waiting { lines.push(String::from("Reading sessions…")); }
-        else if self.hits.is_empty() { lines.push(String::from("No matching sessions")); }
-        else {
-            for (position, &i) in self.hits.iter().enumerate().skip(start).take(count) {
-                let mark = if position == self.focus { "> " } else { "  " };
-                lines.extend(notice_rows(&format!("{}{}", mark, self.table.rows[i].terminal(width)), width, 1));
-            }
-        }
-        lines.resize(height - 1, String::new());
-        lines.push(self.warning.clone());
+        let (lines, cursor) = frame_lines(&self.table.rows, &self.hits, self.focus, self.waiting,
+            &self.search, &self.warning, size);
         let borrowed = lines.iter().map(String::as_str).collect::<Vec<_>>();
-        render.present(out, Frame { rows, columns, lines: &borrowed, cursor: (1, col as u16) })?;
+        render.present(out, Frame { rows, columns, lines: &borrowed, cursor })?;
         Ok(())
     }
 }
