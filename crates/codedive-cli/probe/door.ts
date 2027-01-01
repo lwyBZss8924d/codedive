@@ -299,10 +299,14 @@ try {
       const plan = prompts.get(visible(last.content));
       assert(plan && plan.count === 0, "unexpected provider prompt or replay");
       plan.count++;
-      let prefixPending = plan.hold;
+      const preview = plan.hold ? [plan.prefix.slice(0, 2), plan.prefix.slice(2)] : [];
       return new Response(new ReadableStream<Uint8Array>({
         async pull(controller) {
-          if (prefixPending) { prefixPending = false; controller.enqueue(encoder.encode(delta(plan.prefix))); return; }
+          if (preview.length) {
+            if (preview.length === 1) await Bun.sleep(20);
+            controller.enqueue(encoder.encode(delta(preview.shift()!)));
+            return;
+          }
           if (plan.hold) await release.promise;
           controller.enqueue(encoder.encode(delta(plan.answer.slice(plan.prefix.length)) +
             data({ ...header, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "data: [DONE]\n\n"));
