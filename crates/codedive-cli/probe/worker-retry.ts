@@ -115,12 +115,19 @@ const sse = (body: string | ReadableStream<Uint8Array>) => new Response(body, { 
 type Child = ReturnType<typeof Bun.spawn>;
 const alive = (child: Child) => child.exitCode === null && !child.signalCode;
 
-async function scenario(withhold: boolean) {
-  const base = join(root, withhold ? "missing" : "retry"), state = join(base, "agent"), cwd = join(base, "project");
-  const moved = join(base, "temporarily-away"), home = join(base, "home"), socket = join(state, "door.sock");
-  for (const dir of [base, state, cwd, home]) mkdirSync(dir, { mode: 0o700 });
-  const env = { HOME: home, CODEDIVE_HOME: state, TMPDIR: base, XDG_RUNTIME_DIR: base,
+const pins = {
+  none: [], model: ["--model", "before"], thinking: ["--thinking", "low"],
+  both: ["--model", "before", "--thinking", "low"],
+};
+async function scenario(source: "local" | "named" | "fallback", startup: keyof typeof pins, withhold = false) {
+  const base = join(root, withhold ? "missing" : source + "-" + startup), cwd = join(base, "project");
+  const moved = join(base, "temporarily-away"), home = join(base, "home");
+  const state = source === "fallback" ? join(home, ".codedive") : join(base, "agent");
+  const profile = source === "fallback" ? join(home, ".prime/agent") : state, socket = join(state, "door.sock");
+  for (const dir of [home, state, cwd, profile]) mkdirSync(dir, { mode: 0o700, recursive: true });
+  const env: Record<string, string> = { HOME: home, TMPDIR: base, XDG_RUNTIME_DIR: base,
     PI_OFFLINE: "1", PATH: "/usr/bin:/bin", LC_ALL: "C", TERM: "xterm-256color" };
+  if (source !== "fallback") env.CODEDIVE_HOME = state;
   const cmd = (...args: string[]) => [binary, "--socket", socket, ...args];
   const expected = withhold ? [ask, queued, ask] : [ask, queued, ask, next];
   const posts: string[] = [], faults: unknown[] = [], known: Identity[] = [];
@@ -212,19 +219,20 @@ async function scenario(withhold: boolean) {
         } catch (error) { faults.push(error); return new Response(null, { status: 400 }); }
       },
     });
-    const settings = join(state, "settings.json");
+    const settings = join(profile, "settings.json");
     const defaults = withhold ? { defaultModel: model } : { defaultModel: "before", defaultThinkingLevel: "low" };
     writeFileSync(settings, JSON.stringify({ defaultProvider: "fixture", ...defaults }), { mode: 0o600 });
-    writeFileSync(join(state, "models.json"), JSON.stringify({ providers: { fixture: {
+    writeFileSync(join(profile, "models.json"), JSON.stringify({ providers: { fixture: {
       baseUrl: `http://127.0.0.1:${server.port}/v1`, api: "openai-completions",
       models: ["before", model].map(id => ({ id, reasoning: true, contextWindow: 20000, maxTokens: 1000 })),
     } } }), { mode: 0o600 });
-    // Leave the manager unpinned in the first case, so a replacement loads
-    // saved settings while the original display retains its explicit pins.
-    const local = ["--local", String(server.port)];
-    if (withhold) local.push("--model", model);
-    const pins = withhold ? [] : ["--model", "before", "--thinking", "low"];
-    door = Bun.spawn(cmd("serve", state, ...local), { cwd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const route = source === "local" ? ["--local", String(server.port)] :
+      source === "named" ? ["--provider", "fixture"] : ["--offline"];
+    const initial = withhold ? ["--model", model] : pins[startup];
+    // Retain the unpinned manager with a pinned display. In every other
+    // case serve gets exactly the options it would inherit on UI launch.
+    const display = startup === "none" ? pins.both : initial;
+    door = Bun.spawn(cmd("serve", state, ...route, ...initial), { cwd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     await wait("private manager socket", () => {
       assert(door && alive(door), "foreground manager exited before binding");
       return lstatSync(socket, { throwIfNoEntry: false })?.isSocket() ? true : undefined;
@@ -238,7 +246,7 @@ async function scenario(withhold: boolean) {
       try { screen.write(bytes, (reply: string) => { term.write(reply); }); }
       catch (error) { faults.push(error); }
     } });
-    ui = Bun.spawn(cmd("ui", state, ...local, ...pins, "--sync"), { cwd, env, terminal });
+    ui = Bun.spawn(cmd("ui", state, ...route, ...display, "--sync"), { cwd, env, terminal });
     await draw("ready editor", value => line(value, emptyEditor));
     if (!withhold) {
       send("/effort high\r");
@@ -247,6 +255,7 @@ async function scenario(withhold: boolean) {
       await draw("accepted model", value => value.includes("Saved preferences for " + model));
       const saved = JSON.parse(readFileSync(settings, "utf8"));
       assert.deepEqual([saved.defaultModel, saved.defaultThinkingLevel], [model, "high"]);
+      if (source === "fallback") assert(!lstatSync(join(state, "settings.json"), { throwIfNoEntry: false }));
       assert.equal(attempts, 0);
     }
     send(ask + "\r");
@@ -262,6 +271,13 @@ async function scenario(withhold: boolean) {
     const dir = join(state, "sessions"), [file, ...extraFiles] = readdirSync(dir).filter(name => name.endsWith(".jsonl"));
     assert(file && extraFiles.length === 0);
     const journal = join(dir, file), originalBytes = readFileSync(journal), originalInode = image(journal);
+    assert(!originalBytes.toString().split("\n").some(row => row && JSON.parse(row).message?.role === "assistant"));
+    const acknowledged = await exchange(before.socket);
+    assert.equal(acknowledged.model, model);
+    if (source === "named" && startup === "both") {
+      // Simulate another chat changing both user defaults after our ack.
+      writeFileSync(settings, JSON.stringify({ defaultProvider: "fixture", ...defaults }));
+    }
     if (withhold) { renameSync(cwd, moved); hiddenAt = performance.now(); }
     const beforeCut = mark;
     killWorker(old, manager, withhold ? moved : cwd);
@@ -297,6 +313,7 @@ async function scenario(withhold: boolean) {
     await wait("Ctrl+R hint after interruption", () => hintAt > beforeCut ? true : undefined);
     const snapshot = await exchange(replacement.socket);
     assert(snapshot?.id === before.activeSessionId && typeof snapshot.interrupted === "string");
+    assert.deepEqual(snapshot.route, acknowledged.route);
     const retry = { type: "retry", id: snapshot.interrupted };
     allowed = 3;
     if (withhold) {
@@ -325,7 +342,15 @@ async function scenario(withhold: boolean) {
     send("\x04");
     assert.equal(await bounded(ui.exited, "display detach"), 0);
     assert(!ui.signalCode);
-    return { posts: posts.length, missingMs: Math.round(missingMs) };
+    if (startup === "both") {
+      const other = await exchange(socket, { op: "open", cwd });
+      assert(other?.activeSessionId && other.activeSessionId !== before.activeSessionId);
+      known.push(worker(other.pid, manager, cwd));
+      const fresh = await exchange(other.socket);
+      assert.equal(fresh.model, "before");
+      assert.notEqual(fresh.route.thinking, snapshot.route.thinking);
+    }
+    return { source, startup, posts: posts.length, missingMs: Math.round(missingMs) };
   } catch (error) { failure = error; throw error; }
   finally {
     closing = true;
@@ -353,8 +378,16 @@ try {
   const digest = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
   const binarySha256 = digest(binary);
   assert.equal(binarySha256, digest(candidate));
-  const retry = await scenario(false), missing = await scenario(true);
-  assert(retry.posts === 4 && missing.posts === 3);
+  const matrix = [];
+  for (const source of ["local", "named", "fallback"] as const) {
+    for (const startup of ["none", "model", "thinking", "both"] as const) {
+      matrix.push(await scenario(source, startup));
+    }
+  }
+  const missing = await scenario("local", "model", true);
+  assert(matrix.every(row => row.posts === 4) && missing.posts === 3);
+  const runs = matrix.length + 1, providerPosts = matrix.reduce((n, row) => n + row.posts, missing.posts);
   rmSync(root, { recursive: true, force: true });
-  console.log(JSON.stringify({ binarySha256, providerPosts: 7, updatedPinsRecovered: true, explicitRetries: 2, racingClients: 2, staleRefusals: 2, automaticQueuedRuns: 2, missingProjectMs: missing.missingMs }));
+  console.log(JSON.stringify({ binarySha256, matrix, providerPosts, updatedPinsRecovered: true,
+    explicitRetries: runs, racingClients: 2, staleRefusals: runs, automaticQueuedRuns: runs, missingProjectMs: missing.missingMs }));
 } finally { libc.close(); }

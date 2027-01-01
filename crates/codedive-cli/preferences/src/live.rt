@@ -17,6 +17,20 @@ pub fn single<'a>(object: Value<'a>, key: &str) -> io::Result<Option<Value<'a>>>
     Ok(found)
 }
 
+/// Both sides use the same field names and digest function. Control records
+/// never include credentials, prompt text or raw endpoints.
+pub fn pins(fields: [Option<&str>; 5], offline: bool, digest: impl Fn(&str) -> String) -> String {
+    let mut pins = Vec::new();
+    let names = ["provider", "model", "base", "thinking", "system"];
+    for (name, field) in names.into_iter().zip(fields) {
+        if let Some(text) = field {
+            pins.push(format!("\"{}\":{}", name, quote(&digest(text))));
+        }
+    }
+    if offline { pins.push(String::from("\"offline\":\"required\"")); }
+    format!("{{{}}}", pins.join(","))
+}
+
 pub fn require_route(request: Value<'_>, current: Value<'_>, final_check: bool) -> io::Result<()> {
     if request.kind() != Kind::Object { return Err(io::Error::other("invalid provider configuration")); }
     for (key, expected) in request.members() {
@@ -221,15 +235,31 @@ pub struct Active<'a> {
 pub enum Write { Select(String), Set(&'static str, String) }
 
 pub struct Update {
+    pub reference: String,
     pub model: String,
     pub window: u64,
     pub max_tokens: u64,
     pub inference: Inference,
 }
 
+impl Update {
+    /// Record the effective projection, including any unchanged startup pin.
+    /// The route digest binds the fixed settings without storing their values.
+    pub fn checkpoint(&self, route: &str) -> String {
+        format!("[{},{},{},{}]", quote(&self.reference),
+            quote(self.inference.as_deref().unwrap_or("off")),
+            quote(self.inference.service_tier.as_deref().unwrap_or("default")), quote(route))
+    }
+}
+
 fn invalid() -> io::Error { io::Error::other("no compatible model or preference for this session") }
 
 impl Active<'_> {
+    pub fn worker_route(&self, system: &str, digest: impl Fn(&str) -> String) -> String {
+        pins([Some(self.provider), Some(self.model), Some(self.base),
+            Some(self.inference.as_deref().unwrap_or("off")), Some(system)], self.offline, digest)
+    }
+
     /// Preserve the existing route identity when no service tier is set.
     pub fn route_key(&self, system: &str, profile: &str, model: &str, inference: &Inference) -> String {
         let mut key = format!("{:?}", (self.provider, self.base, model, system, self.offline, &inference.level, profile));
@@ -250,9 +280,21 @@ impl Active<'_> {
         let effort = m.clamp_effort(level);
         let fields = project(&m.provider, &m.id, m.reasoning || m.thinking_level_map.values().any(Option::is_some),
             effort, service, false);
-        Update { model: fields.model.into(), window: m.context, max_tokens: m.max_tokens,
+        Update { reference: m.reference(), model: fields.model.into(), window: m.context, max_tokens: m.max_tokens,
             inference: Inference { level: fields.reasoning_effort.map(str::to_owned),
                 service_tier: fields.service_tier.map(str::to_owned) } }
+    }
+
+    /// Reopen only this worker's committed selection. Global defaults can
+    /// already belong to another chat, even before the first assistant row.
+    pub fn recover(&self, catalog: &Catalog, saved: Value<'_>,
+                   route: impl FnOnce(&Update) -> String) -> io::Result<Update> {
+        let field = |i| saved.at(i).and_then(Value::text).ok_or_else(invalid);
+        let reference = field(0)?;
+        let model = catalog.models().find(|m| m.reference() == reference && self.matches(m)).ok_or_else(invalid)?;
+        let next = self.update(model, &field(1)?, &field(2)?);
+        if next.checkpoint(&route(&next)) != saved.raw() { return Err(invalid()); }
+        Ok(next)
     }
 
     // A manager's explicit local model is a startup default. Only restore a

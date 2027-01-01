@@ -97,19 +97,21 @@ pub struct Chat {
 
 impl Chat {
     pub fn new(settings: Settings, log: Session, recovering: bool) -> io::Result<Self> {
-        let mut chat = Self::create(settings, Some(log), true)?;
+        let mut chat = Self::create(settings, Some(log), true, recovering)?;
         if recovering {
             chat.interrupted = chat.log.interrupt(&chat.settings.provider, &chat.settings.model)?;
             chat.before_turn = chat.log.position();
+        } else {
+            chat.log.reset_preferences()?;
         }
         Ok(chat)
     }
 
     pub fn open(settings: Settings, log: Option<Session>) -> io::Result<Self> {
-        Self::create(settings, log, false)
+        Self::create(settings, log, false, false)
     }
 
-    fn create(mut settings: Settings, log: Option<Session>, persistent: bool) -> io::Result<Self> {
+    fn create(mut settings: Settings, log: Option<Session>, persistent: bool, recovering: bool) -> io::Result<Self> {
         let (id, mut cells) = match &log {
             Some(saved) => {
                 (saved.id().to_string(), Cells::new(saved.path()))
@@ -120,7 +122,14 @@ impl Chat {
         let job_key = log.as_ref().and_then(|s| s.path().file_stem()).and_then(|s| s.to_str()).unwrap_or(&id);
         let mut jobs = crate::jobs::Jobs::new(job_key, policy.shell, settings.offline)?;
         let log = codedive_session::Transcript::new(log);
-        if persistent && log.stats().answers > 0 {
+        // Queue tickets and notices must see the same route as the live worker.
+        let saved = if recovering { log.recover_preferences()? } else { None };
+        if let Some(saved) = saved {
+            let (_, catalog, _) = config::preference_source()?;
+            let next = settings.active().recover(&catalog, saved.root(), |next|
+                Self::route(&settings, &policy, &next.model, &next.inference))?;
+            settings.apply(next);
+        } else if persistent && log.stats().answers > 0 {
             if let Ok((_, catalog, user)) = config::preference_source() {
                 let last = || log.committed().ok().into_iter().flatten().rev().find_map(|r| r.message()
                     .filter(|m| m.role() == Some(codedive_message::Role::Assistant)).and_then(|m| m.model()));
@@ -366,10 +375,10 @@ impl Chat {
         let route = Self::route(settings, &self.policy, &next.model, &next.inference);
         let notices = self.jobs.notices.as_ref().map(|store| store.rebind(&route)).transpose()?;
         if notices.as_ref().is_some_and(|store| store.pending()) { return Err(io::Error::other("pending job notices")); }
-        match write {
-            prefs::Write::Select(id) => store.select(&catalog, &id)?,
-            prefs::Write::Set(key, raw) => store.set(key, &raw)?,
-        }
+        self.log.save_preferences(&next.checkpoint(&route), || match write {
+            prefs::Write::Select(id) => store.select(&catalog, &id),
+            prefs::Write::Set(key, raw) => store.set(key, &raw),
+        })?;
         settings.apply(next);
         self.jobs.notices = notices;
         self.route = route;

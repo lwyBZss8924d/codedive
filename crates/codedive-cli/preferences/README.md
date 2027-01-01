@@ -91,8 +91,12 @@ to cycle supported levels. Set a service tier with `/tier flex`.
 A live change requires an idle session with an empty queue and no child store or
 pending shell notices on either route. Selections keep the current
 provider, endpoint and chat completions format. An offline keyless local
-manager can use the configured provider's matching catalog entries. On
-resume it restores a changed model only when the last assistant message
+manager can use the configured provider's matching catalog entries. A
+replacement worker checks the chat's private preference checkpoint against
+the catalog and route before loading queued work. This preserves acknowledged
+changes even before the first answer and leaves other sessions' startup
+pins alone. An ordinary resume starts a new supervision lifetime. For the
+local proxy it restores a changed model only when the last assistant message
 and the saved user selection agree. Project settings never supply credentials.
 
 In `/settings`, press 1 for General or 4 for Editor. Filter by typing,

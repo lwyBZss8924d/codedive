@@ -37,6 +37,10 @@ impl Waiting {
 
 fn invalid() -> io::Error { io::Error::other("invalid private prompt queue") }
 
+fn preference_record(path: &Path, selection: &str) -> String {
+    format!("[{},\"{}\"]\n", selection, checksum(&format!("{:?}:{}", path, selection)))
+}
+
 // Keep reading the original two-field layout. A new envelope cannot fall
 // back to that format if a field, digest or final newline goes missing.
 fn checked_layout(doc: &Document) -> io::Result<Value<'_>> {
@@ -144,19 +148,24 @@ impl Session {
     fn publish(&self, name: &str, body: &str, replace: bool) -> io::Result<()> {
         let folder = self.folder()?;
         private_dir(&folder)?;
+        self.publish_at(&folder.join(name), body, replace, || Ok(()))
+    }
+
+    fn publish_at(&self, target: &Path, body: &str, replace: bool,
+                  commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let stage = self.lease.scratch("codedive-waiting.new")?;
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage)?;
-        let target = folder.join(name);
         let result = (|| {
             file.write_all(body.as_bytes())?;
             file.sync_all()?;
-            let directory = File::open(&folder)?;
+            let directory = File::open(target.parent().ok_or_else(broken)?)?;
+            commit()?;
             self.lease.check()?;
             if !replace && target.try_exists()? { return Err(invalid()); }
-            fs::rename(&stage, &target)?;
+            fs::rename(&stage, target)?;
             if let Err(e) = directory.sync_all() {
                 if !replace {
-                    fs::remove_file(&target)?;
+                    fs::remove_file(target)?;
                     directory.sync_all()?;
                 }
                 return Err(e);
@@ -165,6 +174,15 @@ impl Session {
         })();
         if result.is_err() { let _ = fs::remove_file(stage); }
         result
+    }
+
+    // Keep the worker checkpoint outside the ticket directory and the
+    // portable transcript. A copied chat can have the same header ID.
+    fn preference_path(&self) -> io::Result<PathBuf> {
+        let root = self.path.parent().and_then(Path::parent).ok_or_else(broken)?;
+        let meta = self.file.metadata()?;
+        let key = checksum(&format!("{:?}", (&self.path, &self.id, meta.dev(), meta.ino())));
+        Ok(root.join(format!("preferences-{key}")))
     }
 
     fn save_ticket(&self, route: &str, item: Waiting, replace: bool) -> io::Result<Waiting> {
@@ -181,6 +199,40 @@ impl Session {
 
 impl Transcript {
     fn durable(&self) -> io::Result<&Session> { self.saved.as_ref().ok_or_else(invalid) }
+
+    /// Stage before updating user defaults. A rejected write leaves the
+    /// previous worker checkpoint in place. Acknowledge only after both syncs.
+    pub fn save_preferences(&self, selection: &str, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let Some(log) = &self.saved else { return commit(); };
+        let path = log.preference_path()?;
+        let body = preference_record(&path, selection);
+        if body.len() > 1024 * 1024 { return Err(invalid()); }
+        log.publish_at(&path, &body, true, commit)
+    }
+
+    pub fn recover_preferences(&self) -> io::Result<Option<Document>> {
+        let log = self.durable()?;
+        let path = log.preference_path()?;
+        let doc = match read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let selection = doc.root().at(0).ok_or_else(invalid)?.raw();
+        if doc.raw() != preference_record(&path, selection) { return Err(invalid()); }
+        Ok(Some(Document::parse(selection).map_err(|_| invalid())?))
+    }
+
+    /// A normal open starts a new supervision lifetime with its own defaults.
+    pub fn reset_preferences(&self) -> io::Result<()> {
+        let log = self.durable()?;
+        let path = log.preference_path()?;
+        if path.try_exists()? {
+            log.lease.check()?;
+            fs::remove_file(&path)?;
+            File::open(path.parent().ok_or_else(broken)?)?.sync_all()?;
+        }
+        Ok(())
+    }
 
     pub fn restore_queue(&self, route: &str) -> io::Result<(VecDeque<Waiting>, bool)> {
         self.durable()?.load(route)
