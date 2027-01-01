@@ -15,7 +15,10 @@ const selected = mode === "fallback" ? fallback : mode === "compat" ? other : st
 for (const path of [state, fallback, other]) mkdirSync(path, { recursive: true, mode: 0o700 });
 const token = "fixture-" + crypto.randomUUID();
 const unrelated = "dummy-" + crypto.randomUUID();
-const env = { HOME: root, PI_OFFLINE: "1", PRETEND_KEY: token, UNUSED: unrelated,
+const trust: Record<string, string> = {};
+if (mode === "home" || mode === "compat") trust.SSL_CERT_FILE = join(root, "roots.pem");
+if (mode === "state" || mode === "compat") trust.SSL_CERT_DIR = root;
+const env = { HOME: root, PI_OFFLINE: "1", PRETEND_KEY: token, UNUSED: unrelated, ...trust,
   ...(mode === "home" ? { CODEDIVE_HOME: state } : {}),
   ...(mode === "state" ? { CODEDIVE_STATE_DIR: state } : {}),
   ...(["compat", "home", "state"].includes(mode) ? { PRIME_AGENT_CODING_AGENT_DIR: other } : {}),
@@ -45,7 +48,9 @@ async function command(args: string[], ok = true) {
 function checkProcess(pid: number) {
   assert(Number.isSafeInteger(pid) && pid > 1);
   assert(!readFileSync("/proc/" + pid + "/cmdline").includes(token));
-  assert(!readFileSync("/proc/" + pid + "/environ").includes(unrelated));
+  const vars = readFileSync("/proc/" + pid + "/environ", "utf8").split("\0");
+  assert(!vars.some(pair => pair.includes(unrelated)));
+  for (const [key, value] of Object.entries(trust)) assert(vars.includes(key + "=" + value), "lost " + key);
 }
 async function ask(path: string) {
   const peer = createConnection({ path }).setEncoding("utf8");

@@ -1,5 +1,6 @@
 #![dialect(Rust)]
 
+use codedive_tls_policy as policy;
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -21,43 +22,27 @@ pub enum ConnectError {
 pub struct Origin {
     dns_name: String,
     address: bool,
+    offline: bool,
 }
 
 impl Origin {
     /// A DNS name, or an IP address without brackets and zone.
     pub fn new(name: &str) -> Result<Origin, ConnectError> {
-        if name.parse::<IpAddr>().is_ok() {
-            return Ok(Origin { dns_name: name.to_string(), address: true });
-        }
-        if name.is_empty() || name.len() > 253 {
-            return Err(ConnectError::InvalidName);
-        }
-        let mut label = 0;
-        let mut hyphen = false;
-        let mut final_has_letter = false;
-        for c in name.chars() {
-            if c == '.' {
-                if label == 0 || hyphen {
-                    return Err(ConnectError::InvalidName);
-                }
-                label = 0;
-                final_has_letter = false;
-                continue;
-            }
-            if !c.is_ascii_alphanumeric() && c != '-' {
-                return Err(ConnectError::InvalidName);
-            }
-            hyphen = c == '-';
-            if (label == 0 && hyphen) || label >= 63 {
-                return Err(ConnectError::InvalidName);
-            }
-            label += 1;
-            final_has_letter = final_has_letter || c.is_ascii_alphabetic();
-        }
-        if label == 0 || hyphen || !final_has_letter {
-            return Err(ConnectError::InvalidName);
-        }
-        Ok(Origin { dns_name: name.to_ascii_lowercase(), address: false })
+        let address = name.parse::<IpAddr>().is_ok();
+        if !address && !policy::dns(name.as_bytes()) { return Err(ConnectError::InvalidName); }
+        let dns_name = if address { name.to_string() } else { name.to_ascii_lowercase() };
+        Ok(Origin { dns_name, address, offline: false })
+    }
+
+    /// Require a loopback socket even when the configured identity is a DNS name.
+    pub fn offline(mut self) -> Self {
+        self.offline = true;
+        self
+    }
+
+    pub(super) fn identity(&self, route: IpAddr) -> Result<(&str, bool), ConnectError> {
+        policy::pin(self.dns_name(), self.address, self.offline, route)
+            .ok_or(ConnectError::Unsupported)
     }
 
     /// Configured identity, including bare IP literals.
@@ -103,4 +88,18 @@ fn rejects_ambiguous_origins() {
     }
     let too_long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example";
     assert!(Origin::new(too_long).is_err());
+}
+
+#[test]
+fn offline_routes_do_not_change_the_certificate_identity() {
+    let local = "127.0.0.2".parse().unwrap();
+    let peer = "192.0.2.1".parse().unwrap();
+    let origin = Origin::new("API.Example").unwrap();
+    assert_eq!(origin.identity(peer), Ok(("api.example", true)));
+    let offline = origin.offline();
+    assert_eq!(offline.identity(local), Ok(("api.example", true)));
+    assert_eq!(offline.identity(peer), Err(ConnectError::Unsupported));
+    let literal = Origin::new("::1").unwrap().offline();
+    assert_eq!(literal.identity("::1".parse().unwrap()), Ok(("::1", false)));
+    assert!(literal.identity("::ffff:127.0.0.1".parse().unwrap()).is_err());
 }

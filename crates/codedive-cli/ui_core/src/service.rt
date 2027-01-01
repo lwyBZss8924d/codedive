@@ -1,0 +1,450 @@
+//! Decisions made between reads of the manager and session sockets.
+//! The caller owns the descriptor, observes file identity and samples time.
+//! A pending write, a lost reply and a confirmed child exit are distinct.
+
+use crate::{DoorPoll, EventQueue, RoomRoute, StartState, StopRoute};
+use std::io::ErrorKind;
+
+/// Linux sun_path needs one byte for the trailing NUL. The listener also
+/// needs UTF-8 to advertise a direct address. Connect can use raw bytes.
+/// Returns (connect directly, advertise directly).
+#[total]
+pub fn direct_socket(bytes: usize, utf8: bool) -> (bool, bool)
+    ensures connect { (result.0 ≡ true) ↔ (bytes < 108) }
+    ensures advertise { (result.1 ≡ true) ↔ ((bytes < 108) × (utf8 ≡ true)) }
+{
+    let short = bytes < 108;
+    (short, short & utf8)
+}
+
+/// Check the name before reading metadata. Reject a path outside both
+/// locations immediately, passing false for the unobserved file facts.
+/// A procfs alias must be under the advertised worker's descriptor directory.
+#[total]
+pub fn live_socket(direct: bool, worker_alias: bool, socket: bool, same_file: bool) -> bool
+    ensures exact { (result ≡ true) ↔ (((direct ≡ true) ⊎ (worker_alias ≡ true)) × (socket ≡ true) × (same_file ≡ true)) }
+    ensures replaced { same_file ≡ false → result ≡ false }
+{
+    (direct | worker_alias) & socket & same_file
+}
+
+/// Check the directory entry again after acquiring a lock or probing a
+/// listener. The same comparison guards removal when the listener closes.
+#[total]
+pub fn same_file(device: u64, inode: u64, named_device: u64, named_inode: u64) -> bool
+    ensures identity { (result ≡ true) ↔ ((device ≡ named_device) × (inode ≡ named_inode)) }
+{
+    (device == named_device) & (inode == named_inode)
+}
+
+/// The two valid control bytes are '?' and '!'. Even a shutdown request
+/// receives the current record. Return (send record, stop worker).
+#[total]
+pub fn management(read: bool, action: u8) -> (bool, bool)
+    ensures reply { (result.0 ≡ true) ↔ ((read ≡ true) × ((action ≡ 63) ⊎ (action ≡ 33))) }
+    ensures stop { (result.1 ≡ true) ↔ ((read ≡ true) × (action ≡ 33)) }
+    ensures ack { result.1 ≡ true → result.0 ≡ true }
+{
+    let stop = action == b'!';
+    (read & ((action == b'?') | stop), read & stop)
+}
+
+/// Empty reads preserve EOF or the original transport error. Once any byte
+/// has arrived, truncation and bad UTF-8 are invalid control records.
+/// Returns (no response bytes, complete response).
+#[total]
+pub fn record_status(bytes: usize, failed: bool, newline: bool, utf8: bool) -> (bool, bool)
+    ensures empty { (result.0 ≡ true) ↔ (bytes ≡ 0) }
+    ensures complete { (result.1 ≡ true) ↔ ((0 < bytes) × (failed ≡ false) × (newline ≡ true) × (utf8 ≡ true)) }
+    ensures partial { failed ≡ true → 0 < bytes → (result.0 ≡ false) × (result.1 ≡ false) }
+{
+    (bytes == 0, (bytes != 0) & !failed & newline & utf8)
+}
+
+/// Length is measured before trimming. Whitespace matters only when the
+/// entire identifier is blank. Slash and control characters never pass.
+#[total]
+pub fn live_id(bytes: usize, blank: bool, slash: bool, control: bool) -> bool
+    ensures accepts { (result ≡ true) ↔ ((bytes ≤ 512) × (blank ≡ false) × (slash ≡ false) × (control ≡ false)) }
+{
+    (bytes <= 512) & !blank & !slash & !control
+}
+
+/// A missing or inaccessible door can be probed again under the launch
+/// lock. A reset from an existing door must propagate to the caller.
+#[total]
+pub fn idle_socket(kind: ErrorKind) -> bool
+    ensures idle { result ≡ specs.idleSocket kind }
+{
+    match kind {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::PermissionDenied => true,
+        _ => false,
+    }
+}
+
+/// Apply to the first request failure only. The record reader converts
+/// partial replies to InvalidData or Other before this decision.
+#[total]
+pub fn retry_list(op: &str, kind: ErrorKind) -> bool
+    ensures retry { (result ≡ true) ↔ ((specs.isList op.now ≡ true) × (specs.lostList kind ≡ true)) }
+    ensures mutation { specs.isList op.now ≡ false → result ≡ false }
+{
+    if !op.cmp("list").is_eq() { return false; }
+    match kind {
+        ErrorKind::ConnectionReset | ErrorKind::BrokenPipe |
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionAborted => true,
+        _ => false,
+    }
+}
+
+/// A stale socket is always skipped. Silent workers can be omitted from a
+/// roster but prevent confirmed shutdown. Propagate all remaining errors.
+/// Returns (skip this entry, report unconfirmed shutdown).
+#[total]
+pub fn scan_failure(require_all: bool, kind: ErrorKind) -> (bool, bool)
+    ensures skip { (result.0 ≡ true) ↔ ((specs.staleSocket kind ≡ true) ⊎ ((specs.silentSocket kind ≡ true) × (require_all ≡ false))) }
+    ensures unconfirmed { (result.1 ≡ true) ↔ ((specs.silentSocket kind ≡ true) × (require_all ≡ true)) }
+{
+    match kind {
+        ErrorKind::ConnectionRefused | ErrorKind::NotFound => (true, false),
+        ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::WouldBlock |
+        ErrorKind::TimedOut | ErrorKind::UnexpectedEof => (!require_all, require_all),
+        _ => (false, false),
+    }
+}
+
+/// An exact live match is reusable on resume, but a saved picker selection
+/// needs a second confirmation if the session became live during selection.
+#[total]
+pub fn room_route(same_id: bool, same_socket: bool, selected: bool) -> RoomRoute
+    ensures unrelated { same_id ≡ false → same_socket ≡ false → result ≡ types.UnrelatedRoom }
+    ensures conflict { (same_id ≢ same_socket) → result ≡ types.RoomConflict }
+    ensures reuse { same_id ≡ true → same_socket ≡ true → selected ≡ false → result ≡ types.ReuseRoom }
+    ensures stale { same_id ≡ true → same_socket ≡ true → selected ≡ true → result ≡ types.ReselectRoom }
+{
+    if same_id & same_socket {
+        if selected { RoomRoute::ReselectRoom } else { RoomRoute::ReuseRoom }
+    } else if same_id | same_socket {
+        RoomRoute::RoomConflict
+    } else {
+        RoomRoute::UnrelatedRoom
+    }
+}
+
+/// A non-live worker can reserve either identity. Joining its observer set
+/// requires an unbound attach to the same path and a subsequent key check.
+/// The two bits select the searches before and after the live-room scan.
+#[total]
+pub fn recovery_route(attach: bool, selected: bool, live: bool, same_id: bool, same_path: bool) -> (bool, bool)
+    ensures observe { (result.0 ≡ true) ↔ ((attach ≡ true) × (selected ≡ false) × (live ≡ false) × (same_path ≡ true)) }
+    ensures reserved { (result.1 ≡ true) ↔ ((live ≡ false) × ((same_id ≡ true) ⊎ (same_path ≡ true))) }
+    ensures exclusive { result.0 ≡ true → result.1 ≡ true }
+{
+    (attach & !selected & !live & same_path, !live & (same_id | same_path))
+}
+
+/// A warning before the readiness line must remain a diagnostic.
+#[total]
+pub fn launch_ready(same_pid: bool, session: bool, ready: bool) -> bool
+    ensures accept { (result ≡ true) ↔ ((same_pid ≡ true) × ((session ≡ true) ⊎ (ready ≡ true))) }
+{
+    same_pid & (session | ready)
+}
+
+/// Read errors consume the current restart. A deadline reached without a
+/// result is ambiguous because the worker can still acquire its lease.
+#[total]
+pub fn opening(failed: bool, ready: bool, expired: bool) -> StartState
+    ensures retry { failed ≡ true → result ≡ types.RetryWorker }
+    ensures success { failed ≡ false → ready ≡ true → result ≡ types.TakeWorker }
+    ensures wait { failed ≡ false → ready ≡ false → expired ≡ false → result ≡ types.AwaitWorker }
+    ensures uncertain { failed ≡ false → ready ≡ false → expired ≡ true → result ≡ types.CheckRoster }
+{
+    if failed { StartState::RetryWorker }
+    else if ready { StartState::TakeWorker }
+    else if expired { StartState::CheckRoster }
+    else { StartState::AwaitWorker }
+}
+
+/// Pass child.status().ok(). An outer None is a lost status observation.
+/// Some(None) is the only state that retains the running handle. Only a
+/// confirmed nonzero exit can enter the restart path with an attempt index.
+/// The retry budget resets after 30 whole seconds in the live phase.
+#[total]
+pub fn live_worker(status: Option<Option<i32>>, attempts: usize, live_seconds: u64) -> (bool, Option<usize>)
+    ensures running { (result.0 ≡ true) ↔ (status ≡ Some None) }
+    ensures unknown { status ≡ None → result.1 ≡ None }
+    ensures pending { status ≡ Some None → result.1 ≡ None }
+    ensures clean { status ≡ Some (Some (pos 0)) → result.1 ≡ None }
+    ensures reset { (code : ℤ) → status ≡ Some (Some code) → (code ≢ pos 0) → 30 ≤ live_seconds → result.1 ≡ Some 0 }
+    ensures retain { (code : ℤ) → status ≡ Some (Some code) → (code ≢ pos 0) → live_seconds < 30 → result.1 ≡ Some attempts }
+{
+    match status {
+        Some(None) => (true, None),
+        None | Some(Some(0)) => (false, None),
+        Some(Some(_)) => {
+            let index = if live_seconds >= 30 { 0 } else { attempts };
+            (false, Some(index))
+        }
+    }
+}
+
+/// The launch consumes one attempt when the pause ends, so index zero
+/// corresponds to the first restart. No pause follows the last failure.
+#[total]
+pub fn retry_delay(attempts: usize) -> Option<u64>
+    ensures first { attempts ≡ 0 → result ≡ Some 250 }
+    ensures second { attempts ≡ 1 → result ≡ Some 1000 }
+    ensures third { attempts ≡ 2 → result ≡ Some 2000 }
+    ensures fourth { attempts ≡ 3 → result ≡ Some 4000 }
+    ensures fifth { attempts ≡ 4 → result ≡ Some 8000 }
+    ensures exhausted { 5 ≤ attempts → result ≡ None }
+{
+    match attempts {
+        0 => Some(250),
+        1 => Some(1000),
+        2 => Some(2000),
+        3 => Some(4000),
+        4 => Some(8000),
+        _ => None,
+    }
+}
+
+/// Compare observer allocation identity. An attach that arrived mid-restart
+/// needs a readiness record as its first response.
+#[total]
+pub fn notify(following: bool, awaiting: bool, ready: bool) -> bool
+    ensures send { (result ≡ true) ↔ ((following ≡ true) × ((awaiting ≡ false) ⊎ (ready ≡ true))) }
+{
+    following & (!awaiting | ready)
+}
+
+/// Stop a paused worker locally. Do not query a worker that is starting.
+/// Otherwise look up the owner, consuming at most the first two matches.
+/// None means that the lookup has not been performed yet.
+#[total]
+pub fn stop_route(paused: bool, opening: bool, owners: Option<usize>) -> StopRoute
+    ensures pause { paused ≡ true → result ≡ types.CancelPause }
+    ensures busy { paused ≡ false → opening ≡ true → result ≡ types.RejectOpening }
+    ensures scan { paused ≡ false → opening ≡ false → owners ≡ None → result ≡ types.LookUpOwner }
+    ensures absent { paused ≡ false → opening ≡ false → owners ≡ Some 0 → result ≡ types.MissingOwner }
+    ensures unique { paused ≡ false → opening ≡ false → owners ≡ Some 1 → result ≡ types.StopOwner }
+    ensures ambiguous { (n : ℕ) → paused ≡ false → opening ≡ false → owners ≡ Some n → 1 < n → result ≡ types.MultipleOwners }
+{
+    if paused { return StopRoute::CancelPause; }
+    if opening { return StopRoute::RejectOpening; }
+    match owners {
+        None => StopRoute::LookUpOwner,
+        Some(0) => StopRoute::MissingOwner,
+        Some(1) => StopRoute::StopOwner,
+        Some(_) => StopRoute::MultipleOwners,
+    }
+}
+
+/// Count only retained clients with a launch still in progress after poll.
+/// A failed poll can leave the launch in the discarded client. Remove its
+/// previous contribution once, even if the handle has not been taken.
+/// None reports inconsistent accounting instead of wrapping the count.
+#[total]
+pub fn startup_count(count: usize, previous: bool, keep: bool, launching: bool) -> Option<usize>
+    ensures unchanged { previous ≡ true → keep ≡ true → launching ≡ true → result ≡ Some count }
+    ensures idle { previous ≡ false → ((keep ≡ false) ⊎ (launching ≡ false)) → result ≡ Some count }
+    ensures remove { previous ≡ true → ((keep ≡ false) ⊎ (launching ≡ false)) → 0 < count → result ≡ Some (count - 1) }
+    ensures empty { previous ≡ true → ((keep ≡ false) ⊎ (launching ≡ false)) → count ≡ 0 → result ≡ None }
+    ensures add { previous ≡ false → keep ≡ true → launching ≡ true → count + 1 < 2 ^ usize_bits → result ≡ Some (count + 1) }
+    ensures full { previous ≡ false → keep ≡ true → launching ≡ true → count + 1 ≡ 2 ^ usize_bits → result ≡ None }
+{
+    let pending = keep & launching;
+    if previous == pending { return Some(count); }
+    if previous {
+        if count == 0 { None } else { Some(count - 1) }
+    } else if count == usize::MAX {
+        None
+    } else {
+        Some(count + 1)
+    }
+}
+
+/// Shutdown cannot take a complete snapshot during an initial launch or
+/// while a previously supervised worker is opening its transcript.
+#[total]
+pub fn shutdown_busy(starting: usize, opening: bool) -> bool
+    ensures idle { (result ≡ false) ↔ ((starting ≡ 0) × (opening ≡ false)) }
+{
+    (starting != 0) | opening
+}
+
+#[total]
+pub fn watching(attached: bool, sending: bool, awaiting: bool, wants_write: bool) -> bool
+    ensures observe { (result ≡ true) ↔ ((attached ≡ true) × (sending ≡ true) × (awaiting ≡ false) × (wants_write ≡ false)) }
+{
+    attached & sending & !awaiting & !wants_write
+}
+
+/// A watcher monitors its peer even when the original request has expired.
+/// Launch readiness is polled on the child, never on that peer.
+#[total]
+pub fn interest(peer: i32, launch: Option<i32>, watcher: bool, awaiting: bool, sending: bool) -> (i32, bool, bool)
+    ensures observe { watcher ≡ true → (result.0 ≡ peer) × (result.1 ≡ true) × (result.2 ≡ false) }
+    ensures waiting { awaiting ≡ true → (result.0 ≡ peer) × (result.1 ≡ true) × (result.2 ≡ false) }
+    ensures child { (fd : ℤ) → watcher ≡ false → awaiting ≡ false → launch ≡ Some fd → (result.0 ≡ fd) × (result.1 ≡ true) × (result.2 ≡ false) }
+    ensures ordinary { watcher ≡ false → awaiting ≡ false → launch ≡ None → (result.0 ≡ peer) × (result.2 ≡ sending) }
+    ensures half { (result.1 ≡ true) ↔ (result.2 ≡ false) }
+{
+    if watcher | awaiting { return (peer, true, false); }
+    match launch {
+        Some(fd) => (fd, true, false),
+        None => (peer, !sending, sending),
+    }
+}
+
+/// When the initial request times out a diagnostic can still be queued.
+/// An expired writer must instead close without sending a second reply.
+#[total]
+pub fn poll(watcher: bool, awaiting: bool, sending: bool, active: bool, expired: bool) -> DoorPoll
+    ensures watch { watcher ≡ true → active ≡ false → result ≡ types.KeepClient }
+    ensures lost { watcher ≡ true → active ≡ true → result ≡ types.DropClient }
+    ensures waiting { watcher ≡ false → awaiting ≡ true → expired ≡ false → active ≡ false → result ≡ types.KeepClient }
+    ensures stale { watcher ≡ false → awaiting ≡ true → ((expired ≡ true) ⊎ (active ≡ true)) → result ≡ types.DropClient }
+    ensures close { watcher ≡ false → awaiting ≡ false → sending ≡ true → expired ≡ true → result ≡ types.DropClient }
+    ensures timeout { watcher ≡ false → awaiting ≡ false → sending ≡ false → expired ≡ true → result ≡ types.RequestTimeout }
+    ensures idle { watcher ≡ false → awaiting ≡ false → expired ≡ false → active ≡ false → result ≡ types.KeepClient }
+    ensures write { watcher ≡ false → awaiting ≡ false → expired ≡ false → active ≡ true → sending ≡ true → result ≡ types.FlushReply }
+    ensures read { watcher ≡ false → awaiting ≡ false → expired ≡ false → active ≡ true → sending ≡ false → result ≡ types.ReadRequest }
+{
+    if watcher | awaiting {
+        if active | (!watcher & expired) { DoorPoll::DropClient } else { DoorPoll::KeepClient }
+    } else if expired {
+        if sending { DoorPoll::DropClient } else { DoorPoll::RequestTimeout }
+    } else if !active {
+        DoorPoll::KeepClient
+    } else if sending {
+        DoorPoll::FlushReply
+    } else {
+        DoorPoll::ReadRequest
+    }
+}
+
+// The payload limit includes LF. Cell output has an independent allowance
+// for one maximum-sized program event and its envelope.
+const FRAME_LIMIT: usize = 128 * 1024;
+const CELL_BYTES: usize = 32 * 1024 * 1024 + FRAME_LIMIT;
+
+/// A zero allowance stops this pull without consuming a socket read.
+#[total]
+pub fn read_limit(closed: bool, budget: usize, lines: usize) -> usize
+    ensures eof { closed ≡ true → result ≡ 0 }
+    ensures full { lines ≡ 32 → result ≡ 0 }
+    ensures tail { closed ≡ false → (lines ≢ 32) → budget ≤ 4096 → result ≡ budget }
+    ensures chunk { closed ≡ false → (lines ≢ 32) → 4096 < budget → result ≡ 4096 }
+{
+    if closed | (lines == 32) { 0 }
+    else if budget < 4096 { budget }
+    else { 4096 }
+}
+
+/// Update the incomplete tail length. Zero marks a completed record.
+/// None rejects the first byte that leaves no room for the final LF.
+#[total]
+pub fn ingest(partial: usize, newline: bool) -> Option<usize>
+    ensures line { newline ≡ true → result ≡ Some 0 }
+    ensures tail { newline ≡ false → partial < 131071 → result ≡ Some (partial + 1) }
+    ensures full { newline ≡ false → 131071 ≤ partial → result ≡ None }
+{
+    if newline { Some(0) }
+    else if partial < FRAME_LIMIT - 1 { Some(partial + 1) }
+    else { None }
+}
+
+/// Preserve saturating subtraction when a single large reply has already
+/// exceeded the normal byte allowance and the next frame has zero bytes.
+#[total]
+pub fn would_overflow(frames: usize, used: usize, bytes: usize, frame_limit: usize) -> bool
+    ensures full { (result ≡ true) ↔ ((frame_limit ≤ frames) ⊎ ((0 < bytes) × (131072 < used + bytes))) }
+{
+    (frames >= frame_limit) | ((bytes > 0) & (used as u128 + bytes as u128 > FRAME_LIMIT as u128))
+}
+
+/// One get_queue reply can include 32 frames plus its envelope.
+#[total]
+pub fn reply_fits(frames: usize, used: usize, bytes: usize) -> bool
+    ensures accepted { (result ≡ true) ↔ (((frames ≡ 0) × (bytes ≤ 4325376)) ⊎ ((frames < 64) × ((bytes ≡ 0) ⊎ (used + bytes ≤ 131072)))) }
+    ensures count { 64 ≤ frames → result ≡ false }
+{
+    let whole_queue = (frames == 0) & (bytes <= 33 * FRAME_LIMIT);
+    whole_queue | !would_overflow(frames, used, bytes, 64)
+}
+
+/// When resynchronizing, suppress further deltas without discarding the
+/// partially written head a second time.
+#[total]
+pub fn event_queue(needs_snapshot: bool, frames: usize, used: usize, bytes: usize) -> EventQueue
+    ensures suppress { needs_snapshot ≡ true → result ≡ types.SuppressEvent }
+    ensures count { needs_snapshot ≡ false → 256 ≤ frames → result ≡ types.ResetEvents }
+    ensures space { needs_snapshot ≡ false → 0 < bytes → 131072 < used + bytes → result ≡ types.ResetEvents }
+    ensures accept { needs_snapshot ≡ false → frames < 256 → ((bytes ≡ 0) ⊎ (used + bytes ≤ 131072)) → result ≡ types.EnqueueEvent }
+{
+    if needs_snapshot { EventQueue::SuppressEvent }
+    else if would_overflow(frames, used, bytes, 256) { EventQueue::ResetEvents }
+    else { EventQueue::EnqueueEvent }
+}
+
+/// A snapshot cannot replace a dropped cell event. On refusal the client
+/// must disconnect before any later completion is broadcast.
+#[total]
+pub fn cell_fits(frames: usize, used: usize, bytes: usize) -> bool
+    ensures admit { (result ≡ true) ↔ ((frames < 4096) × (used + bytes ≤ 33685504)) }
+{
+    (frames < 4096) & (used as u128 + bytes as u128 <= CELL_BYTES as u128)
+}
+
+#[total]
+pub fn discard_event(event: bool, index: usize, offset: usize) -> bool
+    ensures drop { (result ≡ true) ↔ ((event ≡ true) × ((0 < index) ⊎ (offset ≡ 0))) }
+    ensures partial { index ≡ 0 → 0 < offset → result ≡ false }
+{
+    event & ((index != 0) | (offset == 0))
+}
+
+#[total]
+pub fn resync(needed: bool, offset: usize, pending: bool) -> bool
+    ensures snapshot { (result ≡ true) ↔ ((needed ≡ true) × (offset ≡ 0) × (pending ≡ false)) }
+{
+    needed & (offset == 0) & !pending
+}
+
+/// Exclusive end of the next write. Bound the addition even when the
+/// caller's budget is larger than the entire frame.
+#[total]
+pub fn write_limit(offset: usize, size: usize, budget: usize) -> usize
+    ensures end { size ≤ offset + budget → result ≡ size }
+    ensures chunk { offset + budget < size → result ≡ offset + budget }
+    ensures range { offset ≤ size → (offset ≤ result) × (result ≤ size) }
+{
+    if offset >= size { return size; }
+    if budget >= size - offset { size } else { offset + budget }
+}
+
+/// Completing an old snapshot can leave no writable interest while a
+/// replacement is due. A closed reader only wakes for buffered requests.
+#[total]
+pub fn immediate(buffered: bool, closed: bool, resync: bool) -> bool
+    ensures wake { (result ≡ true) ↔ ((buffered ≡ true) ⊎ ((closed ≡ false) × (resync ≡ true))) }
+{
+    buffered | (!closed & resync)
+}
+
+/// A partial message's age begins at the first byte. Return (timeout,
+/// pull requests). Check the deadline before considering fresh readiness.
+#[total]
+pub fn requests(age_ms: Option<u128>, limit_ms: u128, readable: bool, buffered: bool) -> (bool, bool)
+    ensures complete { age_ms ≡ None → result.0 ≡ false }
+    ensures timeout { (ms : ℕ) → age_ms ≡ Some ms → ((result.0 ≡ true) ↔ (limit_ms ≤ ms)) }
+    ensures pull { (result.1 ≡ true) ↔ ((result.0 ≡ false) × ((readable ≡ true) ⊎ (buffered ≡ true))) }
+{
+    let timeout = match age_ms {
+        Some(ms) => ms >= limit_ms,
+        None => false,
+    };
+    (timeout, !timeout & (readable | buffered))
+}
