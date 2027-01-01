@@ -2,9 +2,9 @@
 
 //! Which rows a summary replaces, the requests for it, and the row that comes out.
 
-use super::branch::{Branch, Item, Live, Part, assemble, calls, compaction, current, field, live, measured, part, restates, said};
+use super::branch::{Branch, Item, Live, Part, assemble, calls, compaction, context_measurement, current, field, live, part, restates, said};
 use super::spent::Spent;
-use super::{Room, Settings, context_tokens, limit, text, text_tokens};
+use super::{Room, Settings, estimate_context, limit, text, text_tokens};
 use codedive_json::{Kind, Value, quote};
 use codedive_message::{Role, SessionRow, StopReason};
 use std::collections::BTreeSet;
@@ -116,13 +116,13 @@ struct Line<'a> {
     cut: bool,
 }
 
-fn lines<'a>(rows: &'a [SessionRow], live: &Live) -> Vec<Line<'a>> {
+fn lines<'a>(rows: &'a [SessionRow], live: &Live, images: bool) -> Vec<Line<'a>> {
     let (order, _) = current(rows, live);
     let mut lines: Vec<Line<'a>> = Vec::new();
     for &at in &live.rows {
         let part = part(&rows[at]);
         let sent = part.as_ref().filter(|p| p.sent() && order.binary_search(&at).is_ok());
-        let weight = sent.map_or(0, |p| p.weight());
+        let weight = sent.map_or(0, |p| p.weight(images));
         let cut = sent.is_some_and(|p| p.role != Role::ToolResult);
         lines.push(Line { part, weight, cut });
     }
@@ -151,12 +151,18 @@ fn lines<'a>(rows: &'a [SessionRow], live: &Live) -> Vec<Line<'a>> {
 /// `forced` is for a user who asks for it, and for a request that the provider refused as too
 /// long. Then a result above the limit is good enough, if it fits into the window.
 pub fn plan(rows: &[SessionRow], leaf: Option<&str>, room: &Room, settings: &Settings, instructions: Option<&str>, forced: bool) -> Result<Plan, Refusal> {
+    plan_for_model(rows, leaf, room, settings, instructions, forced, true)
+}
+
+/// Plan against the same image policy used by the next provider request.
+pub fn plan_for_model(rows: &[SessionRow], leaf: Option<&str>, room: &Room, settings: &Settings,
+                      instructions: Option<&str>, forced: bool, images: bool) -> Result<Plan, Refusal> {
     let live = live(rows, leaf);
     let Some(&tip) = live.rows.last() else { return Err(Refusal::TooShort) };
     if live.summary == Some(tip) {
         return Err(Refusal::AlreadyCompacted);
     }
-    let lines = lines(rows, &live);
+    let lines = lines(rows, &live, images);
     let count = lines.len();
     // The tokens of the kept rows, for every place where they can begin.
     let mut kept = vec![0u64; count + 1];
@@ -168,9 +174,8 @@ pub fn plan(rows: &[SessionRow], leaf: Option<&str>, room: &Room, settings: &Set
 
     // The provider's count shows how far the estimates are off for this chat. A token is no
     // shorter than a byte, and the estimates count four bytes for one.
-    let counted = (0..count).rev().find_map(|i| Some((i, measured(&rows[live.rows[i]])?)));
-    let after_summary = counted.filter(|(i, _)| Some(live.rows[*i]) > live.summary);
-    let scale = after_summary.map_or(1.0, |(i, tokens)| {
+    let counted = context_measurement(rows, &live);
+    let scale = counted.map_or(1.0, |(i, tokens)| {
         let estimate = room.overhead.saturating_add(text_tokens(&summary) + kept[0] - kept[i + 1]);
         (tokens as f64 / estimate.max(1) as f64).clamp(1.0, 4.0)
     });
@@ -190,7 +195,7 @@ pub fn plan(rows: &[SessionRow], leaf: Option<&str>, room: &Room, settings: &Set
     let mut sum = 0u64;
     let reach = (0..count).rev().find(|&i| {
         let message = lines[i].part.as_ref().filter(|p| !p.own);
-        sum = sum.saturating_add(message.map_or(0, |p| p.tokens(false)));
+        sum = sum.saturating_add(message.map_or(0, |p| p.recent_tokens(images)));
         message.is_some() && sum >= settings.keep_recent_tokens
     });
     let wanted = match reach {
@@ -226,7 +231,7 @@ pub fn plan(rows: &[SessionRow], leaf: Option<&str>, room: &Room, settings: &Set
         }
         Some((cut, space - real(kept[cut])))
     };
-    let tokens = context_tokens(rows, leaf, room.overhead);
+    let tokens = estimate_context(rows, &live, counted, room.overhead, images);
     let fits = room.window.saturating_sub(room.max_output.max(LEAST));
     let limit = limit(room, settings);
     let chosen = match room.window {

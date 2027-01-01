@@ -163,18 +163,34 @@ impl Part<'_> {
         }
     }
 
-    /// Prime's estimate. Prime counts nothing for an image of the user, so this is a choice.
+    pub fn has_image(&self) -> bool {
+        self.body.get("content").into_iter().flat_map(|value| value.items())
+            .any(|block| field(block, "type").as_deref() == Some("image"))
+    }
+
     pub fn tokens(&self, images: bool) -> u64 {
-        self.size(chars, images).div_ceil(4)
+        self.size(chars, self.image_size(images)).div_ceil(4)
+    }
+
+    /// Prime excludes user image tokens when choosing how much recent history to keep.
+    pub fn recent_tokens(&self, images: bool) -> u64 {
+        let image = if images && self.role == Role::User { 0 } else { self.image_size(images) };
+        self.size(chars, image).div_ceil(4)
     }
 
     /// An estimate that reads no text. It counts bytes, which is closer to the truth for text
     /// that is not English.
-    pub fn weight(&self) -> u64 {
-        self.size(bytes, true).div_ceil(4)
+    pub fn weight(&self, images: bool) -> u64 {
+        self.size(bytes, self.image_size(images)).div_ceil(4)
     }
 
-    fn size(&self, count: fn(Value<'_>) -> u64, images: bool) -> u64 {
+    fn image_size(&self, images: bool) -> u64 {
+        if images { 4_800 }
+        else if self.role == Role::ToolResult { "(tool image omitted: model does not support images)".len() as u64 }
+        else { "(image omitted: model does not support images)".len() as u64 }
+    }
+
+    fn size(&self, count: fn(Value<'_>) -> u64, image: u64) -> u64 {
         let of = |object: Value<'_>, key: &str| object.get(key).map_or(0, count);
         match self.role {
             Role::BashExecution => return of(self.body, "command") + of(self.body, "output"),
@@ -189,7 +205,7 @@ impl Part<'_> {
             Some("text") => of(block, "text"),
             Some("thinking") => of(block, "thinking"),
             Some("toolCall") => of(block, "name") + of(block, "arguments"),
-            Some("image") if images || self.role != Role::User => 4_800,
+            Some("image") => image,
             Some("video") => 131_072,
             _ => 0,
         };
@@ -232,6 +248,24 @@ pub(super) fn measured(row: &SessionRow) -> Option<u64> {
     let parts = ["input", "output", "cacheRead", "cacheWrite"];
     let sum = || parts.iter().fold(0u64, |sum, key| sum.saturating_add(count(key)));
     Some(match count("totalTokens") { 0 => sum(), total => total }).filter(|n| *n > 0)
+}
+
+pub(super) fn may_contain_image(row: &SessionRow) -> bool {
+    // A JSON string for "image" is either literal or uses Unicode escapes.
+    let raw = row.raw();
+    raw.contains(r#""image""#) || raw.contains(r"\u")
+}
+
+/// An old count can include or omit images. Reuse it only when the
+/// retained history before the measured answer has no such ambiguity.
+pub(super) fn context_measurement(rows: &[SessionRow], live: &Live) -> Option<(usize, u64)> {
+    let (index, count) = (0..live.rows.len()).rev()
+        .take_while(|&i| Some(live.rows[i]) > live.summary)
+        .find_map(|i| measured(&rows[live.rows[i]]).map(|count| (i, count)))?;
+    let image = live.rows[..index].iter().map(|&at| &rows[at])
+        .filter(|row| may_contain_image(row)).filter_map(part)
+        .any(|part| part.sent() && part.has_image());
+    (!image).then_some((index, count))
 }
 
 /// A message of a request: a row of the chat, or one that is built from it.

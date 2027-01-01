@@ -10,11 +10,11 @@ mod session;
 mod spent;
 mod text;
 
-use branch::{Branch, Live, compaction, current, field, live, measured, part};
+use branch::{Branch, Live, compaction, context_measurement, current, field, live, may_contain_image, measured, part};
 use codedive_message::SessionRow;
 
 pub use branch::{Messages, messages};
-pub use plan::{Compaction, Failure, Plan, Refusal, Request, plan};
+pub use plan::{Compaction, Failure, Plan, Refusal, Request, plan, plan_for_model};
 pub use session::{Error, Session, SideCompletion, SideProvider, SideStream, TurnIo, btw, compact, overflow, turn};
 pub use side::{Exchange, Reply, SideQuestion};
 
@@ -74,27 +74,43 @@ pub fn is_due(tokens: u64, room: &Room, settings: &Settings) -> bool {
     settings.enabled && limit > 0 && tokens > limit
 }
 
-/// The size of the next request: what the provider counted for the newest answer, plus an
-/// estimate for the rows after it. It reads no further back than that answer. If nobody has
-/// counted since the newest compaction, it is an estimate of the whole request.
+/// The size of the next request when images are enabled.
 pub fn context_tokens(rows: &[SessionRow], leaf: Option<&str>, overhead: u64) -> u64 {
-    let mut counted = None;
+    context_tokens_for_model(rows, leaf, overhead, true)
+}
+
+/// Estimate the current projection, using a compatible provider count when available.
+pub fn context_tokens_for_model(rows: &[SessionRow], leaf: Option<&str>, overhead: u64, images: bool) -> u64 {
+    // Text-only histories need only the rows after the newest count. Use a
+    // serialized prefilter before resolving the full retained branch.
     let mut later = Vec::new();
     for at in Branch::new(rows, leaf) {
-        counted = measured(&rows[at]);
-        if counted.is_some() || compaction(&rows[at]).is_some() {
+        if let Some(count) = measured(&rows[at]) {
+            if !rows[..at].iter().any(may_contain_image) {
+                later.reverse();
+                return estimate_rows(rows, &Live { rows: later, summary: None }, count, images);
+            }
             break;
         }
+        if compaction(&rows[at]).is_some() { break; }
         later.push(at);
     }
-    later.reverse();
-    let live = if counted.is_some() { Live { rows: later, summary: None } } else { live(rows, leaf) };
-    let (order, digest) = current(rows, &live);
+    let live = live(rows, leaf);
+    estimate_context(rows, &live, context_measurement(rows, &live), overhead, images)
+}
+
+fn estimate_context(rows: &[SessionRow], live: &Live, counted: Option<(usize, u64)>, overhead: u64, images: bool) -> u64 {
+    let later = counted.map(|(i, _)| Live { rows: live.rows[i + 1..].to_vec(), summary: None });
+    estimate_rows(rows, later.as_ref().unwrap_or(live), counted.map_or(overhead, |(_, count)| count), images)
+}
+
+fn estimate_rows(rows: &[SessionRow], live: &Live, base: u64, images: bool) -> u64 {
+    let (order, digest) = current(rows, live);
     let summary = live.summary.and_then(|at| field(rows[at].value(), "summary"));
     let texts = summary.iter().chain(&digest).map(|text| text_tokens(text));
     let parts = order.iter().filter_map(|&at| part(&rows[at])).filter(|part| part.sent());
-    let sum: u64 = texts.chain(parts.map(|part| part.tokens(true))).sum();
-    counted.unwrap_or(overhead).saturating_add(sum)
+    let sum: u64 = texts.chain(parts.map(|part| part.tokens(images))).sum();
+    base.saturating_add(sum)
 }
 
 #[cfg(test)]
