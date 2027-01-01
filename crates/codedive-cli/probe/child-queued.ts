@@ -6,7 +6,8 @@ import { createConnection } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
 const [arg, ...extra] = Bun.argv.slice(2);
-assert(arg && isAbsolute(arg) && !extra.length, "usage: bun child-queued.ts /abs/codedive");
+const cancelFirst = extra.length === 1 && extra[0] === "--cancel-first";
+assert(arg && isAbsolute(arg) && (!extra.length || cancelFirst), "usage: bun child-queued.ts /abs/codedive [--cancel-first]");
 assert(process.platform === "linux" && process.arch === "x64" && process.pid === 2 && process.ppid === 1 &&
   /^(docker-init|tini(?:-static)?|catatonit|dumb-init|podman-init)$/.test(readFileSync("/proc/1/comm", "utf8").trim()) &&
   readlinkSync("/proc/self/ns/pid") === readlinkSync("/proc/1/ns/pid"), "disposable Linux PID namespace required");
@@ -19,7 +20,8 @@ const name = "queued-child", parentAsk = "Start the child fixture.", childAsk = 
   followAsk = "Do the separate later task.", originalHead = "Original child finding.",
   originalTail = "\nOriginal last line.", laterHead = "Later work held.", laterTail = "\nLater answer.",
   admitted = "Child admitted.", acknowledgement = "Original result received.";
-const original = originalHead + originalTail, notice = "Child " + name + " (Done)\n" + original;
+const original = originalHead + originalTail, initialTokens = cancelFirst ? 0 : 23;
+const notice = "Child " + name + (cancelFirst ? " (Crashed)\nchild 1 crashed (exit 1)" : " (Done)\n" + original);
 const call = { id: "fixture-spawn", type: "function",
   function: { name: "spawn", arguments: JSON.stringify({ name, prompt: childAsk }) } };
 
@@ -162,12 +164,12 @@ function reply(rows: Msg[], tools: string[]) {
       return hold("original", originalHead);
     case followAsk:
       phase("child later");
-      assert(released.has("original"));
-      assert.equal(rows.filter(row => row.role === "assistant" && text(row.content) === original).length, 1);
+      assert.equal(released.has("original"), !cancelFirst);
+      assert.equal(rows.filter(row => row.role === "assistant" && text(row.content) === original).length, cancelFirst ? 0 : 1);
       return hold("later", laterHead);
     case notice:
       phase("parent notice");
-      assert(released.has("original") && !released.has("later"), "original notice waited for the later turn");
+      assert(released.has("original") === !cancelFirst && !released.has("later"), "original notice waited for the later turn");
       oneNotice(rows);
       return answer(acknowledgement, 13);
     default: throw new Error("unexpected fixture provider prompt");
@@ -183,7 +185,7 @@ async function context(room: Room, expected: number) {
       const labels = ["Total tokens", "Child tokens reported", "Child tasks", "Child tasks pending",
         "Child tasks with incomplete usage"];
       observed = labels.map(label => Number(row.body!.match(new RegExp("^" + label + "  (\\d+)$", "m"))?.[1]));
-      return observed.every((value, index) => value === [31, expected, 1, 0, 0][index]) ? true : undefined;
+      return observed.every((value, index) => value === [31, expected, 1, 0, Number(cancelFirst)][index]) ? true : undefined;
     });
   } catch (cause) { throw new Error("expected child tokens " + expected + ", observed " + observed?.join("/"), { cause }); }
 }
@@ -237,23 +239,33 @@ try {
     row.type === "queued" && row.seq === undefined));
   assert(queued.type === "queued" && queued.queued === true && queued.turn! > snapshot.turn!, queued.message);
 
-  release("original", originalTail, 23);
+  if (cancelFirst) c.send({ type: "cancel", turn: snapshot.turn });
+  else release("original", originalTail, 23);
   const done = await wait("original child turn committed", () => c.seen(row => row.type === "done" && row.turn === snapshot.turn));
-  assert(done.saved === true && done.error === null && saved(child, original));
+  assert.equal(done.saved, true);
+  if (cancelFirst) {
+    assert.equal(done.error, "cancelled");
+    const failed = journal(child).filter(row => row.role === "assistant");
+    assert(failed.length === 1 && failed[0].stopReason === "aborted" && failed[0].usageKnown === false);
+  } else assert(done.error === null && saved(child, original));
   await wait("later child response held", () => pending.has("later") ? true : undefined);
   await wait("parent received original while child's later turn is held", () => saved(parent, acknowledgement) ? true : undefined);
   oneNotice(journal(parent));
-  usage(child, [23]);
-  await context(parent, 23);
+  if (!cancelFirst) usage(child, [23]);
+  await context(parent, initialTokens);
   assert(pending.has("later") && !released.has("later") && posts === 5);
 
   release("later", laterTail, 31);
   await wait("child's later answer committed", () => saved(child, laterHead + laterTail) ? true : undefined);
-  usage(child, [23, 31]);
+  if (cancelFirst) {
+    const turns = journal(child).filter(row => row.role === "assistant");
+    assert(turns.length === 2 && turns[0].stopReason === "aborted" && turns[0].usageKnown === false &&
+      turns[1].usageKnown === true && turns[1].usage?.totalTokens === 31);
+  } else usage(child, [23, 31]);
   usage(parent, [7, 11, 13]);
-  await context(parent, 54);
+  await context(parent, initialTokens + 31);
   await Bun.sleep(250);
-  await context(parent, 54);
+  await context(parent, initialTokens + 31);
   oneNotice(journal(parent));
   assert.equal(posts, 5);
   assert.equal(phases.size, 5);
@@ -265,7 +277,8 @@ try {
     [...workers].every(([pid, stamp]) => birth(pid)?.stamp !== stamp) ? true : undefined);
   assert.equal(manager.exitCode, 0);
   complete = true;
-  console.log(JSON.stringify({ posts, notices: 1, childTokensWhileHeld: 23, childTokensAfterFollowup: 54, parentTokens: 31 }));
+  console.log(JSON.stringify({ posts, notices: 1, cancelFirst, incomplete: Number(cancelFirst),
+    childTokensWhileHeld: initialTokens, childTokensAfterFollowup: initialTokens + 31, parentTokens: 31 }));
 } finally {
   for (const socket of sockets) socket.destroy();
   server?.stop(true);
