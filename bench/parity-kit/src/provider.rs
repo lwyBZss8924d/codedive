@@ -2,7 +2,7 @@
 use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod, SslVersion};
 use std::path::PathBuf;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
@@ -50,7 +50,11 @@ pub struct Request {
     pub sent: Vec<Instant>,
     pub failure_status: Option<u16>,
     pub marker_header: bool,
+    /// The path of a POST request without its query.
     pub route: String,
+    pub transport: &'static str,
+    /// Content-Type and Accept.
+    pub media: [String; 2],
     /// When the stream ended, and whether the product hung up first.
     pub ended: Option<(Instant, bool)>,
 }
@@ -239,6 +243,7 @@ impl Provider {
         loop {
             let (mut line, mut length) = (String::new(), 0);
             let mut route = String::new();
+            let mut media = [String::new(), String::new()];
             let mut h2 = None;
             let mut upgrade = false;
             let mut marker_header = false;
@@ -249,22 +254,26 @@ impl Provider {
                     return;
                 }
                 if line == "PRI * HTTP/2.0\r\n" {
-                    let Some(request) = read_converse(&mut reader) else { return; };
-                    h2 = Some(request);
-                    route = "h2".into();
+                    let Some((id, head, body)) = read_converse(&mut reader) else { return; };
+                    let field = |name: &str| head.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_default();
+                    if field(":method") == "POST" { route = bare(&field(":path")); }
+                    media = ["content-type", "accept"].map(field);
+                    h2 = Some((id, body));
                     break;
                 }
                 if line == "\r\n" { break; }
                 markers += line.matches("kit-marker-14").count();
                 if line.starts_with("GET ") { upgrade = true; }
                 if let Some(path) = line.strip_prefix("POST ").and_then(|s| s.split_whitespace().next()) {
-                    route = path.split('?').next().unwrap_or_default().to_string();
+                    route = bare(path);
                 }
                 if let Some((k, v)) = line.split_once(':') {
                     if k.eq_ignore_ascii_case("authorization") {
                         auth_count += 1;
                         marker_header = v.trim() == "Bearer kit-marker-14";
                     }
+                    if k.eq_ignore_ascii_case("content-type") { media[0] = v.trim().into(); }
+                    if k.eq_ignore_ascii_case("accept") { media[1] = v.trim().into(); }
                 }
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
@@ -275,6 +284,7 @@ impl Provider {
                 let _ = reader.get_mut().write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return;
             }
+            let transport = if h2.is_some() { "h2" } else { "http/1.1" };
             let (stream_id,body) = if let Some(request) = h2 { request } else {
                 if length > 8*1024*1024 { return; }
                 let mut body = vec![0; length];
@@ -294,7 +304,7 @@ impl Provider {
                     None => (None, vec![say("UNSCRIPTED")]),
                 };
                 let tool = body["tools"][0]["function"]["name"].as_str().unwrap_or("python_repl").to_string();
-                state.log.push(Request { at, body, tail, route, marker_header: marker_header && auth_count == 1 && markers == 1, rule: name, sent: vec![], failure_status: None, ended: None });
+                state.log.push(Request { at, body, tail, route, transport, media, marker_header: marker_header && auth_count == 1 && markers == 1, rule: name, sent: vec![], failure_status: None, ended: None });
                 (state.log.len() - 1, (parts, tool))
             });
             let finished = if let [Part::Converse(bytes)] = parts.0.as_slice() {
@@ -401,12 +411,14 @@ impl Provider {
 
 // One request per HTTP/2 connection, solely for the loopback ConverseStream fixture.
 // Bound both the frame count and the body. The SDK opens a fresh connection on EOF.
-fn read_converse<T: Read + Write>(reader: &mut BufReader<T>) -> Option<(u32, Vec<u8>)> {
+type Fields = Vec<(String, String)>;
+fn read_converse<T: Read + Write>(reader: &mut BufReader<T>) -> Option<(u32, Fields, Vec<u8>)> {
     let mut preface = [0;8];
     reader.read_exact(&mut preface).ok()?;
     if &preface != b"\r\nSM\r\n\r\n" { return None; }
     frame(reader.get_mut(),4,0,0,&[]).ok()?;
     let mut id = 0;
+    let mut head = vec![];
     let mut data = vec![];
     for _ in 0..128 {
         let mut h = [0;9];
@@ -418,19 +430,99 @@ fn read_converse<T: Read + Write>(reader: &mut BufReader<T>) -> Option<(u32, Vec
         reader.read_exact(&mut packet).ok()?;
         match h[3] {
             4 if h[4] & 1 == 0 => frame(reader.get_mut(),4,1,0,&[]).ok()?,
-            1 if stream != 0 && id == 0 => id = stream,
+            // The whole block in one frame, without padding or priority.
+            1 if stream != 0 && id == 0 && h[4] & 0x2c == 4 => (id, head) = (stream, fields(&packet)?),
             0 if id != 0 && stream == id && h[4] & 8 == 0 => {
                 data.extend(packet);
-                if h[4] & 1 != 0 { return Some((id,data)); }
+                if h[4] & 1 != 0 { return Some((id,head,data)); }
             }
-            3 | 7 => return None,
+            1 | 3 | 7 | 9 => return None,
             _ => {}
         }
     }
     None
 }
 
-fn frame(w: &mut impl Write, kind:u8, flags:u8, stream:u32, payload:&[u8]) -> std::io::Result<()> {
+fn bare(path: &str) -> String { path.split('?').next().unwrap_or_default().into() }
+
+/// Decode the HPACK block (RFC 7541) of the first request on a connection. Table names that no check reads stay empty.
+fn fields(mut block: &[u8]) -> Option<Fields> {
+    let (mut all, mut added) = (Fields::new(), Fields::new());
+    while let Some(first) = block.first().copied() {
+        let bits = match first { 0x80.. => 7, 0x40.. => 6, 0x20.. => 5, _ => 4 };
+        let index = number(&mut block, bits)?;
+        if bits == 5 { continue; } // a new size of the table
+        let (name, value) = match index {
+            0 => ("", ""),
+            2 => (":method", "GET"),
+            3 => (":method", "POST"),
+            4 => (":path", "/"),
+            5 => (":path", "/index.html"),
+            19 => ("accept", ""),
+            31 => ("content-type", ""),
+            1..=61 => ("", ""),
+            _ => added.iter().rev().nth(index - 62).map(|(k, v): &(String, String)| (k.as_str(), v.as_str()))?,
+        };
+        let mut field = (name.to_string(), value.to_string());
+        if bits != 7 {
+            if index == 0 { field.0 = text(&mut block)?; }
+            field.1 = text(&mut block)?;
+        }
+        if bits == 6 { added.push(field.clone()); }
+        all.push(field);
+    }
+    Some(all)
+}
+
+fn number(block: &mut &[u8], bits: u32) -> Option<usize> {
+    let mut next = || { let (first, rest) = block.split_first()?; *block = rest; Some(usize::from(*first)) };
+    let limit = (1 << bits) - 1;
+    let mut value = next()? & limit;
+    if value < limit { return Some(value); }
+    for shift in [0, 7, 14] {
+        let byte = next()?;
+        value += (byte & 127) << shift;
+        if byte < 128 { return Some(value); }
+    }
+    None
+}
+
+fn text(block: &mut &[u8]) -> Option<String> {
+    let coded = block.first()? & 128 != 0;
+    let size = number(block, 7)?;
+    let (bytes, rest) = (block.get(..size)?, block.get(size..)?);
+    *block = rest;
+    if coded { huffman(bytes) } else { String::from_utf8(bytes.into()).ok() }
+}
+
+/// The code is canonical, so the length of each character gives its bits. Other bytes than printable ones are an error.
+fn huffman(bytes: &[u8]) -> Option<String> {
+    // In base 36, from the space to the tilde.
+    const LENGTHS: &str = "6aacd68baa8b8666555666666678f6cad67777777777777777777777878djde6f56565666577666567655677777fbed";
+    let mut order: Vec<_> = LENGTHS.chars().filter_map(|n| n.to_digit(36)).zip(' '..='~').collect();
+    order.push((13, '\0'));
+    order.sort();
+    let (mut next, mut last) = (0u32, 0);
+    let codes: HashMap<_, _> = order.into_iter().map(|(length, c)| {
+        next <<= length - last;
+        last = length;
+        next += 1;
+        ((length, next - 1), c)
+    }).collect();
+    let (mut out, mut length, mut code) = (String::new(), 0, 0u32);
+    for bit in bytes.iter().flat_map(|byte| (0..8).rev().map(move |at| u32::from(byte >> at & 1))) {
+        (length, code) = (length + 1, code << 1 | bit);
+        if length > 19 { return None; }
+        if let Some(c) = codes.get(&(length, code)) {
+            out.push(*c);
+            (length, code) = (0, 0);
+        }
+    }
+    // Fewer than eight ones fill the last byte.
+    (length < 8 && code + 1 == 1 << length).then_some(out)
+}
+
+pub fn frame(w: &mut impl Write, kind:u8, flags:u8, stream:u32, payload:&[u8]) -> std::io::Result<()> {
     w.write_all(&(payload.len() as u32).to_be_bytes()[1..])?;
     w.write_all(&[kind,flags])?;
     w.write_all(&stream.to_be_bytes())?;
@@ -569,6 +661,23 @@ mod tests {
         let mut bytes = vec![];
         stream.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, [header.as_slice(), body].concat());
+    }
+
+    #[test]
+    fn header_blocks_decode_as_in_rfc_7541() {
+        let hex = |text: &str| (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect::<Vec<_>>();
+        for (bytes, expected) in [("f1e3c2e5f23a6ba0ab90f4ff", "www.example.com"), ("25a849e95bb8e8b4bf", "custom-value"),
+            ("d07abe941054d444a8200595040b8166e082a62d1bff", "Mon, 21 Oct 2013 20:13:21 GMT"),
+            ("9d29ad171863c78f0b97c8e9ae82ae43d3", "https://www.example.com")] {
+            assert_eq!(huffman(&hex(bytes)).as_deref(), Some(expected));
+        }
+        assert!(huffman(&[0xff; 4]).is_none() && huffman(&[0x1f, 0xfe]).is_none());
+        // C.2.2: a literal path. Then an entry that enters the table, and its two uses.
+        let block = [hex("040c2f73616d706c652f70617468"), hex("400a637573746f6d2d6b65790d637573746f6d2d686561646572be7e0161")].concat();
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(fields(&block), Some(vec![pair(":path", "/sample/path"), pair("custom-key", "custom-header"),
+                                             pair("custom-key", "custom-header"), pair("custom-key", "a")]));
+        for bad in ["04", "040c2f", "be", "ffffffffff", "00"] { assert!(fields(&hex(bad)).is_none(), "{bad}"); }
     }
 
     #[test]
