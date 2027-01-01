@@ -4,16 +4,16 @@ use crate::prime::{input_visible, signal_owned, READY};
 use nix::sys::signal::Signal;
 use std::fs;
 
-fn io<T>(result: std::io::Result<T>) -> Result<T, String> {
+pub(super) fn io<T>(result: std::io::Result<T>) -> Result<T, String> {
     result.map_err(|e| e.to_string())
 }
 
-fn quit(term: &mut Term) -> Result<(), String> {
+pub(super) fn quit(term: &mut Term) -> Result<(), String> {
     term.send(QUIT);
     if term.exit(5.0).is_some_and(|s| s.success()) { Ok(()) } else { Err("chat did not exit cleanly".into()) }
 }
 
-fn exchange(trial: &Trial, term: &mut Term, prompt: &str, answer: &str) -> Result<Request, String> {
+pub(super) fn exchange(trial: &Trial, term: &mut Term, prompt: &str, answer: &str) -> Result<Request, String> {
     let index = trial.provider.log().len();
     trial.provider.on(prompt, vec![say(answer)]);
     trial.submit(term, prompt, ENTER)?;
@@ -95,7 +95,7 @@ pub(super) fn row3() -> Seen {
     trial.provider.on(text, vec![say("early-answer3")]);
     let mut chat = trial.product.cold_chat()?;
     let early = !chat.text().contains(READY);
-    chat.send(format!("{text}\r").as_bytes());
+    chat.send(format!("{text}{}", crate::prime::EARLY_ENTER).as_bytes());
     chat.see(10.0, "early-answer3")?;
     let visible = chat.wait(1.0, |s| s.contains(text) && s.matches("early-answer3").count() == 1).is_ok();
     quit(&mut chat)?;
@@ -105,15 +105,27 @@ pub(super) fn row3() -> Seen {
         json!({"early":early,"visible":visible,"exact":exact,"requests":log.len()})))
 }
 
-fn draft(line: &str) -> Option<&str> {
+pub(super) fn draft(line: &str) -> Option<&str> {
     let line = line.trim();
     line.strip_prefix("ready> ").or_else(|| line.strip_prefix("> ")).map(str::trim_start)
 }
 
 fn completion(screen: &str, typed: &str, name: &str) -> bool {
     let item = |line: &str| {
-        let first = line.trim().trim_start_matches('›').trim_start().split_whitespace().next();
-        first.is_some_and(|w| w.trim_start_matches('/') == name || w == typed)
+        let selected = line.trim_start().strip_prefix("› ");
+        let Some(entry) = selected.or_else(|| {
+            // Only the initial menu needs an unselected second option.
+            if typed != "/" { return None; }
+            line.strip_prefix("      ").or_else(|| line.strip_prefix("  /"))
+        }) else { return false; };
+        let mut words = entry.split_whitespace();
+        let first = words.next().unwrap_or_default().trim_start_matches('/');
+        if first == name {
+            if screen.lines().any(|l| l.starts_with("ready> ")) && !entry.contains("   ") { return false; }
+            return !matches!(words.next(), Some("is" | "unavailable" | "unknown" | "not"));
+        }
+        typed == "/autonomous" && name == "autonomous" && entry.starts_with("au…  [status|off|on ")
+            && screen.lines().any(|l| l.trim() == "Set or view autonomous mode with an optional budget")
     };
     screen.lines().any(|line| draft(line) == Some(typed)) &&
         screen.lines().any(|line| draft(line).is_none() && item(line))
@@ -134,7 +146,12 @@ pub(super) fn row8() -> Seen {
         chat.send(typed.as_bytes());
         // Require a separate completion row, never just the typed draft.
         let found = chat.wait(0.5, |s| completion(s, &typed, canonical)).is_ok();
-        if !found { missing.push(word); }
+        if !cfg!(feature = "codedive") && !found && word == "fast" {
+            // A provider can hide this shortcut from completion. Require actual local dispatch.
+            chat.send(ENTER);
+            chat.wait(2.0, |s| s.lines().any(|l| l.trim_start().starts_with("Fast mode requires GPT-")))
+                .map_err(|e| format!("fast: {e}"))?;
+        } else if !found { missing.push(word); }
         chat.send(b"\x15");
     }
     trial.submit(&mut chat, "/modle", ENTER)?;
@@ -247,8 +264,28 @@ pub(super) fn row11() -> Seen {
     let log = trial.provider.log();
     let [_, main, side, more] = log.as_slice() else { return Err("expected a prior exchange, one held turn and two side requests".into()); };
     let held = main.ended.is_none() && main.rule.as_deref() == Some("ask11");
+    if [side, more].iter().any(|r| r.body.get("tools").is_some_and(|v| !v.is_array())) {
+        return Err("malformed side tool list".into());
+    }
+    let schemas = [side, more].map(|r| r.body["tools"].as_array().map_or(0, Vec::len));
+    let blocked = if schemas == [0, 0] {
+        true
+    } else if crate::prime::ALLOWS_SIDE_SCHEMA && schemas == [1, 1]
+        && [side, more].iter().all(|r| r.body["tools"][0]["function"]["name"] == "python_repl") {
+        // Prime advertises a tool even when side-thread execution is disabled.
+        // Challenge it with a real call and require an explicit rejection.
+        trial.provider.on("probe11", vec![cell("open('side-effect11','w').close()")]);
+        trial.provider.on("", vec![say("side-refused11")]);
+        trial.submit(&mut chat, "probe11", ENTER)?;
+        chat.see(6.0, "side-refused11")?;
+        let attempts = trial.provider.log();
+        matches!(&attempts[4..], [call, reply] if call.rule.as_deref() == Some("probe11")
+            && messages(reply).last().is_some_and(|m| m["role"] == "tool" && m["tool_call_id"] == "call-4-0"
+                && text_of(m).starts_with("Tools are deactivated in this side thread.")))
+            && !trial.product.project.join("side-effect11").exists()
+    } else { false };
     let separate = side.rule.as_deref() == Some("side11") && more.rule.as_deref() == Some("more11")
-        && [side, more].iter().all(|r| r.body["tools"].as_array().is_none_or(Vec::is_empty))
+        && blocked
         && side.body["messages"].to_string().contains("prior-answer11")
         && more.body["messages"].to_string().contains("side11")
         && more.body["messages"].to_string().contains("aside-answer11");
@@ -261,12 +298,12 @@ pub(super) fn row11() -> Seen {
     let file = one_file(&trial)?;
     let journal = io(fs::read_to_string(file))?;
     let main = next.body["messages"].to_string();
-    let clean = journal.contains("main-answer11") && ["side11", "more11", "aside-answer11", "aside-followup11"].iter()
+    let clean = journal.contains("main-answer11") && ["side11", "more11", "aside-answer11", "aside-followup11", "probe11", "side-refused11"].iter()
         .all(|word| !journal.contains(word) && !main.contains(word));
     Ok((held && separate && clean, format!("Held: {held}, isolated side exchange: {separate}, main history clean: {clean}"),
         json!({"held":held,"separate":separate,"clean":clean,"copied_main":side.body["messages"].to_string().contains("prior-answer11"),
             "copied_side":more.body["messages"].to_string().contains("aside-answer11"),
-            "tool_counts":([side,more]).map(|r| r.body["tools"].as_array().map_or(0, Vec::len))})))
+            "tool_counts":schemas,"tools_blocked":blocked})))
 }
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -347,19 +384,19 @@ pub(super) fn row24() -> Seen {
     Err("valid patch missing".into())
 }
 
-fn one_file(trial: &Trial) -> Result<std::path::PathBuf, String> {
+pub(super) fn one_file(trial: &Trial) -> Result<std::path::PathBuf, String> {
     let files = trial.product.session_files();
     let [file] = files.as_slice() else { return Err(format!("expected one journal, found {}", files.len())); };
     Ok(file.clone())
 }
 
-fn journal(bytes: &[u8]) -> Result<Vec<Value>, String> {
+pub(super) fn journal(bytes: &[u8]) -> Result<Vec<Value>, String> {
     if !bytes.ends_with(b"\n") { return Err("unterminated journal".into()); }
     bytes[..bytes.len()-1].split(|&b| b == b'\n')
         .map(|line| serde_json::from_slice(line).map_err(|e| format!("invalid journal entry: {e}"))).collect()
 }
 
-fn count(rows: &[Value], role: &str, text: &str) -> usize {
+pub(super) fn count(rows: &[Value], role: &str, text: &str) -> usize {
     rows.iter().filter(|row| row["type"] == "message" && row["message"]["role"] == role
         && text_of(&row["message"]) == text).count()
 }
@@ -438,8 +475,13 @@ pub(super) fn row39() -> Seen {
     let id = trial.session()?;
     let worker = trial.only(Role::Session)?;
     let mut second = trial.product.resume(&id)?;
-    second.see(8.0, "first-39 half-39")?;
-    let shared = trial.only(Role::Session)? == worker && trial.session()? == id;
+    second.see(8.0, "ask39")?;
+    second.wait(8.0, crate::prime::joined_busy)?;
+    let partial = second.text().contains("first-39 half-39");
+    // Joining the existing writer is observable before the held answer ends.
+    // Row 44 separately checks partial replay on attach.
+    let shared = trial.only(Role::Session)? == worker && trial.session()? == id
+        && matches!(trial.provider.log().as_slice(), [r] if r.rule.as_deref() == Some("ask39") && r.ended.is_none());
     trial.provider.release("hold39");
     let answer = "first-39 half-39 second-39 end-39";
     for term in [&first, &second] { term.see(8.0, answer)?; }
@@ -451,7 +493,7 @@ pub(super) fn row39() -> Seen {
     let saved = [("user","ask39"),("assistant",answer),("user","second39"),("assistant","from-peer39")]
         .iter().all(|(role,text)| count(&rows, role, text) == 1);
     Ok((shared && one && history && saved, format!("Shared while busy: {shared}, one worker: {one}, history: {history}, saved once: {saved}"),
-        json!({"shared":shared,"one":one,"history":history,"saved":saved})))
+        json!({"shared":shared,"partial_before_release":partial,"one":one,"history":history,"saved":saved})))
 }
 
 pub(super) fn row48() -> Seen {
@@ -481,6 +523,20 @@ mod tests {
                       "› /model   Help\nready> /other", "› /model\nready> /model extra"] {
             assert!(!shown(wrong));
         }
+    }
+
+    #[test]
+    fn error_echoes_do_not_count_as_menu_entries() {
+        for (typed, name) in [("/", "settings"), ("/", "model"), ("/model", "model"), ("/thinking", "effort")] {
+            for prefix in ["", "› ", "  "] {
+                assert!(!completion(&format!("{prefix}{typed} is unavailable\nready> {typed}"), typed, name));
+            }
+        }
+        let one = "› /settings   Preferences\nready> /";
+        assert!(completion(one, "/", "settings"));
+        assert!(!completion(one, "/", "model"));
+        assert!(!completion("› /thinking\nready> /thinking", "/thinking", "effort"));
+        assert!(!completion("› /model\nready> /model", "/model", "model"));
     }
 
     #[test]

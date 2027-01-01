@@ -67,7 +67,7 @@ pub const PIPE_GRACE: Duration = Duration::from_millis(100);
 static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub fn take_failure() -> Option<String> { FAILED.lock().unwrap().take() }
 
-fn capture(mut command: Command, mut input: &[u8], limit: Duration) -> std::io::Result<Output> {
+pub(crate) fn capture(mut command: Command, mut input: &[u8], limit: Duration) -> std::io::Result<Output> {
     use nix::fcntl::{fcntl, FcntlArg::F_SETFL, OFlag};
     use std::io::{Error, ErrorKind, Read, Write};
     use std::os::fd::AsRawFd;

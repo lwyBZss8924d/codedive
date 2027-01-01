@@ -1,6 +1,6 @@
 # Parity kit
 
-Both Cargo adapters run the same 43 checks and measurements against a 120×36 terminal and a scripted loopback provider.
+Both Cargo adapters run the same 67 checks and measurements against a 120×36 terminal and a scripted loopback provider.
 The registry in `src/checks.rs` describes the acceptance condition for each check.
 `done-rows` lists the subset observed to pass on both products. A pass covers the stated scenario.
 It does not certify every behavior in that feature or establish a performance result.
@@ -17,15 +17,18 @@ cargo test --locked --offline --features codedive
 ```
 
 Run one installation at a time in disposable Linux with external networking disabled, a private PID namespace,
-a reaping init, writable scratch storage, PTYs, procfs, setsid and GNU timeout.
+a reaping init, writable scratch storage, PTYs, procfs, setsid, GNU date, Python 3 and GNU timeout.
 Row 66 requires strace append mode and a traced loopback call.
 The kit acts as a child subreaper and checks ancestry before signalling workers.
-Nonblocking input and output share a 60-second print deadline or five-second service deadline.
+Command input and output share one deadline. The default is 60 seconds for print and five for management.
+The key, update and TLS probes set explicit limits of 20, 30 and 40 seconds.
 Each output stream is capped at 8 MiB. A timeout or writer holding a pipe open over 100 ms after exit fails the row, including during shutdown.
 
 ## Check a product
 
-For Prime Agent v0.10.10 use an unpacked release, prepared Python kernel environment and private scratch home.
+For Prime Agent v0.10.10 use a disposable release, prepared Python kernel environment and private scratch home.
+For row 50 install the pinned archive with its offline installer in scratch and point `PI_PACKAGE_DIR` at the
+installed payload. A bare unpacked executable refuses ownership before inspecting the corrupted archive.
 `SAVED_CATALOG=1` seeds the saved catalog from the release.
 
 ```sh
@@ -46,7 +49,7 @@ cargo build --locked --offline --features codedive
 sh -fc 'rows=$(cat done-rows) && set -- $rows && [ "$#" -gt 0 ] && target/debug/parity-kit check "$@"'
 ```
 
-`parity-kit check` alone runs all 43 rows. Unregistered IDs stop the whole selection before any trial.
+`parity-kit check` alone runs all 67 rows. Unregistered IDs stop the whole selection before any trial.
 Check every JSON verdict even on exit 0. Missing capabilities, absent evidence and timeouts yield `DIFFERS`.
 Save each product's JSON lines in a separate private file since terminal text and paths may appear.
 Use a fresh home, the same kit sources, the pinned Prime release and the same capability settings throughout a comparison.
@@ -69,7 +72,7 @@ marker and a successful manual reopen without an automatic send after at most fi
 | Rows | What the kit observes |
 | --- | --- |
 | 1, 2, 3 | Version and help aliases, cold input with an unresponsive manager, and Unicode typed before readiness |
-| 8, 9 | Completion of 41 command names and five aliases, typo and literal dispatch, and insertion of a non-ignored project path at two cursor positions |
+| 8, 9 | Local recognition of 41 command names and five aliases, typo and literal dispatch, and insertion of a non-ignored project path at two cursor positions |
 | 10, 11 | Shell output in the next turn, exclusion with `!!`, cancellation and resume, and a side conversation while the main response is held |
 | 12, 24 | PNG bytes, refusal and image model fallback in print mode, plus invalid and valid multi-file patches through a cell |
 | 36, 37, 38, 39 | A version 3 fixture with an unknown record, incomplete tails, traced sync and crash recovery, and two openers of one live session |
@@ -87,12 +90,40 @@ The resume path forwards the complete ID or file argument. Session discovery rea
 
 The Codedive terminal has a model header and a separate activity bar. On a complete
 120×36 chat screen the adapter presents those two fields together to the shared
-single-status-row check. Only the first user line loses its leading `› ` decoration.
-The echoed prompt text and every answer row remain in the comparison. A different model,
+single-status-row check. The decorated user line must contain the submitted prompt.
+The assistant answer is compared separately against all remaining transcript lines. A different model,
 a different context limit, an unrecognized footer or extra answer text fails the check.
 Frame completion and the send, delay and final-answer checks are shared with Prime.
 Each trial seeds a two-model catalog and shares one private folder between `CODEDIVE_HOME` and `CODEDIVE_STATE_DIR`.
 The kit exercises print, live list and stop. Saved journals cannot prove liveness and relay workers do not count as sessions.
+
+### Reading the complete registry
+
+A verdict tests the specific scenario in `expected`. Registration does not certify every option of a command.
+The following checks use synthetic data and loopback services throughout.
+
+| Rows | Required evidence |
+| --- | --- |
+| 7, 13, 14 | Persist model, effort and tier across resume, compare project and user settings and change the quit key, verify header-only use of a marker from the environment |
+| 32, 34, 35 | Rename and delete a held child and reject a duplicate, browse 100 saved chats beside a live turn, page through 5,000 messages with client RSS spread below 10 MiB |
+| 40, 41, 42 | Fork from a middle prompt without changing the source, observe a live rename from another display and search, export and re-import a transcript and verify inert HTML data |
+| 49, 50 | Recover Python state in a fresh worker after idle eviction, reject a damaged archive without losing a live response |
+| 52, 53 | Execute a cell through each of nine formats and inspect usage and the next request, reject untrusted and wrong-host TLS and accept the trusted host including TLS 1.2 |
+| 55, 56 | Fail over after bounded retries, switch back and cancel a retry, then in a separate chat compact on request while retaining the journal |
+| 58, 59, 60 | JSON and RPC turns, ACP initialization and an A2A streaming card, a budgeted goal and failing gate, scheduled delivery and cancellation after detach |
+| 61, 62 | Call a local stdio MCP peer, then check search results and an HTTP error through a test-only HTTPS endpoint |
+| 63, 64, 65, 67 | Expand a skill and report a broken one, compare prompt layers and context opt-out, verify the factory switch, clean a stale manager socket while preserving work |
+
+Row 3 sends Enter before raw mode. The Kitty encoding avoids a carriage return becoming a line feed.
+Row 8 distinguishes menu entries from error echoes. Prime hides the fast shortcut on some models, so the
+kit requires a local mode response there. If Prime advertises a side tool in row 11, a real call must be
+rejected without the file appearing. Codedive must keep the side tool list empty.
+Row 39 checks the busy display, writer identity, exact request count and both clients' turns in one journal.
+Row 44 independently requires the already streamed text while the response is held.
+
+Run these checks only in an isolated environment. Row 52 uses local protocol fixtures including an HTTP/2
+event stream and the Codex HTTP fallback. Row 62 accepts a single search destination on loopback and
+never forwards the connection. No live accounts, successful release upgrade or production service are tested.
 
 ### Select Codedive capabilities
 
@@ -126,7 +157,7 @@ standard streams for Prime and the native control socket on descriptor 3 for Cod
 each cell and exit each have a ten-second deadline. Each cell must return the expected value and
 finish successfully with its own ID. The kit emits kernel timings only after a clean exit.
 
-After the Codedive build, expect 43 differences from this control in a fresh shell.
+After the Codedive build, expect 67 differences from this control in a fresh shell.
 
 ```sh
 d=$(mktemp -d)

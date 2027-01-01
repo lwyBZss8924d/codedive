@@ -19,6 +19,14 @@ pub fn input_visible(screen: &str) -> bool {
     screen.lines().any(|line| line.trim() == ">")
 }
 
+// A carriage return before raw mode becomes LF (Shift+Enter under Kitty).
+pub const EARLY_ENTER: &str = "\x1b[13u";
+pub const ARCHIVE_NAME: &str = "prime-agent";
+pub const PROJECT_CONFIG: &str = ".prime/agent";
+pub const PAGE_UP: &[u8] = b"\x1b[5~";
+pub const PICKER: &[u8] = b"\x1b[D";
+pub const PICKER_READY: &str = "Enter/→ open";
+pub const ALLOWS_SIDE_SCHEMA: bool = true;
 pub const ENTER: &[u8] = b"\r";
 pub const SIDE_FOLLOW_UP: &str = "more11"; // the side pane owns the input
 pub const FOLLOW_UP: &[u8] = b"\x1b[13;3u"; // alt+enter
@@ -28,6 +36,7 @@ pub const QUIT: &[u8] = b"\x1b[100;5u"; // ctrl+d on an empty input box
 /// One installation with its own state folder, project folder and background service.
 pub struct Product {
     pub root: PathBuf,
+    pub extra_env: Vec<(&'static str, std::ffi::OsString)>,
     pub agent: PathBuf,
     pub project: PathBuf,
     package: PathBuf,
@@ -39,7 +48,7 @@ impl Product {
         let catalog = std::env::var_os("SAVED_CATALOG").map(|_|
             std::fs::read_to_string(package.join("models.bundled.json")).expect("packaged list of models"));
         let (root, agent, project) = installation(name, provider, settings, catalog);
-        Self { root, agent, project, package }
+        Self { root, agent, project, extra_env: vec![], package }
     }
 
     pub fn command(&self, arguments: &[&str]) -> Command {
@@ -53,6 +62,7 @@ impl Product {
         command.envs([("HOME", &self.root), ("TMPDIR", &self.root)]);
         command.envs([("PRIME_AGENT_CODING_AGENT_DIR", &self.agent), ("PRIME_AGENT_DAEMON_SOCKET", &self.root.join("door.sock"))]);
         command.envs([("DO_NOT_TRACK", "1"), ("PI_OFFLINE", "1"), ("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "ghostty")]);
+        for (key, value) in &self.extra_env { command.env(key,value); }
         command
     }
 
@@ -112,6 +122,10 @@ impl Drop for Product {
         let _ = self.shutdown();
         cleanup(&self.root);
     }
+}
+
+pub fn joined_busy(screen: &str) -> bool {
+    screen.contains("ask39") && (screen.contains("first-39 half-39") || screen.contains("Waiting ·"))
 }
 
 pub fn interrupted(_: &str) -> bool { false }

@@ -12,52 +12,79 @@ type Seen = Result<(bool, String, Value), String>;
 #[path = "wave.rs"]
 mod wave;
 use wave::*;
+#[path = "suite.rs"]
+mod suite;
+use suite::*;
 
 type Row = (u32, &'static str, &'static str, fn() -> Seen);
 const ROWS: &[Row] = &[
     (1, "Version and help", "Version and help aliases agree, command help is specific, and the empty state stays empty", row1),
     (2, "Open a chat", "A cold prompt opens within a second, even with its surviving manager stopped, without saving a chat", row2),
     (3, "Type before ready", "One immediate Unicode submission reaches the model unchanged, exactly once", row3),
-    (8, "Slash commands", "Built-in names and aliases complete locally, a typo is corrected, and distant slash text reaches the provider", row8),
+    (4, "Streaming answer", "Chunk k is on screen before chunk k+3 is sent, and the final text is equal", row4),
+    (5, "Steer and follow up while busy", "Steering reaches the provider before the follow-up, each once", row5),
+    (6, "Stop a turn", "The active stream closes within 1 s, the partial answer enters the next turn, and its tool call succeeds", row6),
+    (7, "Choose model, thinking level and tier", "The chosen model, thinking effort and service tier reach the next request and survive resume", row7),
+    (8, "Slash commands", "Built-in names and aliases complete or dispatch locally, a typo is corrected, and distant slash text reaches the provider", row8),
     (9, "Complete file names after @", "Completion respects ignored paths and inserts the selected project file at the start and in the middle", row9),
     (10, "Run a shell line with !", "Shell output survives resume, only ! enters model context, and Escape stops a running job", row10),
     (11, "Side question", "A side exchange during a held turn retains its own context and stays out of the main history", row11),
     (12, "Images", "A PNG reaches a vision model byte-for-byte, a text model refuses it, and imageModel redirects it", row12),
-    (24, "Patch over several files", "A bad second hunk changes neither file, unsafe patches fail, and a good patch preserves mode and line endings", row24),
-    (36, "Read Prime Agent session files", "A version 3 journal with an unknown record opens intact and remains an exact prefix after a turn", row36),
-    (37, "Repair a cut-off file", "Truncated and zero-filled tails are removed without losing complete turns", row37),
-    (38, "Rows survive a crash", "A completed answer is synced to its journal and survives abrupt termination and resume", row38),
-    (39, "One writer per session", "A second opener joins the original worker, with a single request and a single journal entry per turn", row39),
-    (48, "Session without a file", "An ephemeral chat runs a turn, saves no journal and releases the worker within 40 seconds", row48),
+    (13, "Settings and key bindings", "Project precedence, a single settings edit and a live quit-key rebind", row13),
+    (14, "Keys and sign-in", "A synthetic environment key reaches only the request header and leaves no output or journal trace", row14),
     (15, "Python state persists", "A later turn reads a variable that an earlier turn set", row15),
     (16, "Errors and long output", "A traceback, then the session goes on; 1 MB of output comes back bounded, with its head and its tail", row16),
     (17, "Long cell moves to the background", "The call returns within 3 s, a second cell runs meanwhile, and the model hears of the end", row17),
+    (18, "Stop a background cell", "The cell ends within 5 s and earlier variables exist; the model hears when state is lost", row18),
     (19, "Run a shell command", "Exit code 3, both streams in the output, and no shell state in the next call", row19),
     (20, "Background shell job", "The turn ends; a notice that names the job starts a new request without the user", row20),
     (21, "Kill a job and its children", "The shell and its child are both dead within 6 s", row21),
+    (22, "Persistent shell", "The same process runs on after a shutdown, and its output has no gap", row22),
     (23, "Exact edit", "Only the edit with one match, in a file that was read, changes a file", row23),
+    (24, "Patch over several files", "A bad second hunk changes neither file, unsafe patches fail, and a good patch preserves mode and line endings", row24),
+    (25, "Python state after a reopen", "The variable is back and the model is told that the open socket is missing", row25),
+    (26, "Python process dies", "The tool result is an error and the next cell runs", row26),
     (27, "Start a child", "spawn returns before the child answers; the child is a session of its own with its own process", row27),
     (28, "Start many", "A repeated name creates no child; a valid list of 10 creates 10, returned in order", row28),
     (29, "Collect results", "No wait returns at once, wait-any returns with the first, a short wait ends without an error", row29),
     (30, "Depth limit", "The third level is refused with an error that names the limit; a limit of 3 allows it", row30),
+    (31, "Message to the parent", "A child's message wakes the idle parent", row31),
+    (32, "List, rename, delete children", "Rename a held child, reject a duplicate name, then delete it and its process", row32),
+    (33, "Save and resume", "The old text is on screen by id and by path, and the next request has the full history", row33),
+    (34, "Browse and switch sessions", "Browse 100 saved chats beside a held turn and switch to the unique search result", row34),
+    (35, "Scroll a long chat", "Page back over 5,000 consecutive messages with under 10 MiB client RSS spread", row35),
+    (36, "Read Prime Agent session files", "A version 3 journal with an unknown record opens intact and remains an exact prefix after a turn", row36),
+    (37, "Repair a cut-off file", "Truncated and zero-filled tails are removed without losing complete turns", row37),
+    (38, "Rows survive a crash", "A completed answer is synced to its journal and survives abrupt termination and resume", row38),
+    (39, "One writer per session", "A second opener joins the original worker, with a single request and a single journal entry per turn", row39),
+    (40, "Fork, clone, tree and labels", "Fork at a middle prompt with a linked branch, isolated history and byte-identical original", row40),
+    (41, "Rename, archive, delete, search", "Rename live, observe the change in another picker and JSON, search and open the right session", row41),
+    (42, "Export and import", "Round-trip JSONL between installations, keep history and encode markup as inert HTML data", row42),
     (43, "Close the UI while work runs", "The tool runs and the next request arrives with no client open", row43),
     (44, "Reattach during a turn", "A client that attaches in mid-stream shows the text it missed, then the rest, each part once", row44),
+    (45, "Two clients on one session", "Both show the prompt and the same answer", row45),
     (46, "The door dies", "A new manager appears unaided within 5 s, the worker saves the answer once, and the next client attaches immediately", row46),
     (47, "The session dies", "Only queued prompts resume automatically, interruption is visible, and manual reopen works after at most five retries", row47),
-    (25, "Python state after a reopen", "The variable is back and the model is told that the open socket is missing", row25),
-    (26, "Python process dies", "The tool result is an error and the next cell runs", row26),
-    (33, "Save and resume", "The old text is on screen by id and by path, and the next request has the full history", row33),
-    (45, "Two clients on one session", "Both show the prompt and the same answer", row45),
+    (48, "Session without a file", "An ephemeral chat runs a turn, saves no journal and releases the worker within 40 seconds", row48),
+    (49, "Idle sessions are released", "Idle eviction releases the worker and Python within two minutes, resume restores state", row49),
+    (50, "Update without losing work", "Reject a corrupt local update archive during a held turn without replacing the worker or losing work", row50),
     (51, "Stop and shut down", "A stop ends one session only; 15 s after a shutdown with a job and a child running, no process of the product is alive", row51),
-    (57, "Print mode", "Only the answer on stdout, exit code 0, all three inputs in the request, and a non-zero code on a provider error", row57),
-    (66, "Offline and no tracking", "A full turn makes no connection that leaves the machine", row66),
-    (4, "Streaming answer", "Chunk k is on screen before chunk k+3 is sent, and the final text is equal", row4),
-    (5, "Steer and follow up while busy", "Steering reaches the provider before the follow-up, each once", row5),
-    (6, "Stop a turn", "The active stream closes within 1 s, the partial answer enters the next turn, and its tool call succeeds", row6),
-    (18, "Stop a background cell", "The cell ends within 5 s and earlier variables exist; the model hears when state is lost", row18),
-    (22, "Persistent shell", "The same process runs on after a shutdown, and its output has no gap", row22),
-    (31, "Message to the parent", "A child's message wakes the idle parent", row31),
+    (52, "Nine provider APIs", "All nine API formats deliver thinking, text, a cell call, usage and a correctly routed follow-up", row52),
+    (53, "Certificates", "TLS requires the correct authority and hostname including TLS 1.2 without ALPN", row53),
     (54, "Retry", "429 honors both Retry-After delays, 400 is asked once, a cut stream gives the final text once", row54),
+    (55, "Failover", "Bounded failover, visible backup, primary reset and no retry after stop", row55),
+    (56, "Compaction", "Manual compaction persists a requested summary, shrinks the next request and retains the journal", row56),
+    (57, "Print mode", "Only the answer on stdout, exit code 0, all three inputs in the request, and a non-zero code on a provider error", row57),
+    (58, "JSON, RPC, ACP and A2A modes", "JSON and RPC complete turns, RPC survives malformed input, ACP initializes and A2A advertises streaming", row58),
+    (59, "Goals, autonomous mode, refine", "A goal continues to a budget-limited wrap-up and a failing gate stops after one retry", row59),
+    (60, "Schedules and heartbeats", "With the client closed, run a scheduled prompt once and never run a cancelled one", row60),
+    (61, "MCP servers", "Register, list, call and remove a local stdio MCP tool and reap its server", row61),
+    (62, "Web search", "Search a local TLS fixture with a header-only key, return a hit and expose a 500 failure", row62),
+    (63, "Skills, prompts, project files, packages", "Load project instructions and a named skill, report a broken skill, expand the selected body", row63),
+    (64, "Print the system prompt", "Preview matches the actual system prompt and the opt-out excludes both project layers", row64),
+    (65, "Factory runs (off by default)", "Factory execution is disabled until explicitly enabled, then validates the machine reference", row65),
+    (66, "Offline and no tracking", "A full turn makes no connection that leaves the machine", row66),
+    (67, "Health commands", "Distinguish a dead manager, clean the stale socket and preserve a running turn", row67),
 ];
 
 fn select(rows: &[u32]) -> Result<Vec<&'static Row>, Vec<u32>> {
@@ -580,8 +607,9 @@ fn row25() -> Seen {
     let result = trial.cell(&mut chat, "ask25b", "print('KEPT', globals().get('kept25'), 'SOCK', globals().get('sock25'))")?;
     // What the model is told about its variables, apart from the output of its own cells.
     let told: Vec<String> = messages(&trial.after("ask25b", 1)?).iter().filter(|message| message["role"] == "user").map(text_of).filter(|text| text.contains("kept25") || text.contains("sock25")).collect();
-    let named = told.iter().any(|text| text.contains("sock25"));
-    Ok((result.contains("KEPT 4100") && named, format!("The new cell printed {result:?}. The model was told that the socket is gone: {named}. The finished prompt ran again {repeated} times"),
+    let named = told.iter().any(|text| text.contains("sock25") &&
+        ["skipped", "missing", "not restored", "could not"].iter().any(|s| text.to_lowercase().contains(s)));
+    Ok((result.contains("KEPT 4100 SOCK None") && named && repeated == 0, format!("The new cell printed {result:?}. The model was told that the socket is gone: {named}. The finished prompt ran again {repeated} times"),
         json!({"result": result, "told": told, "requests_before_the_next_prompt": repeated})))
 }
 
@@ -744,6 +772,11 @@ fn exact_answer(before: &str, screen: &str, prompt: &str, whole: &str) -> bool {
         text.lines().map(str::trim).enumerate().filter_map(|(i, s)| (Some(i) != status && !s.is_empty()).then_some(s)).collect()
     }
     if before.lines().count() == 36 && crate::prime::status_row(before, screen).is_none() { return false; }
+    #[cfg(feature = "codedive")]
+    if before.lines().count() == 36 {
+        return screen.lines().nth(1).and_then(|s| s.strip_prefix("› ")) == Some(prompt)
+            && screen.lines().skip(2).take(33).map(str::trim).filter(|s| !s.is_empty()).eq([whole]);
+    }
     let (mut old, mut new) = (lines(before, before), lines(before, screen));
     new.retain(|line| match old.iter().position(|known| known == line) { Some(i) => { old.remove(i); false }, None => true });
     new == [whole] || (crate::prime::ECHOES_PROMPT_IN_NEW_LINES && new == [prompt, whole])
@@ -985,7 +1018,8 @@ mod tests {
     fn selection_requires_every_requested_row_before_trials() {
         let registered = select(&[]).unwrap();
         let ids = registered.iter().map(|r| r.0).collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(registered.len(), 43);
+        assert_eq!(registered.len(), 67);
+        assert!(registered.iter().map(|r| r.0).eq(1..=67));
         assert_eq!(ids.len(), registered.len());
         assert!(ids.iter().all(|id| (1..=67).contains(id)));
         assert_eq!(select(&[4]).unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), [4]);
@@ -997,7 +1031,7 @@ mod tests {
 
     fn response(rule: &str) -> Request {
         let at = Instant::now();
-        Request { at, body: Value::Null, rule: Some(rule.into()), tail: rule.into(),
+        Request { at, route: String::new(), marker_header: false, body: Value::Null, rule: Some(rule.into()), tail: rule.into(),
             sent: vec![at], failure_status: Some(400), ended: Some((at, false)) }
     }
 
@@ -1071,6 +1105,10 @@ mod tests {
         rows[34] = "idle";
         let accepts = |lines: &[&str]| exact_answer(&before, &crate::prime::frame(lines.join("\n")), "ask4", "one answer");
         assert!(accepts(&rows));
+        let mut misplaced = rows.clone();
+        misplaced[1] = "› one answer";
+        misplaced[2] = "";
+        assert!(!accepts(&misplaced));
         for (i, wrong) in [(0, "110 / 200000 tokens  fake-2"), (0, "110 / 22 tokens  fake-1"),
             (1, "ask4"), (1, "› other"), (2, "one answer extra"), (3, "one answer"), (3, "› ask4"),
             (3, "idle"), (3, "ready>"), (3, "0 (0%)"), (34, "running"), (35, "ready> bogus")] {
