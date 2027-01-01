@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+//! The proxy of a connection. The variables and their order are those of Prime's HTTP client.
+//! Unlike there, a proxy that cannot be used is an error and never leads to a direct connection.
+
+use crate::endpoint::Endpoint;
+use std::net::IpAddr;
+
+/// The capital name of each pair counts first, also if its value is empty.
+pub const VARIABLES: [&str; 8] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+                                  "NO_PROXY", "no_proxy"];
+const ADDRESS: &str = "a proxy variable needs the form http://HOST:PORT or http://USER:PASSWORD@HOST:PORT";
+
+/// It can hold a password, so it has no Debug.
+pub struct Proxy {
+    pub endpoint: Endpoint,
+    authorization: String,
+}
+
+impl Proxy {
+    /// None means a direct connection. This machine itself is never behind a proxy.
+    pub fn select(target: &Endpoint, read: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, &'static str> {
+        let first = |at: usize| VARIABLES[at..at + 2].iter().find_map(|name| read(name)).unwrap_or_default();
+        let ip = target.host.parse::<IpAddr>().ok();
+        if local(&target.host) || first(6).split(',').any(|entry| excludes(entry.trim(), &target.host, ip)) { return Ok(None); }
+        let own = first(if target.secure { 0 } else { 2 });
+        let address = if own.is_empty() { first(4) } else { own };
+        if address.is_empty() { return Ok(None); }
+        Self::parse(&address).map(Some).ok_or(ADDRESS)
+    }
+
+    fn parse(address: &str) -> Option<Self> {
+        let (scheme, rest) = address.split_once("://").unwrap_or(("http", address));
+        let (rest, path) = rest.split_once('/').unwrap_or((rest, ""));
+        // After a slash in a password the text before it would pass for the proxy.
+        if !scheme.eq_ignore_ascii_case("http") || path.contains('@') { return None; }
+        let (login, server) = rest.rsplit_once('@').map_or((None, rest), |(login, server)| (Some(login), server));
+        let authorization = login.map_or_else(String::new, |login| {
+            let end = if login.contains(':') { "" } else { ":" };
+            format!("Proxy-Authorization: Basic {}\r\n", base64(&plain(&format!("{}{}", login, end))))
+        });
+        Some(Self { endpoint: Endpoint::parse(&format!("http://{}", server))?, authorization })
+    }
+
+    /// The request for a tunnel to the target. Only the two ends of a tunnel can read what it carries.
+    pub fn tunnel(&self, target: &Endpoint) -> String {
+        let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host.clone() };
+        format!("CONNECT {}:{} HTTP/1.1\r\nHost: {}:{}\r\n{}\r\n", host, target.port, host, target.port, self.authorization)
+    }
+
+    /// An unencrypted request in the form for a proxy, which has to know the server.
+    pub fn forward(&self, target: &Endpoint, head: &str) -> String {
+        let (line, fields) = head.split_once("\r\n").unwrap_or((head, ""));
+        format!("{}\r\n{}{}", line.replacen(' ', &format!(" http://{}", target.authority), 1), self.authorization, fields)
+    }
+}
+
+/// Reads the head of the answer to a tunnel request.
+pub fn opened(head: &[u8]) -> Result<(), String> {
+    let status = head.strip_prefix(b"HTTP/1.").and_then(|rest| std::str::from_utf8(rest.get(2..5)?).ok()?.parse::<u16>().ok());
+    match status {
+        Some(200..=299) => Ok(()),
+        Some(407) => Err("the proxy needs a user name and a password (HTTP 407)".to_string()),
+        Some(status) => Err(format!("the proxy refused the connection (HTTP {})", status)),
+        None => Err("the proxy did not answer with HTTP/1.1".to_string()),
+    }
+}
+
+// Also the names and the short forms, such as 127.1, that a resolver turns into a loopback address.
+fn local(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.rsplit('.').next().is_some_and(|name| name.eq_ignore_ascii_case("localhost")) ||
+        host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback()) ||
+        host.starts_with("127.") && host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+// An entry is *, a host with all hosts below it, an address, or a network such as 10.0.0.0/8.
+fn excludes(entry: &str, host: &str, ip: Option<IpAddr>) -> bool {
+    if entry == "*" { return true; }
+    let Some(ip) = ip else {
+        let name = entry.trim_start_matches('.');
+        return !name.is_empty() && host.len().checked_sub(name.len()).and_then(|at| host.split_at_checked(at))
+            .is_some_and(|(before, tail)| tail.eq_ignore_ascii_case(name) && (before.is_empty() || before.ends_with('.')));
+    };
+    let (base, bits) = entry.split_once('/').map_or((entry, None), |(base, bits)| (base, Some(bits)));
+    let free = |full: u32| bits.map_or(Some(0), |bits| full.checked_sub(bits.parse().ok()?));
+    match (base.parse(), ip) {
+        (Ok(IpAddr::V4(base)), IpAddr::V4(ip)) =>
+            free(32).is_some_and(|free| (u32::from(base) ^ u32::from(ip)).checked_shr(free).unwrap_or(0) == 0),
+        (Ok(IpAddr::V6(base)), IpAddr::V6(ip)) =>
+            free(128).is_some_and(|free| (u128::from(base) ^ u128::from(ip)).checked_shr(free).unwrap_or(0) == 0),
+        _ => false,
+    }
+}
+
+// A percent sign that starts no escape is an ordinary character.
+fn plain(text: &str) -> Vec<u8> {
+    let mut parts = text.split('%');
+    let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let byte = part.get(..2).filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(byte.unwrap_or(b'%'));
+        out.extend_from_slice(part[if byte.is_some() { 2 } else { 0 }..].as_bytes());
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for part in data.chunks(3) {
+        let bits = part.iter().enumerate().fold(0, |bits, (at, byte)| bits | usize::from(*byte) << (16 - 8 * at));
+        for at in 0..4 { out.push(if at > part.len() { '=' } else { char::from(digits[bits >> (18 - 6 * at) & 63]) }); }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn via(url: &str, vars: &[(&str, &str)]) -> Result<Option<String>, &'static str> {
+        let read = |name: &str| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
+        Ok(Proxy::select(&Endpoint::parse(url).unwrap(), read)?.map(|proxy| format!("{}:{}", proxy.endpoint.host, proxy.endpoint.port)))
+    }
+
+    #[test]
+    fn the_variable_of_the_scheme_wins_over_all() {
+        let vars = [("HTTPS_PROXY", "http://tls:1"), ("https_proxy", "low:9"), ("http_proxy", "clear:2"), ("ALL_PROXY", "all:3")];
+        assert_eq!(via("https://a.example", &vars), Ok(Some("tls:1".to_string())));
+        assert_eq!(via("http://a.example", &vars), Ok(Some("clear:2".to_string())));
+        assert_eq!(via("https://a.example", &vars[2..]), Ok(Some("all:3".to_string())));
+        assert_eq!(via("https://a.example", &vars[2..3]), Ok(None));
+        // An empty capital name hides the other one.
+        assert_eq!(via("https://a.example", &[("HTTPS_PROXY", ""), ("https_proxy", "low:9")]), Ok(None));
+        for own in ["https://localhost", "https://127.9.0.1", "http://[::1]:8080", "http://[::ffff:127.0.0.1]", "http://127.1:80",
+                    "http://LOCALHOST.:80", "http://llm.localhost"] { assert_eq!(via(own, &vars), Ok(None), "{}", own); }
+        for other in ["http://128.0.0.1", "http://127.example", "http://notlocalhost", "http://localhost.example"] {
+            assert!(via(other, &vars).is_ok_and(|proxy| proxy.is_some()), "{}", other);
+        }
+    }
+
+    #[test]
+    fn excluded_hosts_connect_directly() {
+        let list = ".foo.example, bar.example,10.42.1.1/24,::2,10.124.7.8,2001::/17, ,300.1.1.1/8,10.9.0.0/33";
+        let direct = |host: &str, list: &str| via(&format!("https://{}", host), &[("ALL_PROXY", "p"), ("no_proxy", list)]) == Ok(None);
+        for host in ["hello.foo.example", "foo.example", "BAR.example", "a.b.bar.example", "10.42.1.100", "[::2]",
+                     "[2001:db8:a0b:12f0::1]", "10.124.7.8"] { assert!(direct(host, list), "{}", host); }
+        for host in ["hyper.example", "notfoo.example", "notbar.example", "bar.example.org", "10.43.1.1", "10.124.7.7",
+                     "[ffff:db8::1]", "[2005:db8::1]", "10.9.0.1"] { assert!(!direct(host, list), "{}", host); }
+        assert!(direct("any.example", "*") && direct("10.1.1.1", "x, *") && direct("10.1.1.1", "0.0.0.0/0"));
+        assert!(!direct("any.example", "") && !direct("any.example", "."));
+    }
+
+    #[test]
+    fn an_unusable_proxy_is_an_error() {
+        for address in ["https://p:1", "socks5://p:1", "http://", "http://p:0", "http://p q", "http://svc:2024/secret@p:1",
+                        "svc:2024/secret@p", "http://a\r\nb", "http://\u{fffd}"] {
+            assert_eq!(via("https://a.example", &[("HTTPS_PROXY", address), ("ALL_PROXY", "p")]), Err(ADDRESS), "{}", address);
+        }
+    }
+
+    #[test]
+    fn requests_name_the_target_and_the_login() {
+        let read = |address: &'static str| move |name: &str| (name == "ALL_PROXY").then(|| address.to_string());
+        let (v6, clear) = (Endpoint::parse("https://[2001:db8::1]/v1").unwrap(), Endpoint::parse("http://h.example:81/v1").unwrap());
+        let proxy = Proxy::select(&v6, read("http://Aladdin:open%20sesame@p.example:3128/path")).unwrap().unwrap();
+        assert_eq!((proxy.endpoint.host.as_str(), proxy.endpoint.port), ("p.example", 3128));
+        assert_eq!(proxy.tunnel(&v6), concat!("CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n",
+            "Proxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n"));
+        let open = Proxy::select(&clear, read("p.example")).unwrap().unwrap();
+        assert_eq!(open.endpoint.port, 80);
+        assert_eq!(open.forward(&clear, "POST /v1/x HTTP/1.1\r\nHost: h.example:81\r\n\r\n"),
+            "POST http://h.example:81/v1/x HTTP/1.1\r\nHost: h.example:81\r\n\r\n");
+        assert!(proxy.forward(&clear, "POST / HTTP/1.1\r\nA: b\r\n\r\n").contains("\r\nProxy-Authorization: Basic "));
+        let odd = Proxy::select(&clear, read("HTTP://u:1%200%@corp_proxy:3128")).unwrap().unwrap();
+        assert_eq!((odd.endpoint.host.as_str(), odd.authorization.as_str()), ("corp_proxy", "Proxy-Authorization: Basic dToxIDAl\r\n"));
+        for (text, code) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("Aladdin:", "QWxhZGRpbjo=")] {
+            assert_eq!(base64(text.as_bytes()), code);
+        }
+    }
+
+    #[test]
+    fn only_a_success_opens_a_tunnel() {
+        assert!(opened(b"HTTP/1.1 200 Connection established\r\n\r\n").is_ok() && opened(b"HTTP/1.0 204\r\n\r\n").is_ok());
+        assert!(opened(b"HTTP/1.1 407 Who\r\n\r\n").is_err_and(|e| e.contains("407")));
+        assert!(opened(b"HTTP/1.1 302 Found\r\n\r\n").is_err_and(|e| e.contains("302")));
+        for head in [&b""[..], b"HTTP/1.1", b"HTTP/2 200 OK\r\n\r\n", b"SSH-2.0-x\r\n\r\n", b"HTTP/1.1 +20 \r\n\r\n"] {
+            assert!(opened(head).is_err());
+        }
+    }
+}
