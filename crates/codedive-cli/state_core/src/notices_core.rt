@@ -1,0 +1,321 @@
+//! Session-owned completion facts and one prepared follow-up. No process control.
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_session::checksum;
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
+
+const WINDOW_MS: u64 = 1000;
+const MAX_JOBS: usize = 256;
+const MAX_BATCH: usize = 12;
+const MAX_SUMMARY: usize = 512;
+pub const MAX_FILE: u64 = 512 * 1024;
+
+pub fn bad() -> io::Error { io::Error::new(ErrorKind::InvalidData, "invalid shell notice state") }
+pub fn stale() -> io::Error { io::Error::other("shell notice identity changed") }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delays {
+    pub enabled: bool,
+    pub success_hold_ms: u64,
+    pub idle_debounce_ms: u64,
+}
+
+impl Default for Delays {
+    fn default() -> Self {
+        Self { enabled: true, success_hold_ms: WINDOW_MS, idle_debounce_ms: WINDOW_MS }
+    }
+}
+
+fn single<'a>(object: Value<'a>, key: &str) -> io::Result<Option<Value<'a>>> {
+    crate::config_core::single(object, key).map_err(|_| bad())
+}
+
+impl Delays {
+    pub fn parse(settings: Value<'_>) -> io::Result<Self> {
+        let Some(inbox) = single(settings, "agentInbox")? else { return Ok(Self::default()); };
+        let delay = |key| -> io::Result<u64> {
+            single(inbox, key)?.map_or(Ok(WINDOW_MS), |v| v.unsigned().ok_or_else(bad))
+        };
+        Ok(Self {
+            enabled: single(inbox, "enabled")?.map_or(Ok(true), |v| v.boolean().ok_or_else(bad))?,
+            success_hold_ms: delay("successHoldMs")?,
+            idle_debounce_ms: delay("idleDebounceMs")?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct End {
+    at_ms: u64,
+    exit: Option<i32>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Job {
+    summary: String,
+    end: Option<End>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct State {
+    high: u64,
+    committed: Option<String>,
+    prepared: Vec<u64>,
+    jobs: BTreeMap<u64, Job>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoticeBatch {
+    pub ticket: String,
+    pub jobs: Vec<u64>,
+    pub text: String,
+}
+
+pub fn binding(device: u64, inode: u64, name: &str, route: &str) -> String {
+    checksum(&format!("{} {} {} {}", device, inode, name, route))
+}
+
+#[total]
+fn summary_fits(used: usize, next: usize) -> bool
+    ensures bytes { (result ≡ true) ↔ specs.SummaryFits used next }
+{
+    used as u128 + next as u128 <= MAX_SUMMARY as u128
+}
+
+#[total]
+fn job_in_range(id: u64, high: u64) -> bool
+    ensures reserved { (result ≡ true) ↔ specs.Reserved id high }
+{
+    (id > 0) & (id <= high)
+}
+
+#[total]
+fn can_prepare(count: usize, duplicate: bool, finished: bool) -> bool
+    ensures eligible { (result ≡ true) ↔ specs.Eligible count duplicate finished }
+{
+    (count < MAX_BATCH) & !duplicate & finished
+}
+
+#[total]
+fn in_window(age: u64, rollback: bool, future: bool) -> bool
+    ensures window { (result ≡ true) ↔ specs.InWindow age rollback future }
+{
+    (age < WINDOW_MS) & (rollback | !future)
+}
+
+fn valid_exit(exit: i32) -> bool { (-255..=255).contains(&exit) }
+fn valid_ticket(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn summary(command: &str) -> String {
+    let mut text = String::new();
+    for c in command.trim().chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if !summary_fits(text.len(), c.len_utf8()) { break; }
+        text.push(c);
+    }
+    if text.trim().is_empty() { String::from("(command omitted)") } else { text }
+}
+
+impl State {
+    pub fn encode(&self, binding: &str) -> io::Result<String> {
+        let previous = self.committed.as_ref().map_or_else(|| "null".into(), |id| quote(id));
+        let ids = self.prepared.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let jobs = self.jobs.iter().map(|(id, job)| {
+            let end = job.end.map_or_else(|| "null".into(), |end| {
+                let code = end.exit.map_or_else(|| "null".into(), |code| code.to_string());
+                format!("[{},{}]", end.at_ms, code)
+            });
+            format!("[{},{},{}]", id, quote(&job.summary), end)
+        }).collect::<Vec<_>>().join(",");
+        let raw = format!("[\"job-notices.v1\",{},{},{},[{}],[{}]]\n", quote(binding), self.high, previous, ids, jobs);
+        if raw.len() as u64 > MAX_FILE { return Err(bad()); }
+        Ok(raw)
+    }
+
+    pub fn decode(raw: &str, binding: &str) -> io::Result<Self> {
+        if raw.len() as u64 > MAX_FILE { return Err(bad()); }
+        let doc = Document::parse(raw).map_err(|_| bad())?;
+        let row = doc.root();
+        let mut state = Self { high: row.at(2).and_then(Value::unsigned).ok_or_else(bad)?, ..Self::default() };
+        let previous = row.at(3).ok_or_else(bad)?;
+        if previous.kind() != Kind::Null {
+            state.committed = Some(previous.text().filter(|id| valid_ticket(id)).ok_or_else(bad)?);
+        }
+        for item in row.at(5).ok_or_else(bad)?.items() {
+            let id = item.at(0).and_then(Value::unsigned).filter(|n| job_in_range(*n, state.high)).ok_or_else(bad)?;
+            let text = item.at(1).and_then(Value::text).filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY &&
+                !s.chars().any(char::is_control)).ok_or_else(bad)?;
+            let end = item.at(2).ok_or_else(bad)?;
+            let end = if end.kind() == Kind::Null { None } else {
+                let status = end.at(1).ok_or_else(bad)?;
+                let exit = if status.kind() == Kind::Null { None } else {
+                    Some(status.raw().parse().ok().filter(|n| valid_exit(*n)).ok_or_else(bad)?)
+                };
+                Some(End { at_ms: end.at(0).and_then(Value::unsigned).ok_or_else(bad)?, exit })
+            };
+            if state.jobs.len() >= MAX_JOBS || state.jobs.insert(id, Job { summary: text, end }).is_some() {
+                return Err(bad());
+            }
+        }
+        for value in row.at(4).ok_or_else(bad)?.items() {
+            let id = value.unsigned().ok_or_else(bad)?;
+            let finished = state.jobs.get(&id).is_some_and(|job| job.end.is_some());
+            if !can_prepare(state.prepared.len(), state.prepared.contains(&id), finished) { return Err(bad()); }
+            state.prepared.push(id);
+        }
+        if state.encode(binding)? != raw { return Err(bad()); }
+        Ok(state)
+    }
+
+    fn candidates(&self, now_ms: u64, delays: Delays) -> Option<(u64, Vec<u64>)> {
+        if !delays.enabled { return None; }
+        let mut finished: Vec<(u64, u64, bool)> = self.jobs.iter().filter_map(|(id, job)| {
+            job.end.map(|end| (end.at_ms, *id, end.exit == Some(0)))
+        }).collect();
+        finished.sort_unstable();
+        let first = finished.first()?.0;
+        let clock_moved_back = first > now_ms;
+        let mut due = u64::MAX;
+        let mut jobs = Vec::new();
+        for (at_ms, id, success) in finished.into_iter().take(MAX_BATCH) {
+            if !in_window(at_ms - first, clock_moved_back, at_ms > now_ms) { break; }
+            let hold = if success { delays.success_hold_ms } else { delays.idle_debounce_ms };
+            due = due.min(at_ms.saturating_add(hold));
+            jobs.push(id);
+        }
+        Some((if clock_moved_back { now_ms } else { due }, jobs))
+    }
+
+    fn batch(&self, binding: &str) -> Option<NoticeBatch> {
+        if self.prepared.is_empty() { return None; }
+        let digest = checksum(&format!("job-notice.v1 {} {:?}", binding, self.prepared));
+        let mut text = String::from("Background shell jobs finished.");
+        for id in &self.prepared {
+            let job = self.jobs.get(id)?;
+            let status = job.end?.exit.map_or_else(|| "outcome unknown".into(), |n| format!("exit {}", n));
+            text.push_str(&format!("\njob-{} ({}): {}", id, status, job.summary));
+        }
+        Some(NoticeBatch { ticket: digest[..32].to_string(), jobs: self.prepared.clone(), text })
+    }
+
+    /// Register an already reserved job index before releasing the command.
+    pub fn register(&mut self, index: u64, redacted_command: &str) -> io::Result<()> {
+        let text = summary(redacted_command);
+        if let Some(job) = self.jobs.get(&index) {
+            return if job.summary == text { Ok(()) } else { Err(stale()) };
+        }
+        if index <= self.high { return Err(stale()); }
+        if self.jobs.len() == MAX_JOBS { return Err(io::Error::other("shell notice store is full")); }
+        self.jobs.insert(index, Job { summary: text, end: None });
+        self.high = index;
+        Ok(())
+    }
+
+    /// IDs whose monitor outcome is still unknown locally.
+    pub fn unsettled(&self) -> Vec<u64> {
+        self.jobs.iter().filter_map(|(id, job)| job.end.is_none().then_some(*id)).collect()
+    }
+
+    /// Retire a reservation only when the caller proves the command was never released.
+    pub fn discard_unstarted(&mut self, index: u64) -> io::Result<bool> {
+        if !self.jobs.get(&index).is_some_and(|job| job.end.is_none()) { return Ok(false); }
+        self.jobs.remove(&index);
+        Ok(true)
+    }
+
+    pub fn complete(&mut self, index: u64, at_ms: u64, exit: Option<i32>) -> io::Result<()> {
+        if index == 0 || exit.is_some_and(|code| !valid_exit(code)) { return Err(bad()); }
+        let Some(job) = self.jobs.get_mut(&index) else {
+            return if index <= self.high { Ok(()) } else { Err(stale()) };
+        };
+        let end = End { at_ms, exit };
+        if job.end.is_some_and(|saved| saved != end) { return Err(stale()); }
+        job.end = Some(end);
+        Ok(())
+    }
+
+    pub fn pending(&self) -> bool { !self.jobs.is_empty() }
+
+    pub fn contains(&self, id: u64) -> bool { self.jobs.contains_key(&id) }
+
+    pub fn prepared(&self, id: u64) -> bool { self.prepared.contains(&id) }
+
+    /// Suppress a terminal result already delivered in a tool response.
+    pub fn observe(&mut self, index: u64) -> io::Result<bool> {
+        if self.prepared.contains(&index) {
+            return Err(io::Error::new(ErrorKind::WouldBlock, "reconcile the prepared shell notice first"));
+        }
+        if !self.jobs.get(&index).is_some_and(|job| job.end.is_some()) { return Ok(false); }
+        self.jobs.remove(&index);
+        Ok(true)
+    }
+
+    pub fn deadline_ms(&self, now_ms: u64, delays: Delays) -> Option<u64> {
+        if !self.prepared.is_empty() { return Some(now_ms); }
+        self.candidates(now_ms, delays).map(|(due, _)| due)
+    }
+
+    pub fn prepare(&mut self, binding: &str, now_ms: u64, delays: Delays) -> io::Result<Option<NoticeBatch>> {
+        if self.prepared.is_empty() {
+            if let Some((due, jobs)) = self.candidates(now_ms, delays) {
+                if due <= now_ms { self.prepared = jobs; }
+            }
+        }
+        Ok(self.batch(binding))
+    }
+
+    /// Call only after the matching waiting ticket or journal user row is durable.
+    pub fn commit(&mut self, binding: &str, ticket: &str) -> io::Result<()> {
+        if self.committed.as_deref() == Some(ticket) { return Ok(()); }
+        let batch = self.batch(binding).filter(|batch| batch.ticket == ticket).ok_or_else(stale)?;
+        for id in batch.jobs { self.jobs.remove(&id); }
+        self.prepared.clear();
+        self.committed = Some(batch.ticket);
+        Ok(())
+    }
+}
+
+#[test]
+fn frozen_batch_survives_restart_and_excludes_the_window_boundary() {
+    let mut data = State::default();
+    let delays = Delays::default();
+    let key = binding(1, 2, "s.jsonl", "route");
+    for (id, time, exit) in [(1, 100, Some(0)), (2, 1099, Some(7)), (3, 1100, None)] {
+        data.register(id, "test").unwrap();
+        data.complete(id, time, exit).unwrap();
+    }
+    assert!(data.prepare(&key, 1099, delays).unwrap().is_none());
+    let batch = data.prepare(&key, 1100, delays).unwrap().unwrap();
+    assert_eq!(batch.jobs, [1, 2]);
+    assert!(batch.text.ends_with("job-2 (exit 7): test"));
+    let raw = data.encode(&key).unwrap();
+    assert!(State::decode(&raw, "other").is_err());
+    assert!(State::decode(raw.trim_end(), &key).is_err());
+    let mut next = State::decode(&raw, &key).unwrap();
+    assert_eq!(next.prepare(&key, 9999, delays).unwrap().as_ref(), Some(&batch));
+    assert_eq!(next.observe(1).unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert!(next.commit(&key, "wrong").is_err());
+    next.commit(&key, &batch.ticket).unwrap();
+    next.commit(&key, &batch.ticket).unwrap();
+    next.complete(2, 1099, Some(7)).unwrap();
+    assert_eq!(next.prepare(&key, 2100, delays).unwrap().unwrap().jobs, [3]);
+}
+
+#[test]
+fn limits_count_jobs_and_bytes_without_splitting_a_character() {
+    let mut data = State::default();
+    let command = format!("{}界", "x".repeat(511));
+    assert_eq!(summary(&command).len(), 511);
+    for id in 1..=MAX_JOBS as u64 {
+        data.register(id, &command).unwrap();
+        data.complete(id, 50, Some(0)).unwrap();
+    }
+    assert!(data.register(MAX_JOBS as u64 + 1, "extra").is_err());
+    let ready = data.prepare("key", 20, Delays::default()).unwrap().unwrap();
+    assert_eq!(ready.jobs.len(), MAX_BATCH);
+    let raw = data.encode("key").unwrap();
+    assert!(State::decode(&raw, "key").unwrap() == data);
+    assert!(State::decode(&raw.replace("[1,2,", "[1,1,"), "key").is_err());
+}
