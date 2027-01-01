@@ -438,8 +438,13 @@ fn frame(w: &mut impl Write, kind:u8, flags:u8, stream:u32, payload:&[u8]) -> st
 }
 
 fn send_converse(w:&mut impl Write, id:u32, data:&[u8]) -> std::io::Result<()> {
-    if id == 0 { return Err(std::io::Error::other("expected HTTP/2")); }
     let mime=b"application/vnd.amazon.eventstream";
+    if id == 0 {
+        // The request came over HTTP/1.1, so the answer does too.
+        write!(w, "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            String::from_utf8_lossy(mime), data.len())?;
+        return w.write_all(data);
+    }
     // HPACK static :status 200 and literal content-type (indexed name 31).
     let mut fields=vec![0x88,0x0f,0x10,mime.len() as u8];
     fields.extend(mime);
@@ -564,6 +569,18 @@ mod tests {
         let mut bytes = vec![];
         stream.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, [header.as_slice(), body].concat());
+    }
+
+    #[test]
+    fn a_converse_script_answers_http1_with_the_exact_frames() {
+        let provider = Provider::start();
+        provider.on("test", vec![Part::Converse(b"\0frames\xff".to_vec())]);
+        let mut stream = connect(&provider);
+        request(&mut stream);
+        let mut bytes = vec![];
+        stream.read_to_end(&mut bytes).unwrap();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: 8\r\nConnection: close\r\n\r\n";
+        assert_eq!(bytes, [head.as_slice(), b"\0frames\xff"].concat());
     }
 
     #[test]

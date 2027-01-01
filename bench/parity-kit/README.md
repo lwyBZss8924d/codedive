@@ -121,8 +121,8 @@ rejected without the file appearing. Codedive must keep the side tool list empty
 Row 39 checks the busy display, writer identity, exact request count and both clients' turns in one journal.
 Row 44 independently requires the already streamed text while the response is held.
 
-Run these checks only in an isolated environment. Row 52 uses local protocol fixtures including an HTTP/2
-event stream and the Codex HTTP fallback. Row 62 accepts a single search destination on loopback and
+Run these checks only in an isolated environment. Row 52 uses local protocol fixtures including an event
+stream over HTTP/2 or HTTP/1.1 and the Codex HTTP fallback. Row 62 accepts a single search destination on loopback and
 never forwards the connection. No live accounts, successful release upgrade or production service are tested.
 
 ### Select Codedive capabilities

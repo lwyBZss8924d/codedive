@@ -208,7 +208,9 @@ pub(super) fn probe(api: &str) -> Result<Value, String> {
         "anthropic-messages" => ("/messages", "messages"),
         "google-generative-ai" | "google-vertex" => (":streamGenerateContent", "contents"),
         "mistral-conversations" => ("/chat/completions", "messages"),
-        "bedrock-converse-stream" => ("h2", "messages"),
+        // The same body checks apply over cleartext HTTP/2, whose path is compressed, and over HTTP/1.1.
+        "bedrock-converse-stream" if log.first().is_some_and(|r| r.route == "h2") => ("h2", "messages"),
+        "bedrock-converse-stream" => ("/converse-stream", "messages"),
         _ => ("/responses", "input"),
     };
     let wire = matches!(log.as_slice(),[a,b] if a.route.ends_with(suffix) && b.route==a.route
