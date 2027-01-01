@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+use codedive_export::{Activity, Catalog, Runtime};
+use codedive_images::base64;
+use codedive_message::{Role, SessionRow};
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, Error, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// The catalog indexes its whole directory. Isolate the immutable snapshot so
+// unrelated journals are never read and both renderings see the same branch.
+struct Snapshot;
+
+impl Runtime for Snapshot {
+    type Guard = ();
+    fn lock(&self, _: &Path) -> io::Result<(Activity, ())> {
+        Ok((Activity { is_running: false, has_live_lease: false }, ()))
+    }
+}
+
+fn invalid() -> Error { Error::new(ErrorKind::InvalidData, "invalid transcript") }
+
+fn markdown(branch: &str) -> io::Result<String> {
+    let mut text = String::new();
+    for line in branch.lines() {
+        let row = SessionRow::parse(line).map_err(|_| invalid())?;
+        let Some(message) = row.message() else { continue; };
+        let role = message.role();
+        text.push_str(match role {
+            Some(Role::User) => "## User\n\n",
+            Some(Role::Assistant) => "## Assistant\n\n",
+            Some(Role::ToolResult) => "## Tool result\n\n",
+            Some(Role::BashExecution) => "## Shell\n\n",
+            _ => "## Message\n\n",
+        });
+        let field = |key: &str| message.value().get(key)?.text();
+        let body = if role == Some(Role::BashExecution) {
+            format!("{}\n{}", field("command").unwrap_or_default(), field("output").unwrap_or_default())
+        } else {
+            message.text().or_else(|| field("content")).unwrap_or_default()
+        };
+        // Indented code keeps transcript markup inert even with embedded fences.
+        for part in body.replace('\r', "\n").split('\n') {
+            text.push_str("    ");
+            text.push_str(part);
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+fn page(html: &str, branch: &str) -> io::Result<String> {
+    let mut rows = branch.lines();
+    let header = rows.next().ok_or_else(invalid)?;
+    let entries = rows.collect::<Vec<_>>().join(",");
+    let data = format!(r#"{{"header":{header},"entries":[{entries}]}}"#);
+    let encoded = base64::encode(data.as_bytes());
+    let (before, after) = html.rsplit_once("</body>").ok_or_else(invalid)?;
+    Ok(format!(r#"{before}<script id="session-data" type="application/json">{encoded}</script></body>{after}"#))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn render(dir: &Path, bytes: &[u8], dest: &Path, kind: &str) -> io::Result<()> {
+    let source = dir.join("source");
+    fs::create_dir(&source)?;
+    write_new(&source.join("input.jsonl"), bytes)?;
+    let catalog = Catalog::open(&source, Snapshot)?;
+    let snapshot = catalog.list(true, "");
+    let id = &snapshot.sessions.first().ok_or_else(invalid)?.id;
+    if kind == "jsonl" { return catalog.export(id, dest); }
+    let journal = dir.join("branch.jsonl");
+    catalog.export(id, &journal)?;
+    let branch = fs::read_to_string(journal)?;
+    let text = if kind == "html" {
+        let html = dir.join("page.html");
+        catalog.export(id, &html)?;
+        page(&fs::read_to_string(html)?, &branch)?
+    } else { markdown(&branch)? };
+    let staged = dir.join("result");
+    write_new(&staged, text.as_bytes())?;
+    fs::hard_link(staged, dest)
+}
+
+pub fn export(path: &Path, bytes: &[u8], output: Option<&str>) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(invalid)?;
+    let dest = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(format!("codedive-session-{stem}.html")));
+    let extension = dest.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let kind = extension.as_str();
+    if !matches!(kind, "jsonl" | "html" | "md" | "markdown") {
+        return Err(Error::new(ErrorKind::InvalidInput, "expected .jsonl, .html or .md"));
+    }
+    let folder = |p: &Path| fs::canonicalize(p.parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new(".")));
+    let parent = folder(&dest)?;
+    if kind == "jsonl" && folder(path)? == parent {
+        return Err(Error::new(ErrorKind::InvalidInput, "export outside the session directory"));
+    }
+    let dir = parent.join(format!(".export-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = render(&dir, bytes, &dest, kind);
+    let cleanup = fs::remove_dir_all(&dir);
+    result?;
+    cleanup?;
+    Ok(dest)
+}

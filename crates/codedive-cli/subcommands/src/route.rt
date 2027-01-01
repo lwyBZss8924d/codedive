@@ -1,0 +1,181 @@
+#![dialect(Rust)]
+
+use super::{Mode, admits, mode};
+use codedive_update::Source;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+
+pub enum Factory<'a> {
+    Tool(&'a [String]),
+    Toggle(bool),
+    Run(&'a [String]),
+    Page,
+}
+
+pub enum Subcommand<'a> {
+    None,
+    Usage(String),
+    Rpc,
+    Acp,
+    A2a(SocketAddr),
+    Json(&'a [String]),
+    Export { source: Option<&'a str>, output: Option<&'a str> },
+    Packages(Vec<&'a str>),
+    Logs(Vec<&'a str>),
+    Doctor { fix: bool, json: bool },
+    Update { source: Source<'a>, check: bool },
+    Factory(Factory<'a>),
+}
+
+fn usage(message: &str) -> Subcommand<'_> { Subcommand::Usage(message.to_string()) }
+
+fn protocol(args: &[String], print: bool) -> Subcommand<'_> {
+    let Some((value, rest)) = args.split_first() else { return usage("--mode requires a value"); };
+    if value.is_empty() || value.starts_with('-') { return usage("--mode requires a value"); }
+    match mode(value) {
+        Mode::Invalid => Subcommand::Usage(format!(
+            "Invalid --mode \"{value}\". Valid values: text, json, rpc, acp, a2a, daemon"
+        )),
+        Mode::Pass => Subcommand::None,
+        Mode::Json if rest.is_empty() || rest[0].starts_with('-') => usage("expected a JSON mode prompt"),
+        Mode::Json => Subcommand::Json(rest),
+        _ if print => Subcommand::None,
+        Mode::Rpc if rest.is_empty() => Subcommand::Rpc,
+        Mode::Acp if rest.is_empty() => Subcommand::Acp,
+        Mode::A2a => {
+            let mut host = None;
+            let mut port = None;
+            for pair in rest.chunks(2) {
+                let [flag, value] = pair else { return usage("expected an A2A option value"); };
+                match flag.as_str() {
+                    "--a2a-host" if host.is_none() => {
+                        host = value.parse::<IpAddr>().ok();
+                        if host.is_none() { return usage("--a2a-host must be an IP address"); }
+                    }
+                    "--a2a-port" if port.is_none() => {
+                        port = value.parse::<u16>().ok();
+                        if port.is_none() { return usage("--a2a-port must be a port number"); }
+                    }
+                    _ => return usage("expected --a2a-host IP or --a2a-port PORT"),
+                }
+            }
+            Subcommand::A2a(SocketAddr::new(host.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                port.unwrap_or(codedive_a2a::DEFAULT_PORT)))
+        }
+        _ => usage("unexpected arguments to stdio mode"),
+    }
+}
+
+fn operand(word: &str) -> bool { !word.is_empty() && !word.starts_with('-') }
+
+fn package(args: &[String]) -> Subcommand<'_> {
+    let mut words: Vec<&str> = vec!["package"];
+    let mut local = false;
+    for arg in args {
+        if arg == "--local" && !local { local = true; }
+        else if operand(arg) { words.push(arg); }
+        else { return usage("unexpected package option"); }
+    }
+    if !matches!(&words[1..], ["list" | "update"] | ["install" | "update" | "remove" | "uninstall", _]) {
+        return usage("expected package install SOURCE | remove SOURCE | list | update [SOURCE]");
+    }
+    if local { words.push("--local"); }
+    Subcommand::Packages(words)
+}
+
+fn diagnostics<'a>(head: &'a str, args: &'a [String]) -> Subcommand<'a> {
+    let command = match head { "logs" => "/logs", "health" => "status", other => other };
+    let mut json = false;
+    let mut fix = false;
+    let mut since = false;
+    let mut until = false;
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--json" if !json => json = true,
+            "--fix" if head == "doctor" && !fix => fix = true,
+            "--since" | "--until" if head == "incident" => {
+                let seen = if flag == "--since" { &mut since } else { &mut until };
+                if *seen || !it.next().is_some_and(|s| operand(s)) { return usage("expected one incident time"); }
+                *seen = true;
+            }
+            _ => return usage("unexpected diagnostic option"),
+        }
+    }
+    if head == "doctor" { return Subcommand::Doctor { fix, json }; }
+    let mut words = vec![command];
+    words.extend(args.iter().map(String::as_str));
+    Subcommand::Logs(words)
+}
+
+fn update(args: &[String]) -> Subcommand<'_> {
+    let mut check = false;
+    let mut source = None;
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--check" if !check => check = true,
+            "--archive" if source.is_none() => {
+                let Some(path) = it.next().filter(|s| operand(s)) else { return usage("--archive requires a value"); };
+                source = Some(Source::Archive(Path::new(path)));
+            }
+            "--rollback" if source.is_none() => source = Some(Source::Rollback),
+            _ => return usage("expected update [--check] [--archive PATH | --rollback]"),
+        }
+    }
+    Subcommand::Update { source: source.unwrap_or(Source::Current), check }
+}
+
+fn export<'a>(words: &'a [String], current: bool) -> Subcommand<'a> {
+    let (source, output) = match words {
+        [] if current => (None, None),
+        [dest] if current => (None, Some(dest.as_str())),
+        [file] if !current => (Some(file.as_str()), None),
+        [file, dest] if !current => (Some(file.as_str()), Some(dest.as_str())),
+        _ => return usage("expected session export FILE [OUTPUT] or /export [OUTPUT]"),
+    };
+    if source.is_some_and(|s| !operand(s)) || output.is_some_and(|s| !operand(s)) {
+        return usage("expected an export path");
+    }
+    Subcommand::Export { source, output }
+}
+
+fn factory(args: &[String], slash: bool) -> Subcommand<'_> {
+    let Some((verb, rest)) = args.split_first() else {
+        return if slash { Subcommand::Factory(Factory::Page) } else { usage("expected a factory command") };
+    };
+    let op = match verb.as_str() {
+        "on" | "off" if slash && rest.is_empty() => Factory::Toggle(verb == "on"),
+        "page" if rest.is_empty() => Factory::Page,
+        "run" if rest.first().is_some_and(|s| operand(s)) => Factory::Run(rest),
+        "list" if rest.is_empty() || (rest.len() == 1 && rest[0] == "--json") => Factory::Tool(args),
+        "validate" | "compile" | "convert" | "import" | "export" if rest.iter().any(|s| operand(s)) => Factory::Tool(args),
+        _ => return usage("expected factory list|validate|compile|convert|import|export|run|page"),
+    };
+    Subcommand::Factory(op)
+}
+
+/// No search through positional arguments. In particular, a socket path is opaque.
+pub fn parse(args: &[String]) -> Subcommand<'_> {
+    let Some((first, rest)) = args.split_first() else { return Subcommand::None; };
+    let action = rest.first().map(String::as_str).unwrap_or("");
+    let third = rest.get(1).map(String::as_str).unwrap_or("");
+    if !admits(first, action, third) { return Subcommand::None; }
+    if matches!(first.as_str(), "-p" | "--print") {
+        return protocol(&rest[1..], true);
+    }
+    if matches!(first.as_str(), "--socket" | "--daemon-socket") {
+        return diagnostics(third, &rest[2..]);
+    }
+    match first.as_str() {
+        "--mode" => protocol(rest, false),
+        "package" | "packages" => package(rest),
+        "logs" | "/logs" | "health" | "status" | "doctor" | "incident" => diagnostics(first, rest),
+        "update" => update(rest),
+        "factory" | "/factory" => factory(rest, first == "/factory"),
+        "--export" => usage("--export was removed. Use \"codedive session export <file> [output]\"."),
+        "session" => export(&rest[1..], false),
+        "export" | "/export" => export(rest, first == "/export"),
+        _ => Subcommand::None,
+    }
+}
