@@ -34,7 +34,7 @@ type Msg = { role: string; content?: unknown; tool_calls?: unknown; tool_call_id
 const phases = new Set<string>(), links = new Set<ReturnType<typeof createConnection>>();
 const workers = new Map<number, string>();
 const deadline = performance.now() + 50_000;
-let fault: unknown, posts = 0, released = false, manager: Bun.Subprocess | undefined;
+let fault: unknown, posts = 0, released = false, manager: Bun.Subprocess | undefined, managerBirth: string | undefined;
 let held: ReadableStreamDefaultController<Uint8Array> | undefined;
 const encode = new TextEncoder();
 
@@ -79,7 +79,8 @@ async function request(path: string, payload: object, observe = true) {
   const conn = connect(path);
   try {
     conn.send(payload);
-    return await wait("private response", () => conn.seen(row => row.type !== "snapshot"), 4000, observe);
+    return await wait("private response", () => conn.seen(row =>
+      path === door || row.seq === undefined && (row.type === "info" || row.type === "error")), 4000, observe);
   } finally { conn.close(); }
 }
 function proc(pid: number) {
@@ -253,6 +254,7 @@ try {
       LC_ALL: "C.UTF-8", PI_OFFLINE: "1" }, stdin: "ignore", stdout: "ignore", stderr: "inherit" });
   const born = proc(manager.pid);
   assert(born?.ppid === process.pid);
+  managerBirth = born.birth;
   await wait("private Door listener", () => lstatSync(door, { throwIfNoEntry: false })?.isSocket() ? true : undefined);
   const parent = live(await request(door, { op: "open", cwd: project }) as Room);
   const parentPeer = connect(parent.socket);
@@ -297,7 +299,8 @@ try {
   providerUsage(leaf, [0, 37]);
 
   const own = [36, 71, 37], rootTotals = [36, 108, 144, 2, 0, 0], childTotals = [71, 37, 108, 1, 0, 0];
-  for (const [room, expected] of [[parent, rootTotals], [child, childTotals]] as const) {
+  const expectedTotals = [[parent, rootTotals], [child, childTotals]] as const;
+  for (const [room, expected] of expectedTotals) {
     let observed: number[] | undefined;
     try {
       await wait("descendant usage rollup", async () => {
@@ -307,6 +310,9 @@ try {
     } catch (cause) { throw new Error("expected " + expected.join("/") + ", observed " + observed?.join("/"), { cause }); }
   }
   await Bun.sleep(300);
+  for (const [room, expected] of expectedTotals) {
+    assert.deepEqual(await wait("stable usage readback", () => totals(room)), expected);
+  }
   if (fault) throw fault;
   assert.equal(posts, 9);
   assert.equal(phases.size, 9);
@@ -323,16 +329,18 @@ try {
 } finally {
   for (const conn of links) conn.destroy();
   if (held) { try { held.close(); } catch {} }
-  if (manager && manager.exitCode === null && !manager.signalCode) {
-    try { await request(door, { op: "shutdown" }, false); } catch {}
-    await wait("owned manager exit", () => manager!.exitCode !== null || manager!.signalCode ? true : undefined,
-      3500, false).catch(() => {});
-    if (manager.exitCode === null && !manager.signalCode && proc(manager.pid)?.ppid === process.pid) {
-      manager.kill("SIGTERM");
-      await wait("owned manager termination", () => manager!.exitCode !== null || manager!.signalCode ? true : undefined,
-        1500, false).catch(() => {});
+  if (manager && managerBirth) {
+    const doorProcess = manager, birth = managerBirth;
+    const alive = () => doorProcess.exitCode === null && !doorProcess.signalCode && proc(doorProcess.pid)?.birth === birth;
+    if (alive()) {
+      try { await request(door, { op: "shutdown" }, false); } catch {}
+      await wait("owned manager shutdown", () => alive() ? undefined : true, 3500, false).catch(() => {});
+      for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+        if (!alive()) break;
+        doorProcess.kill(signal);
+        await wait("owned manager termination", () => alive() ? undefined : true, 1500, false).catch(() => {});
+      }
     }
-    if (manager.exitCode === null && !manager.signalCode && proc(manager.pid)?.ppid === process.pid) manager.kill("SIGKILL");
   }
   server?.stop(true);
   if (complete) rmSync(root, { recursive: true, force: true });
