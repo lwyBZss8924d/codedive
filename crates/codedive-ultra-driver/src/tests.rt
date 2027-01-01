@@ -823,6 +823,94 @@ fn a_known_digest_cannot_read_a_sibling_or_trigger_recovery() {
     check_replay(&task, Some("1"), &report);
 }
 
+fn projection_case(text: String, verified: bool) -> (Turn, Call) {
+    let turn = Turn::new(relay().0, None);
+    if verified { turn.inputs.lock().unwrap().observed(1, &text); }
+    let call = Call {
+        node: 128, serial: 128, kind: Kind::Reduce, prompt: "inspect".to_string(),
+        inputs: vec![swarm::Value { source: 1, text }],
+        guard: None, attempt: 0, reserve: Usage::default(),
+    };
+    (turn, call)
+}
+
+fn check_projection(turn: &Turn, call: &Call, high: usize, first: usize, last: usize) {
+    let input = &call.inputs[0];
+    let view = view::prepare(turn, call, input).unwrap();
+    let mut best = vec![None; last - first + 1];
+    for width in 0..=high {
+        let cost = quote(&view.render(width)).len() - 2;
+        for room in first.max(cost)..=last { best[room - first] = Some(width); }
+    }
+    for room in first..=last {
+        let expected = best[room - first].map(|width| view.render(width));
+        assert_eq!(view::project(turn, call, input, room), expected, "room {room}");
+    }
+}
+
+fn observation(command: &str, stderr: &str) -> String {
+    format!(r#"{{"exit_status":0,"timed_out":false,"stdout_truncated":false,"stderr_truncated":false,"command":{},"stdout":{},"stderr":{}}}"#,
+        quote(command), quote(&"a".repeat(1000)), quote(stderr))
+}
+
+#[test]
+fn completing_a_command_recovers_tight_reduce_budgets() {
+    let raw = observation("check", &"b".repeat(1000));
+    let (turn, call) = projection_case(raw.clone(), true);
+    // Quoted lengths 489..=497 consume 487..=495 bytes inside the message.
+    check_projection(&turn, &call, 1000, 486, 497);
+    for room in 487..=495 {
+        let (turn, mut call) = projection_case(raw.clone(), true);
+        let expected = view::project(&turn, &call, &call.inputs[0], room).unwrap();
+        let label = "\n[input 1]\n";
+        // Leave exactly 64 equal shares after one or two complete padding records.
+        let padding = REDUCE_BYTES - 64 * (room + quote(label).len() - 2);
+        let count = if padding > 480 { 2 } else { 1 };
+        let share = padding / count;
+        let mut used = 0;
+        for source in 65..65 + count {
+            // Label and full text envelope with a two- or three-digit byte count.
+            let text = "x".repeat(share - if share < 288 { 187 } else { 188 });
+            let value = swarm::Value { source, text };
+            let part = view::project(&turn, &call, &value, share).unwrap();
+            used += quote(&format!("\n[input {source}]\n{part}")).len() - 2;
+            call.inputs.insert(0, value);
+        }
+        assert_eq!(used, padding);
+        for source in 2..=64 { call.inputs.push(swarm::Value { source, text: "ok".to_string() }); }
+        let body = plan::body(&turn, &call).unwrap();
+        let doc = Document::parse(&body).unwrap();
+        let text = doc.root().get("messages").unwrap().at(1).unwrap().get("content").unwrap().text().unwrap();
+        let record = text.split_once(label).unwrap().1.split_once("\n[input 2]\n").unwrap().0;
+        assert_eq!(record, expected);
+        let doc = Document::parse(record).unwrap();
+        assert_eq!(doc.root().get("command").unwrap().text().unwrap(), "check");
+        for field in ["stdout", "stdout_tail", "stderr", "stderr_tail"] {
+            assert!(!doc.root().get(field).unwrap().text().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn completing_two_short_fields_preserves_the_widest_view() {
+    let (turn, call) = projection_case(observation("cargo test", "failed\n"), true);
+    check_projection(&turn, &call, 1000, 412, 497);
+    // A scalar straddling the midpoint delays completion until both fields close at five.
+    let (turn, call) = projection_case(observation("a📚b", "cargo test"), true);
+    check_projection(&turn, &call, 1000, 400, 497);
+}
+
+#[test]
+fn utf8_stalls_at_decimal_boundaries_preserve_the_widest_view() {
+    for high in [101, 102, 1001, 1002] {
+        let middle = "x".repeat(high - 6);
+        for raw in [format!("📚{middle}aa"), format!("aa{middle}📚")] {
+            let (turn, call) = projection_case(raw, false);
+            check_projection(&turn, &call, high, 229, 263);
+        }
+    }
+}
+
 #[test]
 fn text_cannot_impersonate_a_check_and_all_labels_fit_or_fail_closed() {
     let turn = Turn::new(relay().0, None);

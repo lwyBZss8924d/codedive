@@ -124,13 +124,26 @@ struct Field {
 }
 
 impl Field {
-    fn append(&self, width: usize, size: usize, fields: &mut String, omitted: &mut Vec<String>) {
-        let name = self.name;
+    fn bounds(&self, width: usize) -> (usize, usize) {
         let text = &self.text;
         let mut head = width.min(text.len());
         let mut tail = text.len().saturating_sub(width);
         while !text.is_char_boundary(head) { head -= 1; }
         while !text.is_char_boundary(tail) { tail += 1; }
+        (head, tail)
+    }
+
+    fn complete_at(&self) -> usize {
+        // The first meeting point is a character boundary nearest the midpoint.
+        let len = self.text.len();
+        let (left, right) = self.bounds(len / 2);
+        (len - left).min(right)
+    }
+
+    fn append(&self, width: usize, size: usize, fields: &mut String, omitted: &mut Vec<String>) {
+        let name = self.name;
+        let text = &self.text;
+        let (head, tail) = self.bounds(width);
         if !fields.is_empty() { fields.push(','); }
         if head >= tail {
             fields.push_str(&format!(r#""{name}":{}"#, quote(text)));
@@ -149,7 +162,27 @@ impl Field {
     }
 }
 
-pub(super) fn project(turn: &Turn, call: &Call, value: &swarm::Value, room: usize) -> Option<String> {
+pub(super) struct Projection {
+    source: usize,
+    digest: String,
+    size: usize,
+    header: String,
+    fields: Vec<Field>,
+}
+
+impl Projection {
+    pub(super) fn render(&self, width: usize) -> String {
+        let Self { source, digest, size, header, fields } = self;
+        let mut parts = header.clone();
+        let mut missing = Vec::new();
+        for field in fields { field.append(width, *size, &mut parts, &mut missing); }
+        let truncated = !missing.is_empty();
+        let spans = missing.join(",");
+        format!(r#"{{{parts},"view":{{"source":{source}{digest},"bytes":{size},"view_truncated":{truncated},"omitted":{{{spans}}}}}}}"#)
+    }
+}
+
+pub(super) fn prepare(turn: &Turn, call: &Call, value: &swarm::Value) -> Option<Projection> {
     let (digest, verified) = turn.inputs.lock().unwrap().bind(call, value)?;
     let source = value.source;
     let raw = &value.text;
@@ -171,28 +204,35 @@ pub(super) fn project(turn: &Turn, call: &Call, value: &swarm::Value, room: usiz
     } else {
         fields.push(Field { name: "text", text: raw.clone(), offset: None });
     }
-    let render = |width| {
-        let mut parts = header.clone();
-        let mut missing = Vec::new();
-        for field in &fields { field.append(width, size, &mut parts, &mut missing); }
-        let truncated = !missing.is_empty();
-        let spans = missing.join(",");
-        format!(r#"{{{parts},"view":{{"source":{source}{digest},"bytes":{size},"view_truncated":{truncated},"omitted":{{{spans}}}}}}}"#)
-    };
-    // Count the nested JSON string as it travels in the message, including all escapes.
-    let mut high = fields.iter().map(|f| f.text.len()).max()?;
-    let full = render(high);
+    Some(Projection { source, digest, size, header, fields })
+}
+
+pub(super) fn project(turn: &Turn, call: &Call, value: &swarm::Value, room: usize) -> Option<String> {
+    let view = prepare(turn, call, value)?;
+    let mut cuts = vec![0];
+    for field in &view.fields { cuts.push(field.complete_at()); }
+    cuts.sort_unstable();
+    let full = view.render(*cuts.last()?);
     if fits(quote(&full).len(), room) { return Some(full); }
-    let mut low = 0;
-    let mut best = None;
-    while low <= high {
-        let width = low + (high - low) / 2;
-        let candidate = render(width);
-        if fits(quote(&candidate).len(), room) {
-            best = Some(candidate);
-            low = width + 1;
-        } else if width == 0 { break; }
-        else { high = width - 1; }
+
+    // Completing a field removes its tail and gap metadata. Search wider intervals first.
+    for interval in cuts.windows(2).rev() {
+        let (mut low, mut high) = (interval[0], interval[1]);
+        while high - low > 8 {
+            let width = low + (high - low) / 2;
+            if fits(quote(&view.render(width)).len(), room) {
+                low = width;
+            } else {
+                // Four more bytes advance both UTF-8 ends of every open field. For d >= 2
+                // added bytes, end_byte and bytes each lose at most floor(d/2) digits.
+                // Only the next three widths can be smaller than this failed candidate.
+                high = width + 4;
+            }
+        }
+        for width in (low..high).rev() {
+            let candidate = view.render(width);
+            if fits(quote(&candidate).len(), room) { return Some(candidate); }
+        }
     }
-    best
+    None
 }
