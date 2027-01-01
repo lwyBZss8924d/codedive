@@ -34,7 +34,7 @@ const report = (total: number) => event({ choices: [], usage: usage(total) });
 const stream = (body: string) => new Response(body, { headers: { "content-type": "text/event-stream" } });
 
 type Frame = {
-  type?: string; id?: string; activeSessionId?: string; socket?: string; pid?: number;
+  type?: string; prompt?: string; id?: string; activeSessionId?: string; socket?: string; pid?: number;
   seq?: number; turn?: number; state?: string; saved?: boolean; error?: unknown; message?: string;
   delayMs?: number; attempt?: number; retry?: unknown; providerDraft?: boolean; queued?: number;
   text?: string; interrupted?: string | null; command?: string; body?: string; shutdown?: boolean;
@@ -43,7 +43,7 @@ type Room = { activeSessionId: string; pid: number; socket: string };
 type Identity = { pid: number; parent: number; start: string; state: string };
 type Message = { role: string; content?: string | { text?: string }[]; stopReason?: string;
   usageKnown?: boolean; usage?: { totalTokens?: number } };
-type JournalRow = { type: string; id?: string; cwd?: string; version?: number; customType?: string;
+type JournalRow = { type: string; typed?: string; id?: string; cwd?: string; version?: number; customType?: string;
   data?: { source?: string; usageKnown?: boolean; usage?: { totalTokens?: number } }; message?: Message };
 type Tokens = { reported: number; missing: number };
 
@@ -126,7 +126,7 @@ function ledger(path: string, active: Room, cwd: string) {
     "one settled 11-token retry receipt must survive");
   const messages = rows.flatMap(row => row.message ? [row.message] : []);
   assert(!bytes.includes(preview), "discarded provider text entered the journal");
-  return { bytes, messages };
+  return { bytes, messages, typed: rows.filter(row => row.message?.role === "user").map(row => row.typed) };
 }
 
 type Plan = { name: string; inFlight: boolean; explicit: boolean };
@@ -137,6 +137,8 @@ async function scenario(plan: Plan) {
     PI_OFFLINE: "1", PATH: "/usr/bin:/bin", LC_ALL: "C" };
   const requests: Buffer[] = [], workers: Identity[] = [], reopened: Tokens[] = [];
   const held = Promise.withResolvers<Response>();
+  const typed = plan.explicit ? "/run fixture" : prompt;
+  const template = join(state, "prompts", "run.md");
   const imageId = image(binary);
   let allowExplicit = false, posts = 0, problem: unknown;
   let server: ReturnType<typeof Bun.serve> | undefined, child: Bun.Subprocess | undefined, manager: Identity | undefined;
@@ -204,6 +206,10 @@ async function scenario(plan: Plan) {
 
   try {
     for (const path of [base, cwd, state, home]) mkdirSync(path, { mode: 0o700 });
+    if (plan.explicit) {
+      mkdirSync(join(state, "prompts"), { mode: 0o700 });
+      writeFileSync(template, "Run the $1 turn.");
+    }
     writeFileSync(join(state, "settings.json"), JSON.stringify({
       retry: { maxRetries: 1, baseDelayMs }, tools: { maxRequests: 2 }, compaction: { enabled: false },
     }), { flag: "wx", mode: 0o600 });
@@ -250,12 +256,17 @@ async function scenario(plan: Plan) {
     workers.push(actual);
     const first = connect(original.socket, sockets);
     await receive(first, "ready worker", row => row.type === "snapshot" && row.pid === actual.pid && row.state === "idle");
-    first.send({ type: "prompt", text: prompt });
+    first.send({ type: "prompt", text: typed });
     const accepted = await receive(first, "initial prompt acceptance", row => row.type === "accepted" && row.seq === undefined);
     assert(Number.isSafeInteger(accepted.turn));
     const retry = await receive(first, "committed retry and backoff", row => row.type === "retry" && row.turn === accepted.turn);
     assert(retry.attempt === 1 && retry.delayMs! >= 3000 && retry.delayMs! <= 6000 && posts === 1);
     const before = ledger(log, original, cwd);
+    if (plan.explicit) {
+      assert.deepEqual(before.typed, [typed]);
+      // Reopening reads the new catalog. An explicit retry must use the original expansion.
+      writeFileSync(template, "Updated template for $1.");
+    }
     assert.deepEqual(before.messages.map(message => [message.role, message.content]), [["user", prompt]]);
     if (plan.inFlight) {
       await wait("second POST held without a report", () => requests.length === 2 ? true : undefined);
@@ -301,7 +312,10 @@ async function scenario(plan: Plan) {
       const done = await receive(firstReopen.peer, "explicit retry done", row => row.type === "done" && row.turn === ticket.turn, mark);
       assert(done.saved && done.error === null && posts === 2);
       reopened.push(await context(firstReopen.peer, firstReopen.fresh));
-      const messages = ledger(log, original, cwd).messages;
+      const start = await receive(firstReopen.peer, "retry display", row => row.type === "start" && row.turn === ticket.turn, mark);
+      assert.equal(start.prompt, typed);
+      const { messages, typed: labels } = ledger(log, original, cwd);
+      assert.deepEqual(labels, [typed, typed]);
       assert.deepEqual(messages.filter(row => row.role === "user").map(row => row.content), [prompt, prompt]);
       const saved = messages.at(-1);
       assert(saved?.role === "assistant" && saved.stopReason === "stop" && saved.usageKnown === true &&

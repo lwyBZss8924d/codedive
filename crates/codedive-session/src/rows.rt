@@ -74,7 +74,7 @@ fn content(value: Value<'_>, save: bool) -> io::Result<String> {
 }
 
 pub(super) fn user(parent: Option<&str>, input: &str) -> io::Result<Pending> {
-    user_ticket(parent, input, None)
+    user_ticket(parent, input, None, None)
 }
 
 /// A prompt in the form that the journal keeps, with each image as its own block.
@@ -82,9 +82,16 @@ pub fn stored(input: &str) -> io::Result<String> {
     content(Document::parse(input).map_err(|_| broken())?.root(), true)
 }
 
-pub(super) fn user_ticket(parent: Option<&str>, input: &str, ticket: Option<&str>) -> io::Result<Pending> {
+/// What the user typed stays beside the message, which holds only what the model gets.
+pub(super) fn user_ticket(parent: Option<&str>, input: &str, typed: Option<&str>, ticket: Option<&str>) -> io::Result<Pending> {
     let id = match ticket { Some(id) => id.to_string(), None => nonce()? };
-    identified(parent, &format!("\"role\":\"user\",\"content\":{}", stored(input)?), id)
+    let mut row = identified(parent, &format!("\"role\":\"user\",\"content\":{}", stored(input)?), id)?;
+    row.data.insert_str(row.data.len() - "}\n".len(), &original(typed));
+    Ok(row)
+}
+
+pub(super) fn original(typed: Option<&str>) -> String {
+    typed.map(|typed| format!(",\"typed\":{}", quote(typed))).unwrap_or_default()
 }
 
 const CHAT: &str = "openai-completions";
@@ -290,7 +297,7 @@ pub(super) struct History {
     /// Only a new-format receipt proves a retry was still waiting. Historical
     /// receipts without a following dispatch marker are ambiguous.
     pub retry_waiting: Option<String>,
-    pub retryable: Option<(String, String)>,
+    pub retryable: Option<(String, Prompt)>,
     pending_calls: Vec<(String, String)>,
     display: Option<Vec<crate::SavedText>>,
 }
@@ -401,11 +408,53 @@ fn project(path: &Path, offset: u64, data: &[u8], display: bool) -> History {
     state
 }
 
-fn show(lines: &mut Vec<crate::SavedText>, message: Message<'_>) {
+/// A prompt whose skills and templates have been read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    /// What the model gets.
+    pub text: String,
+    /// What the user typed.
+    pub shown: String,
+}
+
+impl Prompt {
+    pub(super) fn saved(text: String, typed: Option<String>) -> Self {
+        let shown = typed.unwrap_or_else(|| told(text.clone()));
+        Self { text, shown }
+    }
+
+    /// What a record says beside its message.
+    pub fn typed(&self) -> Option<String> { session_policy::typed(&told(self.text.clone()), self.shown.clone()) }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self { Self::saved(text.to_string(), None) }
+}
+
+/// What the user typed, for a record that does not say it. The saved message
+/// also holds the text of each skill that the prompt names, in front of the prompt.
+pub(super) fn told(text: String) -> String {
+    let mut rest = text.as_str();
+    let mut names = Vec::new();
+    while let Some(block) = rest.strip_prefix("<skill name=\"") {
+        let (Some((name, _)), Some((_, after))) = (block.split_once('"'), block.split_once("\n</skill>")) else { return text; };
+        names.push(name);
+        rest = after.trim_start();
+    }
+    if names.is_empty() { return text; }
+    let mut words: Vec<String> = names.iter().map(|name| format!("/skill:{}", name)).collect();
+    words.retain(|word| !rest.split_whitespace().any(|other| other == word));
+    if !rest.is_empty() { words.push(rest.to_string()); }
+    words.join(" ")
+}
+
+fn saved_input(row: &SessionRow) -> Option<String> { row.value().get("typed").and_then(Value::text) }
+
+fn show(lines: &mut Vec<crate::SavedText>, row: &SessionRow, message: Message<'_>) {
     let mut push = |kind: &'static str, text| lines.push(crate::SavedText { kind, text });
     let text = message.text().unwrap_or_default();
     match message.role() {
-        Some(Role::User) => push("user", text),
+        Some(Role::User) => push("user", saved_input(row).unwrap_or_else(|| told(text))),
         Some(Role::Assistant) => {
             if !text.is_empty() { push("answer", text); }
             if let Some(Content::Blocks(blocks)) = message.content() {
@@ -493,8 +542,8 @@ impl History {
                 _ => {}
             }
             if let Some(message) = row.message() {
-                if let Some(screen) = &mut self.display { show(screen, message); }
-                else if self.message(message).is_err() { damaged(path, start); }
+                if let Some(screen) = &mut self.display { show(screen, &row, message); }
+                else if self.message(&row, message).is_err() { damaged(path, start); }
             }
         }
         true
@@ -514,7 +563,7 @@ impl History {
         } else if receipt { self.retry_waiting = self.parent.clone(); }
     }
 
-    fn message(&mut self, message: Message<'_>) -> io::Result<()> {
+    fn message(&mut self, row: &SessionRow, message: Message<'_>) -> io::Result<()> {
         match message.role() {
             Some(Role::User) => {
                 self.finish_calls();
@@ -527,7 +576,8 @@ impl History {
                 };
                 // Only a plain, single prompt with no intervening tool call
                 // is eligible for one-key retry. Keep its exact row identity.
-                self.retryable = if self.unanswered { None } else { self.parent.clone().zip(value.text()) };
+                let prompt = value.text().map(|text| Prompt::saved(text, saved_input(row)));
+                self.retryable = if self.unanswered { None } else { self.parent.clone().zip(prompt) };
                 self.unanswered = true;
                 self.context.push_str("{\"role\":\"user\",\"content\":");
                 self.context.push_str(user);

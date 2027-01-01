@@ -1,0 +1,274 @@
+use crate::events::*;
+
+const BOTH: [bool; 2] = [false, true];
+
+#[test]
+fn malformed_events_are_rejected_before_deduplication() {
+    let cursors = [None, Some(0), Some(1), Some(2), Some(u64::MAX)];
+    for last in cursors {
+        for seq in cursors {
+            for kind in ["snapshot", "queue_update", "start", "", "Snapshot"] {
+                for queue in BOTH {
+                    for present in BOTH {
+                        let expected = if (present && seq.is_none()) ||
+                            (kind == "queue_update" && (seq.is_none() || !queue)) {
+                            Inbound::BadEvent
+                        } else {
+                            match (seq, last) {
+                                (None, _) => Inbound::Direct,
+                                (Some(n), Some(p)) if n < p || (n == p && kind != "snapshot") => Inbound::StaleEvent,
+                                _ => Inbound::Broadcast,
+                            }
+                        };
+                        assert_eq!(sequence(kind, present, seq, last, queue), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_matching_direct_record_advances_the_fifo() {
+    use Receipt::*;
+    use Reply::*;
+    let heads = [None, Some(Prompt), Some(Retry), Some(Shell), Some(Mutation), Some(NewName),
+        Some(Abort(42)), Some(Info("compact")), Some(Info("btw")), Some(Info("btw_cancel")),
+        Some(Info("btw_close")), Some(Info("session"))];
+    let kinds = ["accepted", "queued", "shell_started", "mutation", "cancelling",
+        "compactStarted", "sideStarted", "sideClosed", "sideResult", "error", "info", ""];
+    for front in heads {
+        assert_eq!(clear_typeahead(front), front == Some(Prompt) || front == Some(Shell));
+        for kind in kinds {
+            for turn in [0, 41, 42, u64::MAX] {
+                for active in BOTH {
+                    for cancelled in BOTH {
+                        let expected = match (kind, front) {
+                            ("error", Some(Abort(_))) => AbortRefused,
+                            ("error", Some(_)) => Refused,
+                            ("accepted" | "queued", Some(Prompt)) => SentPrompt,
+                            ("accepted" | "queued", Some(Retry)) => SentRetry,
+                            ("shell_started", Some(Shell)) => SentShell,
+                            ("mutation", Some(Mutation)) => Edited,
+                            ("cancelling", Some(Abort(n))) if turn == 0 || turn == n => AbortAck,
+                            ("compactStarted", Some(Info("compact"))) => CompactAck,
+                            ("sideStarted", Some(Info("btw"))) => SideOpened,
+                            ("sideClosed", Some(Info("btw_close"))) => SideClosed,
+                            ("sideResult", Some(Info("btw_cancel"))) if active && cancelled => SideCancelled,
+                            _ => Unmatched,
+                        };
+                        assert_eq!(receipt(kind, false, front, turn, active, cancelled), expected);
+                        assert_eq!(receipt(kind, true, front, turn, active, cancelled), Unmatched);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clipboard_requires_matching_command_nonblank_body_and_byte_limit() {
+    use InfoReply::*;
+    for name in ["copy", "name", "context", "session", "system-prompt", "other"] {
+        for front in [None, Some(Reply::Prompt), Some(Reply::NewName), Some(Reply::Info("copy")),
+                      Some(Reply::Info("name")), Some(Reply::Info(name))] {
+            for size in [0, 1, 524287, 524288, 524289, usize::MAX] {
+                for blank in BOTH {
+                    let expected = match front {
+                        Some(Reply::NewName) if name == "name" => NamedNew,
+                        Some(Reply::Info(s)) if s == name => match name {
+                            "copy" if size <= 524288 && !blank => Clipboard,
+                            "name" => Renamed,
+                            "session" => SessionPanel,
+                            "context" => Context,
+                            "system-prompt" => SystemPrompt,
+                            _ => InvalidInfo,
+                        },
+                        _ => InvalidInfo,
+                    };
+                    assert_eq!(info_reply(front, name, size, blank), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn request_buffer_and_abort_boundaries() {
+    for bytes in [0, 131071, 131072, 131073, usize::MAX] {
+        for pending in [0, 262143, 262144, 262145, usize::MAX] {
+            assert_eq!(sendable(bytes, pending), !(bytes >= 131072 || pending > 262144));
+        }
+        for empty in BOTH {
+            assert_eq!(prepare(true, empty, bytes),
+                if empty { Preparation::ReportOffline } else { Preparation::PreserveNotice });
+            assert_eq!(prepare(false, empty, bytes),
+                if bytes < 131072 { Preparation::Sending } else { Preparation::TooLarge });
+        }
+    }
+    for running in BOTH {
+        for turn in [0, 1, 2, u64::MAX] {
+            for previous in [None, Some(0), Some(1), Some(2), Some(u64::MAX)] {
+                assert_eq!(abort(running, turn, previous), running && turn != 0 && previous != Some(turn));
+            }
+        }
+    }
+    for a in BOTH {
+        for b in BOTH {
+            for c in BOTH {
+                assert_eq!(send_pending(a,b,c), a && !b && c);
+                assert_eq!(start_clears_notice(a,b,c), !(a || b || c));
+                assert_eq!(parent(a,b,c), match (a,b,c) {
+                    (true, _, _) => Parent::NewSession,
+                    (_, true, _) => Parent::SwitchError,
+                    (_, _, true) => Parent::Recovering,
+                    _ => Parent::Connect,
+                });
+                for d in BOTH {
+                    assert_eq!(switch_due(a,b,c,d), a && (b || c) && !d);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn snapshot_notice_matches_overwrite_order() {
+    use SnapshotNotice::*;
+    for flags in 0..32 {
+        let mut expected = KeepNotice;
+        if flags & 1 != 0 { expected = Interrupted; }
+        if flags & 2 != 0 { expected = Stopping; }
+        if flags & 4 != 0 { expected = TokenCut; }
+        if flags & 8 != 0 { expected = Incomplete; }
+        if flags & 16 != 0 { expected = Warning; }
+        assert_eq!(snapshot_notice(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0,
+            flags & 16 != 0, flags & 8 != 0), expected);
+    }
+    for state in ["", "running", "idle", "saving", "stopping", "compacting", "Idle"] {
+        assert_eq!(snapshot_state(state), (state != "idle", state == "stopping"));
+    }
+}
+
+#[test]
+fn manual_summary_owns_abort_automatic_preserves_it() {
+    for start in BOTH {
+        for manual in BOTH {
+            for running in BOTH {
+                for requested in [None, Some(7), Some(9)] {
+                    let mut state = (7, running, requested);
+                    if start {
+                        if manual { state.0 = 9; state.2 = None; }
+                        state.1 = true;
+                    } else if manual { state.1 = false; state.2 = None; }
+                    assert_eq!(compacting(start, manual, 9, 7, running, requested), state);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_event_names_and_live_turn_filter() {
+    use TurnUpdate::*;
+    for (name, expected) in [("shell_stopping",StoppingShell), ("shell_result",ShellResult),
+        ("toolOutput",PreviewOutput), ("done",FinishTurn), ("tooloutput",NoUpdate), ("",NoUpdate)] {
+        for running in BOTH {
+            assert_eq!(turn_update(name, 6, 7, running), NoUpdate);
+            let current = if !running && expected == PreviewOutput { NoUpdate } else { expected };
+            assert_eq!(turn_update(name, 7, 7, running), current);
+        }
+    }
+    for (name, expected) in [("delta", Channel::AnswerText), ("thinking", Channel::ThinkingText),
+        ("tool", Channel::ToolText), ("fileDiff", Channel::FileDiff), ("toolResult", Channel::OtherEvent)] {
+        assert_eq!(channel(name), expected);
+    }
+    assert_eq!(mutation_status("applied"), Mutation::Applied);
+    assert_eq!(mutation_status("rejected"), Mutation::Rejected);
+    assert_eq!(mutation_status(""), Mutation::InvalidMutation);
+    assert_eq!(side("--cancel"), Side::CancelSide);
+    assert_eq!(side("--close"), Side::CloseSide);
+    assert_eq!(side("--close now"), Side::AskSide);
+}
+
+#[test]
+fn a_shell_line_cannot_become_a_queued_replacement() {
+    use Submission::*;
+    for mask in 0..64 {
+        let bit = |i: i32| mask & (1 << i) != 0;
+        let expected = match (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5)) {
+            (true, _, true, _, _, _) => RejectShellEdit,
+            (true, true, _, _, _, _) => DeleteQueued,
+            (true, _, _, _, _, _) => ReplaceQueued,
+            (_, true, _, _, _, _) => EmptyDraft,
+            (_, _, true, _, true, _) => EmptyShell,
+            (_, _, true, true, _, _) => PrivateShell,
+            (_, _, true, _, _, _) => ShellCommand,
+            (_, _, _, _, _, true) => LocalCommand,
+            _ => SendPrompt,
+        };
+        assert_eq!(submission(bit(0), bit(1), bit(2), bit(3), bit(4), bit(5)), expected);
+    }
+}
+
+#[test]
+fn manager_rejoin_budget_resets_after_thirty_seconds() {
+    for seconds in [0, 29, 30, 31, u64::MAX] {
+        for attempt in [0, 1, 2, 3, 4, 5, 6, usize::MAX] {
+            let n = if seconds >= 30 { 0 } else { attempt };
+            let expected = if n < 5 { Some(75u64 << n) } else { None };
+            assert_eq!(retry_index(attempt, seconds), n);
+            assert_eq!(rejoin_delay(n), expected);
+        }
+    }
+}
+
+#[test]
+fn a_stable_manager_can_still_exhaust_the_rejoin_budget() {
+    let mut attempts = retry_index(4, 30);
+    for ms in [75, 150, 300, 600, 1200] {
+        assert_eq!(rejoin_delay(attempts), Some(ms));
+        attempts += 1;
+    }
+    assert_eq!(rejoin_delay(attempts), None);
+    assert_eq!(rejoin_delay(retry_index(attempts, 29)), None);
+}
+
+#[test]
+fn only_a_confirmed_manager_record_can_change_the_rejoin_target() {
+    for mask in 0..16 {
+        let a = mask & 1 != 0;
+        let b = mask & 2 != 0;
+        let c = mask & 4 != 0;
+        let d = mask & 8 != 0;
+        assert_eq!(manager_notice(a, b, c, d), match (a,b,c,d) {
+            (true, _, _, _) => ManagerNotice::Shutdown,
+            (_, true, _, _) => ManagerNotice::ForwardRecovery,
+            (_, _, true, true) => ManagerNotice::ReplaceRecord,
+            _ => ManagerNotice::RejectRecord,
+        });
+        let (switch, lost, notice) = disconnected(a, b, c, d);
+        assert_eq!(switch, a || b);
+        assert_eq!((lost, notice), if !c { (true, false) } else { (false, !d) });
+    }
+}
+
+#[test]
+fn manager_disconnects_and_partial_records_are_distinct() {
+    use std::io::ErrorKind::*;
+    assert_eq!(manager_failure(Interrupted), ManagerFailure::ReadAgain);
+    for error in [UnexpectedEof, ConnectionReset] {
+        assert_eq!(manager_failure(error), ManagerFailure::Rejoin);
+    }
+    for error in [TimedOut, InvalidData, BrokenPipe, WouldBlock, PermissionDenied, ConnectionAborted, Other] {
+        assert_eq!(manager_failure(error), ManagerFailure::Propagate);
+    }
+    for bytes in [0, 1, 134217727, 134217728, 134217729, usize::MAX] {
+        assert_eq!(keep_partial(bytes), bytes <= 134217728);
+    }
+    for turn in [0, 1, 2, u64::MAX] {
+        for latch in [None, Some(0), Some(1), Some(2), Some(u64::MAX)] {
+            assert_eq!(refused_abort(turn, latch), latch.filter(|n| *n != turn));
+        }
+    }
+}
