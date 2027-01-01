@@ -2,15 +2,15 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classify, exitCode, mutate, plan, policy, project, receipt, verifyReceipt } from "./mutation-gate";
+import { classify, exitCode, mutate, plan, policy, project, receipt, verifyReceipt, witness } from "./mutation-gate";
 import rows from "./mutants.v1.json";
 
 const p = plan(rows);
 const edge = p.cases[0];
 
 test("each contract has two different single-site edits in one total function", () => {
-  expect(rows.length).toBeGreaterThanOrEqual(41);
-  expect(p.cases.filter(c => c.critical).length).toBeGreaterThanOrEqual(54);
+  expect(rows.length).toBeGreaterThanOrEqual(64);
+  expect(p.cases.filter(c => c.critical).length).toBeGreaterThanOrEqual(100);
   expect(p.cases.filter(c => !c.critical).length).toBe(28);
   for (const family of ["K3", "K4", "K5"]) {
     expect(p.cases.some(c => c.critical && c.family === family && !["valid_state", "needs_refresh"].includes(c.fn))).toBe(true);
@@ -22,6 +22,28 @@ test("each contract has two different single-site edits in one total function", 
   expect(edge.t.source).not.toContain("source <= target");
   expect(p.cases.some(c => c.t.source.includes("#[total]"))).toBe(true);
   expect(p.cases.some(c => c.t.source.includes("#![total]"))).toBe(true);
+});
+
+test("CLI, session and TUI cover every total policy function in both directions", () => {
+  for (const [target, family] of [["codedive_cli_policy", "K1"], ["session_policy", "K2"], ["tui_policy", "K7"]]) {
+    const t = p.targets.find(t => t.target === target)!;
+    const functions = [...t.source.matchAll(/^#\[total\]\n(?:pub )?fn (\w+)/gm)].map(m => m[1]);
+    expect(functions.length).toBeGreaterThan(0);
+    const cases = p.cases.filter(c => c.t === t && c.critical && c.family === family);
+    expect(cases.map(c => c.fn).sort()).toEqual(functions.flatMap(fn => [fn, fn]).sort());
+  }
+});
+
+test("ancestry, multibyte text and optional ranges use literal witnesses only", () => {
+  const walk = p.cases.find(c => c.fn === "walk")!;
+  expect(witness(walk, false)).toContain("observed.as_deref()");
+  expect(witness(walk, false)).toContain("Some([])");
+  expect(witness(p.cases.find(c => c.fn === "window")!, false)).toContain("Some((1, 1))");
+  expect(witness(p.cases.find(c => c.fn === "boundary")!, true)).toContain('"é", 1');
+  for (const invalid of [
+    { args: "&[call()]" }, { args: '"é"); panic!(); ("文"' },
+    { after: "Some([..])" }, { after: "Some((_, 2))" }, { after: "Some([0]); panic!()" },
+  ]) expect(() => mutate(walk.t.source, walk.fn, { ...walk.edit, ...invalid })).toThrow("invalid witness");
 });
 
 test("invalid attribution, duplicate or partial pairs, and unsafe paths fail closed", () => {
@@ -114,6 +136,14 @@ function refusal(c = edge) {
 }
 const ok = { status: 0, stdout: "", stderr: "" };
 
+test("the two clamp mutations open different branches of the same floor clause", () => {
+  const [guard, state] = p.cases.filter(c => c.fn === "clamp");
+  expect(guard.edit.goal).toBe("returns-then-pos-boundary-clause-floor");
+  expect(state.edit.goal).toBe("returns-then-boundary-clause-floor");
+  expect(() => classify(guard, refusal(state))).toThrow("invalid theorem");
+  expect(() => classify(state, refusal(guard))).toThrow("invalid theorem");
+});
+
 test("an early return must fail on the specified branch as well as the specified clause", () => {
   const source = `#[total]
 pub fn boundary(at: usize, len: usize) -> bool
@@ -157,7 +187,8 @@ test("only the named function, source line and exact open goal can kill", () => 
     r.stderr.replace(edge.lines.proposition, "⟦result ≡ false⟧"),
     r.stderr.replace(edge.edit.goal, edge.edit.goal + "_other"), r.stderr.replace(/line \d+/, "line 1"),
     r.stderr.replace("found 1 error", ""), r.stderr.replace("found 1 error", "found 2 errors"),
-    ...["error: mismatched types", "panicked", "out of memory", "timeout", "segmentation fault", "step limit"]
+    ...["error: mismatched types", "panicked", "out of memory", "timeout", "segmentation fault", "step limit",
+      "resource limit", "broke off", "own limit", "unproved module"]
       .map(s => r.stderr.replace("found 1 error", s + "\nfound 1 error")),
   ]) expect(() => classify(edge, { ...r, stderr })).toThrow();
   expect(() => classify(edge, { ...r, stdout: "error" })).toThrow();
@@ -166,10 +197,22 @@ test("only the named function, source line and exact open goal can kill", () => 
 const digest = "1".repeat(64);
 const stages = { interface_sha256: digest, bodies_sha256: digest, contracts_sha256: digest };
 const baseline = { ...ok, ...stages, verified: { theorem_sha256: digest, typing_sha256: digest } };
+const body = (i: number) => i.toString(16).padStart(64, "0");
+const killed = (c: typeof edge, i: number) => ({
+  ...stages, bodies_sha256: body(p.targets.length + i), ...refusal(c), verified: null,
+});
 const evidence = {
-  baselines: p.targets.map(() => baseline),
-  mutants: p.cases.map(c => ({ ...stages, ...refusal(c), verified: null })),
+  baselines: p.targets.map((_, i) => ({ ...baseline, bodies_sha256: body(i) })),
+  mutants: p.cases.map(killed),
 };
+
+test("a matching goal cannot rescue a reused baseline or mutant body", () => {
+  for (const stale of [evidence.baselines[0], evidence.mutants[1]]) {
+    const mutants = [...evidence.mutants];
+    mutants[0] = { ...mutants[0], bodies_sha256: stale.bodies_sha256 };
+    expect(() => receipt(p, { ...evidence, mutants })).toThrow("reused Stage-5 body evidence");
+  }
+});
 
 test("one survivor fails the wave, missing stages and baseline failures invalidate the run", () => {
   const mutants = [baseline, ...evidence.mutants.slice(1)];
@@ -177,6 +220,7 @@ test("one survivor fails the wave, missing stages and baseline failures invalida
   expect(r.survivors).toBe(1);
   expect(r.wave_1_passed).toBe(false);
   expect(r.wave_2_passed).toBe(false);
+  expect(r.wave_3a_passed).toBe(false);
   expect(r.critical_killed_by_proof).toBe(r.critical_functions * 2 - 1);
   expect(exitCode(r, false)).toBe(1);
   expect(r.killed_by_proof).toBe(r.total_mutants - 1);
@@ -186,11 +230,23 @@ test("one survivor fails the wave, missing stages and baseline failures invalida
   }
 });
 
+test("the default floor cannot substitute other families or adjacent pairs for a missing policy", () => {
+  const cases = p.cases.map(c => c.fn === "walk" ? { ...c, family: "K1" } : c);
+  const r = receipt({ ...p, cases }, evidence);
+  expect(r.critical_killed_by_proof).toBe(100);
+  expect(r.wave_2_passed).toBe(true);
+  expect(r.wave_3a_passed).toBe(false);
+  expect(exitCode(r, false)).toBe(1);
+});
+
 test("receipt binds current sources, manifest, proof evidence and totals without claiming the milestone", () => {
   const r = receipt(p, evidence);
   expect(verifyReceipt(JSON.parse(JSON.stringify(r))).wave_2_passed).toBe(true);
-  expect(r.critical_families).toEqual(["K3", "K4", "K5", "K8"]);
-  expect(r.killed_by_proof).toBeGreaterThanOrEqual(82);
+  expect(r.wave_3a_passed).toBe(true);
+  expect(r.critical_families).toEqual(["K1", "K2", "K3", "K4", "K5", "K7", "K8"]);
+  expect(r.critical_functions).toBe(50);
+  expect(r.critical_killed_by_proof).toBe(100);
+  expect(r.killed_by_proof).toBe(128);
   expect(r.critical_killed_by_proof + r.adjacent_killed_by_proof).toBe(r.killed_by_proof);
   expect(exitCode(r, false)).toBe(0);
   expect(r.milestone_72_gate_met).toBe(false);
@@ -227,7 +283,7 @@ test("the milestone needs 36 paired kernel functions, eight families and zero su
     ...p.cases[i % 2], id: String(Math.floor(i / 2)), family: "K" + (Math.floor(i / 2) % 8 + 1),
   }));
   const score = (wave: typeof cases) => receipt({ ...p, cases: wave }, {
-    baselines: evidence.baselines, mutants: wave.map(c => ({ ...stages, ...refusal(c), verified: null })),
+    baselines: evidence.baselines, mutants: wave.map(killed),
   });
   expect(exitCode(score(cases), true)).toBe(0);
   expect(score(cases.slice(2)).milestone_72_gate_met).toBe(false);
@@ -244,7 +300,7 @@ test("the milestone needs 36 paired kernel functions, eight families and zero su
     expect(exitCode(r, true)).toBe(1);
   }
   expect(score(cases.map(c => c.family === "K1" ? { ...c, critical: false } : c)).milestone_72_gate_met).toBe(false);
-  const mutants = cases.map(c => ({ ...stages, ...refusal(c), verified: null }));
+  const mutants = cases.map(killed);
   const survivor = receipt({ ...p, cases }, { baselines: evidence.baselines, mutants: [baseline, ...mutants.slice(1)] });
   expect(survivor.proof_mutation_gate_passed).toBe(false);
 });
