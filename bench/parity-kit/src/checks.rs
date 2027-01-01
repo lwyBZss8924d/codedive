@@ -930,6 +930,29 @@ fn row22() -> Seen {
     Ok((good, format!("The shell was alive after the shutdown: {survived}. The new session's cell printed {again:?}. The kill ended it: {killed}"), json!({"survived": survived, "again": again, "killed": killed})))
 }
 
+// A child commits its letter before it reports the tool result. Its
+// provider request and the parent's wake request may arrive in either order.
+fn mail_observed(log: &[Request], notice: &str) -> bool {
+    let observed = |rule: &str, prompt: &str, role: &str| log.iter().any(|r| {
+        let rows = messages(r);
+        r.rule.as_deref() == Some(rule)
+            && rows.iter().any(|m| m["role"] == "user" && text_of(m).contains(prompt))
+            && rows.last().is_some_and(|m| m["role"] == role && text_of(m).contains(rule))
+    });
+    observed("deliveryStatus", "TASK31", "tool") && observed(notice, "ask31", "user")
+}
+
+fn mail_parent(data: &str) -> bool {
+    let mut asked = false;
+    for line in data.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { return false };
+        let m = &row["message"];
+        if m["role"] == "user" && text_of(m).trim() == "ask31" { asked = true; }
+        if asked && m["role"] == "assistant" && text_of(m).trim() == "woken31" { return true; }
+    }
+    false
+}
+
 fn row31() -> Seen {
     // A child messages the idle parent and keeps working. The parent's answer to `notice` is "woken31".
     let ping = |name: &str, settings: Value, notice: &str| -> Result<(Trial, Term, Request, i64), String> {
@@ -942,7 +965,12 @@ fn row31() -> Seen {
         trial.provider.on(notice, vec![say("woken31")]);
         trial.submit(&mut chat, "ask31", ENTER)?;
         chat.see(20.0, "idle31")?;
+        let deadline = Instant::now() + Duration::from_secs(60);
         chat.see(60.0, "woken31")?;
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+        if !trial.provider.wait(remaining, |log| mail_observed(log, notice)) {
+            return Err("missing child delivery receipt or parent wake request".into());
+        }
         let (sent, woken) = (trial.after("deliveryStatus", 0)?, trial.after(notice, 0)?);
         let delay = ms(sent.at, woken.at);
         Ok((trial, chat, woken, delay))
@@ -951,14 +979,17 @@ fn row31() -> Seen {
     drop((chat, trial));
     // In pull mode the parent gets a short notice; here it does not read the message before a restart.
     let (trial, chat, short_notice, _) = ping("row31b", json!({"agentInbox": {"mode": "pull"}}), "inbox")?;
-    let file = trial.product.session_files().pop().ok_or("no session file")?;
     drop(chat);
-    trial.product.shutdown()?;
+    if !trial.product.shutdown()?.status.success() { return Err("manager shutdown failed".into()); }
+    let files: Vec<_> = trial.product.session_files().into_iter().filter(|path| {
+        std::fs::read_to_string(path).is_ok_and(|data| mail_parent(&data))
+    }).collect();
+    let [file] = files.as_slice() else { return Err("expected exactly one saved parent conversation".into()) };
     let mut chat = trial.product.resume(&file.to_string_lossy())?;
     chat.see(30.0, "woken31")?;
     let unread = trial.cell(&mut chat, "later31", "print('UNREAD', [m.text for m in await rlm.inbox.read()])")?;
-    Ok((unread.contains("PING31"), format!("The child's message woke the idle parent {delay} ms after it was sent, while the child was still working. A message that was not read before a restart was there after it: {}", unread.contains("PING31")),
-        json!({"wake_ms": delay, "text": short(&woken.tail), "short_notice": short_notice.tail, "after_restart": unread})))
+    Ok((unread.contains("PING31"), format!("The idle parent woke while the child was still working. Parent wake POST minus child receipt POST was {delay} ms. A message that was not read before a restart was there after it: {}", unread.contains("PING31")),
+        json!({"wake_ms": delay, "wake_reference": "parent_post_minus_child_receipt_post", "text": short(&woken.tail), "short_notice": short_notice.tail, "after_restart": unread})))
 }
 
 fn retry_pair<'a>(requests: &'a [Request], rule: &str) -> Result<(i64, &'a Request), String> {
@@ -1033,6 +1064,36 @@ mod tests {
         let at = Instant::now();
         Request { at, route: String::new(), transport: "http/1.1", media: Default::default(), marker_header: false, body: Value::Null, rule: Some(rule.into()), tail: rule.into(),
             sent: vec![at], failure_status: Some(400), ended: Some((at, false)) }
+    }
+
+    #[test]
+    fn mail_evidence_requires_both_conversations_in_either_order() {
+        let mut receipt = response("deliveryStatus");
+        receipt.body = json!({"messages":[{"role":"user","content":"TASK31"},
+            {"role":"tool","content":"deliveryStatus queued"}]});
+        let mut wake = response("PING31");
+        wake.body = json!({"messages":[{"role":"user","content":"ask31"},
+            {"role":"user","content":[{"text":"Message from child\nPING31"}]}]});
+        assert!(!mail_observed(&[wake.clone()], "PING31"));
+        assert!(!mail_observed(&[receipt.clone()], "PING31"));
+        assert!(mail_observed(&[wake.clone(), receipt.clone()], "PING31"));
+        assert!(mail_observed(&[receipt.clone(), wake.clone()], "PING31"));
+        assert!(!mail_observed(&[receipt.clone(), wake.clone()], "inbox"));
+        receipt.body["messages"][0]["content"] = json!("ask31");
+        assert!(!mail_observed(&[receipt.clone(), wake.clone()], "PING31"));
+        receipt.body["messages"][0]["content"] = json!("TASK31");
+        wake.body["messages"][1]["role"] = json!("assistant");
+        assert!(!mail_observed(&[receipt, wake], "PING31"));
+    }
+
+    #[test]
+    fn resume_the_parent_that_saved_the_wake_answer() {
+        let user = r#"{"message":{"role":"user","content":[{"text":"ask31"}]}}"#;
+        let reply = r#"{"message":{"role":"assistant","content":"woken31"}}"#;
+        assert!(mail_parent(&format!("{user}\n{reply}\n")));
+        assert!(!mail_parent(&format!("{reply}\n{user}\n")));
+        assert!(!mail_parent(&format!("{user}\n{reply}").replace("ask31", "TASK31")));
+        assert!(!mail_parent(user));
     }
 
     #[test]
