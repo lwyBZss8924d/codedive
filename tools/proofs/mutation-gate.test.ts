@@ -1,13 +1,20 @@
 import { expect, test } from "bun:test";
-import { classify, mutate, plan, policy, receipt, verifyReceipt } from "./mutation-gate";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { classify, exitCode, mutate, plan, policy, project, receipt, verifyReceipt } from "./mutation-gate";
 import rows from "./mutants.v1.json";
 
 const p = plan(rows);
 const edge = p.cases[0];
 
 test("each contract has two different single-site edits in one total function", () => {
-  expect(p.targets.length).toBeGreaterThanOrEqual(10);
-  expect(rows.length).toBeGreaterThanOrEqual(18);
+  expect(rows.length).toBeGreaterThanOrEqual(41);
+  expect(p.cases.filter(c => c.critical).length).toBeGreaterThanOrEqual(54);
+  expect(p.cases.filter(c => !c.critical).length).toBe(28);
+  for (const family of ["K3", "K4", "K5"]) {
+    expect(p.cases.some(c => c.critical && c.family === family && !["valid_state", "needs_refresh"].includes(c.fn))).toBe(true);
+  }
   expect(p.cases.length).toBe(2 * rows.length);
   expect(new Set(p.cases.map(c => c.mutant_sha256)).size).toBe(p.cases.length);
   expect(edge.mutated).toContain("source <= target");
@@ -40,6 +47,50 @@ test("only the exact library rule counts, with no escape hatches", () => {
   expect(() => policy(build + build, target)).toThrow();
 });
 
+test("accept explicit PKCE proof inputs, literal source lists and standard library dependencies only", () => {
+  const pkce = p.targets.find(t => t.target === "oauth_pkce")!;
+  expect(pkce.root).toBe("pkce.rt");
+  expect(() => policy(pkce.build.replace(', "proofs/Invariants.antt"', ""), pkce.target)).toThrow();
+  const build = `rattle_library(
+    name = "codedive_json",
+    proved = True,
+    srcs = [
+        "src/lib.rt",
+        "src/parse.rt",
+        "src/tests.rt",
+    ],
+    deps = ["@rattle//library/std"],
+)`;
+  expect(policy(build, "codedive_json").std).toBe(true);
+  expect(policy(build.replace("deps =", "test_deps ="), "codedive_json").std).toBe(false);
+  for (const invalid of [build.replace("std", "other"), build.replace("parse", "../parse"),
+    build.replace("proved = True", "proved = False"), build.replace("deps =", "unproved =")]) {
+    expect(() => policy(invalid, "codedive_json")).toThrow();
+  }
+});
+
+test("multiline clauses stay in the proof, never in the dialect or the mutation span", () => {
+  const source = `#[total]
+fn decide(n: u8) -> bool
+    requires {
+        n < 12
+    }
+    ensures exact {
+        (result ≡ true) ↔
+        (n < 10)
+    }
+{
+    n < 10
+}`;
+  const edit = { from: "n < 10", to: "n <= 10", goal: "returns-clause-exact", args: "10", before: "false", after: "true" };
+  const result = mutate(source, "decide", edit);
+  expect(result.proposition).toBe("⟦(result ≡ true) ↔ (n < 10)⟧");
+  expect(result.mutated).toBe(source.replace("    n < 10\n}", "    n <= 10\n}"));
+  expect(project(source).trim().split("\n").filter(Boolean)).toEqual(["fn decide(n: u8) -> bool", "{", "    n < 10", "}"]);
+  expect(() => mutate(source, "decide", { ...edit, from: "n < 12" })).toThrow();
+  expect(() => mutate(source.replace("ensures", "requires"), "decide", edit)).toThrow();
+});
+
 test("reject no-ops, ambiguous sites, changed contracts, non-total bodies and injected code", () => {
   const { t, edit, fn } = edge;
   for (const change of [
@@ -57,11 +108,31 @@ function refusal(c = edge) {
   const stderr = "error: `" + c.fn + "` has goals that its tactic doesn't prove\n" +
     `${String(c.lines.declaration).replace(/./g, " ")}--> src/${c.t.root}:${c.lines.declaration}:1\n` +
     `    goal ${c.edit.goal}, line ${c.lines.first} : ` +
-    (c.lines.io ? c.fn + "-io-ensures-as-written { } io.old io.old" : "⟦result ≡ false⟧") +
+    c.lines.proposition + (c.lines.io ? "{ } io.old io.old" : "") +
     "\n\nfound 1 error\n";
   return { status: 1, stdout: "", stderr };
 }
 const ok = { status: 0, stdout: "", stderr: "" };
+
+test("an early return must fail on the specified branch as well as the specified clause", () => {
+  const source = `#[total]
+pub fn boundary(at: usize, len: usize) -> bool
+    ensures cut { (result ≡ true) ↔ (at ≤ len) }
+{
+    if at >= len { return at == len; }
+    true
+}`;
+  const edit = { from: "at == len", to: "at >= len", goal: "returns-then-at-len-clause-cut",
+    args: "2, 1", before: "false", after: "true" };
+  const { mutated, ...lines } = mutate(source, "boundary", edit);
+  const c = { ...edge, fn: "boundary", edit, lines, mutated };
+  const r = refusal(c);
+  expect(classify(c, r)).toBe("killed_by_proof");
+  for (const label of ["returns-clause-cut", "returns-else-at-len-clause-cut", "returns-then-at-len-clause-other"]) {
+    expect(() => classify(c, { ...r, stderr: r.stderr.replace(edit.goal, label) })).toThrow();
+  }
+  expect(() => mutate(source, "boundary", { ...edit, goal: "returns-then-at-len-clause-other" })).toThrow();
+});
 
 test("IO contracts need the grouped return goal and a function-specific proposition", () => {
   const c = p.cases.find(x => x.fn === "needs_refresh")!;
@@ -83,6 +154,7 @@ test("only the named function, source line and exact open goal can kill", () => 
     "", "error: bad syntax", "error: missing file", r.stderr.replace("edge", "edge_other"),
     r.stderr.replace("  -->", "   -->"),
     r.stderr.replace("policy.rt", "other.rt"), r.stderr.replace(":1\n", ":2\n"),
+    r.stderr.replace(edge.lines.proposition, "⟦result ≡ false⟧"),
     r.stderr.replace(edge.edit.goal, edge.edit.goal + "_other"), r.stderr.replace(/line \d+/, "line 1"),
     r.stderr.replace("found 1 error", ""), r.stderr.replace("found 1 error", "found 2 errors"),
     ...["error: mismatched types", "panicked", "out of memory", "timeout", "segmentation fault", "step limit"]
@@ -104,6 +176,9 @@ test("one survivor fails the wave, missing stages and baseline failures invalida
   const r = receipt(p, { ...evidence, mutants });
   expect(r.survivors).toBe(1);
   expect(r.wave_1_passed).toBe(false);
+  expect(r.wave_2_passed).toBe(false);
+  expect(r.critical_killed_by_proof).toBe(r.critical_functions * 2 - 1);
+  expect(exitCode(r, false)).toBe(1);
   expect(r.killed_by_proof).toBe(r.total_mutants - 1);
   expect(() => receipt(p, { ...evidence, mutants: mutants.slice(1) })).toThrow();
   for (const bad of [{ ...baseline, verified: null }, { ...baseline, bodies_sha256: "" }, evidence.mutants[0]]) {
@@ -113,32 +188,62 @@ test("one survivor fails the wave, missing stages and baseline failures invalida
 
 test("receipt binds current sources, manifest, proof evidence and totals without claiming the milestone", () => {
   const r = receipt(p, evidence);
-  expect(verifyReceipt(JSON.parse(JSON.stringify(r))).wave_1_passed).toBe(true);
+  expect(verifyReceipt(JSON.parse(JSON.stringify(r))).wave_2_passed).toBe(true);
+  expect(r.critical_families).toEqual(["K3", "K4", "K5", "K8"]);
+  expect(r.killed_by_proof).toBeGreaterThanOrEqual(82);
+  expect(r.critical_killed_by_proof + r.adjacent_killed_by_proof).toBe(r.killed_by_proof);
+  expect(exitCode(r, false)).toBe(0);
   expect(r.milestone_72_gate_met).toBe(false);
   expect(r.proof_mutation_gate_passed).toBe(false);
   for (const key of Object.keys(r).filter(k => k.endsWith("_sha256"))) {
     expect(() => verifyReceipt({ ...r, [key]: digest })).toThrow();
   }
   expect(() => verifyReceipt({ ...r, killed_by_proof: 72, milestone_72_gate_met: true })).toThrow();
+  expect(() => verifyReceipt({ ...r, critical_killed_by_proof: r.killed_by_proof })).toThrow();
   expect(() => verifyReceipt({ ...r, results: [...r.results].reverse() })).toThrow();
   const copy = structuredClone(r);
   copy.results[0].evidence.stderr += "extra";
   expect(() => verifyReceipt(copy)).toThrow();
 });
 
-// Exercise the arithmetic independently of the Wave 1 manifest and its eligible crates.
+test("CLI preserves a verified receipt but exits 1 for the missing milestone", () => {
+  const dir = mkdtempSync(join(tmpdir(), "check-mutations-"));
+  try {
+    const file = join(dir, "receipt.json");
+    const bytes = JSON.stringify(receipt(p, evidence)) + "\n";
+    writeFileSync(file, bytes);
+    const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "mutation-gate.ts"),
+      "--verify", file, "--require-milestone-floor"]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toBe(bytes);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Exercise the arithmetic independently of the current manifest and its eligible crates.
 test("the milestone needs 36 paired kernel functions, eight families and zero survivors", () => {
   const cases = Array.from({ length: 72 }, (_, i) => ({
     ...p.cases[i % 2], id: String(Math.floor(i / 2)), family: "K" + (Math.floor(i / 2) % 8 + 1),
   }));
   const score = (wave: typeof cases) => receipt({ ...p, cases: wave }, {
     baselines: evidence.baselines, mutants: wave.map(c => ({ ...stages, ...refusal(c), verified: null })),
-  }).milestone_72_gate_met;
-  expect(score(cases)).toBe(true);
-  expect(score(cases.slice(2))).toBe(false);
-  expect(score(cases.map(c => c.id === "35" ? { ...c, id: "0" } : c))).toBe(false);
-  expect(score(cases.map(c => c.family === "K8" ? { ...c, family: "K7" } : c))).toBe(false);
-  expect(score(cases.map(c => c.family === "K1" ? { ...c, critical: false } : c))).toBe(false);
+  });
+  expect(exitCode(score(cases), true)).toBe(0);
+  expect(score(cases.slice(2)).milestone_72_gate_met).toBe(false);
+  expect(score(cases.map(c => c.id === "35" ? { ...c, id: "0" } : c)).milestone_72_gate_met).toBe(false);
+  for (let i = 1; i <= 8; i++) {
+    const missing = "K" + i;
+    const wave = cases.map(c => c.family === missing ? { ...c, family: i === 1 ? "K2" : "K1" } : c);
+    const r = score([...wave, ...cases.slice(0, 2).map(c => ({ ...c, id: "36", family: missing, critical: false }))]);
+    expect(r.critical_killed_by_proof).toBe(72);
+    expect(r.critical_functions).toBe(36);
+    expect(r.killed_by_proof).toBe(74);
+    expect(r.milestone_72_gate_met).toBe(false);
+    expect(r.proof_mutation_gate_passed).toBe(false);
+    expect(exitCode(r, true)).toBe(1);
+  }
+  expect(score(cases.map(c => c.family === "K1" ? { ...c, critical: false } : c)).milestone_72_gate_met).toBe(false);
   const mutants = cases.map(c => ({ ...stages, ...refusal(c), verified: null }));
   const survivor = receipt({ ...p, cases }, { baselines: evidence.baselines, mutants: [baseline, ...mutants.slice(1)] });
   expect(survivor.proof_mutation_gate_passed).toBe(false);
