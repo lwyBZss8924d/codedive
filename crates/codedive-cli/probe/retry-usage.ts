@@ -80,7 +80,7 @@ const server = createServer(socket => {
   });
 });
 
-async function check(base: string, id?: string) {
+async function check(base: string, id?: string, imported?: 0 | null) {
   const native = plan.name.startsWith("responses");
   const route = native ? ["--provider", "local"] : ["--base-url", base];
   const child = Bun.spawn([bin, "session", "serve", "--offline", ...route, "--model", "usage",
@@ -125,14 +125,14 @@ async function check(base: string, id?: string) {
     assert(!problem, String(problem));
     assert.equal(requests.length, 2);
     assert(requests[0].equals(requests[1]));
-    assert(info.body.includes("Total tokens  " + plan.total + "\n"), info.body);
+    assert(info.body.includes("Total tokens  " + (imported === undefined ? plan.total : imported === 0 ? "7" : "7 reported, 1 missing") + "\n"), info.body);
     const raw = readFileSync(join(home, "sessions", room.id + ".jsonl"), "utf8");
     assert(!raw.includes("not-a-usage-field"));
     const rows = raw.trimEnd().split("\n").map(line => JSON.parse(line));
     const charges = rows.filter(row => row.customType === "model_usage" && row.data.source === "retry_attempt");
     assert.equal(charges.length, 1);
     assert.equal(charges[0].data.usageKnown, plan.first !== null);
-    assert.equal(charges[0].data.usage.totalTokens, plan.first);
+    assert.equal(charges[0].data.usage.totalTokens, imported === undefined ? plan.first : imported);
     const answers = rows.filter(row => row.message?.role === "assistant");
     assert.equal(answers.length, 1);
     assert.equal(answers[0].message.usage.totalTokens, native ? 14 : 7);
@@ -160,6 +160,23 @@ try {
     requests.length = 0;
     const id = await check(base);
     await check(base, id);
+    if (plan.name === "cut") {
+      // Simulate a migrated receipt that kept the flag but lost its value.
+      // Rewrite only this fixture's closed journal, then reopen without a POST.
+      const path = join(home, "sessions", id + ".jsonl");
+      const saved = readFileSync(path, "utf8");
+      for (const total of [0, null] as const) {
+        const lines = saved.trimEnd().split("\n").map(line => JSON.parse(line));
+        const charge = lines.find(row => row.data?.source === "retry_attempt").data;
+        charge.usage = { totalTokens: total };
+        charge.usageKnown = true;
+        const changed = lines.map(row => JSON.stringify(row)).join("\n") + "\n";
+        writeFileSync(path, changed);
+        await check(base, id, total);
+        assert.equal(readFileSync(path, "utf8"), changed);
+        console.log(JSON.stringify({ imported: total, requests: requests.length, reopened: true }));
+      }
+    }
     console.log(JSON.stringify({ name: plan.name, sends: requests.length, tokens: plan.total, reopened: true }));
   }
 } finally {
