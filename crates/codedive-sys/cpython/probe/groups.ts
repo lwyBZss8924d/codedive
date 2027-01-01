@@ -183,7 +183,7 @@ type Room = { activeSessionId: string; socket: string; pid: number };
 type Birth = { pid: number; birth: string };
 type Owned = Room & Birth;
 type Frame = { type?: string; seq?: number; id?: string; pid?: number; turn?: number; state?: string;
-  completedSeq?: number; lastError?: unknown; error?: unknown; command?: string; body?: string; saved?: boolean };
+  completedSeq?: number; lastError?: unknown; error?: unknown; message?: string; command?: string; body?: string; saved?: boolean };
 type Message = { role: string; content?: unknown; tool_calls?: unknown[]; tool_call_id?: string; toolCallId?: string;
   toolName?: string; isError?: boolean; stopReason?: string; usageKnown?: boolean;
   usage?: { input: number; output: number; totalTokens: number } };
@@ -289,9 +289,10 @@ function connect<T extends object>(path: string) {
   return {
     send: (value: object) => session.write(JSON.stringify(value) + "\n"),
     close: () => session.destroy(),
-    seen(predicate: (frame: T) => boolean) {
+    position: () => frames.length,
+    seen(predicate: (frame: T) => boolean, from = 0) {
       if (error) throw error;
-      const response = frames.find(predicate);
+      const response = frames.find((frame, index) => index >= from && predicate(frame));
       if (!response && closed) throw new Error("fixture socket closed before reply");
       return response;
     },
@@ -593,8 +594,53 @@ try {
   }
   const childTokens = indices.map(i => total(childUsage(i))).reduce((a, b) => a + b, 0),
     parentTokens = total(initialUsage) + total(continuationUsage) + indices.map(i => total(noticeUsage(i))).reduce((a, b) => a + b, 0);
-  peer.send({ type: "info", command: "context", argument: "all" });
-  const report = await wait("parent context totals", () => peer.seen(row => row.type === "info" && row.command === "context"));
+  // Only this read is safe to repeat on the specific busy response.
+  // A fresh cursor excludes every earlier frame on the same connection.
+  const context = async (until: number) => {
+    const cursor = peer.position();
+    peer.send({ type: "info", command: "context", argument: "all" });
+    const frame = await wait("parent context totals", () => peer.seen(row =>
+      row.type === "error" || (row.type === "info" && row.command === "context"), cursor),
+      until - performance.now());
+    if (frame.type !== "error") return frame;
+    if (frame.message === "session pool already owned") return;
+    throw new Error("parent context refused: " + frame.message);
+  };
+
+  let contextBusyMs: number | undefined;
+  if (paged) {
+    // Keep the writer lease until the worker explicitly refuses the read.
+    // Releasing it in finally also covers a failure in the timing check.
+    const dirs = families();
+    assert.equal(dirs.length, 1);
+    const lock = Bun.spawn([python, "-I", "-S", "-B", "-c", [
+      "import fcntl, os, sys",
+      "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)",
+      "fcntl.flock(fd, fcntl.LOCK_EX)",
+      "print('ready', flush=True)",
+      "sys.stdin.buffer.read(1)",
+    ].join("\n"), join(state, dirs[0])], {
+      cwd, env: { HOME: root, PATH: "/usr/bin:/bin" }, stdin: "pipe", stdout: "pipe", stderr: "inherit", timeout: 6000,
+    });
+    try {
+      const ready = await bounded(lock.stdout.getReader().read(), "context writer", 3000);
+      assert.equal(new TextDecoder().decode(ready.value), "ready\n");
+      const at = performance.now();
+      assert.equal(await context(at + 2000), undefined, "report escaped the held lease");
+      contextBusyMs = Math.round(performance.now() - at);
+      assert(contextBusyMs >= 90 && contextBusyMs < 2000, "context acquisition wait was not bounded: " + contextBusyMs);
+    } finally {
+      lock.stdin.end();
+      assert.equal(await bounded(lock.exited, "context writer exit", 3000), 0);
+    }
+  }
+  const until = performance.now() + 3000;
+  let report = await context(until);
+  while (!report && performance.now() < until) {
+    await Bun.sleep(20);
+    if (performance.now() < until) report = await context(until);
+  }
+  assert(report, "parent context stayed busy");
   const lines = report.body?.split("\n") ?? [];
   for (const line of ["Total tokens  " + parentTokens, "Child tasks  10", "Child tokens reported  " + childTokens,
     "Child tasks with incomplete usage  0", "Child tasks pending  0"]) assert(lines.includes(line), "parent usage report: " + line);
@@ -657,7 +703,7 @@ try {
     assert(largeResults.reduce((sum, r) => sum + r.bytes, 0) > 8 * 1024 * 1024);
   }
   console.log(JSON.stringify({ ...(distinct ? { distinctBytes: largeResults.reduce((sum, r) => sum + r.bytes, 0), completion } : {}),
-    ...(pagedCollect ? { pagedCollect } : {}), largeResults, posts,
+    ...(pagedCollect ? { pagedCollect, contextBusyMs } : {}), largeResults, posts,
     handles: handles.length, childRequests: started.length, peak,
     overflow: started.slice(8), directNotices: noticed.size, childTokens, parentTokens, cancelledChildPosts,
     snapshotMs: snap.ms, waitAnyMs: any.ms, timeoutMs: timed.ms, cleanup: "reaped" }));
