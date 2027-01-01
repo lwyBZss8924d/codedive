@@ -179,6 +179,34 @@ fn returning_to_an_older_leaf_replays_only_its_ancestors() {
         r#"{"role":"assistant","content":"yes"},"#));
     let view = rows::screen(path, 0, data.as_bytes());
     assert_eq!(view.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(), ["one", "two", "yes"]);
+
+    // A gap, cycle or duplicate must never turn the last intact leaf into
+    // an implicit parent. Spent tickets remain spent on rejected branches.
+    let header = "{\"type\":\"session\",\"version\":3}\n";
+    let base = format!("{}{}\n", header,
+        r#"{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"keep"}}"#);
+    for edge in [
+        r#""id":"b","parentId":"missing""#,
+        r#""id":"b","parentId":"b""#,
+        r#""id":"b","parentId":"c""#,
+        r#""id":"b","parentId":"b","parentId":"a""#,
+        r#""id":"b""#,
+    ] {
+        let bad = format!("{}{{\"type\":\"message\",{},\"message\":{{\"role\":\"user\",\"content\":\"lost\"}}}}\n", base, edge);
+        let input = format!("{}{{\"type\":\"label\",\"id\":\"c\",\"parentId\":\"b\"}}\n", bad);
+        let selected = rows::history(path, 0, input.as_bytes());
+        assert_eq!(selected.parent.as_deref(), Some("a"));
+        assert!(selected.users.contains("b") && !selected.context.contains("lost"));
+        assert_eq!(rows::screen(path, 0, input.as_bytes()).len(), 1);
+    }
+    let repeated = format!("{}{}\n{}\n", base,
+        r#"{"type":"message","id":"a","parentId":"a","message":{"role":"user","content":"lost"}}"#,
+        r#"{"type":"message","id":"b","parentId":"a","message":{"role":"user","content":"next"}}"#);
+    let selected = rows::history(path, 0, repeated.as_bytes());
+    assert_eq!(selected.parent.as_deref(), Some("b"));
+    assert_eq!(selected.context, r#"{"role":"user","content":"keep"},{"role":"user","content":"next"},"#);
+    let orphan = format!("{}{{\"type\":\"label\",\"id\":\"a\",\"parentId\":\"0\"}}\n", header);
+    assert!(rows::history(path, 0, orphan.as_bytes()).parent.is_none());
 }
 
 #[test]
@@ -362,6 +390,18 @@ fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> 
         assert_eq!(edited.ticket, old.ticket);
         let list = std::collections::VecDeque::from(vec![first, edited, follow]);
         log.layout(&list, true)?;
+        let layout = dir.join(format!("waiting-{}", checksum(path.file_name().unwrap().to_str().unwrap()))).join("layout");
+        let good = fs::read_to_string(&layout)?;
+        for bad in [good.replace("true", "false"), good.trim_end().to_string(),
+                    good.replace("sha256", "absent"), good.replace("checkpoint", "order")] {
+            fs::write(&layout, bad)?;
+            assert!(log.restore_queue("model").is_err());
+        }
+        // Older releases stored only the payload.
+        let doc = codedive_json::Document::parse(&good).unwrap();
+        fs::write(&layout, doc.root().get("checkpoint").unwrap().raw())?;
+        assert!(log.restore_queue("model")?.1);
+        fs::write(&layout, good)?;
         drop(log);
         let mut log = Transcript::new(Some(Session::open(&dir, Some(path_text), false)?));
         let (mut queue, parked) = log.restore_queue("model")?;

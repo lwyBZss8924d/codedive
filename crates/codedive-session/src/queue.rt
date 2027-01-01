@@ -3,7 +3,7 @@
 //! never the prompts themselves. A move to another lane gets a fresh slot.
 
 use crate::{Session, Transcript, broken, checksum, nonce, private_dir, regular, rows};
-use codedive_json::{Document, Kind, quote};
+use codedive_json::{Document, Kind, Value, quote};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -36,6 +36,22 @@ impl Waiting {
 }
 
 fn invalid() -> io::Error { io::Error::other("invalid private prompt queue") }
+
+// Keep reading the original two-field layout. A new envelope cannot fall
+// back to that format if a field, digest or final newline goes missing.
+fn checked_layout(doc: &Document) -> io::Result<Value<'_>> {
+    let root = doc.root();
+    if root.len() != 2 { return Err(invalid()); }
+    let Some(body) = root.get("checkpoint") else {
+        if root.get("parked").is_none() || root.get("order").is_none() { return Err(invalid()); }
+        return Ok(root);
+    };
+    let recorded = root.get("sha256").and_then(|v| v.text()).ok_or_else(invalid)?;
+    if body.len() != 2 || !session_policy::checkpoint(&recorded, &checksum(body.raw()), doc.raw().ends_with('\n')) {
+        return Err(invalid());
+    }
+    Ok(body)
+}
 
 fn read(path: &Path) -> io::Result<Document> {
     let file = regular(path)?;
@@ -80,11 +96,13 @@ impl Session {
             let doc = read(&path)?;
             let root = doc.root();
             if ticket == "layout" {
-                parked = root.get("parked").and_then(|v| v.boolean()).ok_or_else(invalid)?;
-                let keys = root.get("order").filter(|v| v.kind() == Kind::Array).ok_or_else(invalid)?;
+                let layout = checked_layout(&doc)?;
+                parked = layout.get("parked").and_then(|v| v.boolean()).ok_or_else(invalid)?;
+                let keys = layout.get("order").filter(|v| v.kind() == Kind::Array).ok_or_else(invalid)?;
                 for key in keys.items() {
-                    if order.len() >= 32 { return Err(invalid()); }
-                    order.push(key.text().ok_or_else(invalid)?);
+                    let key = key.text().ok_or_else(invalid)?;
+                    if order.len() >= 32 || order.contains(&key) { return Err(invalid()); }
+                    order.push(key);
                 }
                 continue;
             }
@@ -98,26 +116,27 @@ impl Session {
                 Some(value) => value.text().as_deref().and_then(Lane::parse).ok_or_else(invalid)?,
             };
             let slot = if root.get("slot").is_some() { number("slot")? } else { turn };
-            if turn == 0 || slot < turn || slot == u64::MAX || text.trim().is_empty() ||
+            let spent = self.history.users.contains(&ticket);
+            let count = if spent { 0 } else { queue.len() };
+            if !session_policy::ticket(turn, slot, count) || text.trim().is_empty() ||
                 identity.dev() != number("device")? || identity.ino() != number("inode")? ||
                 root.get("ticket").and_then(|v| v.text()).as_deref() != Some(&ticket) { return Err(invalid()); }
-            if self.history.users.contains(&ticket) {
+            if spent {
                 self.remove(&ticket)?;
                 continue;
             }
             if root.get("route").and_then(|v| v.text()).as_deref() != Some(route) {
                 return Err(io::Error::other("waiting prompts require the original provider, model and settings"));
             }
-            if !turns.insert(turn) || !slots.insert(slot) || queue.len() >= 32 { return Err(invalid()); }
+            if !turns.insert(turn) || !slots.insert(slot) { return Err(invalid()); }
             queue.push(Waiting { turn, text, ticket, lane, slot });
         }
-        if queue.is_empty() {
-            self.remove("layout")?;
-            return Ok((VecDeque::new(), false));
-        }
+        let parked = session_policy::parked(parked, queue.len());
+        if queue.is_empty() { self.remove("layout")?; }
         queue.sort_by_key(|p| {
             let key = p.key();
-            (p.lane == Lane::FollowUp, order.iter().position(|k| *k == key).unwrap_or(order.len()), p.slot)
+            let position = order.iter().position(|k| *k == key).unwrap_or(usize::MAX);
+            session_policy::rank(p.lane == Lane::Steering, position, order.len(), p.slot)
         });
         Ok((queue.into(), parked))
     }
@@ -149,6 +168,7 @@ impl Session {
     }
 
     fn save_ticket(&self, route: &str, item: Waiting, replace: bool) -> io::Result<Waiting> {
+        if !session_policy::ticket(item.turn, item.slot, 0) || item.text.trim().is_empty() { return Err(invalid()); }
         let meta = self.file.metadata()?;
         let body = format!(concat!("{{\"turn\":{},\"ticket\":{},\"route\":{},",
             "\"device\":{},\"inode\":{},\"lane\":\"{}\",\"slot\":{},\"text\":{}}}\n"),
@@ -169,8 +189,11 @@ impl Transcript {
     pub fn layout(&self, queue: &VecDeque<Waiting>, parked: bool) -> io::Result<()> {
         let log = self.durable()?;
         if queue.is_empty() { return log.remove("layout"); }
+        if queue.len() > 32 { return Err(invalid()); }
         let ids = queue.iter().map(|item| quote(&item.key())).collect::<Vec<_>>();
-        log.publish("layout", &format!("{{\"parked\":{},\"order\":[{}]}}\n", parked, ids.join(",")), true)
+        let body = format!("{{\"parked\":{},\"order\":[{}]}}", parked, ids.join(","));
+        let layout = format!("{{\"checkpoint\":{},\"sha256\":\"{}\"}}\n", body, checksum(&body));
+        log.publish("layout", &layout, true)
     }
 
     pub fn queue_prompt(&self, route: &str, turn: u64, text: String, lane: Lane) -> io::Result<Waiting> {
@@ -203,8 +226,7 @@ impl Transcript {
     }
 
     pub fn revise(&self, route: &str, item: &Waiting, text: String, lane: Lane, next: u64) -> io::Result<Waiting> {
-        let slot = if lane == item.lane { item.slot } else { next };
-        if slot < item.slot || slot == u64::MAX || text.trim().is_empty() { return Err(invalid()); }
+        let slot = session_policy::revision(lane == item.lane, item.slot, next).ok_or_else(invalid)?;
         self.durable()?.save_ticket(route, Waiting {
             turn: item.turn, ticket: item.ticket.clone(), text, lane, slot,
         }, true)

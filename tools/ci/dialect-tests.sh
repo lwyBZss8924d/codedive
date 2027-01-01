@@ -40,6 +40,18 @@ for unit in json jobs message session compact edit tui files cli; do
     fi
     name=codedive_$unit
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
+    if [[ $unit == session || $unit == tui ]]; then
+        policy=${unit}_policy
+        # Typecheck the executable subset here. Stage-5 consumes the original
+        # contracts and proves the policy and its tests separately.
+        sed -e '/^#\[total\]$/d' -e '/^    ensures [a-z][a-z]* { .* }$/d' \
+            "crates/codedive-$unit/policy/src/lib.rt" > "$scratch/$policy.rs"
+        policy_args=(--edition 2024 --crate-name "$policy" -D warnings "$scratch/$policy.rs")
+        rustc "+$toolchain" "${policy_args[@]}" --crate-type lib -o "$scratch/lib$policy.rlib"
+        rustc "+$toolchain" "${policy_args[@]}" --test -o "$scratch/test-$policy"
+        "$scratch/test-$policy" --nocapture
+        args+=(--extern "$policy=$scratch/lib$policy.rlib")
+    fi
     if [[ $unit != json && $unit != tui && $unit != files ]]; then
         args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib")
     fi
