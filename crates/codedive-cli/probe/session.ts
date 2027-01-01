@@ -221,9 +221,14 @@ try {
   assert.match((await verify("00000000-0000-4000-8000-000000000000"))!, /no saved session with this ID/);
   const damaged = join(sessions, "damaged.jsonl");
   const [top, ...others] = readFileSync(largePath, "utf8").split("\n");
-  // A cut record, and a message after the answer that a resume would skip.
-  const unread = JSON.stringify({ type: "message", id: "unread", parentId: JSON.parse(others.at(-2)!).id, message: null });
-  for (const rows of [[others[0].slice(0, -9), ...others.slice(1)], [...others.slice(0, -1), unread, ""]]) {
+  const last = JSON.parse(others.at(-2)!).id, prompt = { role: "user", content: "more", stopReason: "stop" };
+  const message = (message: unknown, parentId: string | null = last, id = "extra") => JSON.stringify({ type: "message", id, parentId, message });
+  const half = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "half written" }, { type: "text" }] };
+  const reply = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "later" }] };
+  // A cut record, a prompt instead of an answer, and messages that a resume would skip or only read in part.
+  for (const rows of [[others[0].slice(0, -9), ...others.slice(1)], [message(prompt, null), ""],
+    ...[null, prompt, half, { role: "other", content: "x" }].map(bad => [...others.slice(0, -1), message(bad), ""]),
+    ...[half, { role: "other", content: "x" }].map(bad => [...others.slice(0, -1), message(bad), message(reply, "extra", "later"), ""])]) {
     writeFileSync(damaged, [top, ...rows].join("\n"), { mode: 0o600 });
     await verify("damaged.jsonl");
   }

@@ -374,16 +374,39 @@ pub(super) fn committed(path: &Path, data: &[u8]) -> io::Result<Vec<SessionRow>>
     }).collect()
 }
 
+/// Whether a resume takes all of this content. It goes on without a block that it cannot read.
+fn intact(message: Message<'_>) -> bool {
+    let (answer, stopped) = (message.role() == Some(Role::Assistant), message.stop_reason() == Some(StopReason::Stop));
+    match message.content() {
+        Some(Content::Text(_)) => true,
+        Some(Content::Blocks(blocks)) => blocks.iter().all(|block| {
+            let fields = block.text().or_else(|| block.thinking()).is_some()
+                || block.tool_call().is_some_and(|c| c.id().is_some() && c.name().is_some() && c.arguments().is_some())
+                || block.image().or_else(|| block.video()).is_some_and(|m| m.data().is_some() && m.mime_type().is_some());
+            session_policy::block(&block.type_tag().unwrap_or_default(), fields, answer, stopped)
+        }),
+        // A shell command keeps its parts beside each other. Without its status the model would take it for a success.
+        None => message.role() == Some(Role::BashExecution) && message.value().get("exitCode")
+            .is_none_or(|code| code.kind() == Kind::Null || code.raw().parse::<i32>().is_ok()),
+    }
+}
+
 /// The answer that ends the selected branch. A screen can skip a record and go on. This check
 /// needs every record, and a last turn that the model ended itself.
 pub(super) fn finished(path: &Path, data: &[u8]) -> io::Result<String> {
     let (mut lost, mut replay, mut last) = (0, History::default(), None);
     for (start, end) in ancestry(path, 0, data, &mut BTreeSet::new(), &mut lost) {
         let row = SessionRow::parse_bytes(&data[start..end]).map_err(|_| broken())?;
-        // The reader of a resume, which reports what it cannot read and goes on.
-        let message = row.message().is_some_and(|m| m.role().is_some() && replay.message(&row, m).is_ok());
-        let summary = ["summary", "firstKeptEntryId"].iter().all(|key| row.value().get(key).and_then(Value::text).is_some());
-        if !session_policy::readable(&row.kind().unwrap_or_default(), message, summary) {
+        let text = |value: Value<'_>, key: &str| value.get(key).and_then(Value::text);
+        let content = row.body().is_some_and(intact);
+        let content = row.message().map_or(content, |message| {
+            // The reader of a resume, which reports what it cannot read and goes on.
+            let replayed = replay.message(&row, message).is_ok();
+            let reason = !matches!(message.stop_reason(), None | Some(StopReason::Other(_)));
+            session_policy::message(&text(message.value(), "role").unwrap_or_default(), replayed, content, reason)
+        });
+        let (summary, kept) = (text(row.value(), "summary").is_some(), text(row.value(), "firstKeptEntryId").is_some());
+        if !session_policy::readable(&row.kind().unwrap_or_default(), content, summary, kept) {
             damaged(path, start as u64);
             lost += 1;
         }
@@ -392,7 +415,8 @@ pub(super) fn finished(path: &Path, data: &[u8]) -> io::Result<String> {
     if !session_policy::whole(data.ends_with(b"\n"), lost) { return Err(broken()); }
     let last = last.as_ref().and_then(SessionRow::message);
     let text = last.and_then(|last| last.text()).unwrap_or_default();
-    if !session_policy::ended(last.and_then(|last| last.stop_reason()) == Some(StopReason::Stop), text.len()) {
+    let answer = last.and_then(|last| last.role()) == Some(Role::Assistant);
+    if !session_policy::ended(answer, last.and_then(|last| last.stop_reason()) == Some(StopReason::Stop), text.len()) {
         return Err(io::Error::other("the last turn has no finished answer"));
     }
     Ok(text)
