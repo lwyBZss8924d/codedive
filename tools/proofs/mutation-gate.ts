@@ -28,7 +28,7 @@ const adjacent: Record<string, string[]> = {
 };
 const wave3aPairs = { K1: 6, K2: 10, K3: 10, K4: 7, K5: 6, K7: 4, K8: 7 };
 // Both halves of K6 and K7 must contribute, even if one alone meets a family floor.
-const wave3bPairs = { session_policy: 12, codedive_tls_policy: 2, codedive_sys_policy: 16, codedive_json: 4, tui_policy: 4 };
+const wave3bPairs = { session_policy: 19, codedive_tls_policy: 2, codedive_sys_policy: 16, codedive_json: 4, tui_policy: 4 };
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message);
