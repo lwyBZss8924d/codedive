@@ -1,0 +1,182 @@
+use super::*;
+use codedive_json::{Document, Value, quote};
+
+fn parsed(line: &str) -> (Action, &str) {
+    let (verb, arg) = words(line);
+    (command(verb, arg), arg)
+}
+
+#[test]
+fn model_picker_persists_the_catalog_identity_and_request() {
+    let catalog = Document::parse(r#"{"providers":{"openrouter":{"models":[
+        {"id":"plain","name":"Chat"},{"id":"openai/gpt-5.4","name":"Reason","reasoning":true}
+    ]}}}"#).unwrap();
+    let models = catalog.root().get("providers").unwrap().get("openrouter").unwrap().get("models").unwrap();
+    let mut state = open(parsed("/model").0);
+    assert_eq!(header(state.view), "Search models");
+    let entries = |query: &str| models.items().filter(|m| {
+        visible(&m.get("id").unwrap().text().unwrap(), query)
+            || visible(&m.get("name").unwrap().text().unwrap(), query)
+    }).collect::<Vec<_>>();
+    assert_eq!(entries("REASON").len(), 1);
+    assert_eq!(step(&mut state, '\x10', 2), Action::Previous);
+    assert_eq!(state.cursor, 1);
+    step(&mut state, '\x0e', 2);
+    assert_eq!(state.cursor, 0);
+    for b in b"openai/gpt-5.4" {
+        let n = entries(&state.query).len();
+        assert_eq!(step(&mut state, *b as char, n), Action::Insert);
+        assert_eq!(state.cursor, 0);
+    }
+    let hits = entries(&state.query);
+    assert_eq!(hits.len(), 1);
+    let selected = hits[state.cursor];
+    let id = selected.get("id").unwrap().text().unwrap();
+    assert_eq!(row(true, &id, ""), "> openai/gpt-5.4");
+    assert_eq!(step(&mut state, '\r', hits.len()), Action::Select);
+    assert_eq!(state.view, View::Closed);
+    let (model, provider) = selection("previous", "openrouter", &id);
+    assert_eq!(selection("openrouter", "openrouter", &id).1, None);
+    let mut settings = format!(r#""defaultModel":{},"defaultProvider":{}"#, quote(model), quote(provider.unwrap()));
+    for line in ["/effort high", "/tier flex"] {
+        let (action, arg) = parsed(line);
+        let (key, token) = change(action, arg, false);
+        settings.push_str(&format!(",{}:{}", quote(key), token));
+    }
+    let live = project("openrouter", model, selected.get("reasoning").unwrap().boolean().unwrap(), "high", "flex", false);
+    assert_eq!(live.model, "openai/gpt-5.4");
+    assert_eq!(live.reasoning_effort, Some("high"));
+    assert_eq!(live.reasoning, None);
+    assert_eq!(live.service_tier, Some("flex"));
+    let saved = Document::parse(&format!("{{{}}}", settings)).unwrap();
+    let get = |k: &str| saved.root().get(k).and_then(Value::text).unwrap();
+    assert_eq!(project(&get("defaultProvider"), &get("defaultModel"), true,
+        &get("defaultThinkingLevel"), &get("defaultServiceTier"), false), live);
+}
+
+#[test]
+fn invalid_commands_produce_no_patch() {
+    for bad in ["/modelx", "/model other", "/tier scale", "/tier fast", "/effort",
+        "/effort HIGH", "/effort high extra", "/settings now", "/reload all"] {
+        let (action, arg) = parsed(bad);
+        assert_eq!(action, Action::Ignore);
+        assert_eq!(change(action, arg, false), ("", String::new()));
+    }
+    assert!(change(Action::Effort, "high\"", false).0.is_empty());
+    assert!(change(Action::Tier, "flex\"", false).0.is_empty());
+    for valid in ["off", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        assert_eq!(command("/effort", valid), Action::Effort);
+        assert_eq!(change(Action::Effort, valid, false).1, quote(valid));
+    }
+    for valid in ["auto", "default", "flex", "priority"] {
+        assert_eq!(command("/tier", valid), Action::Tier);
+        assert_eq!(change(Action::Tier, valid, false).1, quote(valid));
+    }
+}
+
+#[test]
+fn projection_separates_api_shape_model_capability_and_provider() {
+    let nested = project("openai", "r", true, "low", "priority", true);
+    assert_eq!(nested.reasoning, Some(Reasoning { effort: "low" }));
+    assert_eq!(nested.reasoning_effort, None);
+    assert_eq!(nested.service_tier, Some("priority"));
+    for provider in ["azure-openai-responses", "github-copilot", "other", "openai.example", ""] {
+        let basic = project(provider, "plain", false, "high", "flex", false);
+        assert_eq!(basic.service_tier, None);
+        assert_eq!(basic.reasoning, None);
+        assert_eq!(basic.reasoning_effort, None);
+        assert_eq!(project(provider, "r", true, "low", "flex", false).reasoning_effort, Some("low"));
+    }
+    for effort in ["", "off", "bogus"] {
+        let req = project("openai-codex", "r", true, effort, "scale", true);
+        assert_eq!(req.reasoning, None);
+        assert_eq!(req.service_tier, Some("scale"));
+    }
+    assert_eq!(project("openrouter", "plain", false, "high", "", false).service_tier, Some("default"));
+}
+
+#[test]
+fn no_stale_commit_or_overflow() {
+    let mut picker = open(Action::Pick);
+    assert_eq!(step(&mut picker, '\n', 0), Action::Ignore);
+    picker.cursor = usize::MAX;
+    assert_eq!(step(&mut picker, '\r', 1), Action::Ignore);
+    assert_eq!(picker.cursor, 0);
+    assert_eq!(move_cursor(usize::MAX - 1, usize::MAX, Action::Next), 0);
+    assert_eq!(move_cursor(0, usize::MAX, Action::Previous), usize::MAX - 1);
+    step(&mut picker, '4', 1);
+    step(&mut picker, '界', 1);
+    assert!(visible("abc4界", &picker.query));
+    step(&mut picker, '\x7f', 0);
+    assert_eq!(picker.query, "4");
+    assert_eq!(step(&mut picker, '\x1b', 1), Action::Close);
+    assert_eq!(step(&mut picker, '\r', 1), Action::Ignore);
+}
+
+#[test]
+fn settings_uses_a_read_overlay_and_patches_one_user_member() {
+    let user = Document::parse(r#"{"emojiShortcodes":false,"unknown13":{ "preserve": 13, "quietStartup":false }}"#).unwrap();
+    let local = Document::parse(r#"{"emojiShortcodes":true}"#).unwrap();
+    let emoji = |doc: &Document| doc.root().get("emojiShortcodes").and_then(Value::boolean);
+    let mut state = open(parsed("/settings").0);
+    assert_eq!(label(state.view), "Quiet startup");
+    assert_eq!(header(state.view), "Type to search");
+    step(&mut state, '4', 1);
+    let value = effective(emoji(&user), emoji(&local), false, None, true);
+    assert_eq!(row(true, label(state.view), &value.to_string()), "> Emoji shortcodes  true");
+    step(&mut state, '1', 1);
+    for ch in "quiet".chars() { step(&mut state, ch, 1); }
+    assert!(visible(label(state.view), &state.query));
+    let act = step(&mut state, '\r', 1);
+    let (key, token) = change(act, "", effective(None, None, false, None, false));
+    assert_eq!(key, "quietStartup");
+    assert_eq!(token, "true");
+    for (name, raw) in user.root().members() {
+        assert_eq!(writeback(&name, raw.raw(), key, &token), raw.raw());
+    }
+    assert_eq!(writeback(key, "false", key, &token), "true");
+    assert_eq!(step(&mut state, '\x1b', 1), Action::Clear);
+    assert_eq!(state.view, View::General);
+    assert!(state.query.is_empty());
+    assert_eq!(step(&mut state, '\x1b', 1), Action::Close);
+    assert_eq!(state.view, View::Closed);
+    assert!(!effective(emoji(&user), None, false, None, true));
+}
+
+#[test]
+fn primary_file_shadows_legacy_and_an_empty_result_cannot_toggle() {
+    assert!(!effective(Some(true), Some(true), true, Some(false), true));
+    assert!(!effective(Some(false), Some(true), true, None, true));
+    assert!(effective(Some(false), Some(true), false, None, true));
+    assert!(effective(None, None, false, None, true));
+    let mut state = open(Action::Settings);
+    step(&mut state, '4', 1);
+    assert_eq!(change(step(&mut state, '\r', 1), "", true), ("emojiShortcodes", "false".to_owned()));
+    step(&mut state, 'x', 1);
+    assert!(!visible(label(state.view), &state.query));
+    assert_eq!(step(&mut state, '\r', 0), Action::Ignore);
+}
+
+#[test]
+fn reload_replaces_both_quit_paths_and_rejects_bad_json_atomically() {
+    let mut keys = Bindings::default();
+    let key = |kb: &Bindings, b, repeat| resolve(b, kb.keys("app.exit"), kb.keys("app.clear"), repeat);
+    assert_eq!(key(&keys, 4, false), AppAction::Exit);
+    assert_eq!(key(&keys, 3, true), AppAction::Exit);
+    assert_eq!(parsed("/reload").0, Action::Reload);
+    assert!(reload_status(keys.replace(r#"{"app.exit":["ctrl+e"]}"#).is_ok()).contains("keybindings"));
+    for byte in 0..=255 {
+        for repeated in [false, true] {
+            assert_eq!(key(&keys, byte, repeated) == AppAction::Exit, byte == 5);
+        }
+    }
+    assert_eq!(key(&keys, 3, true), AppAction::Interrupt);
+    assert!(keys.replace("{").is_err());
+    assert_eq!(key(&keys, 5, false), AppAction::Exit);
+    keys.replace(r#"{"app.exit":["Ctrl+X","ctrl+e"]}"#).unwrap();
+    assert_eq!(key(&keys, 24, false), AppAction::Exit);
+    assert_eq!(key(&keys, 5, false), AppAction::Exit);
+    keys.replace("{}").unwrap();
+    assert_eq!(key(&keys, 5, false), AppAction::Continue);
+    assert_eq!(key(&keys, 4, false), AppAction::Exit);
+}

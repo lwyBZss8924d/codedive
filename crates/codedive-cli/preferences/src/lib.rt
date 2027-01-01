@@ -1,0 +1,361 @@
+#![dialect(Rust)]
+
+//! Pure transitions. The caller supplies the catalog, decoded settings and terminal events.
+//! Publish edits through the user store before replacing the active snapshot.
+pub use codedive_keybindings::Bindings;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View { Closed, Models, General, Editor }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Ignore, Pick, Settings, Reload, Effort, Tier, ToEditor, Previous, Next,
+    Insert, Erase, Clear, Close, Select, Quiet, Emoji,
+}
+
+pub struct Picker {
+    pub view: View,
+    pub query: String,
+    pub cursor: usize,
+}
+
+/// Split the trimmed command once. Extra words remain in the value, so validation rejects them.
+#[total]
+pub fn words(line: &str) -> (&str, &str)
+    ensures split { specs.Words line.now result.0.now result.1.now }
+{
+    match line.split_once(" ") {
+        Some(parts) => parts,
+        None => (line, ""),
+    }
+}
+
+#[total]
+fn level(arg: &str) -> bool
+    ensures levels { result ≡ specs.level arg.now }
+{
+    arg.cmp("off").is_eq() | arg.cmp("minimal").is_eq() | arg.cmp("low").is_eq()
+        | arg.cmp("medium").is_eq() | arg.cmp("high").is_eq() | arg.cmp("xhigh").is_eq()
+        | arg.cmp("max").is_eq()
+}
+
+/// Scale is a stored preference only.
+#[total]
+fn tier(arg: &str, stored: bool) -> bool
+    ensures tiers { result ≡ specs.tier arg.now stored }
+{
+    arg.cmp("auto").is_eq() | arg.cmp("default").is_eq() | arg.cmp("flex").is_eq()
+        | arg.cmp("priority").is_eq() | (stored & arg.cmp("scale").is_eq())
+}
+
+#[total]
+pub fn command(verb: &str, arg: &str) -> Action
+    ensures parsed { result ≡ specs.command verb.now arg.now }
+{
+    if verb.cmp("/model").is_eq() & arg.is_empty() { Action::Pick }
+    else if verb.cmp("/settings").is_eq() & arg.is_empty() { Action::Settings }
+    else if verb.cmp("/reload").is_eq() & arg.is_empty() { Action::Reload }
+    else if verb.cmp("/effort").is_eq() & level(arg) { Action::Effort }
+    else if verb.cmp("/tier").is_eq() & tier(arg, false) { Action::Tier }
+    else { Action::Ignore }
+}
+
+#[total]
+pub fn open(action: Action) -> Picker
+    ensures screen { result.view ≡ specs.destination types.Closed action }
+    ensures fresh { (result.query ≡ []) × (result.cursor ≡ 0) }
+{
+    Picker { view: destination(View::Closed, action), query: String::new(), cursor: 0 }
+}
+
+/// Filter the catalog's provider/id and display name, or a settings row label.
+#[total]
+pub fn visible(label: &str, query: &str) -> bool
+    ensures found { specs.Search label.now query.now result }
+{
+    let text = label.to_ascii_lowercase();
+    let pattern = query.to_ascii_lowercase();
+    text.as_str().contains(pattern.as_str())
+}
+
+#[total]
+pub fn header(view: View) -> &'static str
+    ensures title { result.now ≡ specs.header view }
+{
+    match view {
+        View::Models => "Search models",
+        View::General | View::Editor => "Type to search",
+        View::Closed => "",
+    }
+}
+
+#[total]
+pub fn label(view: View) -> &'static str
+    ensures text { result.now ≡ specs.label view }
+{
+    match view {
+        View::General => "Quiet startup",
+        View::Editor => "Emoji shortcodes",
+        _ => "",
+    }
+}
+
+#[total]
+pub fn row(selected: bool, name: &str, value: &str) -> String
+    ensures rendered { result ≡ specs.row selected name.now value.now }
+{
+    let mut out = String::new();
+    out.push_str(if selected { "> " } else { "  " });
+    out.push_str(name);
+    if !value.is_empty() {
+        out.push_str("  ");
+        out.push_str(value);
+    }
+    out
+}
+
+#[total]
+fn confirm(view: View, valid: bool) -> Action
+    ensures commit { result ≡ specs.confirm view valid }
+    ensures empty { valid ≡ false → result ≡ types.Ignore }
+{
+    if !valid { return Action::Ignore; }
+    match view {
+        View::Models => Action::Select,
+        View::General => Action::Quiet,
+        View::Editor => Action::Emoji,
+        View::Closed => Action::Ignore,
+    }
+}
+
+/// The input decoder maps Up and Down to their Ctrl+P and Ctrl+N equivalents.
+#[total]
+fn event(view: View, code: u32, searching: bool, valid: bool) -> Action
+    ensures key { result ≡ specs.event view code searching valid }
+{
+    let settings = match view {
+        View::Closed => return Action::Ignore,
+        View::Models => false,
+        _ => true,
+    };
+    if code == 27 {
+        if settings & searching { Action::Clear } else { Action::Close }
+    } else if (code == 13) | (code == 10) { confirm(view, valid) }
+    else if (code == 127) | (code == 8) { Action::Erase }
+    else if code == 16 { Action::Previous }
+    else if code == 14 { Action::Next }
+    else if settings & !searching & (code == 49) { Action::Settings }
+    else if settings & !searching & (code == 52) { Action::ToEditor }
+    else if code >= 32 { Action::Insert }
+    else { Action::Ignore }
+}
+
+#[total]
+fn destination(view: View, action: Action) -> View
+    ensures screen { result ≡ specs.destination view action }
+{
+    match action {
+        Action::Pick => View::Models,
+        Action::Settings => View::General,
+        Action::ToEditor => View::Editor,
+        Action::Close | Action::Select => View::Closed,
+        _ => view,
+    }
+}
+
+#[total]
+fn move_cursor(cursor: usize, count: usize, action: Action) -> usize
+    ensures index { result ≡ specs.position cursor count action }
+    ensures empty { count ≡ 0 → result ≡ 0 }
+    ensures bounded { 0 < count → result < count }
+{
+    if cursor >= count { return 0; }
+    match action {
+        Action::Next => if cursor + 1 == count { 0 } else { cursor + 1 },
+        Action::Previous => if cursor == 0 { count - 1 } else { cursor - 1 },
+        Action::Ignore | Action::Quiet | Action::Emoji => cursor,
+        _ => 0,
+    }
+}
+
+#[total]
+fn edit(query: &mut String, action: Action, ch: char)
+    ensures text { specs.Edit action ch query.old query.new }
+{
+    match action {
+        Action::Insert => query.push(ch),
+        Action::Erase => { query.pop(); }
+        Action::Clear | Action::Close | Action::Select | Action::Settings | Action::ToEditor => query.clear(),
+        _ => {}
+    }
+}
+
+/// Count the visible rows before this event. Select refers to the previous cursor.
+#[total]
+pub fn step(state: &mut Picker, ch: char, count: usize) -> Action
+    ensures action { result ≡ specs.event state.old.view ch (not (eqb (length state.old.query) 0)) (ltb state.old.cursor count) }
+    ensures screen { state.new.view ≡ specs.destination state.old.view result }
+    ensures filter { specs.Edit result ch state.old.query state.new.query }
+    ensures cursor { state.new.cursor ≡ specs.position state.old.cursor count result }
+{
+    let action = event(state.view, ch as u32, !state.query.is_empty(), state.cursor < count);
+    edit(&mut state.query, action, ch);
+    state.view = destination(state.view, action);
+    state.cursor = move_cursor(state.cursor, count, action);
+    action
+}
+
+/// The model ID is opaque, including any slash. Only change provider on a switch.
+#[total]
+pub fn selection<'a>(previous: &str, provider: &'a str, model: &'a str) -> (&'a str, Option<&'a str>)
+    ensures id { result.0.now ≡ model.now }
+    ensures provider_change { (elim result.1 [ None ↦ None | Some p ↦ Some p.now ]) ≡ specs.provider_change previous.now provider.now }
+{
+    (model, if previous.cmp(provider).is_eq() { None } else { Some(provider) })
+}
+
+/// A primary project file shadows the legacy file as a whole, even for a missing key.
+#[total]
+pub fn effective(user: Option<bool>, legacy: Option<bool>, primary_exists: bool,
+    primary: Option<bool>, fallback: bool) -> bool
+    ensures value { result ≡ specs.effective user legacy primary_exists primary fallback }
+    ensures project { (v : Bool) → primary_exists ≡ true → primary ≡ Some v → result ≡ v }
+    ensures restored { (v : Bool) → primary_exists ≡ false → legacy ≡ None → user ≡ Some v → result ≡ v }
+{
+    let project = if primary_exists { primary } else { legacy };
+    match project {
+        Some(v) => v,
+        None => match user { Some(v) => v, None => fallback },
+    }
+}
+
+#[total]
+fn quoted(value: &str) -> String
+    ensures token { result ≡ [ 34 ] ++ value.now ++ [ 34 ] }
+{
+    let mut out = String::new();
+    out.push_str("\"");
+    out.push_str(value);
+    out.push_str("\"");
+    out
+}
+
+/// One user key and a JSON token for Store::set. An empty key means no write.
+/// Validate at this boundary too, so a fabricated action cannot inject a value.
+#[total]
+pub fn change(action: Action, arg: &str, shown: bool) -> (&'static str, String)
+    ensures target { result.0.now ≡ specs.target action arg.now }
+    ensures token { result.1 ≡ specs.token action arg.now shown }
+{
+    match action {
+        Action::Effort if level(arg) => ("defaultThinkingLevel", quoted(arg)),
+        Action::Tier if tier(arg, false) => ("defaultServiceTier", quoted(arg)),
+        Action::Quiet => ("quietStartup", if shown { "false" } else { "true" }.to_owned()),
+        Action::Emoji => ("emojiShortcodes", if shown { "false" } else { "true" }.to_owned()),
+        _ => ("", String::new()),
+    }
+}
+
+/// Project the patch onto a single raw user member. A sibling may be an arbitrary subtree.
+#[total]
+pub fn writeback<'a>(member: &str, old: &'a str, target: &str, token: &'a str) -> &'a str
+    ensures exact { result.now ≡ specs.patch member.now old.now target.now token.now }
+    ensures sibling { member.now ≢ target.now → result.now ≡ old.now }
+    ensures rejected { target.now ≡ [] → result.now ≡ old.now }
+{
+    if !target.is_empty() & member.cmp(target).is_eq() { token } else { old }
+}
+
+#[total]
+pub fn tier_capable(provider: &str) -> bool
+    ensures providers { result ≡ specs.capable provider.now }
+{
+    provider.cmp("openrouter").is_eq() | provider.cmp("openai").is_eq()
+        | provider.cmp("openai-codex").is_eq()
+}
+
+#[total]
+fn thinking(reasoning: bool, effort: &str) -> bool
+    ensures enabled { result ≡ specs.thinking reasoning effort.now }
+    ensures incapable { reasoning ≡ false → result ≡ false }
+{
+    reasoning & level(effort) & !effort.cmp("off").is_eq()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reasoning<'a> { pub effort: &'a str }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Request<'a> {
+    pub model: &'a str,
+    pub reasoning_effort: Option<&'a str>,
+    pub reasoning: Option<Reasoning<'a>>,
+    pub service_tier: Option<&'a str>,
+}
+
+/// Use the same projection after decoding saved defaults and after a live change.
+#[total]
+pub fn project<'a>(provider: &str, model: &'a str, reasoning: bool, effort: &'a str,
+    service: &'a str, responses: bool) -> Request<'a>
+    ensures id { result.model.now ≡ model.now }
+    ensures flat { (elim result.reasoning_effort [ None ↦ None | Some e ↦ Some e.now ]) ≡ specs.effort_field reasoning effort.now (not responses) }
+    ensures nested { (elim result.reasoning [ None ↦ None | Some r ↦ Some r.effort.now ]) ≡ specs.effort_field reasoning effort.now responses }
+    ensures service_tier { (elim result.service_tier [ None ↦ None | Some t ↦ Some t.now ]) ≡ specs.service provider.now service.now }
+{
+    let enabled = thinking(reasoning, effort);
+    let chosen = if tier(service, true) { service } else { "default" };
+    Request {
+        model,
+        reasoning_effort: if enabled & !responses { Some(effort) } else { None },
+        reasoning: if enabled & responses { Some(Reasoning { effort }) } else { None },
+        service_tier: if tier_capable(provider) { Some(chosen) } else { None },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppAction { Continue, Interrupt, Exit }
+
+#[total]
+pub fn reload_status(ok: bool) -> &'static str
+    ensures status { result.now ≡ specs.status ok }
+{
+    if ok { "Reloaded keybindings" } else { "Kept previous keybindings" }
+}
+
+/// Match a terminal control byte against the complete replacement list from Bindings::keys.
+#[total]
+fn bound(keys: &[String], chord: &str) -> bool
+    ensures member { result ≡ specs.bound keys.now chord.now }
+{
+    for key in keys {
+        if key.as_str().cmp(chord).is_eq() { return true; }
+    }
+    false
+}
+
+#[total]
+fn dispatch(exit: bool, clear: bool, repeated: bool, defaults: bool) -> AppAction
+    ensures action { result ≡ specs.dispatch exit clear repeated defaults }
+    ensures rebound { defaults ≡ false → exit ≡ false → result ≢ types.Exit }
+    ensures direct { exit ≡ true → result ≡ types.Exit }
+{
+    if exit | (defaults & clear & repeated) { AppAction::Exit }
+    else if clear { AppAction::Interrupt }
+    else { AppAction::Continue }
+}
+
+/// Call on an empty prompt. A new app.exit list also disarms double-clear to quit.
+/// The decoder supplies consecutive clear presses only, resetting on reload or ordinary input.
+#[total]
+pub fn resolve(byte: u8, exits: &[String], clears: &[String], repeated: bool) -> AppAction
+    ensures key { result ≡ specs.resolve byte exits.now clears.now repeated }
+{
+    if (byte < 1) | (byte > 26) { return AppAction::Continue; }
+    let mut chord = "ctrl+".to_owned();
+    chord.push((byte + 96) as char);
+    let defaults = (exits.len() == 1) & bound(exits, "ctrl+d");
+    dispatch(bound(exits, chord.as_str()), bound(clears, chord.as_str()), repeated, defaults)
+}
+
+#[cfg(test)]
+mod tests;
