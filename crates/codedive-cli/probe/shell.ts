@@ -13,7 +13,7 @@ const home = join(root, "state"), cwd = join(root, "project"), termFile = join(c
 const model = "fake", marker = "synthetic-shell-provider-fixture", faults: unknown[] = [];
 const env = { HOME: root, CODEDIVE_HOME: home, TMPDIR: root, PATH: "/usr/bin:/bin", LC_ALL: "C.UTF-8",
   PI_OFFLINE: "1", OPENAI_API_KEY: marker, TERM: "xterm", VIRTUAL_ENV: "/venv-check",
-  SSH_AUTH_SOCK: "/hidden", CARGO_HOME: "/must-hide-" + marker };
+  SSH_AUTH_SOCK: "/hidden", CARGO_HOME: "/must-hide-" + marker, HTTPS_PROXY: "http://must-hide.invalid:1" };
 type Frame = { type: string; seq?: number; turn?: number; id?: string; pid?: number; name?: string; text?: string;
   isError?: boolean; error?: string | null; saved?: boolean; state?: string; completedSeq?: number; lastError?: string | null };
 
@@ -204,7 +204,7 @@ try {
   const guards = await invoke("noninteractive isolated session", "bash", {
     command: 'read -r _ _ _ _ grp sid _ < /proc/$$/stat; test "$grp" = "$$" && test "$sid" = "$$" || exit 44; ' +
       'printf "%s|%s|%s|%s|%s|%s|%s" "$TERM" "$GIT_TERMINAL_PROMPT" "$SSH_ASKPASS_REQUIRE" ' +
-      '"$NO_COLOR" "$VIRTUAL_ENV" "${CARGO_HOME+x}" "${SSH_AUTH_SOCK+x}"',
+      '"$NO_COLOR" "$VIRTUAL_ENV" "${CARGO_HOME+x}" "${SSH_AUTH_SOCK+x}${HTTPS_PROXY+x}"',
   });
   assert.equal(guards.exit_code, 0);
   assert.equal(guards.output, "dumb|0|never|1|/venv-check||");
