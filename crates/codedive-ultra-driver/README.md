@@ -97,6 +97,44 @@ NUL prefix that file paths cannot supply. Receipts and clock samples suffice
 for replay. A replay never calls the host. The three protocol prompts use
 1,273 UTF-8 bytes combined with verification enabled.
 
+## Committed inputs and local ranges
+
+Agent and Reduce messages keep the original task or subtask followed by
+one JSON object per `[input N]` label, including the planner's context.
+The ledger retains the original value. Each committed value has a
+`view` with its numeric `source`, lowercase `sha256` and `bytes` over the exact
+UTF-8 ledger value. The digest covers the value before message escaping.
+Predictions have no digest. Ordinary values appear under `text`, even if
+the contents look like a check. Only a host observation can supply
+`command`, `exit_status`, `timed_out`, `stdout`, `stderr` and the two stream capture
+flags at the top level.
+
+When `view.view_truncated` is true, each shortened field keeps its head
+and a separate `<field>_tail` when space permits. `view.omitted.<field>`
+gives `start_byte`, exclusive `end_byte` and `bytes` in the **original ledger
+value**, including any JSON escapes in an observation. A fully omitted
+field has an empty head and no tail. Capture flags never change to signal
+view loss. The driver counts all labels and escapes against the 32,768
+Reduce input bytes or the 12,000-byte Agent body. If a complete record
+cannot fit, it sends no partial request.
+
+A non-speculative Agent can request a range of a direct input before
+Reduce. Return a plan containing a child like the following, copying the
+source and digest from the input. A later sibling can depend on its index.
+
+```json
+{"kind":"range","source":1,"sha256":"<64 lowercase hex digits>","start_byte":0,"end_byte":256}
+```
+
+The five fields are required. Both endpoints must be UTF-8 boundaries
+and the slice must contain 1–8,192 bytes. The result is the exact slice
+as text. This local `ReadTool` leaf has only the requesting Agent as parent,
+reserves 5,000 ms with zero tokens and cost, and consumes a normal DAG
+slot and node. Wrong pins, missing grants and invalid ranges cancel the
+turn. No check, file read or provider call runs to reconstruct a value.
+The host calls `run_with_verification` as before. Range reads require no
+extra callback, session path or persistent handle.
+
 ## Admission and settlement
 
 | Call | Affinity | Maximum output tokens |
