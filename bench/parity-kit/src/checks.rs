@@ -942,14 +942,45 @@ fn mail_observed(log: &[Request], notice: &str) -> bool {
     observed("deliveryStatus", "TASK31", "tool") && observed(notice, "ask31", "user")
 }
 
+// The provider records a route only for POST. It can still match a
+// scripted rule against another method's body.
+const MAIL_ROUTE: &str = "/v1/chat/completions";
+
 fn check_mail_wake(receipt: &Request, wake: &Request, screen: Instant) -> Result<(), String> {
+    if receipt.route != MAIL_ROUTE || wake.route != MAIL_ROUTE {
+        return Err("expected chat completion POSTs for both receipt and wake".into());
+    }
     if receipt.ended.is_some_and(|(end, _)| end <= screen) {
         return Err("child receipt stream ended before the parent wake appeared".into());
     }
-    if wake.rule.as_deref() == Some("inbox") && wake.tail.contains("PING31") {
+    // Rule matching omits system and developer messages. The model sees them.
+    if wake.rule.as_deref() == Some("inbox") && wake.body["messages"].to_string().contains("PING31") {
         return Err("pull notification included the unread message".into());
     }
     Ok(())
+}
+
+// Only the result of the read issued after resume can establish that the
+// letter survived. A new user notification may share the very same POST.
+fn mail_read(log: &[Request], reply: &Request) -> Result<String, String> {
+    let index = log.iter().position(|r| r.rule.as_deref() == Some("later31"))
+        .ok_or("missing resumed inbox read")?;
+    if log[index].route != MAIL_ROUTE || reply.route != MAIL_ROUTE {
+        return Err("expected chat completion POSTs for the resumed read".into());
+    }
+    let call = format!("call-{index}-0");
+    let mut results = messages(reply).iter().filter(|m| m["role"] == "tool" && m["tool_call_id"] == call);
+    let text = text_of(results.next().ok_or("missing inbox tool result")?);
+    if results.next().is_some() { return Err("duplicate inbox tool result".into()); }
+    Ok(text)
+}
+
+fn has_unread_letter(text: &str) -> bool {
+    // The fixture sends one letter. Prime includes a sender heading and
+    // Codedive may append a variable restoration report on a separate line.
+    let item = text.lines().next().and_then(|s| s.strip_prefix("UNREAD ['"))
+        .and_then(|s| s.strip_suffix("']"));
+    matches!(item, Some("PING31" | r"[agent-message from child:kid31]\n\nPING31"))
 }
 
 fn mail_parent(data: &str) -> bool {
@@ -998,8 +1029,10 @@ fn row31() -> Seen {
     let [file] = files.as_slice() else { return Err("expected exactly one saved parent conversation".into()) };
     let mut chat = trial.product.resume(&file.to_string_lossy())?;
     chat.see(30.0, "woken31")?;
-    let unread = trial.cell(&mut chat, "later31", "print('UNREAD', [m.text for m in await rlm.inbox.read()])")?;
-    Ok((unread.contains("PING31"), format!("The idle parent woke while the child was still working. Parent wake POST minus child receipt POST was {delay} ms. A message that was not read before a restart was there after it: {}", unread.contains("PING31")),
+    let reply = trial.cell_with(&mut chat, "later31", "print('UNREAD', [m.text for m in await rlm.inbox.read()])", json!({}))?;
+    let unread = mail_read(&trial.provider.log(), &reply)?;
+    let found = has_unread_letter(&unread);
+    Ok((found, format!("The idle parent woke while the child was still working. Parent wake POST minus child receipt POST was {delay} ms. A message that was not read before a restart was there after it: {found}"),
         json!({"wake_ms": delay, "wake_reference": "parent_post_minus_child_receipt_post", "text": short(&woken.tail), "short_notice": short_notice.tail, "after_restart": unread})))
 }
 
@@ -1100,16 +1133,65 @@ mod tests {
     #[test]
     fn wake_requires_a_live_sender_and_pull_hides_the_message() {
         let mut receipt = response("deliveryStatus");
+        receipt.route = MAIL_ROUTE.into();
         let screen = receipt.at + Duration::from_secs(1);
         let mut wake = response("inbox");
+        wake.route = MAIL_ROUTE.into();
+        wake.body = json!({"messages":[{"role":"user","content":"New mail in your inbox"}]});
         receipt.ended = Some((receipt.at, true));
         assert!(check_mail_wake(&receipt, &wake, screen).is_err());
         receipt.ended = Some((screen + Duration::from_secs(1), true));
         assert!(check_mail_wake(&receipt, &wake, screen).is_ok());
         receipt.ended = None;
-        wake.tail = "New mail in your inbox: PING31".into();
+        wake.body["messages"][0]["content"] = json!("New mail in your inbox: PING31");
         assert!(check_mail_wake(&receipt, &wake, screen).is_err());
-        assert!(check_mail_wake(&receipt, &response("PING31"), screen).is_ok());
+        wake.rule = Some("PING31".into());
+        assert!(check_mail_wake(&receipt, &wake, screen).is_ok());
+        wake.rule = Some("inbox".into());
+        wake.body = json!({"messages":[{"role":"developer","content":"Unread letter: PING31"},
+            {"role":"user","content":"New mail in your inbox"}]});
+        assert!(check_mail_wake(&receipt, &wake, screen).is_err());
+    }
+
+    #[test]
+    fn both_mail_requests_must_be_chat_posts() {
+        let mut receipt = response("deliveryStatus");
+        receipt.ended = None;
+        let mut wake = response("inbox");
+        let screen = Instant::now();
+        for (child, parent) in [("", MAIL_ROUTE), (MAIL_ROUTE, ""), ("/other", MAIL_ROUTE), (MAIL_ROUTE, "/other")] {
+            receipt.route = child.into();
+            wake.route = parent.into();
+            assert!(check_mail_wake(&receipt, &wake, screen).is_err());
+        }
+    }
+
+    #[test]
+    fn unread_letter_belongs_to_the_resumed_inbox_call() {
+        let mut read = response("later31");
+        read.route = MAIL_ROUTE.into();
+        let log = [response("ask31"), read];
+        let mut reply = response("");
+        reply.route = MAIL_ROUTE.into();
+        reply.body = json!({"messages":[
+            {"role":"tool","tool_call_id":"call-1-0","content":"UNREAD []"},
+            {"role":"user","content":"Message from child: PING31"}]});
+        let saved = |r: &Request| has_unread_letter(&mail_read(&log, r).unwrap());
+        assert!(!saved(&reply));
+        for wrong in ["UNREAD ['PING310']", "UNREAD []\nPING31", "UNREAD ['not PING31']"] {
+            reply.body["messages"][0]["content"] = json!(wrong);
+            assert!(!saved(&reply));
+        }
+        for right in ["UNREAD ['PING31']\n\nRestored 0 Python variables.", r"UNREAD ['[agent-message from child:kid31]\n\nPING31']"] {
+            reply.body["messages"][0]["content"] = json!(right);
+            assert!(saved(&reply));
+        }
+        reply.body["messages"][0]["tool_call_id"] = json!("call-0-0");
+        assert!(mail_read(&log, &reply).is_err());
+        reply.body["messages"][0]["tool_call_id"] = json!("call-1-0");
+        let duplicate = reply.body["messages"][0].clone();
+        reply.body["messages"].as_array_mut().unwrap().push(duplicate);
+        assert!(mail_read(&log, &reply).is_err());
     }
 
     #[test]
