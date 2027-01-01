@@ -23,6 +23,15 @@ pub enum Decision {
     Reply(String),
 }
 
+// If even a short refusal cannot echo the key, reject the frame without inventing a different id.
+fn refusal(id: Option<&str>, name: &str, msg: &str, reason: Option<Failure<'_>>) -> Decision {
+    let line = reject(id, name, msg, reason)
+        .or_else(|| reject(id, name, "Reply exceeds frame limit", None))
+        .unwrap_or_else(|| String::from(concat!("{\"type\":\"response\",\"command\":\"unknown\",",
+            "\"success\":false,\"error\":\"Correlation exceeds frame limit\"}\n")));
+    Decision::Reply(line)
+}
+
 /// Retain exact request bytes (including extension fields and outer id)
 /// until the action is settled. No reference into a temporary JSON tree.
 pub struct Request {
@@ -202,14 +211,14 @@ impl Bridge {
 
     pub fn receive(&mut self, line: &[u8], endpoint: &Endpoint<'_>) -> Decision {
         let Some(doc) = record(line) else {
-            return Decision::Reply(reject(None, "unknown", "Invalid daemon frame", Some(Failure::Other("InvalidFrame"))));
+            return refusal(None, "unknown", "Invalid daemon frame", Some(Failure::Other("InvalidFrame")));
         };
         let outer = doc.root();
         let wrapped = text(outer, "type").as_deref() == Some("command");
         let id = text(outer, "id");
         let payload = if wrapped { outer.get("command") } else { Some(outer) };
         let name = payload.and_then(|v| text(v, "type")).unwrap_or_else(|| String::from("unknown"));
-        let fail = |msg: &str, reason: Failure<'_>| Decision::Reply(reject(id.as_deref(), &name, msg, Some(reason)));
+        let fail = |msg: &str, reason: Failure<'_>| refusal(id.as_deref(), &name, msg, Some(reason));
         if !protocol(outer, wrapped) {
             return fail("UnsupportedProtocolVersion", Failure::Other("UnsupportedProtocolVersion"));
         }
@@ -243,24 +252,31 @@ impl Bridge {
         }
         if kind == Command::AckResult {
             if id.as_ref().is_some_and(|k| self.entries.iter().any(|r| &r.id == k)) { return bad(); }
+            let Some(line) = success(id.as_deref(), &name, None) else { return bad(); };
             let ack = text(v, "commandId").unwrap_or_default();
             self.entries.retain(|row| row.id != ack || row.reply.is_none());
-            return Decision::Reply(success(id.as_deref(), &name, None));
+            return Decision::Reply(line);
         }
         if let Some(key) = &id {
             let row = self.entries.iter().find(|row| row.id == *key);
             let same = row.is_some_and(|r| correlated(&r.id, key, &r.input, doc.raw()));
             let cached = row.and_then(|r| r.reply.as_ref());
-            match admission(row.is_some(), same, cached.is_some(), self.entries.len() < 128) {
+            let state = admission(row.is_some(), same, cached.is_some(), self.entries.len() < 128);
+            match state {
                 Admission::Conflict => return fail("Request id reused", Failure::Other("ConflictingRequest")),
-                Admission::PendingReply => return fail("Command result uncertain",
-                    Failure::Uncertain { client: &self.client, command: key }),
+                Admission::Start | Admission::PendingReply => {
+                    // The pending reply repeats the escaped id and also includes the client.
+                    let reason = Failure::Uncertain { client: &self.client, command: key };
+                    let Some(line) = reject(Some(key), &name, "Command result uncertain", Some(reason)) else {
+                        return fail("Correlation exceeds frame limit", Failure::Other("InvalidFrame"));
+                    };
+                    if state == Admission::PendingReply { return Decision::Reply(line); }
+                }
                 Admission::Replay => {
                     if let Some(s) = cached { return Decision::Reply(s.clone()); }
                     return bad();
                 }
                 Admission::Full => return fail("Too many outstanding commands", Failure::Overloaded),
-                Admission::Start => {}
             }
         }
         let installed = endpoint.handlers.contains(&kind);
@@ -272,7 +288,8 @@ impl Bridge {
                 Command::AbortSideQuestion if text(v, "sideQuestionId").is_none_or(|s| s.is_empty()) => {
                     // Empty ids can never name a run in Prime.
                     let Ok(data) = Document::parse(r#"{"aborted":false}"#) else { return bad(); };
-                    return Decision::Reply(success(id.as_deref(), &name, Some(data.root())));
+                    let Some(line) = success(id.as_deref(), &name, Some(data.root())) else { return bad(); };
+                    return Decision::Reply(line);
                 }
                 Command::MutateQueuedMessage if !matches!(text(v, "lane").as_deref(), Some("steering" | "followUp")) =>
                     "mutate_queued_message requires lane \"steering\" or \"followUp\"",
@@ -281,7 +298,7 @@ impl Bridge {
                 Command::WorkerIdlePassivation => "Worker authentication failed",
                 _ => return fail("Capability unavailable", Failure::Other("UnsupportedCapability")),
             };
-            return Decision::Reply(reject(id.as_deref(), &name, msg, None));
+            return refusal(id.as_deref(), &name, msg, None);
         };
         let Some(action) = action else { return bad(); };
         if let Some(key) = &id {
@@ -292,11 +309,11 @@ impl Bridge {
 
     /// Consuming the request prevents a second completion. Cache before
     /// handing bytes to the socket writer, including on an effect failure.
-    fn settle(&mut self, req: Request, line: String) -> Option<String> {
+    fn settle(&mut self, req: Request, line: Option<String>) -> Option<String> {
         if req.client != self.client { return None; }
-        let line = if read_event(line.as_bytes()).is_some() { line } else {
+        let line = line.or_else(|| {
             reject(req.id(), req.name(), "Invalid handler result", Some(Failure::Other("InvalidResult")))
-        };
+        })?;
         if let Some(id) = req.id() {
             let entry = self.entries.iter_mut().find(|r| correlated(&r.id, id, &r.input, req.wire()) && r.reply.is_none())?;
             entry.reply = Some(line.clone());
@@ -332,7 +349,7 @@ impl Bridge {
             _ => false,
         };
         if !ok { return self.finish(req, Err(("Unexpected completion", Failure::Other("InvalidResult")))); }
-        self.settle(req, line)
+        self.settle(req, Some(line))
     }
 
     /// Translate a door/Chat reply. A native error never becomes success.
