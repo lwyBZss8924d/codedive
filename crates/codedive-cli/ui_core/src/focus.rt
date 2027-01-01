@@ -1,0 +1,278 @@
+//! Resolve one decoded key at a time. The editor still owns its selection,
+//! undo stack and paste buffer. Only the outermost active surface sees a key.
+
+use codedive_tui::keys::Action;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input { Hold, Front, FindInterrupt }
+
+/// While submitting, only Stop and Interrupt can bypass the pending request.
+/// Enter at the front of a waiting picker takes precedence over that exception.
+#[total]
+pub fn next_key(switching: bool, selecting: bool, quit: bool, picker: bool,
+                waiting: bool, enter: bool, pending: bool) -> Input
+    ensures blocked { (result ≡ types.Hold) ↔ ((switching ≡ true) ⊎ (selecting ≡ true) ⊎ (quit ≡ true) ⊎ ((picker ≡ true) × (waiting ≡ true) × (enter ≡ true))) }
+    ensures bypass { result ≢ types.Hold → pending ≡ true → result ≡ types.FindInterrupt }
+    ensures order { result ≢ types.Hold → pending ≡ false → result ≡ types.Front }
+{
+    if switching | selecting | quit | (picker & waiting & enter) { Input::Hold }
+    else if pending { Input::FindInterrupt }
+    else { Input::Front }
+}
+
+/// Predicate for the pending request's position search.
+#[total]
+pub fn interrupt(key: &Action) -> bool
+    ensures priority { result ≡ specs.interrupt key.now }
+{
+    matches!(key, Action::Stop | Action::Interrupt)
+}
+
+/// Retain edits on link loss, never a buffered command for a future worker.
+#[total]
+pub fn retain_key(key: &Action) -> bool
+    ensures retained { result ≡ specs.retain key.now }
+{
+    !matches!(key, Action::Enter | Action::FollowUp | Action::Retry |
+        Action::QueuePrev | Action::QueueNext | Action::QueueMove(_) |
+        Action::Stop | Action::Interrupt | Action::Quit)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerKey { ClosePicker, CloseAndExit, LeavePicker, Pick, Navigate, Search }
+
+#[total]
+pub fn picker_key(key: &Action, initial: bool, reading: bool) -> PickerKey
+    ensures picker { result ≡ specs.picker key.now initial reading }
+{
+    match key {
+        Action::Stop | Action::Interrupt => {
+            if initial & !reading { PickerKey::CloseAndExit } else { PickerKey::ClosePicker }
+        }
+        Action::Quit => PickerKey::LeavePicker,
+        Action::Enter => PickerKey::Pick,
+        Action::Up | Action::Down | Action::PageUp | Action::PageDown => PickerKey::Navigate,
+        _ => PickerKey::Search,
+    }
+}
+
+/// Do not replace the focused hit during a paste. Navigation, painting and
+/// selection call this before consulting the last filtered table.
+#[total]
+pub fn filter_due(changed: bool, waiting: bool, opened: bool) -> bool
+    ensures filter { (result ≡ true) ↔ ((changed ≡ true) × (waiting ≡ false) × (opened ≡ true)) }
+{
+    changed & !waiting & opened
+}
+
+#[total]
+pub fn picker_timeout_ms(opened: bool, pending: bool) -> u64
+    ensures scanning { (result ≡ 3) ↔ ((opened ≡ true) × (pending ≡ true)) }
+    ensures ordinary { result ≢ 3 → result ≡ 80 }
+{
+    if opened & pending { 3 } else { 80 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan { NoScan, StartScan, PollScan }
+
+/// The due time delays a new scan only. A reply already in flight is polled.
+#[total]
+pub fn scan(opened: bool, pending: bool, before_due: bool) -> Scan
+    ensures closed { opened ≡ false → result ≡ types.NoScan }
+    ensures poll { opened ≡ true → pending ≡ true → result ≡ types.PollScan }
+    ensures delay { opened ≡ true → pending ≡ false → before_due ≡ true → result ≡ types.NoScan }
+    ensures request { opened ≡ true → pending ≡ false → before_due ≡ false → result ≡ types.StartScan }
+{
+    if !opened { Scan::NoScan }
+    else if pending { Scan::PollScan }
+    else if before_due { Scan::NoScan }
+    else { Scan::StartScan }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection { CloseList, JoinWorker, ReadSaved }
+
+#[total]
+pub fn pick(live: bool, same_id: bool, same_pid: bool) -> Selection
+    ensures preview { live ≡ false → result ≡ types.ReadSaved }
+    ensures current { live ≡ true → same_id ≡ true → same_pid ≡ true → result ≡ types.CloseList }
+    ensures other { live ≡ true → ((same_id ≡ false) ⊎ (same_pid ≡ false)) → result ≡ types.JoinWorker }
+{
+    if !live { Selection::ReadSaved }
+    else if same_id & same_pid { Selection::CloseList }
+    else { Selection::JoinWorker }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewKey {
+    OpenList, Older, Newer, QuitPreview, ReturnToList, ClosePreview, CheckSteering,
+    CheckFollowUp, EditPreview,
+}
+
+/// Run after file completion declined the key. A submission must still pass
+/// command parsing and the recovery-key check before sending a selection.
+#[total]
+pub fn preview_key(key: &Action, cursor: usize, empty: bool, initial: bool) -> PreviewKey
+    ensures preview { result ≡ specs.preview key.now cursor empty initial }
+{
+    match key {
+        Action::Left => if cursor == 0 { PreviewKey::OpenList } else { PreviewKey::EditPreview },
+        Action::PageUp => PreviewKey::Older,
+        Action::PageDown => PreviewKey::Newer,
+        Action::Quit => if empty { PreviewKey::QuitPreview } else { PreviewKey::EditPreview },
+        Action::Stop | Action::Interrupt => {
+            if initial { PreviewKey::ReturnToList } else { PreviewKey::ClosePreview }
+        }
+        Action::Enter => PreviewKey::CheckSteering,
+        Action::FollowUp => PreviewKey::CheckFollowUp,
+        _ => PreviewKey::EditPreview,
+    }
+}
+
+/// Validate identity before opening the replacement link. A plain live join
+/// has no submitted preview. It still needs the same session and socket.
+#[total]
+pub fn selected(same_id: bool, same_channel: bool, pinned: bool, same_pid: bool,
+                same_key: bool, submitting: bool, same_preview: bool, nonblank: bool) -> bool
+    ensures identity { (result ≡ true) ↔ ((same_id ≡ true) × (same_channel ≡ true) × ((pinned ≡ false) ⊎ (same_pid ≡ true)) × (same_key ≡ true) × ((submitting ≡ false) ⊎ ((same_preview ≡ true) × (nonblank ≡ true)))) }
+{
+    same_id & same_channel & (!pinned | same_pid) & same_key &
+        (!submitting | (same_preview & nonblank))
+}
+
+/// The submitting preview is removed before parking the current draft.
+/// This order matters when both editors share a recovery key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftSource { MissingPreview, UsePreview, UseCurrent, UseParked }
+
+#[total]
+pub fn select_draft(submitting: bool, preview: bool, nonempty: bool, same_key: bool) -> DraftSource
+    ensures missing { submitting ≡ true → preview ≡ false → result ≡ types.MissingPreview }
+    ensures submitted { submitting ≡ true → preview ≡ true → result ≡ types.UsePreview }
+    ensures current { submitting ≡ false → nonempty ≡ true → same_key ≡ true → result ≡ types.UseCurrent }
+    ensures other { submitting ≡ false → ((nonempty ≡ false) ⊎ (same_key ≡ false)) → result ≡ types.UseParked }
+{
+    if submitting {
+        if preview { DraftSource::UsePreview } else { DraftSource::MissingPreview }
+    } else if nonempty & same_key { DraftSource::UseCurrent }
+    else { DraftSource::UseParked }
+}
+
+#[total]
+pub fn restore_draft(buffered: usize, identified: bool) -> bool
+    ensures restore { (result ≡ true) ↔ ((buffered ≡ 0) × (identified ≡ true)) }
+{
+    (buffered == 0) & identified
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface { Picker, Preview, Panel, QueueEdit, Draft }
+
+#[total]
+pub fn focus(picker: bool, reading: bool, panel: bool, editing: bool) -> Surface
+    ensures surface { result ≡ cond picker types.Picker (cond reading types.Preview (cond panel types.Panel (cond editing types.QueueEdit types.Draft))) }
+{
+    if picker { Surface::Picker }
+    else if reading { Surface::Preview }
+    else if panel { Surface::Panel }
+    else if editing { Surface::QueueEdit }
+    else { Surface::Draft }
+}
+
+#[total]
+pub fn search_files(picker: bool, panel: bool, menu: bool, pending: bool) -> bool
+    ensures visible { (result ≡ true) ↔ ((picker ≡ false) × (panel ≡ false) × (menu ≡ false) × (pending ≡ false)) }
+{
+    !(picker | panel | menu | pending)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelKey { PageBack, PageForward, Dismiss, PassThrough }
+
+/// PassThrough closes the panel and processes the same key in the editor.
+#[total]
+pub fn panel_key(key: &Action) -> PanelKey
+    ensures panel { result ≡ specs.panel key.now }
+{
+    match key {
+        Action::Up | Action::PageUp => PanelKey::PageBack,
+        Action::Down | Action::PageDown => PanelKey::PageForward,
+        Action::Enter | Action::Stop | Action::Interrupt => PanelKey::Dismiss,
+        _ => PanelKey::PassThrough,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuKey { StepUp, StepDown, DismissMenu, Complete, CompleteAndSubmit, PassKey }
+
+/// Enter falls through to submission even if no completion was produced.
+#[total]
+pub fn menu_key(key: &Action, editing: bool, opened: bool, running: bool) -> MenuKey
+    ensures menu { result ≡ specs.menu key.now editing opened running }
+{
+    if editing | !opened { return MenuKey::PassKey; }
+    match key {
+        Action::Up => MenuKey::StepUp,
+        Action::Down => MenuKey::StepDown,
+        Action::Stop => if running { MenuKey::PassKey } else { MenuKey::DismissMenu },
+        Action::Tab => MenuKey::Complete,
+        Action::Enter => MenuKey::CompleteAndSubmit,
+        _ => MenuKey::PassKey,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftKey {
+    Exit, CancelEdit, AbortTurn, Ignore, ShowPicker, PreviousItem, NextItem,
+    MoveItem(i32), ScrollUp, ScrollDown, RetryPrompt, Steer, Follow, Edit,
+}
+
+/// Interrupt while running always targets the turn. Stop instead closes an
+/// active queue edit, leaving the original prompt cursor intact.
+#[total]
+pub fn draft_key(key: &Action, editing: bool, empty: bool, cursor: usize,
+                 running: bool, pending: bool) -> DraftKey
+    ensures draft { result ≡ specs.draft key.now editing empty cursor running pending }
+{
+    match key {
+        Action::Quit => if !editing & empty { DraftKey::Exit } else { DraftKey::Edit },
+        Action::Stop => if editing { DraftKey::CancelEdit } else { DraftKey::AbortTurn },
+        Action::Interrupt => {
+            if running { DraftKey::AbortTurn }
+            else if !pending & !editing & empty { DraftKey::Exit }
+            else { DraftKey::Ignore }
+        }
+        Action::Left => if !editing & (cursor == 0) { DraftKey::ShowPicker } else { DraftKey::Edit },
+        Action::QueuePrev => DraftKey::PreviousItem,
+        Action::QueueNext => DraftKey::NextItem,
+        Action::QueueMove(direction) => DraftKey::MoveItem(*direction),
+        Action::PageUp => DraftKey::ScrollUp,
+        Action::PageDown => DraftKey::ScrollDown,
+        Action::Retry => DraftKey::RetryPrompt,
+        Action::Enter => DraftKey::Steer,
+        Action::FollowUp => DraftKey::Follow,
+        _ => DraftKey::Edit,
+    }
+}
+
+/// Position is looked up by turn in the latest queue, so a stale edit is
+/// equivalent to no selection. None means that the current editor stays put.
+#[total]
+pub fn browse(count: usize, old: Option<usize>, up: bool) -> Option<usize>
+    ensures position { result ≡ specs.browse count old up }
+    ensures bounded { (index : ℕ) → result ≡ Some index → index < count }
+    ensures moved { (index : ℕ) → result ≡ Some index → old ≢ Some index }
+{
+    if count == 0 { return None; }
+    let edge = if up { count - 1 } else { 0 };
+    match old {
+        None => Some(edge),
+        Some(at) => {
+            if at >= count { return Some(edge); }
+            if up {
+                if at == 0 { None } else { Some(at - 1) }
+            } else if at == count - 1 { None } else { Some(at + 1) }
+        }
+    }
+}
