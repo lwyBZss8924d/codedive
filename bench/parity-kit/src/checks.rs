@@ -47,7 +47,7 @@ const ROWS: &[Row] = &[
     (27, "Start a child", "spawn returns before the child answers; the child is a session of its own with its own process", row27),
     (28, "Start many", "A repeated name creates no child; a valid list of 10 creates 10, returned in order", row28),
     (29, "Collect results", "No wait returns at once, wait-any returns with the first, a short wait ends without an error", row29),
-    (30, "Depth limit", "The third level is refused with an error that names the limit; a limit of 3 allows it", row30),
+    (30, "Depth limit", "Depth 2 and 3 stop at the configured bound, including after a full restart", row30),
     (31, "Message to the parent", "A child's message wakes the idle parent", row31),
     (32, "List, rename, delete children", "Rename a held child, reject a duplicate name, then delete it and its process", row32),
     (33, "Save and resume", "The old text is on screen by id and by path, and the next request has the full history", row33),
@@ -376,26 +376,131 @@ fn row29() -> Seen {
     Ok((good, format!("No wait took {now} s, wait-any {any} s with one child settled, and the 1.5 s wait {limited} s without an error"), json!({"result": result})))
 }
 
+// Only newly returned tool messages count. Older tool results can occur
+// in every subsequent request, including the first request after resume.
+fn depth_result(log: &[Request], marker: &str) -> Result<(usize, String), String> {
+    let requests: Vec<_> = log.iter().enumerate().filter(|(_, r)| r.tail.contains(marker)).collect();
+    let [(index, sent)] = requests.as_slice() else {
+        return Err(format!("{marker}: expected one request, got {}", requests.len()));
+    };
+    if sent.rule.as_deref() != Some(marker) || sent.route != CHAT_ROUTE || sent.sent.is_empty() || sent.failure_status.is_some() {
+        return Err(format!("{marker}: scripted call was not sent"));
+    }
+    let input = messages(sent);
+    let start = input.iter().rposition(|m| m["role"] == "assistant").map_or(0, |i| i + 1);
+    let task = format!("[task from parent]\n\n{marker}");
+    let users = input[start..].iter().filter(|m| m["role"] == "user").map(text_of);
+    if users.filter(|s| s == marker || *s == task).count() != 1 {
+        return Err(format!("{marker}: missing fresh task prompt"));
+    }
+    let call = format!("call-{index}-0");
+    let mut results = vec![];
+    for request in &log[index + 1..] {
+        let rows = messages(request);
+        let Some(at) = rows.iter().rposition(|m| m["role"] == "assistant") else { continue };
+        for message in &rows[at + 1..] {
+            if message["role"] == "tool" && message["tool_call_id"] == call {
+                if request.route != CHAT_ROUTE { return Err(format!("{marker}: wrong reply route")); }
+                let calls = rows[at]["tool_calls"].as_array().map_or(&[][..], Vec::as_slice);
+                if !matches!(calls, [one] if one["id"] == call && one["function"]["name"] == "python_repl") {
+                    return Err(format!("{marker}: reply without its Python call"));
+                }
+                results.push(text_of(message).trim().to_owned());
+            }
+        }
+    }
+    if results.len() != 1 { return Err(format!("{marker}: expected one tool result, got {}", results.len())); }
+    Ok((*index, results.remove(0)))
+}
+
+fn depth_chain(log: &[Request], phase: &str, limit: u32) -> Result<Vec<String>, String> {
+    let mut trace = vec![];
+    let mut first_possible = 0;
+    for level in 0..=limit {
+        let (index, result) = depth_result(log, &format!("{phase}-{level}"))?;
+        if index < first_possible { return Err(format!("{phase}: child preceded its parent")); }
+        first_possible = index + 1;
+        let attempt = level + 1;
+        let valid = if level < limit {
+            result == format!("MADE30 {attempt}")
+        } else {
+            let prefix = format!("REFUSED30 {attempt} ");
+            result == format!("{prefix}child depth exceeds rlmMaxDepth limit {limit}") ||
+                result == format!("{prefix}RLM recursion depth limit reached (RLM_DEPTH={limit}, RLM_MAX_DEPTH={limit})")
+        };
+        if !valid { return Err(format!("{phase} attempt {attempt}: unexpected result {}", short(&result))); }
+        trace.push(result);
+    }
+    if log.iter().any(|r| r.tail.contains(&format!("{phase}-{}", limit + 1))) {
+        return Err(format!("{phase}: refused child reached the provider"));
+    }
+    Ok(trace)
+}
+
+fn depth_history(rows: &[Value]) -> bool {
+    let mut expected = [("user", "first30-0"), ("assistant", "settled-first30"), ("user", "again30-0")].into_iter();
+    for row in rows {
+        let text = text_of(row);
+        if matches!(text.as_str(), "first30-0" | "settled-first30" | "again30-0")
+            && expected.next() != Some((row["role"].as_str().unwrap_or(""), text.as_str())) { return false; }
+    }
+    expected.next().is_none()
+}
+
 fn row30() -> Seen {
-    let chain = |name: &str, settings: Value| -> Result<String, String> {
+    fn chain(name: &str, settings: Value, limit: u32) -> Result<Value, String> {
         let trial = Trial::new(name, settings);
         let mut chat = trial.product.new_chat()?;
-        let spawn = |level: u32| cell(&format!("try:\n    h = await rlm.spawn('LEVEL30-{level}', name='level{level}')\n    print('MADE30', {level})\nexcept Exception as e: print('REFUSED30', {level}, e)"));
-        trial.provider.on("ask30", vec![spawn(1)]);
-        for level in 1..=3 {
-            trial.provider.on(&format!("LEVEL30-{level}"), vec![spawn(level + 1)]);
+        let run = |chat: &mut Term, phase: &str| -> Result<(), String> {
+            for level in 0..=limit {
+                let attempt = level + 1;
+                let code = format!("try:\n    h = await rlm.spawn('{phase}-{attempt}', name='child{attempt}-{phase}')\n    print('MADE30', {attempt})\nexcept Exception as e: print('REFUSED30', {attempt}, e)");
+                trial.provider.on(&format!("{phase}-{level}"), vec![cell(&code)]);
+            }
+            let answer = format!("settled-{phase}");
+            trial.provider.on("MADE30 1", vec![say(&answer)]);
+            trial.submit(chat, &format!("{phase}-0"), ENTER)?;
+            chat.see(30.0, &answer)?;
+            until(60.0, || trial.provider.wait(0.1, |log| depth_result(log, &format!("{phase}-{limit}")).is_ok())
+                || crate::prime::interrupted(&chat.text()));
+            quit(chat)?;
+            if !trial.product.shutdown()?.status.success() || !until(5.0, || with_role(Role::Session).is_empty()) {
+                return Err(format!("{phase}: session workers did not shut down cleanly"));
+            }
+            depth_chain(&trial.provider.log(), phase, limit)?;
+            Ok(())
+        };
+        run(&mut chat, "first30")?;
+        let parent = || {
+            let files: Vec<_> = trial.product.session_files().into_iter().filter(|p| {
+                std::fs::read(p).ok().and_then(|bytes| journal(&bytes).ok()).is_some_and(|rows|
+                    count(&rows, "user", "first30-0") == 1 && count(&rows, "assistant", "settled-first30") == 1)
+            }).collect();
+            if files.len() != 1 { return Err("expected one saved depth probe parent".to_string()); }
+            files[0].canonicalize().map_err(|e| e.to_string())
+        };
+        let original = parent()?;
+        let cursor = trial.provider.log().len();
+        let mut resumed = trial.product.resume(original.to_str().ok_or("invalid path")?)?;
+        resumed.see(30.0, "settled-first30")?;
+        if trial.provider.log().len() != cursor { return Err("unexpected request on reopen".into()); }
+        run(&mut resumed, "again30")?;
+        let rows = journal(&std::fs::read(&original).map_err(|e| e.to_string())?)?;
+        if parent()? != original || count(&rows, "user", "again30-0") != 1 || count(&rows, "assistant", "settled-again30") != 1 {
+            return Err("depth check resumed a different parent".into());
         }
-        trial.submit(&mut chat, "ask30", ENTER)?;
-        until(60.0, || trial.provider.wait(0.1, |log| log.iter().any(|r| r.tail.contains("REFUSED30")))
-            || crate::prime::interrupted(&chat.text()));
         let log = trial.provider.log();
-        let lines = log.iter().flat_map(|request| request.tail.lines().filter(|line| line.contains("MADE30") || line.contains("REFUSED30")).map(String::from).collect::<Vec<_>>());
-        Ok(lines.collect::<Vec<_>>().join("; "))
-    };
-    let normal = chain("row30a", json!({}))?;
-    let raised = chain("row30b", json!({"rlmMaxDepth": 3}))?;
-    let good = normal.contains("MADE30 2") && normal.contains("REFUSED30 3") && raised.contains("MADE30 3") && raised.contains("REFUSED30 4");
-    Ok((good, format!("By default: {normal}. With a limit of 3: {raised}"), json!({"default": normal, "limit_3": raised})))
+        let resume = log.get(cursor).ok_or("missing resumed request")?;
+        if resume.rule.as_deref() != Some("again30-0") || !depth_history(messages(resume)) {
+            return Err("resumed request missing the original exchange".into());
+        }
+        Ok(json!({"limit":limit, "first":depth_chain(&log, "first30", limit)?,
+            "resumed":depth_chain(&log, "again30", limit)?}))
+    }
+    let normal = chain("row30a", json!({}), 2)?;
+    let raised = chain("row30b", json!({"rlmMaxDepth": 3}), 3)?;
+    Ok((true, "Both chains stopped at the configured bound before and after resume".into(),
+        json!({"default": normal, "limit_3": raised})))
 }
 
 fn row43() -> Seen {
@@ -944,10 +1049,10 @@ fn mail_observed(log: &[Request], notice: &str) -> bool {
 
 // The provider records a route only for POST. It can still match a
 // scripted rule against another method's body.
-const MAIL_ROUTE: &str = "/v1/chat/completions";
+const CHAT_ROUTE: &str = "/v1/chat/completions";
 
 fn check_mail_wake(receipt: &Request, wake: &Request, screen: Instant) -> Result<(), String> {
-    if receipt.route != MAIL_ROUTE || wake.route != MAIL_ROUTE {
+    if receipt.route != CHAT_ROUTE || wake.route != CHAT_ROUTE {
         return Err("expected chat completion POSTs for both receipt and wake".into());
     }
     if receipt.ended.is_some_and(|(end, _)| end <= screen) {
@@ -965,7 +1070,7 @@ fn check_mail_wake(receipt: &Request, wake: &Request, screen: Instant) -> Result
 fn mail_read(log: &[Request], reply: &Request) -> Result<String, String> {
     let index = log.iter().position(|r| r.rule.as_deref() == Some("later31"))
         .ok_or("missing resumed inbox read")?;
-    if log[index].route != MAIL_ROUTE || reply.route != MAIL_ROUTE {
+    if log[index].route != CHAT_ROUTE || reply.route != CHAT_ROUTE {
         return Err("expected chat completion POSTs for the resumed read".into());
     }
     let call = format!("call-{index}-0");
@@ -1133,10 +1238,10 @@ mod tests {
     #[test]
     fn wake_requires_a_live_sender_and_pull_hides_the_message() {
         let mut receipt = response("deliveryStatus");
-        receipt.route = MAIL_ROUTE.into();
+        receipt.route = CHAT_ROUTE.into();
         let screen = receipt.at + Duration::from_secs(1);
         let mut wake = response("inbox");
-        wake.route = MAIL_ROUTE.into();
+        wake.route = CHAT_ROUTE.into();
         wake.body = json!({"messages":[{"role":"user","content":"New mail in your inbox"}]});
         receipt.ended = Some((receipt.at, true));
         assert!(check_mail_wake(&receipt, &wake, screen).is_err());
@@ -1159,7 +1264,7 @@ mod tests {
         receipt.ended = None;
         let mut wake = response("inbox");
         let screen = Instant::now();
-        for (child, parent) in [("", MAIL_ROUTE), (MAIL_ROUTE, ""), ("/other", MAIL_ROUTE), (MAIL_ROUTE, "/other")] {
+        for (child, parent) in [("", CHAT_ROUTE), (CHAT_ROUTE, ""), ("/other", CHAT_ROUTE), (CHAT_ROUTE, "/other")] {
             receipt.route = child.into();
             wake.route = parent.into();
             assert!(check_mail_wake(&receipt, &wake, screen).is_err());
@@ -1169,10 +1274,10 @@ mod tests {
     #[test]
     fn unread_letter_belongs_to_the_resumed_inbox_call() {
         let mut read = response("later31");
-        read.route = MAIL_ROUTE.into();
+        read.route = CHAT_ROUTE.into();
         let log = [response("ask31"), read];
         let mut reply = response("");
-        reply.route = MAIL_ROUTE.into();
+        reply.route = CHAT_ROUTE.into();
         reply.body = json!({"messages":[
             {"role":"tool","tool_call_id":"call-1-0","content":"UNREAD []"},
             {"role":"user","content":"Message from child: PING31"}]});
@@ -1192,6 +1297,96 @@ mod tests {
         let duplicate = reply.body["messages"][0].clone();
         reply.body["messages"].as_array_mut().unwrap().push(duplicate);
         assert!(mail_read(&log, &reply).is_err());
+    }
+
+    fn depth_log(limit: u32, reason: &str) -> Vec<Request> {
+        let mut log = vec![];
+        for level in 0..=limit {
+            let marker = format!("test30-{level}");
+            let mut start = response(&marker);
+            start.route = CHAT_ROUTE.into();
+            start.failure_status = None;
+            start.body = json!({"messages":[{"role":"user","content":marker}]});
+            let call = format!("call-{}-0", log.len());
+            let line = if level < limit { format!("MADE30 {}", level + 1) }
+                else { format!("REFUSED30 {} {reason}", level + 1) };
+            let mut reply = response("answer");
+            reply.route = CHAT_ROUTE.into();
+            reply.body = json!({"messages":[{"role":"assistant","tool_calls":[{"id":call,"function":{"name":"python_repl"}}]}, {"role":"tool", "tool_call_id":call, "content":line}]});
+            log.extend([start, reply]);
+        }
+        log
+    }
+
+    #[test]
+    fn depth_requires_the_real_limit_not_an_arbitrary_exception() {
+        for limit in [2, 3] {
+            for reason in [format!("child depth exceeds rlmMaxDepth limit {limit}"),
+                format!("RLM recursion depth limit reached (RLM_DEPTH={limit}, RLM_MAX_DEPTH={limit})")] {
+                assert_eq!(depth_chain(&depth_log(limit, &reason), "test30", limit).unwrap().len(), limit as usize + 1);
+            }
+            for reason in ["unable to open session", "permission denied", "child depth exceeds rlmMaxDepth limit 20",
+                "RLM recursion depth limit reached (RLM_DEPTH=1, RLM_MAX_DEPTH=2)", "depth limit 3"] {
+                assert!(depth_chain(&depth_log(limit, reason), "test30", limit).is_err(), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn depth_requires_each_admission_once_and_no_refused_child() {
+        let original = depth_log(2, "child depth exceeds rlmMaxDepth limit 2");
+        let rejected = |rows: &[Request]| assert!(depth_chain(rows, "test30", 2).is_err());
+        for i in 0..original.len() {
+            let mut rows = original.clone();
+            rows.remove(i);
+            rejected(&rows);
+            let mut rows = original.clone();
+            rows.push(rows[i].clone());
+            rejected(&rows);
+        }
+        for (field, wrong) in [("role", "user"), ("tool_call_id", "call-0-0"), ("content", "REFUSED30 30")] {
+            let mut rows = original.clone();
+            rows[5].body["messages"][1][field] = json!(wrong);
+            rejected(&rows);
+        }
+        let mut rows = original.clone();
+        rows[5].body["messages"].as_array_mut().unwrap().push(json!({"role":"assistant"}));
+        rejected(&rows);
+        for (idx, path, value) in [
+            (0, "/messages/0/role", json!("tool")),
+            (1, "/messages/0/tool_calls", json!([])),
+            (1, "/messages/0/tool_calls/0/function/name", json!("unrelated")),
+            (1, "/messages/0/tool_calls/0/id", json!("call-1-0")),
+        ] {
+            let mut rows = original.clone();
+            *rows[idx].body.pointer_mut(path).unwrap() = value;
+            rejected(&rows);
+        }
+        let mut rows = original.clone();
+        rows.swap(0, 2);
+        for i in [1, 3] {
+            let call = json!(format!("call-{}-0", 3 - i));
+            rows[i].body["messages"][0]["tool_calls"][0]["id"] = call.clone();
+            rows[i].body["messages"][1]["tool_call_id"] = call;
+        }
+        rejected(&rows);
+        let mut rows = original;
+        rows.push(response("test30-3"));
+        rejected(&rows);
+    }
+
+
+    #[test]
+    fn depth_resume_requires_the_original_exchange_once_in_order() {
+        let mut rows = vec![json!({"role":"user","content":"first30-0"}),
+            json!({"role":"assistant","content":"settled-first30"}), json!({"role":"user","content":"again30-0"})];
+        assert!(depth_history(&rows));
+        assert!(!depth_history(&rows[1..]));
+        rows.swap(0, 1);
+        assert!(!depth_history(&rows));
+        rows.swap(0, 1);
+        rows.push(rows[0].clone());
+        assert!(!depth_history(&rows));
     }
 
     #[test]
