@@ -1,0 +1,238 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_session::checksum;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const TAG: &str = "\0range:";
+const LOCAL_MS: u64 = 5000;
+
+// Board::wave supplies at most one prediction. It may even match a concurrent return.
+#[total]
+fn published(guarded: bool, predicted: usize, source: usize) -> bool
+    ensures guessed { guarded ≡ true → predicted ≡ source → result ≡ false }
+    ensures ready { guarded ≡ false → result ≡ true }
+    ensures other { predicted ≢ source → result ≡ true }
+{
+    !guarded | (predicted != source)
+}
+
+#[total]
+fn local(scoped: bool, guarded: bool, attempt: u8, stopped: bool, ms: u64, tokens: u64, cost: u64) -> bool
+    ensures exact { (result ≡ true) ↔ specs.LocalRead scoped guarded attempt stopped ms tokens cost }
+    ensures private { scoped ≡ false → result ≡ false }
+    ensures free { result ≡ true → (tokens ≡ 0) × (cost ≡ 0) }
+{
+    scoped & !guarded & (attempt == 0) & !stopped & (ms == LOCAL_MS) & (tokens == 0) & (cost == 0)
+}
+
+#[total]
+fn bound(requested: &str, actual: &str, start: usize, finish: usize, bytes: usize) -> bool
+    ensures exact { (result ≡ true) ↔ specs.Slice requested.now actual.now start finish bytes }
+    ensures contained { result ≡ true → (start < finish) × (finish ≤ bytes) × (finish ≤ start + 8192) }
+{
+    requested.cmp(actual).is_eq() & (start < finish) & (finish <= bytes)
+        & (finish as u128 <= start as u128 + READ_BYTES as u128)
+}
+
+#[total]
+fn gap(start: usize, finish: usize, bytes: usize) -> usize
+    ensures span { start ≤ finish → finish ≤ bytes → start + result ≡ finish }
+    ensures outside { bytes < finish → result ≡ 0 }
+    ensures reverse { finish < start → result ≡ 0 }
+{
+    if start <= finish && finish <= bytes { finish - start } else { 0 }
+}
+
+// The two outer quotes belong to the whole message, not to a labelled input.
+#[total]
+fn fits(encoded: usize, room: usize) -> bool
+    ensures exact { (result ≡ true) ↔ ((2 ≤ encoded) × (encoded ≤ room + 2)) }
+    ensures short { encoded < 2 → result ≡ false }
+{
+    (encoded >= 2) & (encoded as u128 <= room as u128 + 2)
+}
+
+pub(super) fn child(kind: Kind, item: Json<'_>) -> Option<Child> {
+    object(item)?;
+    if kind != Kind::Agent || item.len() != 5 { return None; }
+    let source = item.get("source")?.unsigned()?;
+    let digest = item.get("sha256")?.text()?;
+    let start = item.get("start_byte")?.unsigned()?;
+    let end = item.get("end_byte")?.unsigned()?;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+    Some(Child {
+        kind: Kind::ReadTool, prompt: format!("{TAG}{source}:{digest}:{start}:{end}"),
+        after: vec![], prediction: None, reserve: Usage { ms: LOCAL_MS, ..Usage::default() },
+    })
+}
+
+struct Entry {
+    text: String,
+    digest: String,
+    verified: bool,
+    readers: BTreeSet<usize>,
+}
+
+impl Entry {
+    fn new(text: &str, verified: bool) -> Self {
+        Self { text: text.to_string(), digest: checksum(text), verified, readers: BTreeSet::new() }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Inputs(BTreeMap<usize, Entry>);
+
+impl Inputs {
+    // A return records its origin only. No reader exists before coordinator publication.
+    pub(super) fn observed(&mut self, source: usize, text: &str) {
+        self.0.insert(source, Entry::new(text, true));
+    }
+
+    fn bind(&mut self, call: &Call, input: &swarm::Value) -> Option<(String, bool)> {
+        let predicted = call.guard.as_ref().map_or(0, |guess| guess.source);
+        if !published(call.guard.is_some(), predicted, input.source) {
+            return Some((String::new(), false));
+        }
+        let entry = self.0.entry(input.source).or_insert_with(|| Entry::new(&input.text, false));
+        if entry.text != input.text { return None; }
+        if call.kind == Kind::Agent && call.guard.is_none() { entry.readers.insert(call.node); }
+        Some((format!(r#","sha256":"{}""#, entry.digest), entry.verified))
+    }
+
+    pub(super) fn read(&self, selector: &str, call: &Call, stopped: bool) -> Option<String> {
+        let [parent] = call.inputs.as_slice() else { return None; };
+        let mut parts = selector.split(':');
+        let source = parts.next()?.parse::<usize>().ok()?;
+        let digest = parts.next()?;
+        let start = parts.next()?.parse::<usize>().ok()?;
+        let end = parts.next()?.parse::<usize>().ok()?;
+        let entry = self.0.get(&source)?;
+        let hold = call.reserve;
+        if parts.next().is_some() || !local(entry.readers.contains(&parent.source), call.guard.is_some(),
+            call.attempt, stopped, hold.ms, hold.tokens, hold.micro_usd) ||
+            !bound(digest, &entry.digest, start, end, entry.text.len()) { return None; }
+        entry.text.get(start..end).map(str::to_string)
+    }
+}
+
+struct Field {
+    name: &'static str,
+    text: String,
+    // Offset of the first encoded byte inside a quoted observation field.
+    offset: Option<usize>,
+}
+
+impl Field {
+    fn bounds(&self, width: usize) -> (usize, usize) {
+        let text = &self.text;
+        let mut head = width.min(text.len());
+        let mut tail = text.len().saturating_sub(width);
+        while !text.is_char_boundary(head) { head -= 1; }
+        while !text.is_char_boundary(tail) { tail += 1; }
+        (head, tail)
+    }
+
+    fn complete_at(&self) -> usize {
+        // The first meeting point is a character boundary nearest the midpoint.
+        let len = self.text.len();
+        let (left, right) = self.bounds(len / 2);
+        (len - left).min(right)
+    }
+
+    fn append(&self, width: usize, size: usize, fields: &mut String, omitted: &mut Vec<String>) {
+        let name = self.name;
+        let text = &self.text;
+        let (head, tail) = self.bounds(width);
+        if !fields.is_empty() { fields.push(','); }
+        if head >= tail {
+            fields.push_str(&format!(r#""{name}":{}"#, quote(text)));
+            return;
+        }
+        fields.push_str(&format!(r#""{name}":{}"#, quote(&text[..head])));
+        if tail < text.len() {
+            fields.push_str(&format!(r#","{name}_tail":{}"#, quote(&text[tail..])));
+        }
+        let (start, end) = match self.offset {
+            Some(offset) => (offset + quote(&text[..head]).len() - 2, offset + quote(&text[..tail]).len() - 2),
+            None => (head, tail),
+        };
+        let bytes = gap(start, end, size);
+        omitted.push(format!(r#""{name}":{{"start_byte":{start},"end_byte":{end},"bytes":{bytes}}}"#));
+    }
+}
+
+pub(super) struct Projection {
+    source: usize,
+    digest: String,
+    size: usize,
+    header: String,
+    fields: Vec<Field>,
+}
+
+impl Projection {
+    pub(super) fn render(&self, width: usize) -> String {
+        let Self { source, digest, size, header, fields } = self;
+        let mut parts = header.clone();
+        let mut missing = Vec::new();
+        for field in fields { field.append(width, *size, &mut parts, &mut missing); }
+        let truncated = !missing.is_empty();
+        let spans = missing.join(",");
+        format!(r#"{{{parts},"view":{{"source":{source}{digest},"bytes":{size},"view_truncated":{truncated},"omitted":{{{spans}}}}}}}"#)
+    }
+}
+
+pub(super) fn prepare(turn: &Turn, call: &Call, value: &swarm::Value) -> Option<Projection> {
+    let (digest, verified) = turn.inputs.lock().unwrap().bind(call, value)?;
+    let source = value.source;
+    let raw = &value.text;
+    let size = raw.len();
+    let mut header = String::new();
+    let mut fields = Vec::new();
+    if verified {
+        let doc = Document::parse(raw).ok()?;
+        let root = doc.root();
+        for key in ["exit_status", "timed_out", "stdout_truncated", "stderr_truncated"] {
+            if !header.is_empty() { header.push(','); }
+            header.push_str(&format!(r#""{key}":{}"#, root.get(key)?.raw()));
+        }
+        for name in ["command", "stdout", "stderr"] {
+            let key = format!(r#""{name}":""#);
+            let offset = raw.find(&key)? + key.len();
+            fields.push(Field { name, text: root.get(name)?.text()?, offset: Some(offset) });
+        }
+    } else {
+        fields.push(Field { name: "text", text: raw.clone(), offset: None });
+    }
+    Some(Projection { source, digest, size, header, fields })
+}
+
+pub(super) fn project(turn: &Turn, call: &Call, value: &swarm::Value, room: usize) -> Option<String> {
+    let view = prepare(turn, call, value)?;
+    let mut cuts = vec![0];
+    for field in &view.fields { cuts.push(field.complete_at()); }
+    cuts.sort_unstable();
+    let full = view.render(*cuts.last()?);
+    if fits(quote(&full).len(), room) { return Some(full); }
+
+    // Completing a field removes its tail and gap metadata. Search wider intervals first.
+    for interval in cuts.windows(2).rev() {
+        let (mut low, mut high) = (interval[0], interval[1]);
+        while high - low > 8 {
+            let width = low + (high - low) / 2;
+            if fits(quote(&view.render(width)).len(), room) {
+                low = width;
+            } else {
+                // Four more bytes advance both UTF-8 ends of every open field. For d >= 2
+                // added bytes, end_byte and bytes each lose at most floor(d/2) digits.
+                // Only the next three widths can be smaller than this failed candidate.
+                high = width + 4;
+            }
+        }
+        for width in (low..high).rev() {
+            let candidate = view.render(width);
+            if fits(quote(&candidate).len(), room) { return Some(candidate); }
+        }
+    }
+    None
+}
