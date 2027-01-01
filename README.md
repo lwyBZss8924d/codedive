@@ -1,6 +1,6 @@
 # Codedive
 
-Codedive is a coding agent client written in Rattle. Run a single foreground chat turn or keep a local chat open for multiple clients. Both modes use an OpenAI-compatible server over HTTPS or HTTP. Print mode reads a prompt, piped text and files you select. The answer goes to standard output. Diagnostics go to standard error.
+Codedive is a coding agent client written in Rattle. Run a single foreground chat turn or keep a local chat open for multiple clients. Both modes use a model provider over HTTPS or HTTP, in one of nine [request formats](#choose-a-provider). Print mode reads a prompt, piped text and files you select. The answer goes to standard output. Diagnostics go to standard error.
 
 ## Check an installation offline
 
@@ -187,6 +187,22 @@ For repeated use, create a private `~/.codedive` directory and put these two fil
   }
 }
 ```
+
+The `api` value of a provider, or of one of its models, selects the request format. Without it the CLI uses chat completions.
+
+| `api` | `baseUrl` | Credential |
+| --- | --- | --- |
+| `openai-completions` | API root. The CLI appends `/chat/completions` | `apiKey`, optional |
+| `anthropic-messages` | `https://api.anthropic.com` | `apiKey` with an API key. The token of a personal Claude plan is refused |
+| `openai-responses` | `https://api.openai.com/v1` | `apiKey` |
+| `azure-openai-responses` | `https://NAME.openai.azure.com` | `apiKey` |
+| `openai-codex-responses` | `https://chatgpt.com/backend-api` | `apiKey` with a ChatGPT access token |
+| `google-generative-ai` | `https://generativelanguage.googleapis.com/v1beta` | `apiKey` |
+| `google-vertex` | `https://{location}-aiplatform.googleapis.com` | `GOOGLE_CLOUD_API_KEY` or `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| `mistral-conversations` | `https://api.mistral.ai` | `apiKey` |
+| `bedrock-converse-stream` | `https://bedrock-runtime.us-east-1.amazonaws.com` | `AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY` and optionally `AWS_SESSION_TOKEN` |
+
+Azure also reads `AZURE_OPENAI_API_VERSION` and `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` (`model=deployment,…`), Vertex reads `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, and Bedrock reads `AWS_REGION`. Files with AWS profiles or Google service accounts are not read yet. Except in chat completions, a thinking level is sent only to a model with `"reasoning": true`, as the nearest level of its `thinkingLevelMap`. Each answer is saved with the provider's signatures, so the next request and a resumed chat can return them.
 
 `CODEDIVE_HOME` selects a different absolute directory for configuration and sessions. `CODEDIVE_STATE_DIR` is a compatibility alias used when `CODEDIVE_HOME` is unset. Without either setting the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` for provider configuration and falls back to `~/.prime/agent` if the default Codedive directory has no provider files. Use a dedicated configuration for Codedive to keep provider choices separate.
 

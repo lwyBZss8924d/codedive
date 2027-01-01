@@ -1,0 +1,264 @@
+#![dialect(Rust)]
+use super::live::*;
+use codedive_json::{Document, quote};
+
+const AT: &str = "2027-01-01T02:55:09.203Z";
+// A ChatGPT token in shape only: {"https://api.openai.com/auth":{"chatgpt_account_id":"local52"}}
+const TOKEN: &str = "a.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoibG9jYWw1MiJ9fQ.b";
+
+fn codec(api: &str, base: &str, model: &str, vars: &[(&str, &str)]) -> Codec {
+    let config = Document::parse(&format!(
+        r#"{{"providers":{{"p":{{"baseUrl":{},"api":{},"models":[{{"id":"m","reasoning":true,"maxTokens":32000{}}}]}}}}}}"#,
+        quote(base), quote(api), model)).unwrap();
+    Codec::select(config.root(), "p", "m", base, |name| vars.iter().find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_string())).unwrap().unwrap()
+}
+
+fn text(fields: &str, rows: &[&str]) -> String {
+    let mut out = format!(concat!(r#"{{"model":"m","stream":true{},"tools":[{{"type":"function","function":"#,
+        r#"{{"name":"read","description":"d","parameters":{{"type":"object"}}}}}}],"messages":[{{"role":"system","content":"rules"}}]}}"#, "\n"), fields);
+    for row in rows { out.push_str(&format!("{{\"type\":\"message\",\"message\":{}}}\n", row)); }
+    out
+}
+
+const USER: &str = r#"{"role":"user","content":"start","timestamp":1}"#;
+
+fn events(list: &[&str]) -> Vec<u8> {
+    let mut out = String::new();
+    for data in list {
+        let event = Document::parse(data).unwrap().root().get("type").and_then(|v| v.text());
+        if let Some(name) = event { out.push_str(&format!("event: {}\n", name)); }
+        out.push_str(&format!("data: {}\n\n", data));
+    }
+    out.into_bytes()
+}
+
+fn crc(data: &[u8]) -> [u8; 4] {
+    let mut c = u32::MAX;
+    for byte in data {
+        c ^= u32::from(*byte);
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xedb88320 } else { c >> 1 }; }
+    }
+    (!c).to_be_bytes()
+}
+
+fn frames(list: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, body) in list {
+        let mut headers = Vec::new();
+        for (key, value) in [(":message-type", "event"), (":event-type", *name), (":content-type", "application/json")] {
+            headers.push(key.len() as u8);
+            headers.extend_from_slice(key.as_bytes());
+            headers.extend_from_slice(&[7, 0, value.len() as u8]);
+            headers.extend_from_slice(value.as_bytes());
+        }
+        let mut frame = ((16 + headers.len() + body.len()) as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&crc(&frame));
+        frame.extend_from_slice(&headers);
+        frame.extend_from_slice(body.as_bytes());
+        frame.extend_from_slice(&crc(&frame));
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+fn answer(api: &str) -> Vec<u8> {
+    match api {
+        "anthropic-messages" => events(&[
+            r#"{"type":"message_start","message":{"id":"msg_a","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":11,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"b3BhcXVl"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"look"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call52","name":"read","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"n\":7}"}}"#,
+            r#"{"type":"content_block_stop","index":2}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#,
+            r#"{"type":"message_stop"}"#]),
+        "google-generative-ai" | "google-vertex" => events(&[
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"plan"},{"text":"look"},{"functionCall":{"name":"read","args":{"n":7}},"thoughtSignature":"b3BhcXVl"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":5,"totalTokenCount":16}}"#]),
+        "mistral-conversations" => [events(&[
+            r#"{"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"plan"}]}]},"finish_reason":null}]}"#,
+            r#"{"id":"c","choices":[{"index":0,"delta":{"content":"look","tool_calls":[{"index":0,"id":"call52abc","type":"function","function":{"name":"read","arguments":"{\"n\":7}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}}"#]),
+            b"data: [DONE]\n\n".to_vec()].concat(),
+        "bedrock-converse-stream" => frames(&[
+            ("messageStart", r#"{"role":"assistant"}"#),
+            ("contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"plan"}}}"#),
+            ("contentBlockDelta", r#"{"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"b3BhcXVl"}}}"#),
+            ("contentBlockStop", r#"{"contentBlockIndex":0}"#),
+            ("contentBlockDelta", r#"{"contentBlockIndex":1,"delta":{"text":"look"}}"#),
+            ("contentBlockStop", r#"{"contentBlockIndex":1}"#),
+            ("contentBlockStart", r#"{"contentBlockIndex":2,"start":{"toolUse":{"toolUseId":"call52","name":"read"}}}"#),
+            ("contentBlockDelta", r#"{"contentBlockIndex":2,"delta":{"toolUse":{"input":"{\"n\":7}"}}}"#),
+            ("contentBlockStop", r#"{"contentBlockIndex":2}"#),
+            ("messageStop", r#"{"stopReason":"tool_use"}"#),
+            ("metadata", r#"{"usage":{"inputTokens":11,"outputTokens":5,"totalTokens":16}}"#)]),
+        _ => events(&[
+            r#"{"type":"response.created","response":{"id":"resp_a","status":"in_progress","output":[]}}"#,
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_a","summary":[]}}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_a","summary":[{"type":"summary_text","text":"plan"}],"encrypted_content":"b3BhcXVl"}}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_a","role":"assistant","status":"in_progress","content":[]}}"#,
+            r#"{"type":"response.content_part.added","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}"#,
+            r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"look"}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_a","role":"assistant","status":"completed","content":[{"type":"output_text","text":"look","annotations":[]}]}}"#,
+            r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_a","call_id":"call52","name":"read","arguments":""}}"#,
+            r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_a","call_id":"call52","name":"read","arguments":"{\"n\":7}","status":"completed"}}"#,
+            r#"{"type":"response.completed","response":{"id":"resp_a","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":5,"total_tokens":16}}}"#]),
+    }
+}
+
+#[test]
+fn every_format_carries_a_call_into_the_next_request() {
+    let aws = [("AWS_REGION", "us-east-1"), ("AWS_ACCESS_KEY_ID", "id52"), ("AWS_SECRET_ACCESS_KEY", "key52")];
+    let gemini = "models/m:streamGenerateContent?alt=sse";
+    for (api, base, target, header) in [
+        ("anthropic-messages", "https://h.example", "/v1/messages".to_string(), "\r\nx-api-key: key52\r\n"),
+        ("openai-responses", "https://h.example/v1", "/v1/responses".to_string(), "\r\nauthorization: bearer key52\r\n"),
+        ("azure-openai-responses", "https://h.example/v1", "/v1/responses?api-version=v1".to_string(), "\r\napi-key: key52\r\n"),
+        ("openai-codex-responses", "https://h.example/api", "/api/codex/responses".to_string(), "\r\nchatgpt-account-id: local52\r\n"),
+        ("google-generative-ai", "https://h.example/v1beta", format!("/v1beta/{}", gemini), "\r\nx-goog-api-key: key52\r\n"),
+        ("google-vertex", "https://h.example", format!("/v1/{}", gemini), "\r\nx-goog-api-key: key52\r\n"),
+        ("mistral-conversations", "https://h.example", "/v1/chat/completions".to_string(), "\r\nauthorization: bearer key52\r\n"),
+        ("bedrock-converse-stream", "http://h.example", "/model/m/converse-stream".to_string(), "\r\nauthorization: aws4-hmac-sha256 credential=id52/20270101/"),
+    ] {
+        let codec = codec(api, base, "", &aws);
+        assert_eq!(codec.api(), api);
+        let key = codec.credential(if api == "openai-codex-responses" { TOKEN } else { "key52" }.to_string()).unwrap();
+        let first = codec.request(&text(r#","reasoning_effort":"high""#, &[USER]), &key, AT).unwrap();
+        let head = first.head("1.2").unwrap();
+        assert!(head.starts_with(&format!("POST {} HTTP/1.1\r\nHost: h.example\r\n", target)), "{} {}", api, head);
+        assert!(head.to_ascii_lowercase().contains(header), "{}", api);
+        assert!(head.ends_with("\r\n\r\n") && head.contains(&format!("\r\nContent-Length: {}\r\n", first.body.len())));
+        for name in ["host", "accept", "user-agent", "content-type", "connection", "content-length"] {
+            assert_eq!(head.to_ascii_lowercase().matches(&format!("\r\n{}: ", name)).count(), 1, "{} {}", api, name);
+        }
+        assert!(first.body.contains("start") && first.body.contains("rules") && first.body.contains("\"read\""), "{}", api);
+
+        let data = answer(api);
+        let mut reader = codec.reader(&key);
+        let (a, b) = data.split_at(data.len() / 2);
+        assert!(!reader.push(a).unwrap(), "{}", api);
+        // The other formats end with the HTTP body.
+        let marked = !api.starts_with("google") && !api.starts_with("bedrock");
+        assert_eq!(reader.push(b).unwrap(), marked, "{}", api);
+        assert_eq!((reader.text.as_str(), reader.thinking.as_str()), ("look", "plan"), "{}", api);
+        let turn = reader.finish().unwrap();
+        assert_eq!((turn.stop, turn.calls.len()), ("tool_calls", 1), "{}", api);
+        assert_eq!((turn.calls[0][1].as_str(), turn.calls[0][2].as_str()), ("read", r#"{"n":7}"#), "{}", api);
+        assert_eq!(turn.usage.as_deref(), Some(r#"{"prompt_tokens":11,"completion_tokens":5,"total_tokens":16}"#), "{}", api);
+        assert!(!turn.row.contains("timestamp") && turn.row.contains(&quote(api)), "{}", turn.row);
+
+        let result = format!(concat!(r#"{{"role":"toolResult","toolCallId":{},"toolName":"read","isError":false,"#,
+            r#""content":[{{"type":"text","text":"found"}}],"timestamp":3}}"#), quote(&turn.calls[0][0]));
+        let row = format!("{{{},\"timestamp\":2}}", turn.row);
+        let second = codec.request(&text("", &[USER, &row, &result]), &key, AT).unwrap();
+        assert!(second.body.contains("look") && second.body.contains("found"), "{}", api);
+        // Mistral has no signature, and Converse takes one only for a Claude model.
+        assert_eq!(second.body.contains("b3BhcXVl"), !matches!(api, "mistral-conversations" | "bedrock-converse-stream"), "{}", api);
+
+        // A side question declares no tool. These two still need the one that the history used.
+        let aside = text("", &[USER, &row, &result]).replace(r#""tools":[{"type":"function","function":{"name":"read","description":"d","parameters":{"type":"object"}}}]"#, r#""tools":[]"#);
+        let declared = codec.request(&aside, &key, AT).unwrap().body.contains("Not available for this answer.");
+        assert_eq!(declared, matches!(api, "anthropic-messages" | "bedrock-converse-stream"), "{}", api);
+    }
+}
+
+#[test]
+fn levels_go_to_the_nearest_one_that_the_model_has() {
+    for (map, asked, sent) in [
+        ("", "xhigh", "high"), ("", "off", "none"), ("", "minimal", "minimal"),
+        (r#","thinkingLevelMap":{"high":null,"xhigh":"extra"}"#, "high", "extra"),
+        (r#","thinkingLevelMap":{"off":null,"minimal":null}"#, "off", "low"),
+        (r#","thinkingLevelMap":{"medium":null,"high":null}"#, "max", "low"),
+    ] {
+        let codec = codec("openai-responses", "https://h.example/v1", map, &[]);
+        let request = codec.request(&text(&format!(",\"reasoning_effort\":{}", quote(asked)), &[USER]), "k", AT).unwrap();
+        let body = Document::parse(&request.body).unwrap();
+        let reasoning = body.root().get("reasoning").unwrap();
+        assert_eq!(reasoning.get("effort").unwrap().text().unwrap(), sent, "{} {}", map, asked);
+        assert_eq!(reasoning.get("summary").is_some(), sent != "none");
+    }
+}
+
+#[test]
+fn a_thinking_budget_leaves_room_for_the_answer() {
+    for (fields, max, budget) in [
+        (r#","reasoning_effort":"high""#, 32000, Some(16384)),
+        (r#","reasoning_effort":"low","max_tokens":4000"#, 6048, Some(2048)),
+        (r#","reasoning_effort":"off","max_tokens":4000"#, 4000, None),
+        (r#","max_tokens":4000"#, 4000, None),
+    ] {
+        let codec = codec("anthropic-messages", "https://h.example", "", &[]);
+        let request = codec.request(&text(fields, &[USER]), "k", AT).unwrap();
+        let body = Document::parse(&request.body).unwrap();
+        assert_eq!(body.root().get("max_tokens").unwrap().unsigned(), Some(max), "{}", fields);
+        let given = body.root().get("thinking").and_then(|v| v.get("budget_tokens")).and_then(|v| v.unsigned());
+        assert_eq!(given, budget, "{}", request.body);
+    }
+}
+
+#[test]
+fn a_region_replaces_only_a_standard_address() {
+    let aws = [("AWS_REGION", "eu-west-1"), ("AWS_BEARER_TOKEN_BEDROCK", "t52")];
+    for (base, host) in [("https://bedrock-runtime.us-east-1.amazonaws.com", "bedrock-runtime.eu-west-1.amazonaws.com"),
+                         ("https://gateway.example/aws", "gateway.example")] {
+        let codec = codec("bedrock-converse-stream", base, "", &aws);
+        assert_eq!(codec.credential("ignored".to_string()).unwrap(), "t52");
+        let request = codec.request(&text("", &[USER]), "t52", AT).unwrap();
+        assert!(request.head("1").unwrap().contains(&format!("\r\nHost: {}\r\n", host)), "{}", host);
+        assert_eq!(request.endpoint.authority, host);
+    }
+    // Without a base of its own, Vertex needs a project.
+    let base = "https://{location}-aiplatform.googleapis.com";
+    let vars = [("GOOGLE_CLOUD_PROJECT", "proj"), ("GOOGLE_CLOUD_LOCATION", "us-central1"), ("GOOGLE_OAUTH_ACCESS_TOKEN", "t")];
+    let codec = codec("google-vertex", base, "", &vars);
+    let key = codec.credential(String::new()).unwrap();
+    let head = codec.request(&text("", &[USER]), &key, AT).unwrap().head("1").unwrap();
+    assert!(head.starts_with("POST /v1/projects/proj/locations/us-central1/"), "{}", head);
+    assert!(head.contains("\r\nHost: us-central1-aiplatform.googleapis.com\r\n") && head.to_ascii_lowercase().contains("bearer t\r\n"));
+}
+
+#[test]
+fn a_provider_gets_only_the_variables_of_its_formats() {
+    let read = |source: &str| variables(Document::parse(source).unwrap().root());
+    assert!(read(r#"{"api":"openai-completions","models":[{"id":"m"}]}"#).is_empty());
+    assert!(read(r#"{"models":[{"id":"m","api":"anthropic-messages"}]}"#).is_empty());
+    let mixed = read(r#"{"api":"azure-openai-responses","models":[{"id":"m","api":"bedrock-converse-stream"}]}"#);
+    assert!(mixed.contains(&"AZURE_OPENAI_API_VERSION") && mixed.contains(&"AWS_SESSION_TOKEN"));
+    assert!(!mixed.iter().any(|name| name.starts_with("GOOGLE")));
+}
+
+#[test]
+fn settings_without_a_usable_format_or_credential_are_refused() {
+    let base = "https://h.example";
+    let select = |api: &str| {
+        let config = Document::parse(&format!(r#"{{"providers":{{"p":{{"api":{}}}}}}}"#, api)).unwrap();
+        Codec::select(config.root(), "p", "m", base, |_| None).map(|found| found.map(|codec| codec.api().to_string()))
+    };
+    assert_eq!(select(r#""openai-completions""#), Ok(None));
+    assert_eq!(select(r#""mistral-conversations""#), Ok(Some("mistral-conversations".to_string())));
+    assert!(select("7").is_err() && select(r#""telepathy""#).is_err_and(|e| e.contains("telepathy")));
+    assert!(codec("anthropic-messages", base, "", &[]).credential(String::new()).is_err());
+    assert!(codec("bedrock-converse-stream", base, "", &[]).credential("key".to_string()).is_err());
+    assert!(codec("openai-codex-responses", base, "", &[]).request(&text("", &[USER]), "no-token", AT).is_err());
+    assert!(Request::chat("ftp://h.example", "", "{}").is_err());
+    assert!(Request::chat(base, "two\r\nlines", "{}").unwrap().head("1").is_err());
+}
+
+#[test]
+fn a_refused_or_cut_answer_is_an_error_with_its_reason() {
+    let codec = codec("anthropic-messages", "https://h.example", "", &[]);
+    let data = answer("anthropic-messages");
+    let mut cut = codec.reader("k");
+    let last = data[..data.len() - 2].windows(2).rposition(|pair| pair == b"\n\n").unwrap() + 2;
+    cut.push(&data[..last]).unwrap();
+    assert_eq!(cut.finish().err().as_deref(), Some("incomplete provider response"));
+    let mut refused = codec.reader("k");
+    let error = events(&[r#"{"type":"error","error":{"type":"overloaded_error","message":"busy now"}}"#]);
+    let reason = match refused.push(&error) { Err(reason) => reason, Ok(_) => refused.finish().err().unwrap() };
+    assert!(reason.contains("busy now"), "{}", reason);
+}

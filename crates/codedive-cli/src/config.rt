@@ -2,6 +2,7 @@
 //! configuration never runs a shell, launches a helper or edits a file.
 
 use codedive_json::{Document, Kind, Value};
+use codedive_providers::live::{self, Codec};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -82,6 +83,8 @@ pub struct Settings {
     pub thinking: Option<String>,
     pub system: String,
     pub offline: bool,
+    /// None for chat completions.
+    pub codec: Option<Codec>,
 }
 
 // The UI needs to check a worker after attachment as well as the
@@ -124,6 +127,8 @@ impl Settings {
                ("base", Some(&self.base)), ("thinking", self.thinking.as_deref()),
                ("system", Some(&self.system))], self.offline)
     }
+
+    pub fn api(&self) -> &str { self.codec.as_ref().map_or("openai-completions", Codec::api) }
 
     /// Only explicit local placeholders can be ordinary prompt words.
     pub fn secret(&self) -> &str { if self.placeholder { "" } else { &self.key } }
@@ -250,22 +255,26 @@ pub fn service_profile(root: &Path, args: &[String], vars: &mut Vec<(String, Str
     let dir = selected.as_path();
     vars.push((name.into(), dir.to_str().ok_or_else(bad)?.to_string()));
     if options.base.is_some() { return Ok(()); }
+    let provider = match options.provider {
+        Some(p) => p,
+        None => {
+            let settings = config(dir, "settings.json")?;
+            let Some(p) = field(settings.root(), "defaultProvider")? else { return Ok(()); };
+            p
+        }
+    };
+    let models = config(dir, "models.json")?;
+    let Some(list) = single(models.root(), "providers")? else { return Ok(()); };
+    let Some(profile) = single(list, &provider)? else { return Ok(()); };
+    // Some formats read credentials under fixed names. Only the services get them, never a tool.
+    for name in live::variables(profile) {
+        if let Ok(value) = env::var(name) { vars.push((name.to_string(), value)); }
+    }
     // Preserve the original binding through the manager. The worker
     // checks it against the very same parsed profile used for the request.
     let pair = if let Ok(tag) = env::var(PROFILE) {
         (tag, env::var(BEARER).map_err(|_| bad())?)
     } else {
-        let provider = match options.provider {
-            Some(p) => p,
-            None => {
-                let settings = config(dir, "settings.json")?;
-                let Some(p) = field(settings.root(), "defaultProvider")? else { return Ok(()); };
-                p
-            }
-        };
-        let models = config(dir, "models.json")?;
-        let Some(list) = single(models.root(), "providers")? else { return Ok(()); };
-        let Some(profile) = single(list, &provider)? else { return Ok(()); };
         let Some(name) = field(profile, "apiKey")? else { return Ok(()); };
         if name.starts_with('!') || name.contains('\0') || name == PROFILE || name == BEARER {
             return Err(bad());
@@ -295,6 +304,7 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
     }
     let mut placeholder = false;
     let (mut window, mut max_tokens) = (0, 0);
+    let mut codec = None;
     // An explicit URL does not inherit credentials from another origin.
     let (base, provider) = if let Some(base) = options.base {
         (base, String::from("custom"))
@@ -302,11 +312,6 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
         let selected = provider.ok_or_else(|| io::Error::other("select --provider or give --base-url"))?;
         let providers = single(models, "providers")?.ok_or_else(bad)?;
         let profile = single(providers, &selected)?.ok_or_else(|| io::Error::other("unknown provider"))?;
-        if let Some(api) = field(profile, "api")? {
-            if api != "openai-completions" {
-                return Err(io::Error::other("print mode requires an OpenAI chat completions provider"));
-            }
-        }
         let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
         if let Some(entries) = single(profile, "models")? {
             if entries.kind() != Kind::Array { return Err(bad()); }
@@ -342,6 +347,10 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
                 });
             }
         }
+        codec = Codec::select(models, &selected, &model, &url, |name| env::var(name).ok()).map_err(io::Error::other)?;
+        if let Some(codec) = &codec {
+            options.key = Some(codec.credential(options.key.unwrap_or_default()).map_err(io::Error::other)?);
+        }
         (url, selected)
     };
     let key = options.key.unwrap_or_default();
@@ -350,7 +359,7 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
         return Err(bad());
     }
     let system = options.system.unwrap_or_else(|| String::from("You are Codedive, a coding assistant."));
-    Ok(Settings { provider, model, window, max_tokens, base, key, placeholder, system, thinking, offline: options.offline })
+    Ok(Settings { provider, model, window, max_tokens, base, key, placeholder, system, thinking, offline: options.offline, codec })
 }
 
 pub fn load(options: Options) -> io::Result<Settings> {
