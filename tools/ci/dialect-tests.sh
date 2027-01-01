@@ -9,7 +9,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json jobs message session compact edit tui files http tls cli; do
+for unit in json subagents jobs message session compact edit tui files http tls cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -19,6 +19,10 @@ for unit in json jobs message session compact edit tui files http tls cli; do
         module=${path#"$src"/}
         mkdir -p "$scratch/$unit/$(dirname "$module")"
         filter=('1{/^#!\[dialect(Rust)\]$/d;}')
+        if [[ $unit/$module == subagents/lib.rt || $unit/$module == subagents/policy.rt ]]; then
+            filter+=(-e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#!\[total\]$/d'
+                     -e '/^ *ensures [a-z_]* { .* }$/d')
+        fi
         if [[ $unit/$module == jobs/lib.rt ]]; then
             # The external control runs the same code without AnTT annotations.
             filter+=(-e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#\[total\]$/d'
@@ -56,6 +60,11 @@ for unit in json jobs message session compact edit tui files http tls cli; do
         json|tui|files|http|tls) ;;
         *) args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib") ;;
     esac
+    if [[ $unit == subagents ]]; then
+        rustc "+$toolchain" --edition 2024 --crate-name subagents_policy -D warnings \
+            --crate-type lib "$scratch/subagents/policy.rs" -o "$scratch/libsubagents_policy.rlib"
+        args+=(--extern "subagents_policy=$scratch/libsubagents_policy.rlib")
+    fi
     if [[ $unit == session || $unit == compact || $unit == cli ]]; then
         args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
     fi
@@ -64,6 +73,7 @@ for unit in json jobs message session compact edit tui files http tls cli; do
                --extern "codedive_edit=$scratch/libcodedive_edit.rlib"
                --extern "codedive_files=$scratch/libcodedive_files.rlib"
                --extern "codedive_http=$scratch/libcodedive_http.rlib"
+               --extern "codedive_subagents=$scratch/libcodedive_subagents.rlib"
                --extern "codedive_jobs=$scratch/libcodedive_jobs.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"

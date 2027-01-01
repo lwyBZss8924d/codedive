@@ -151,6 +151,7 @@ impl Options {
 
 pub struct Cells {
     pub files: crate::files::Files,
+    pub children: Option<crate::children::Tree>,
     base: PathBuf,
     options: Option<Options>,
     runtime: Option<Runtime>,
@@ -181,7 +182,7 @@ struct Runtime {
 
 impl Cells {
     pub fn new(journal: &Path) -> Self {
-        Self { files: crate::files::Files::default(), base: journal.to_path_buf(), options: None, runtime: None, sequence: 0, reset: false, fenced: false, persistent: false }
+        Self { files: crate::files::Files::default(), children: None, base: journal.to_path_buf(), options: None, runtime: None, sequence: 0, reset: false, fenced: false, persistent: false }
     }
 
     // Pin the same program and permission set across the tool loop.
@@ -207,6 +208,13 @@ impl Cells {
         let available = selected.available;
         self.options = Some(selected);
         Ok(available)
+    }
+
+    pub fn manage(&mut self, children: crate::children::Tree) {
+        if let Some(opts) = self.options.as_mut().filter(|o| o.native) {
+            opts.program.args.extend(["-X".into(), "codedive-children=1".into()]);
+        }
+        self.children = Some(children);
     }
 
     pub fn native(&self) -> bool { self.options.as_ref().is_some_and(|opts| opts.native) }
@@ -373,7 +381,7 @@ impl Cells {
         let mut emitted = Vec::new();
         let (Some(options), Some(state)) = (&self.options, &mut self.runtime) else { return emitted; };
         if state.retiring.is_none() {
-            let Err(e) = state.advance(options, &mut emitted, jobs, &mut self.files, key) else { return emitted; };
+            let Err(e) = state.advance(options, &mut emitted, jobs, &mut self.files, &mut self.children, key) else { return emitted; };
             if let Some((_, _, mut wait)) = state.shell.take() { let _ = jobs.stop(&mut wait); }
             let uncertain = options.native && jobs.retire_cell().is_err();
             let suffix = if uncertain { " Shell cleanup is unconfirmed." } else { "" };
@@ -424,13 +432,17 @@ impl Runtime {
     }
 
     fn callback(&mut self, obj: Value<'_>, owner: &str, options: &Options, jobs: &mut jobs::Jobs,
-                files: &mut crate::files::Files, secret: &str) -> io::Result<()> {
+                files: &mut crate::files::Files, children: &mut Option<crate::children::Tree>,
+                secret: &str) -> io::Result<()> {
         let key = string(obj, "id")?;
         if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
         let data = obj.get("data").ok_or_else(invalid)?;
         let name = string(data, "type")?;
         if self.shell.is_some() { return Err(invalid()); }
-        let result = if options.native && name == "codedive.read_open" {
+        let result = if options.native && name == "rlm.run" {
+            if jobs.turn == 0 { Err(io::Error::other("child sessions require an active model turn")) }
+            else { crate::children::spawn(children, data, true, secret) }
+        } else if options.native && name == "codedive.read_open" {
             files.opened(self.wire.pid(), data, &options.deny)
         } else if crate::files::NAMES.contains(&name.as_str()) {
             files.call(&name, data, true, &options.deny, secret)
@@ -475,7 +487,8 @@ impl Runtime {
     }
 
     fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>,
-               jobs: &mut jobs::Jobs, files: &mut crate::files::Files, secret: &str) -> io::Result<()> {
+               jobs: &mut jobs::Jobs, files: &mut crate::files::Files,
+               children: &mut Option<crate::children::Tree>, secret: &str) -> io::Result<()> {
         if let Some((owner, id, mut wait)) = self.shell.take() {
             if self.owner(&owner).is_none_or(|job| job.interrupted) {
                 jobs.stop(&mut wait)?;
@@ -535,7 +548,7 @@ impl Runtime {
                 };
                 let job = self.owner(&owner).ok_or_else(invalid)?;
                 if job.interrupted || !job.admitted { return Err(io::Error::other("callback outside active cell")); }
-                self.callback(obj, &owner, options, jobs, files, secret)?;
+                self.callback(obj, &owner, options, jobs, files, children, secret)?;
                 continue;
             }
             let incoming = string(obj, "id")?;
