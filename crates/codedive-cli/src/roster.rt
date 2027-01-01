@@ -1,140 +1,92 @@
-//! One inventory for the terminal picker and non-interactive commands.
-//! A thread scans the directory only while the picker is on screen. It
-//! never takes a writer lease, starts a worker or contacts the provider.
-
-use crate::registry;
+//! The command and terminal picker share a read-only session inventory.
+use crate::{file_menu::Search, registry};
 pub use codedive_cli_render_core::roster::Row;
 use codedive_cli_render_core::roster::{clean, filter, frame_lines, move_focus};
+use codedive_cli_session_core::picker;
 use codedive_json::quote;
 use codedive_session::Shelf;
 use codedive_tui::{editor::Editor, keys::Action, render::{Frame, Renderer}};
-use std::collections::BTreeMap;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, TryRecvError};
-use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, io::{self, Write}, path::Path, time::{Duration, Instant}};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 
-#[derive(Default)]
-struct Table {
-    rows: Vec<Row>,
-    skipped: Vec<String>,
-}
+type Table = (Vec<Row>, Vec<String>);
 
 fn table(root: &Path, cache: &mut Shelf) -> io::Result<Table> {
     let (items, skipped) = cache.scan(root)?;
-    let mut active = BTreeMap::new();
-    if !items.is_empty() {
-        for room in registry::rooms(root)? {
-            active.entry(room.id.clone()).or_insert_with(Vec::new).push(room);
-        }
-    }
     let mut rows = Vec::with_capacity(items.len());
+    if items.is_empty() { return Ok((rows, skipped)); }
+    let mut active = BTreeMap::new();
+    for room in registry::rooms(root)? {
+        active.entry(room.id.clone()).or_insert_with(Vec::new).push(room);
+    }
     for item in items {
-        let saved = &item.saved;
-        let room = match active.get(&saved.id) {
-            None => None,
-            Some(rooms) => {
-                let channel = saved.socket_name()?;
-                rooms.iter().find(|room| room.uses(&channel))
-            }
-        };
+        let room = if let Some(rooms) = active.get(&item.saved.id) {
+            let channel = item.saved.socket_name()?;
+            rooms.iter().find(|room| room.uses(&channel))
+        } else { None };
         rows.push(Row::new(item, room.map(|v| (v.pid, v.idle))));
     }
     rows.sort_by_key(|row| std::cmp::Reverse((row.pid.is_some(), row.item.modified)));
-    Ok(Table { rows, skipped })
+    Ok((rows, skipped))
 }
 
 pub fn print(root: &Path, json: bool) -> io::Result<()> {
-    let data = table(root, &mut Shelf::default())?;
+    let (rows, skipped) = table(root, &mut Shelf::default())?;
     let mut out = io::stdout().lock();
-    for name in &data.skipped { writeln!(io::stderr(), "codedive: skipping invalid session {}", quote(name))?; }
+    for name in skipped { writeln!(io::stderr(), "codedive: skipping invalid session {}", quote(&name))?; }
     if json {
-        let rows: Vec<String> = data.rows.iter().map(Row::json).collect();
-        writeln!(out, "{{\"sessions\":[{}]}}", rows.join(","))
-    } else {
-        for row in &data.rows { writeln!(out, "{}", row.label())?; }
-        if data.rows.is_empty() { writeln!(out, "No sessions")?; }
-        Ok(())
+        let list = rows.iter().map(Row::json).collect::<Vec<_>>().join(",");
+        return writeln!(out, "{{\"sessions\":[{list}]}}");
     }
+    if rows.is_empty() { writeln!(out, "No sessions")?; }
+    for row in rows { writeln!(out, "{}", row.label())?; }
+    Ok(())
 }
 
-struct Reader {
-    request: mpsc::SyncSender<()>,
-    result: mpsc::Receiver<io::Result<Table>>,
-    pending: bool,
-}
-
-impl Reader {
-    fn start(root: PathBuf) -> io::Result<Self> {
-        let (request, demand) = mpsc::sync_channel(1);
-        let (tx, result) = mpsc::sync_channel(1);
-        std::thread::Builder::new().spawn(move || {
-            let mut cache = Shelf::default();
-            while demand.recv().is_ok() {
-                if tx.send(table(&root, &mut cache)).is_err() { break; }
-            }
-        })?;
-        Ok(Self { request, result, pending: false })
+fn scan(root: &Path, demand: Receiver<()>, output: SyncSender<io::Result<Table>>) {
+    let mut cache = Shelf::default();
+    for () in demand {
+        if output.send(table(root, &mut cache)).is_err() { break; }
     }
 }
 
 #[derive(Default)]
 pub struct Picker {
     pub open: bool,
-    reader: Option<Reader>,
+    pub waiting: bool,
+    reader: Option<Search<(), Table>>,
+    pending: bool,
+    stale: bool,
     due: Option<Instant>,
-    table: Table,
+    rows: Vec<Row>,
     search: Editor,
     hits: Vec<usize>,
-    focus: usize,
-    moved: bool,
-    changed: bool,
-    stale: bool,
+    cursor: picker::Cursor,
     warning: String,
-    pub waiting: bool,
 }
 
 impl Picker {
     pub fn show(&mut self, query: String) {
-        self.stale = self.reader.as_ref().is_some_and(|r| r.pending);
-        self.open = true;
-        self.changed = false;
-        self.search = Editor::with_text(query);
-        self.hits.clear();
-        self.focus = 0;
-        self.moved = false;
-        self.waiting = true;
-        self.due = None;
-        self.warning.clear();
+        // Keep the warm reader but discard any reply from the previous opening.
+        *self = Self { open: true, waiting: true, search: Editor::with_text(query),
+            reader: self.reader.take(), pending: self.pending, stale: self.pending,
+            rows: std::mem::take(&mut self.rows), ..Self::default() };
     }
 
-    pub fn close(&mut self) {
-        self.open = false;
-        self.search = Editor::default();
-    }
+    pub fn close(&mut self) { self.open = false; self.search = Editor::default(); }
 
-    pub fn chosen(&self) -> Option<Row> {
-        self.hits.get(self.focus).map(|&i| self.table.rows[i].clone())
-    }
+    pub fn chosen(&self) -> Option<Row> { self.hits.get(self.cursor.focus).map(|&i| self.rows[i].clone()) }
 
     pub fn filter(&mut self) {
-        if !self.changed || self.waiting || !self.open { return; }
-        self.changed = false;
-        self.hits = filter(&self.table.rows, self.search.text());
-        self.focus = 0;
+        if picker::refilter(&mut self.cursor, self.open, self.waiting) {
+            self.hits = filter(&self.rows, self.search.text());
+        }
     }
 
     pub fn key(&mut self, action: Action) {
         if matches!(action, Action::Up | Action::Down | Action::PageUp | Action::PageDown) { self.filter(); }
-        if let Some(focus) = move_focus(&action, self.focus, self.hits.len()) {
-            self.focus = focus;
-            self.moved = true;
-        } else {
-            self.search.apply(action);
-            // Batch pasted keys until paint or the next navigation action.
-            self.changed = true;
-            self.moved = false;
-        }
+        let target = move_focus(&action, self.cursor.focus, self.hits.len());
+        if picker::navigate(&mut self.cursor, target) { self.search.apply(action); }
     }
 
     pub fn error(&mut self, error: io::Error) {
@@ -143,58 +95,86 @@ impl Picker {
         self.due = Some(Instant::now() + Duration::from_secs(1));
     }
 
-    pub fn timeout(&self) -> Duration {
-        if self.open && self.reader.as_ref().is_some_and(|r| r.pending) {
-            Duration::from_millis(3)
-        } else { Duration::from_millis(80) }
-    }
+    pub fn timeout(&self) -> Duration { Duration::from_millis(picker::poll_ms(self.open, self.pending)) }
 
     pub fn refresh(&mut self, root: &Path) -> io::Result<bool> {
         if !self.open { return Ok(false); }
-        if self.reader.is_none() { self.reader = Some(Reader::start(root.to_owned())?); }
-        let reader = self.reader.as_mut().unwrap();
-        if !reader.pending {
+        if self.reader.is_none() { self.reader = Some(Search::start(root, None, scan)?); }
+        self.poll()
+    }
+
+    fn poll(&mut self) -> io::Result<bool> {
+        let Some(reader) = &self.reader else { return Ok(false); };
+        if !self.pending {
             if self.due.is_some_and(|at| Instant::now() < at) { return Ok(false); }
-            reader.request.try_send(()).map_err(|_| io::Error::other("session scan unavailable"))?;
-            reader.pending = true;
+            reader.requests.try_send(()).map_err(|_| io::Error::other("session scan unavailable"))?;
+            self.pending = true;
         }
-        let result = match reader.result.try_recv() {
+        let result = match reader.replies.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return Ok(false),
             Err(TryRecvError::Disconnected) => {
                 self.reader = None;
+                self.pending = false;
                 return Err(io::Error::other("session scan stopped"));
             }
         };
-        reader.pending = false;
-        if self.stale {
-            self.stale = false;
-            return Ok(false);
-        }
-        let selected = self.chosen().filter(|_| self.moved);
-        self.table = result.inspect_err(|_| {
-            self.table = Table::default();
-            self.hits.clear();
-        })?;
-        self.changed = true;
+        self.pending = false;
+        if std::mem::take(&mut self.stale) { return Ok(false); }
+        let selected = self.chosen().filter(|_| self.cursor.moved);
+        let (rows, skipped) = result.inspect_err(|_| { self.rows.clear(); self.hits.clear(); })?;
+        self.rows = rows;
+        self.cursor.edited = true;
         self.waiting = false;
         self.due = Some(Instant::now() + Duration::from_millis(500));
-        self.warning = self.table.skipped.first().map_or_else(String::new, |name|
-            format!("Skipping {} invalid session(s): {}", self.table.skipped.len(), clean(name)));
+        self.warning = skipped.first().map_or_else(String::new, |name|
+            format!("Skipping {} invalid session(s): {}", skipped.len(), clean(name)));
         self.filter();
-        if let Some(row) = selected {
-            if let Some(index) = self.hits.iter().position(|&i|
-                self.table.rows[i].item.saved.path == row.item.saved.path) { self.focus = index; }
-        }
+        self.cursor.focus = selected.and_then(|row| self.hits.iter()
+            .position(|&i| self.rows[i].item.saved.path == row.item.saved.path)).unwrap_or(0);
         Ok(true)
     }
 
     pub fn draw(&self, render: &mut Renderer, out: &mut Vec<u8>, size: (u16, u16)) -> io::Result<()> {
-        let (rows, columns) = size;
-        let (lines, cursor) = frame_lines(&self.table.rows, &self.hits, self.focus, self.waiting,
+        let (lines, cursor) = frame_lines(&self.rows, &self.hits, self.cursor.focus, self.waiting,
             &self.search, &self.warning, size);
         let borrowed = lines.iter().map(String::as_str).collect::<Vec<_>>();
-        render.present(out, Frame { rows, columns, lines: &borrowed, cursor })?;
+        render.present(out, Frame { rows: size.0, columns: size.1, lines: &borrowed, cursor })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn reopening_waits_for_a_fresh_scan_and_discards_a_stale_error() -> io::Result<()> {
+        let (requests, request) = sync_channel(1);
+        let (response, replies) = sync_channel(1);
+        let root = Path::new(".");
+        let mut p = Picker::default();
+        p.reader = Some(Search { project: root.into(), requests, replies });
+        p.show("old".into());
+        assert!(!p.poll()?);
+        request.try_recv().unwrap();
+        assert_eq!(p.timeout(), Duration::from_millis(3));
+        p.close();
+        assert_eq!(p.timeout(), Duration::from_millis(80));
+        p.show("new".into());
+        response.send(Err(io::Error::other("obsolete scan"))).unwrap();
+        assert!(!p.poll()? && p.waiting);
+        assert!(!p.poll()?);
+        request.try_recv().unwrap();
+        response.send(Ok((vec![], vec!["bad\nname".into()]))).unwrap();
+        assert!(p.poll()? && !p.waiting);
+        assert_eq!(p.warning, "Skipping 1 invalid session(s): bad name");
+        p.key(Action::Char('x'));
+        assert!(p.cursor.edited);
+        p.key(Action::Down);
+        assert_eq!(p.search.text(), "newx");
+        assert!(p.cursor.moved && !p.cursor.edited);
         Ok(())
     }
 }

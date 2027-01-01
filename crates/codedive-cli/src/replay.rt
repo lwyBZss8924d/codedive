@@ -2,54 +2,40 @@
 //! share one immutable journal, so readers never see a partial publication.
 
 use crate::host;
-use codedive_json::{Document, quote};
+use codedive_cli_session_core::offline::{self, JOURNAL, TASK};
+use codedive_json::{Document, Value, quote};
 use codedive_session::checksum;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::{fs::{self, File, OpenOptions}, io::{self, ErrorKind, Read, Write}, path::{Path, PathBuf}};
+use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
 
-const TASK: &str = "init03-smoke";
-const LIMIT: u64 = 96 * 1024;
-// Linux O_DIRECTORY and O_NOFOLLOW. Never open a pipe as a journal.
-const DIRECTORY: i32 = 0o200000;
-const NO_FOLLOW: i32 = 0o400000;
-const NONBLOCK: i32 = 0o4000;
+// Linux O_NOFOLLOW with O_DIRECTORY or O_NONBLOCK respectively.
+const DIRECTORY_FLAGS: i32 = 0o600000;
+const READ_FLAGS: i32 = 0o404000;
 
 fn damaged() -> io::Error { io::Error::new(ErrorKind::InvalidData, "invalid offline task journal") }
 
-fn input_ok(text: &str) -> bool { !text.is_empty() && text.len() <= 4096 && !text.contains('\0') }
+fn input_ok(text: &str) -> bool { offline::input_ok(text.len(), text.contains('\0')) }
+fn response(text: &str) -> String { offline::response(&quote(text), &checksum(text)) }
 
-fn response(text: &str) -> String {
-    format!("{{\"result\":{},\"sha256\":\"{}\"}}", quote(text), checksum(text))
+fn journal(text: &str, answer: &str) -> String {
+    let events = offline::events(&quote(text), answer);
+    let digest = checksum(&events);
+    offline::checkpoint(events, &digest)
 }
 
-// Canonical reconstruction checks the full event order, echo invariant,
-// original output bytes and checkpoint. Verification never invokes a tool.
-fn journal(text: &str, result: &str) -> String {
-    let mut body = format!("{{\"type\":\"input\",\"task\":\"{}\",\"text\":{}}}\n", TASK, quote(text));
-    body.push_str("{\"type\":\"operation\",\"name\":\"echo\"}\n");
-    body.push_str(&format!("{{\"type\":\"output\",\"value\":{}}}\n", result));
-    let digest = checksum(&body);
-    body.push_str(&format!("{{\"type\":\"checkpoint\",\"events\":3,\"sha256\":\"{}\"}}\n", digest));
-    body
-}
-
+// Reconstruct the whole journal without invoking the tool on replay.
 fn verify(body: &str, requested: Option<&str>) -> io::Result<String> {
     let (first, _) = body.split_once('\n').ok_or_else(damaged)?;
     let doc = Document::parse(first).map_err(|_| damaged())?;
-    let text = doc.root().get("text").and_then(|v| v.text()).filter(|s| input_ok(s)).ok_or_else(damaged)?;
+    let text = doc.root().get("text").and_then(Value::text).filter(|s| input_ok(s)).ok_or_else(damaged)?;
     let expected = response(&text);
     if journal(&text, &expected) != body { return Err(damaged()); }
-    if requested.is_some_and(|s| s != text) {
-        return Err(io::Error::new(ErrorKind::AlreadyExists, "offline task already has a different input"));
-    }
-    Ok(expected)
+    if requested.is_none_or(|s| s == text) { return Ok(expected); }
+    Err(io::Error::new(ErrorKind::AlreadyExists, "offline task already has a different input"))
 }
 
 fn open_root(path: &Path) -> io::Result<File> {
-    let root = OpenOptions::new().read(true).custom_flags(DIRECTORY | NO_FOLLOW).open(path)?;
+    let root = OpenOptions::new().read(true).custom_flags(DIRECTORY_FLAGS).open(path)?;
     let meta = root.metadata()?;
     if !meta.is_dir() || meta.mode() & 0o777 != 0o700 || meta.uid() != fs::metadata("/proc/self")?.uid() {
         return Err(io::Error::other("use an owned private state directory with mode 0700"));
@@ -58,57 +44,65 @@ fn open_root(path: &Path) -> io::Result<File> {
     Ok(root)
 }
 
-fn existing(path: &Path, input: Option<&str>) -> io::Result<Option<String>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if !meta.is_file() || meta.len() > LIMIT || meta.mode() & 0o077 != 0
-        || meta.uid() != fs::metadata("/proc/self")?.uid() { return Err(damaged()); }
-    let file = OpenOptions::new().read(true).custom_flags(NO_FOLLOW | NONBLOCK).open(path)?;
-    let now = file.metadata()?;
-    if !now.is_file() || now.ino() != meta.ino() || now.dev() != meta.dev() { return Err(damaged()); }
-    let mut body = String::new();
-    file.take(LIMIT + 1).read_to_string(&mut body)?;
-    if body.len() as u64 != meta.len() { return Err(damaged()); }
-    verify(&body, input).map(Some)
+/// The journal requires an owner check. Catalog reads also pin timestamps
+/// and recheck both the open file and the directory entry after the read.
+pub(super) fn bounded(path: &Path, before: fs::Metadata, rule: offline::ReadPolicy, invalid: fn() -> io::Error)
+    -> io::Result<String> {
+    if !offline::readable(rule, before.is_file(), before.len(), before.mode() & 0o077 != 0)
+        || (rule.owned && before.uid() != fs::metadata("/proc/self")?.uid()) { return Err(invalid()); }
+    let same = |m: fs::Metadata| m.is_file() && (m.dev(), m.ino()) == (before.dev(), before.ino())
+        && (rule.owned || (m.len(), m.mode(), m.mtime(), m.mtime_nsec()) ==
+            (before.len(), before.mode(), before.mtime(), before.mtime_nsec()));
+    let mut file = OpenOptions::new().read(true).custom_flags(READ_FLAGS).open(path)?;
+    if !same(file.metadata()?) { return Err(invalid()); }
+    let mut text = String::new();
+    (&mut file).take(rule.limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 != before.len() || (!rule.owned && (!same(file.metadata()?) ||
+        !same(fs::symlink_metadata(path)?))) { return Err(invalid()); }
+    Ok(text)
 }
 
-fn stage(base: &Path) -> io::Result<(PathBuf, File)> {
+/// Publish an immutable journal or receipt. Keep exclusive creation, retry
+/// and cleanup in one place. Only the caller decides how to handle a collision.
+pub(super) fn stage(root: &Path, stem: &str, data: &str, exhausted: fn() -> io::Error,
+    install: impl FnOnce(&Path) -> io::Result<()>, sync: Option<&File>) -> io::Result<()> {
     for slot in 0..32 {
-        let path = base.join(format!(".init03-{}-{}.tmp", std::process::id(), slot));
-        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path) {
-            Ok(file) => return Ok((path, file)),
+        let path = root.join(format!(".{stem}-{slot}.tmp"));
+        let mut file = match OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
-        }
+        };
+        let written = file.write_all(data.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        let published = written.and_then(|_| install(&path));
+        let removed = fs::remove_file(path);
+        published?;
+        if let Some(dir) = sync { dir.sync_all()?; }
+        return removed;
     }
-    Err(io::Error::other("unable to stage offline result"))
+    Err(exhausted())
 }
 
 fn execute(dir: &Path, input: Option<&str>) -> io::Result<String> {
     let root = open_root(dir)?;
     let base = PathBuf::from(format!("/proc/self/fd/{}", root.as_raw_fd()));
     let path = base.join("init03-smoke.jsonl");
-    if let Some(result) = existing(&path, input)? { return Ok(result); }
+    match fs::symlink_metadata(&path) {
+        Ok(m) => return verify(&bounded(&path, m, JOURNAL, damaged)?, input),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let text = input.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no saved offline task"))?;
     let args = Document::parse(&format!("{{\"text\":{}}}", quote(text))).map_err(|_| damaged())?;
     let output = host::call(&base, &[], "echo", args.root())?;
     let value = Document::parse(&output).map_err(|_| damaged())?;
-    let echoed = value.root().get("text").and_then(|v| v.text()).ok_or_else(damaged)?;
+    let echoed = value.root().get("text").and_then(Value::text).ok_or_else(damaged)?;
     let body = journal(text, &response(&echoed));
     let result = verify(&body, Some(text))?;
-    let (temp, mut file) = stage(&base)?;
-    let published = (|| {
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        fs::hard_link(&temp, &path)
-    })();
-    let removed = fs::remove_file(&temp);
-    published?;
-    root.sync_all()?;
-    removed?;
+    let stem = format!("init03-{}", std::process::id());
+    stage(&base, &stem, &body, || io::Error::other("unable to stage offline result"),
+        |tmp| fs::hard_link(tmp, &path), Some(&root))?;
     Ok(result)
 }
 
@@ -121,8 +115,7 @@ pub fn run(command: &str, args: &[String]) -> io::Result<()> {
         [key] if command == "resume" && key == "--verify" => None,
         _ => return Err(usage()),
     };
-    let result = execute(Path::new(dir), input)?;
-    writeln!(io::stdout(), "{}", result)
+    writeln!(io::stdout(), "{}", execute(Path::new(dir), input)?)
 }
 
 #[cfg(test)]
@@ -141,4 +134,22 @@ mod tests {
         assert!(verify(&format!("{}{}", bytes, bytes), None).is_err());
         assert!(verify(&bytes.replace("echo", "other"), None).is_err());
     }
+}
+
+#[test]
+fn staging_skips_occupied_names_and_never_clobbers_a_published_file() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("journal-stage-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let occupied = dir.join(".test-0.tmp");
+    let path = dir.join("result");
+    fs::write(&occupied, "keep")?;
+    let publish = |data| stage(&dir, "test", data, damaged, |tmp| fs::hard_link(tmp, &path), None);
+    publish("first")?;
+    assert_eq!(publish("second").unwrap_err().kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&path)?, "first");
+    assert_eq!(fs::read_to_string(&occupied)?, "keep");
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    fs::remove_file(occupied)?;
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)
 }

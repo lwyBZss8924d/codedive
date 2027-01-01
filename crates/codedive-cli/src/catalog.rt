@@ -1,44 +1,14 @@
 //! Offline context-window lookup for the selected provider and model.
 
+use codedive_cli_session_core::offline::{self, RECEIPT, SNAPSHOT, SOURCE};
 use codedive_json::{Document, Kind, Value};
 use codedive_session::checksum;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-const SOURCE: &str = "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent-catalog/main/models/catalog.v1.json";
-const SNAPSHOT_LIMIT: u64 = 2 * 1024 * 1024;
-const PROOF_LIMIT: u64 = 1024;
-const AGE_LIMIT_MS: u64 = 3_600_000;
-// Linux O_NONBLOCK | O_NOFOLLOW. Verify the opened inode before reading.
-const READ_FLAGS: i32 = 0o404000;
+use std::{fs::{self, File}, io, path::Path, time::{SystemTime, UNIX_EPOCH}};
 
 fn invalid() -> io::Error { io::Error::other("invalid local model catalog or receipt") }
 
-fn same_file(left: &Metadata, right: &Metadata) -> bool {
-    left.dev() == right.dev() && left.ino() == right.ino() && left.len() == right.len()
-        && left.mode() == right.mode() && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-}
-
-fn bounded(path: &Path, max: u64, private: bool) -> io::Result<String> {
-    let before = fs::symlink_metadata(path)?;
-    if !before.is_file() || before.len() > max || (private && before.mode() & 0o077 != 0) {
-        return Err(invalid());
-    }
-    let mut file = OpenOptions::new().read(true).custom_flags(READ_FLAGS).open(path)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() || !same_file(&before, &opened) { return Err(invalid()); }
-    let mut text = String::new();
-    (&mut file).take(max + 1).read_to_string(&mut text)?;
-    if text.len() as u64 != opened.len() || !same_file(&opened, &file.metadata()?)
-        || !same_file(&opened, &fs::symlink_metadata(path)?)
-    {
-        return Err(invalid());
-    }
-    Ok(text)
+fn bounded(path: &Path, rule: offline::ReadPolicy) -> io::Result<String> {
+    crate::replay::bounded(path, fs::symlink_metadata(path)?, rule, invalid)
 }
 
 fn timestamp() -> io::Result<std::time::Duration> {
@@ -51,46 +21,25 @@ fn text_is(row: Value<'_>, key: &str, expected: &str) -> bool {
 
 fn select(models: Value<'_>, provider: &str, model: &str) -> io::Result<Option<u64>> {
     let mut selected = None;
-    for row in models.items() {
-        if !text_is(row, "provider", provider) || !text_is(row, "id", model) { continue; }
-        if selected.is_some() { return Err(invalid()); }
-        selected = Some(row.get("contextWindow").and_then(Value::unsigned)
-            .filter(|&size| size > 0).ok_or_else(invalid)?);
+    for row in models.items().filter(|&r| text_is(r, "provider", provider) && text_is(r, "id", model)) {
+        let size = row.get("contextWindow").and_then(Value::unsigned).unwrap_or(0);
+        if !offline::window(selected.is_some(), size) { return Err(invalid()); }
+        selected = Some(size);
     }
     Ok(selected)
 }
 
-fn stage(root: &Path) -> io::Result<(PathBuf, File)> {
-    let owner = std::process::id();
-    let nanos = timestamp()?.as_nanos();
-    for attempt in 0..32 {
-        let path = root.join(format!(".catalog-use-{}-{}-{}.tmp", owner, nanos, attempt));
-        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(invalid())
-}
-
 fn publish(root: &Path, data: &str) -> io::Result<()> {
     let proof = root.join("catalog-use.json");
-    let (temporary, mut file) = stage(root)?;
-    let result = (|| {
-        file.write_all(data.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        match fs::hard_link(&temporary, &proof) {
-            Ok(()) => File::open(root)?.sync_all(),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if bounded(&proof, PROOF_LIMIT, true)? == data { Ok(()) }
-                else { Err(io::Error::other("catalog receipt conflicts with existing use")) }
-            }
-            Err(error) => Err(error),
+    let stem = format!("catalog-use-{}-{}", std::process::id(), timestamp()?.as_nanos());
+    crate::replay::stage(root, &stem, data, invalid, |tmp| match fs::hard_link(tmp, &proof) {
+        Ok(()) => File::open(root)?.sync_all(),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if bounded(&proof, RECEIPT)? == data { Ok(()) }
+            else { Err(io::Error::other("catalog receipt conflicts with existing use")) }
         }
-    })();
-    result.and(fs::remove_file(&temporary))
+        Err(e) => Err(e),
+    }, None)
 }
 
 /// Look up the window in the selected state root. There is no refresh or fallback.
@@ -98,35 +47,30 @@ fn publish(root: &Path, data: &str) -> io::Result<()> {
 /// Undated local fixtures can provide a window without a C01 cache receipt.
 pub fn load(root: &Path, provider: &str, model: &str, report: bool) -> io::Result<Option<u64>> {
     let directory = root.join("models");
-    match fs::symlink_metadata(&directory) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(invalid()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let path = directory.join("provider-model-catalog.v1.json");
-    let text = match bounded(&path, SNAPSHOT_LIMIT, false) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let read = || {
+        if !fs::symlink_metadata(&directory)?.is_dir() { return Err(invalid()); }
+        bounded(&directory.join("provider-model-catalog.v1.json"), SNAPSHOT)
+    };
+    let text = match read() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
     };
     let document = Document::parse(text.as_str()).map_err(|_| invalid())?;
     let wrapper = document.root();
     let fetched_at = wrapper.get("fetchedAt").map(|v| v.unsigned().ok_or_else(invalid)).transpose()?;
-    let payload = match fetched_at {
-        Some(_) if text_is(wrapper, "url", SOURCE) && text_is(wrapper, "scope", "public") => {
-            let payload = wrapper.get("payload").ok_or_else(invalid)?;
-            if payload.get("schemaVersion").and_then(Value::unsigned) != Some(1) { return Err(invalid()); }
-            payload
+    let payload = wrapper.get("payload");
+    if fetched_at.is_some() {
+        let version = payload.and_then(|v| v.get("schemaVersion")).and_then(Value::unsigned);
+        if !text_is(wrapper, "url", SOURCE) || !text_is(wrapper, "scope", "public") || version != Some(1) {
+            return Err(invalid());
         }
-        Some(_) => return Err(invalid()),
-        None => wrapper.get("payload").unwrap_or(wrapper),
-    };
+    }
+    let payload = payload.unwrap_or(wrapper);
     let models = payload.get("models").filter(|v| v.kind() == Kind::Array).ok_or_else(invalid)?;
     let window = select(models, provider, model)?;
     if let Some(fetched_at) = fetched_at {
         let now = u64::try_from(timestamp()?.as_millis()).map_err(|_| invalid())?;
-        if !now.checked_sub(fetched_at).is_some_and(|age| age < AGE_LIMIT_MS) { return Err(invalid()); }
+        if !offline::fresh(now, fetched_at) { return Err(invalid()); }
         if report && window.is_some() {
             let proof = format!("{{\"snapshot_sha256\":\"{}\",\"cache_hit\":true,\"refresh_or_fallback\":false,\"fetched_at_ms\":{},\"model_count\":{}}}\n",
                 checksum(document.raw()), fetched_at, models.len());
@@ -134,4 +78,18 @@ pub fn load(root: &Path, provider: &str, model: &str, report: bool) -> io::Resul
         }
     }
     Ok(window)
+}
+
+#[test]
+fn matching_windows_are_positive_and_unambiguous() {
+    let lookup = |s: &str| select(Document::parse(s).unwrap().root(), "p", "m");
+    let exact = r#"{"provider":"p","id":"m","contextWindow":43}"#;
+    let different = r#"{"provider":"q","id":"m","contextWindow":99}"#;
+    assert_eq!(lookup(&format!("[{different}]")).unwrap(), None);
+    assert_eq!(lookup(&format!("[{different},{exact}]")).unwrap(), Some(43));
+    assert!(lookup(&format!("[{exact},{exact}]")).is_err());
+    for bad in ["0", "-1", "null", "1.5", "\"42\""] {
+        assert!(lookup(&format!("[{}]", exact.replace("43", bad))).is_err());
+    }
+    assert!(lookup(r#"[{"provider":"p","id":"m"}]"#).is_err());
 }
