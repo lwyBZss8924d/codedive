@@ -53,6 +53,50 @@ test("multiline tests skip contracts, nested bodies and braces in literals, then
   expect(count("#[test] fn a() {} #[test] fn b() {} fn real() {}")).toBe(1);
 });
 
+test("panics_only_if leaves the full test body out of production LOC", () => {
+  expect(count([
+    "fn before() {}",
+    "#[test] #[partial]",
+    "fn check_depth()",
+    "    panics_only_if { ⊤ }",
+    "{",
+    "    check(0);",
+    "    check(8);",
+    "}",
+    "fn after() {}",
+  ].join("\n"))).toBe(2);
+});
+
+test("a panic test can have both requires io and always io", () => {
+  expect(count([
+    "fn before() {}",
+    "#[test]",
+    "#[should_panic]",
+    "fn closed_file()",
+    "    requires io { [] ≡ io.old }",
+    "    always io { ⊤ }",
+    "{",
+    "    write_header();",
+    "}",
+    "fn after() {}",
+  ].join("\n"))).toBe(2);
+});
+
+test("test contracts respect generics, named clauses, quoted levels and the following item", () => {
+  const header = "#[test]\nfn sample<T>(\n) where T: Bound<{ 1 }>,\n";
+  for (const clause of [
+    "requires* pre { ⊤ } ensures* post { ⊤ }", "decreases { n }", "total_if { ⊤ }",
+    "canceled io { ⊥ }", "spec { { nested } }", "ghost witness: { ℕ }",
+    'for "x86-64-v3" { ⊤ }', 'always /* } */ io { ⊤ } // {',
+  ]) {
+    expect(count(header + clause + '\n{\n    let text = "}";\n} fn real() {}')).toBe(1);
+  }
+  expect(count("#[test] fn always() -> types::spec {} fn next() {}")).toBe(1);
+  expect(count("#[test] fn example() -> &'static spec {} fn next() {}")).toBe(1);
+  expect(() => count("#[test] fn f() panics_only_if { ⊤ }\nfn next() {}")).toThrow("test item");
+  expect(() => count("#[test] fn f() always io { ⊤ }\nimpl Real {}")).toThrow("test item");
+});
+
 test("multiline cfg(test) selects external modules, inline modules and impls without hiding siblings", () => {
   const code = [
     "mod editor;",
@@ -78,6 +122,40 @@ test("multiline cfg(test) selects external modules, inline modules and impls wit
   })).toBe(4);
 });
 
+test("a nested test config module cannot remove the CLI's production config from glue", () => {
+  const main = "crates/codedive-cli/src/main.rt";
+  const cli = "crates/codedive-cli/BUILD.bazel";
+  const before = validate(files, inventory);
+  for (const name of ["other_config", "config"]) {
+    const nested = changed(main, "mod config;", "mod config; mod outer { #[cfg(test)] mod " + name + "; }");
+    // Trade a blank line for the fixture file, keeping the physical cap unchanged.
+    nested.set(main, nested.get(main)!.replace("\n\n", "\n"));
+    nested.set(cli, files.get(cli)!.replace('"src/config.rt",', '"src/config.rt", "src/outer/' + name + '.rt",'));
+    nested.set("crates/codedive-cli/src/outer/" + name + ".rt", "#[test] fn check() {}\n");
+    expect(validate(nested, inventory)).toEqual(before);
+    if (name === "config") {
+      const path = "crates/codedive-cli/src/config.rt";
+      nested.set(path, nested.get(path)!.replace("\n\n", "\nfn new_policy() {}\n"));
+      expect(() => validate(nested, inventory)).toThrow("glue exceeds ratchet");
+    }
+  }
+});
+
+test("module paths inherit test scope and a production declaration takes precedence", () => {
+  const modules = {
+    "config.rt": "fn root() {}",
+    "outer/config.rt": "fn setup() {}\nmod child;",
+    "outer/config/child.rt": "fn helper() {}",
+    "sibling/config.rt": "fn live() {}",
+  };
+  expect(count("mod config; mod outer { #[cfg(test)] mod config; } mod sibling { mod config; }", modules)).toBe(3);
+  expect(count("mod config; #[cfg(test)] mod outer { mod config; } mod sibling { mod config; }", modules)).toBe(3);
+  expect(count("mod config; #[cfg(test)] mod r#outer { #[cfg(test)] use super::*; mod config; } " +
+    "mod sibling { mod config; }", modules)).toBe(3);
+  expect(count("#[cfg(not(test))] mod config;\n#[cfg(test)] mod config;", { "config.rt": "fn live() {}" })).toBe(2);
+  expect(() => count("#[test] mod config;\nfn live() {}")).toThrow("test item");
+});
+
 test("test-like comments, strings, macros and cfg(not(test)) stay outside the test filter", () => {
   expect(count([
     "// #[test]",
@@ -89,6 +167,7 @@ test("test-like comments, strings, macros and cfg(not(test)) stay outside the te
   ].join("\n"))).toBe(4);
   expect(count("macro_rules! sample { () => { #[cfg(test)] mod helper; }; }\nmod helper;",
     { "helper.rt": "fn production() {}" })).toBe(3);
+  expect(count("r#sample!(#[test] fn example() {});\nfn live() {}")).toBe(2);
 });
 
 test("incomplete or unsupported tests fail without swallowing production code", () => {
@@ -238,6 +317,25 @@ test("replacing one of two terminal ABI lines with queue policy trips the glue r
   expect(() => validate(mixed, inventory)).toThrow("glue exceeds ratchet");
 });
 
+test("unsafe queue policy still trips the terminal glue ratchet without a foreign call", () => {
+  const before = validate(files, inventory);
+  const replacement = terminalWithPolicy().replace("depth < 32", "unsafe { depth < 32 }");
+  const mixed = new Map(files).set(terminalPath, replacement);
+  const after = measureFixture(terminalPath, replacement);
+  expect(after.ffiLoc).toBe(before.ffiLoc - 1);
+  expect(after.glueLoc).toBe(before.glueLoc + 1);
+  expect(after.nonTestLoc).toBe(before.nonTestLoc);
+  expect(() => validate(mixed, inventory)).toThrow("glue exceeds ratchet");
+});
+
+test("unsafe code in the CLI never receives a foreign deduction", () => {
+  const path = "crates/codedive-cli/src/ui.rt";
+  const before = measureFixture(path, "fn ui() {}\n");
+  const after = measureFixture(path, "fn ui() {}\nfn queue(depth: usize) -> bool { unsafe { depth < 32 } }\n");
+  expect(after.ffiLoc).toBe(before.ffiLoc);
+  expect(after.glueLoc).toBe(before.glueLoc + 1);
+});
+
 test("monitor field and encode account for 25 lines of safe glue", () => {
   const path = "crates/codedive-sys/src/monitor.rt";
   const text = files.get(path)!;
@@ -252,9 +350,9 @@ test("monitor field and encode account for 25 lines of safe glue", () => {
 
 // Replacing a whole module also changes the denominator. Measure fixture
 // deltas independently of the real tree's ratio, tested above.
-function measureFixture(path: string, code: string) {
+function measureFixture(path: string, code: string, base = files) {
   const { nonTestLoc } = inventory.glueRatchet;
-  return validate(new Map(files).set(path, code), {
+  return validate(new Map(base).set(path, code), {
     ...inventory, glueRatchet: { glueLoc: nonTestLoc, nonTestLoc },
   });
 }
@@ -275,12 +373,13 @@ test("safe TLS methods remain glue between bindings, even on a shared line", () 
     "    fn policy(&self) -> bool { self.fd > 0 }",
     "    fn call(&self) -> bool { unsafe { ready(self.fd) } } fn safe() {}",
     '    fn local() { unsafe extern "C" { fn another(); } }',
+    '    fn direct() { unsafe extern "C" { fn another(); } unsafe { another() } }',
     "}",
     "impl Handle { fn pure() {} }",
     "unsafe impl Send for Handle {}",
   ].join("\n") + "\n");
   expect(mixed.ffiLoc - before.ffiLoc).toBe(9);
-  expect(mixed.glueLoc - before.glueLoc).toBe(4);
+  expect(mixed.glueLoc - before.glueLoc).toBe(5);
 });
 
 test("the TLS loader excludes only its direct declarations and charges safe helpers and macros", () => {
@@ -291,11 +390,25 @@ test("the TLS loader excludes only its direct declarations and charges safe help
   expect(start).toBeGreaterThan(0);
   const foreign = loader.slice(start, end);
   expect(foreign).toContain("fn dlopen(");
-  const declarations = measureFixture(path, foreign);
-  const live = validate(files, inventory);
+  // Isolate the loader. Removing its symbol table would also change which
+  // functions in the real TLS library qualify as foreign callers.
+  const isolated = new Map(files).set("crates/codedive-tls/src/lib.rt",
+    'unsafe extern "C" { fn poll(); }\n#[cfg(test)] mod tests;');
+  const declarations = measureFixture(path, foreign, isolated);
+  const live = measureFixture(path, loader, isolated);
   expect(live.ffiLoc).toBe(declarations.ffiLoc);
   expect(live.glueLoc - declarations.glueLoc).toBe(live.nonTestLoc - declarations.nonTestLoc);
   expect(live.glueLoc).toBeGreaterThan(declarations.glueLoc);
+});
+
+test("a dynamic TLS call needs an entry in the native symbol table", () => {
+  const path = "crates/codedive-tls/src/lib.rt";
+  const base = 'mod native;\nuse native::*;\nunsafe extern "C" { fn poll(); }\n#[cfg(test)] mod tests;\n';
+  const before = measureFixture(path, base);
+  const mixed = measureFixture(path, base +
+    "fn actual() { unsafe { ERR_clear_error() } }\nfn guess() { unsafe { ERR_unknown() } }");
+  expect(mixed.ffiLoc - before.ffiLoc).toBe(1);
+  expect(mixed.glueLoc - before.glueLoc).toBe(1);
 });
 
 test("only referenced ABI numbers qualify, and data or comments cannot supply unsafe code", () => {
@@ -316,6 +429,27 @@ test("only referenced ABI numbers qualify, and data or comments cannot supply un
   expect(mixed.ffiLoc - before.ffiLoc).toBe(2);
   expect(mixed.glueLoc - before.glueLoc).toBe(7);
   expect(() => measure(declaration + "fn bad() { unsafe { check(1) }")).toThrow("unsupported FFI exemption");
+});
+
+test("only calls to declared C symbols establish a direct binding in a mixed module", () => {
+  const decl = 'unsafe extern "C" { fn ready() -> bool; }\n';
+  const before = measureFixture(terminalPath, decl);
+  const mixed = measureFixture(terminalPath, [
+    "fn invoke() -> bool { unsafe { ready() } }",
+    decl.trim(),
+    "fn policy() -> bool { true }",
+    "fn local() -> bool { unsafe { policy() } }",
+    "fn qualified() -> bool { unsafe { other::ready() } }",
+    "fn method(state: State) -> bool { unsafe { state.ready() } }",
+    "fn argument(ready: fn() -> bool) -> bool { unsafe { ready() } }",
+    "fn shadow() -> bool { let ready = policy; unsafe { ready() } }",
+    "fn text() { unsafe { let _ = stringify!(ready()); } }",
+    'extern "Rust" fn ordinary() {}',
+    'fn unused() { unsafe extern "C" { fn other(); } policy(); }',
+    "fn unrelated() { unsafe { other() } }",
+  ].join("\n"));
+  expect(mixed.ffiLoc).toBe(before.ffiLoc + 1);
+  expect(mixed.glueLoc).toBe(before.glueLoc + 10);
 });
 
 test("inline comments and string fixtures cannot supply FFI evidence", () => {

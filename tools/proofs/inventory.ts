@@ -179,7 +179,9 @@ function codeOnly(source: string) {
       }
       token.lastIndex = boundary.lastIndex;
     }
-    code += source.slice(start, match.index) + (match[0].startsWith("/") ? " " : "literal");
+    // Retain the exact ABI tag for extern blocks. Other literal contents are opaque.
+    const literal = match[0] === '"C"' ? '"C"' : '""';
+    code += source.slice(start, match.index) + (match[0].startsWith("/") ? " " : literal);
     code += source.slice(match.index, token.lastIndex).replace(/[^\n]/g, "");
     start = token.lastIndex;
   }
@@ -192,7 +194,7 @@ function tokenize(code: string, error: string) {
   const tokens: string[] = [], lines: number[] = [], offsets: number[] = [];
   const close: number[] = [], stack: number[] = [];
   let line = 0;
-  for (const match of code.matchAll(/\w+|\S|\n/g)) {
+  for (const match of code.matchAll(/"C"|""|r#\w+|\w+|\S|\n/g)) {
     const token = match[0];
     if (token === "\n") { line++; continue; }
     const index = tokens.length;
@@ -213,74 +215,125 @@ function tokenize(code: string, error: string) {
 // Skip macro input and definition bodies. The inventory cannot infer items or
 // direct foreign calls from unexpanded token trees.
 function macroEnd(tokens: string[], close: number[], i: number) {
-  if (tokens[i] !== "!" || !/^\w+$/.test(tokens[i - 1])) return;
+  if (tokens[i] !== "!" || !/^(?:r#)?\w+$/.test(tokens[i - 1])) return;
   return close[tokens[i - 1] === "macro_rules" ? i + 2 : i + 1];
 }
 
-// Remove a whole attributed item, never a range of physical lines. A production
-// item sharing either boundary line still contributes to the denominator.
-function stripTests(path: string, code: string, dir: string, tests: Set<string>) {
-  if (!/#\s*\[\s*(?:test|cfg)\b/.test(code)) return code;
+// Rattle's clause_list follows the result type and optional where/logic
+// predicates. A braced clause, like a const argument, is not the item body.
+const contracts = new Set(["requires", "ensures", "always", "canceled", "panics_only_if",
+  "spec", "total_if", "decreases"]);
+
+function itemBody(t: string[], close: number[], item: number, end: number, error: string) {
+  const fn = t[item] === "fn";
+  let parameters = false;
+  for (let i = item + 1; i < end; i = (close[i] ?? i) + 1) {
+    if (t[i] === "{") {
+      if ([">", ","].includes(t[close[i] + 1])) continue;
+      if (fn && !parameters) throw Error(error);
+      return i;
+    }
+    if ([";", "mod", "pub", "struct", "enum", "trait"].includes(t[i]) ||
+        (fn && parameters && ["}", ")"].includes(t[i - 1]) && ["impl", "#"].includes(t[i])) ||
+        (t[i] === "fn" && t[i + 1] !== "(")) throw Error(error);
+    if (t[i] === "(") parameters = true;
+    if (!fn || !parameters) continue;
+    // Contextual clause words can also name types, e.g. -> types::spec.
+    if ([":", "&", "mut", "const", "impl", "dyn", "+", "'"].includes(t[i - 1]) ||
+        (t[i - 1] === ">" && t[i - 2] === "-") || (t[i - 2] === "'" && t[i - 3] === "&")) continue;
+    if (contracts.has(t[i])) {
+      if ([">", ",", ":", "<"].includes(t[i + 1])) continue;
+      if (t[i + 1] === "*") i++;
+      if (/^(?:r#)?\w+$/.test(t[i + 1])) i++;
+    } else if (t[i] === "ghost" && t[i + 2] === ":") {
+      i += 2;
+    } else if (t[i] === "for" && t[i + 1]?.startsWith('"')) {
+      i++;
+    } else continue;
+    if (t[++i] !== "{") throw Error(error);
+  }
+  throw Error(error);
+}
+
+// Remove whole items, preserving production tokens on either boundary line.
+// Inline and external modules both append their own name to the module path.
+function stripTests(path: string, code: string, dir: string, testOnly: boolean,
+                    child: (path: string, testOnly: boolean) => void) {
+  if (!/#\s*\[\s*(?:test|cfg)\b|\bmod\b/.test(code)) return code;
   const { tokens: t, lines, close, offsets } = tokenize(code, path + " unbalanced test item");
-  const unsupported = (): never => { throw Error(path + " unsupported test item"); };
-
-  function testEnd(i: number) {
-    if (t[i] === "pub") i = t[i + 1] === "(" ? close[i + 1] + 1 : i + 1;
-    while (["async", "unsafe", "const"].includes(t[i])) i++;
-    if (t[i] === "mod" && /^\w+$/.test(t[i + 1]) && t[i + 2] === ";") {
-      tests.add(dir + "/" + t[i + 1] + ".rt");
-      return i + 2;
-    }
-    if (!["fn", "mod", "impl"].includes(t[i])) return unsupported();
-    for (let j = i + 1; j < t.length; j = (close[j] ?? j) + 1) {
-      if (t[j] === "{") return close[j];
-      if (["fn", "mod", "impl", ";", "#"].includes(t[j])) return unsupported();
-      if (t[j] === "ensures" || t[j] === "requires") {
-        if (t[j + 1] !== "{") j++; // Optional clause name, e.g. ensures io { ... }
-        if (t[++j] !== "{") return unsupported();
-      }
-    }
-    return unsupported();
-  }
-
+  const error = path + " unsupported test item";
   let keep = "", start = 0;
-  for (let i = 0; i < t.length;) {
-    const macro = macroEnd(t, close, i);
-    if (macro !== undefined) { i = macro + 1; continue; }
-    if (t[i] !== "#" || t[i + 1] !== "[") { i++; continue; }
-    const first = i;
-    let test = false;
-    while (t[i] === "#" && t[i + 1] === "[") {
-      const end = close[i + 1];
-      const attribute = t.slice(i + 2, end).join("");
-      if (attribute === "test" || attribute === "cfg(test)") test = true;
-      i = end + 1;
+
+  function scan(first: number, end: number, folder: string | undefined, hidden: boolean) {
+    for (let i = first; i < end;) {
+      const macro = macroEnd(t, close, i);
+      if (macro !== undefined) { i = macro + 1; continue; }
+      // In a test-only subtree only module edges can affect other files.
+      if (hidden && t[i] !== "mod") { i = (close[i] ?? i) + 1; continue; }
+      const begin = i;
+      let test = false, cfg = false;
+      while (t[i] === "#" && t[i + 1] === "[") {
+        const last = close[i + 1];
+        const attr = t.slice(i + 2, last).join(" ");
+        test ||= attr === "test";
+        cfg ||= attr === "cfg ( test )";
+        i = last + 1;
+      }
+      if (test || cfg) {
+        if (t[i] === "pub") i = t[i + 1] === "(" ? close[i + 1] + 1 : i + 1;
+        while (["async", "unsafe", "const"].includes(t[i])) i++;
+        if (t[i] === "extern") i += t[i + 1]?.startsWith('"') ? 2 : 1;
+        if (test && t[i] !== "fn") throw Error(error);
+      }
+      if (folder && t[i] === "mod") {
+        const name = t[i + 1]?.replace(/^r#/, "");
+        if (!name || !/^\w+$/.test(name)) throw Error(error);
+        const nested = folder + "/" + name;
+        i += 2;
+        if (t[i] === ";") child(nested + ".rt", hidden || cfg);
+        else if (t[i] === "{") {
+          scan(i + 1, close[i], nested, hidden || cfg);
+          i = close[i];
+        } else throw Error(error);
+      } else if (test || cfg) {
+        if (t[i] !== "fn" && t[i] !== "impl") throw Error(error);
+        i = close[itemBody(t, close, i, end, error)];
+      } else if (close[i] !== undefined) {
+        // Methods can be test-only. Only module bodies resolve external files.
+        if (t[i] === "{") scan(i + 1, close[i], undefined, false);
+        i = close[i];
+      }
+      if ((test || cfg) && !hidden) {
+        keep += code.slice(start, offsets[begin]) + (lines[begin] !== lines[i] ? "\n" : " ");
+        start = offsets[i] + 1;
+      }
+      i++;
     }
-    if (!test) continue;
-    const last = testEnd(i);
-    keep += code.slice(start, offsets[first]) + (lines[first] !== lines[last] ? "\n" : " ");
-    start = offsets[last] + 1;
-    i = last + 1;
   }
+
+  scan(0, t.length, dir, testOnly);
   return keep + code.slice(start);
 }
 
-// Restrict external test modules to the declaring target's own srcs. A probe
-// or an unrelated package cannot hide a production module with the same name.
+// Resolve modules per target, starting at its actual crate root. A production
+// path wins over a test path, including when two targets share a source file.
 function production(files: Sources, targets: Rule[]) {
   const code: Sources = new Map();
   for (const target of targets) {
-    const tests = new Set<string>();
-    const stripped: Sources = new Map();
-    for (const path of target.files) {
+    const owned = new Set(target.files);
+    const seen = new Map<string, boolean>();
+    function visit(path: string, testOnly: boolean) {
+      if (!owned.has(path) || seen.get(path) === false || (testOnly && seen.has(path))) return;
+      seen.set(path, testOnly);
       const dir = path === target.root ? dirname(path) : path.slice(0, -3);
-      const text = stripTests(path, codeOnly(files.get(path)!), dir, tests);
+      const text = stripTests(path, codeOnly(files.get(path)!), dir, testOnly, visit);
+      if (testOnly) return;
       const lines = text.split("\n").filter(line => line.trim());
-      if (lines.length) stripped.set(path, lines.join("\n"));
+      if (lines.length) code.set(path, lines.join("\n"));
     }
-    for (const [path, text] of stripped) {
-      if (path === target.root || !tests.has(path)) code.set(path, text);
-    }
+    visit(target.root!, false);
+    // BUILD-owned sources without a module edge still count as production.
+    for (const path of target.files) if (!seen.has(path)) visit(path, false);
   }
   return code;
 }
@@ -303,12 +356,49 @@ const abiConstants: Record<string, string> = {
     "NEVER_CHECK_SUBJECT HOSTNAME_MISMATCH IP_ADDRESS_MISMATCH WANT_READ WANT_WRITE ZERO_RETURN",
 };
 
-function ffiLines(file: string, code: string): number {
+// Collect declarations at one scope only. A function-local extern block
+// cannot vouch for another function, even if the names happen to match.
+function declarations({ tokens: t, close }: ReturnType<typeof tokenize>,
+                      first = 0, end = t.length, openssl = false) {
+  const names = new Set<string>();
+  for (let i = first; i < end; i = (close[i] ?? i) + 1) {
+    const match = openssl ? t[i] === "openssl" && t[i + 1] === "!" :
+      t[i] === "extern" && t[i + 1] === '"C"';
+    if (!match || t[i + 2] !== "{") continue;
+    i += 2;
+    for (let j = i + 1; j < close[i]; j = (close[j] ?? j) + 1) {
+      if (t[j] === "fn" && /^\w+$/.test(t[j + 1]) && t[j + 2] === "(") names.add(t[j + 1]);
+    }
+  }
+  return names;
+}
+
+function ffiLines(file: string, sources: Sources, modules: Set<string>): number {
   const error = "unsupported FFI exemption " + file;
-  const { tokens, lines, close } = tokenize(code, error);
+  const code = sources.get(file) ?? "";
+  const parsed = tokenize(code, error);
+  const { tokens, lines, close } = parsed;
   const exempt = new Array<boolean>(tokens.length).fill(false);
   const names = new Set(abiConstants[file]?.split(" "));
-  const constants = new Map<string, [number, number]>();
+  const abiItems = new Map<string, [number, number]>();
+  const symbols = declarations(parsed);
+  // The TLS library imports the explicit symbol table of its dlsym loader.
+  // The macro definition and its invocation themselves remain glue.
+  const loader = "crates/codedive-tls/src/native.rt";
+  if (file === "crates/codedive-tls/src/lib.rt" && modules.has(loader) && /\buse\s+native::\*\s*;/.test(code)) {
+    const native = tokenize(sources.get(loader) ?? "", error);
+    const libc = declarations(native);
+    if (libc.has("dlopen") && libc.has("dlsym")) {
+      for (const name of declarations(native, 0, native.tokens.length, true)) symbols.add(name);
+    }
+  }
+  // The two wrappers that take ownership of an OS descriptor without
+  // calling libc directly are confined to these imports and modules.
+  let fdOwner: string | undefined;
+  if (/\buse\s+std::os::fd::[^;]*\bFromRawFd\b/.test(code)) {
+    if (file === "crates/codedive-sys/src/job.rt" && /\buse\s+std::fs::[^;]*\bFile\b/.test(code)) fdOwner = "File";
+    if (file === "crates/codedive-sys/src/spawn.rt" && /\buse\s+std::os::fd::[^;]*\bOwnedFd\b/.test(code)) fdOwner = "OwnedFd";
+  }
 
   function rawConstant(i: number, end: number) {
     if (!names.has(tokens[i + 1]) || tokens[i + 2] !== ":" || tokens[i + 4] !== "=" ||
@@ -320,21 +410,30 @@ function ffiLines(file: string, code: string): number {
 
   // A nested function or a macro's token tree cannot establish that the
   // enclosing function performs a foreign operation.
-  function directBinding(first: number, end: number) {
-    let direct = false;
-    for (let i = first; i < end; i++) {
+  function directBinding(fn: number, body: number, end: number) {
+    const local = declarations(parsed, body + 1, end);
+    const shadowed = new Set<string>();
+    for (let i = fn + 2; i < body; i++) {
+      if (tokens[i + 1] === ":" && tokens[i + 2] !== ":") shadowed.add(tokens[i]);
+    }
+    let direct = false, unsafeEnd = 0;
+    for (let i = body + 1; i < end; i++) {
       const macro = macroEnd(tokens, close, i);
       if (macro !== undefined) {
         i = macro;
-      } else if (tokens[i] === "extern") {
-        const body = tokens[i + 1] === "literal" ? i + 2 : i + 1;
-        if (tokens[body] === "{") {
-          direct = true;
-          i = close[body];
-        }
+      } else if (tokens[i] === "extern" && tokens[i + 1] === '"C"' && tokens[i + 2] === "{") {
+        i = close[i + 2];
       } else if (tokens[i] === "fn" && /^\w+$/.test(tokens[i + 1])) {
         return false;
-      } else if (tokens[i] === "unsafe" && tokens[i + 1] === "{") direct = true;
+      } else if (tokens[i] === "let") {
+        shadowed.add(tokens[tokens[i + 1] === "mut" ? i + 2 : i + 1]);
+      } else if (tokens[i] === "unsafe" && tokens[i + 1] === "{") {
+        unsafeEnd = Math.max(unsafeEnd, close[i + 1]);
+      } else if (i < unsafeEnd && tokens[i - 1] !== "." && tokens[i - 1] !== ":" && !shadowed.has(tokens[i])) {
+        if (tokens[i + 1] === "(" && (symbols.has(tokens[i]) || local.has(tokens[i]))) direct = true;
+        if (tokens[i] === fdOwner && tokens[i + 1] === ":" && tokens[i + 2] === ":" &&
+            tokens[i + 3] === "from_raw_fd" && tokens[i + 4] === "(") direct = true;
+      }
     }
     return direct;
   }
@@ -356,10 +455,10 @@ function ffiLines(file: string, code: string): number {
       if (tokens[i] === "const" && ["unsafe", "extern", "fn"].includes(tokens[i + 1])) i++;
       if (tokens[i] === "async") i++;
       if (tokens[i] === "unsafe") i++;
-      const foreign = tokens[i] === "extern";
-      if (foreign) i += tokens[i + 1] === "literal" ? 2 : 1;
+      const foreign = tokens[i] === "extern" && tokens[i + 1] === '"C"';
+      if (tokens[i] === "extern") i += tokens[i + 1]?.startsWith('"') ? 2 : 1;
       const kind = tokens[i];
-      let body = i;
+      let body = kind === "fn" ? itemBody(tokens, close, i, end, error) : i;
       while (body < end && tokens[body] !== "{" && tokens[body] !== ";") {
         body = (close[body] ?? body) + 1;
       }
@@ -375,13 +474,13 @@ function ffiLines(file: string, code: string): number {
           binding = true;
         }
       } else if (block && ((foreign && kind === "{") ||
-                 (kind === "fn" && (foreign || directBinding(body + 1, next - 1))))) {
+                 (kind === "fn" && (foreign || directBinding(i, body, next - 1))))) {
         exempt.fill(true, start, next);
         binding = true;
       } else if (reprC && ["struct", "union", "enum"].includes(kind)) {
-        exempt.fill(true, start, next);
+        abiItems.set(tokens[i + 1], [start, next]);
       } else if (!inImpl && !block && kind === "const" && rawConstant(i, body)) {
-        constants.set(tokens[i + 1], [start, next]);
+        abiItems.set(tokens[i + 1], [start, next]);
       }
       start = next;
     }
@@ -389,11 +488,11 @@ function ffiLines(file: string, code: string): number {
   }
   if (!items(0, tokens.length)) throw Error(error);
 
-  // Only follow constant references from binding items, including flag masks.
+  // Only follow layouts and constants referenced by actual binding items.
   function use(name: string) {
-    const range = constants.get(name);
+    const range = abiItems.get(name);
     if (!range) return;
-    constants.delete(name);
+    abiItems.delete(name);
     exempt.fill(true, ...range);
     for (let i = range[0]; i < range[1]; i++) use(tokens[i]);
   }
@@ -451,7 +550,7 @@ export function validate(files: Sources, inventory: Inventory) {
     for (const file of rule.files) {
       const raw = files.get(file)!;
       if (/\b(unconfined|unsafe|extern)\b/.test(raw) &&
-          /#\s*!?\s*\[\s*unconfined\b|\bunsafe\b|\bextern\s+literal\b/.test(codeOnly(raw))) {
+          /#\s*!?\s*\[\s*unconfined\b|\bunsafe\b|\bextern\s+"/.test(codeOnly(raw))) {
         throw Error("unconfined or foreign code in proved target " + file);
       }
     }
@@ -513,7 +612,7 @@ export function validate(files: Sources, inventory: Inventory) {
   const products = [...targets.values()].filter(t => t.root && !isProbe(t));
   const productionCode = production(files, products);
   let nonTestLoc = 0, hostedLoc = 0, ffiLoc = 0, addedProvedLoc = 0;
-  for (const file of ffiModules) ffiLoc += ffiLines(file, productionCode.get(file) ?? "");
+  for (const file of ffiModules) ffiLoc += ffiLines(file, productionCode, ffiModules);
   for (const [f, code] of productionCode) {
     const loc = code.split("\n").length;
     nonTestLoc += loc;

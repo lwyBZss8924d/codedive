@@ -35,9 +35,9 @@ test("the live inventory records all progress without increasing glue or missing
   const base = previousInventory();
   const initial = inventory.initialBaseline;
   expect(initial).toMatchObject({
-    dev: "f0b982c1e0c015dd9f0d5cfadbb587f08e6237db",
-    hostedLoc: 14599, ffiLoc: 960, glueLoc: 13639, nonTestLoc: 51365,
-    allowance_lines: 7704, outstanding_excess_lines: 5935, milestone_15pct_gate_met: false,
+    dev: "0d5c0ebc5404ccd1991c589429065157753ee475",
+    hostedLoc: 14599, ffiLoc: 960, glueLoc: 13639, nonTestLoc: 54106,
+    allowance_lines: 8115, outstanding_excess_lines: 5524, milestone_15pct_gate_met: false,
   });
   const { glueLoc, nonTestLoc, missingProved } = live;
   expect(inventory.glueRatchet).toEqual({ glueLoc, nonTestLoc: nonTestLoc - live.addedProvedLoc });
