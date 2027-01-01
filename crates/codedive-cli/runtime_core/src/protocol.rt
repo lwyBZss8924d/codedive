@@ -1,0 +1,177 @@
+//! Payloads for the cell wire. The framing layer owns the terminator.
+//! All text fields marked as literals are JSON strings already escaped by
+//! the shared JSON writer. Success values and tool arrays are raw JSON.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command { Execute, Snapshot, Restore, ListNames, BadCommand }
+
+/// The adapter first establishes an object with unique decoded keys drawn
+/// from type, action and code. Only execute accepts a code member.
+#[total]
+pub fn command(action: &str, code: bool, text: bool, timed: bool) -> Command
+    ensures dispatch { result ≡ specs.command action.now code text timed }
+{
+    if action == "execute" {
+        if code & text { Command::Execute } else { Command::BadCommand }
+    } else if code | timed { Command::BadCommand }
+    else if action == "snapshot" { Command::Snapshot }
+    else if action == "restore" { Command::Restore }
+    else if action == "list_names" { Command::ListNames }
+    else { Command::BadCommand }
+}
+
+/// Both the socket sequence and the native nonce use a decimal c-prefix.
+#[total]
+pub fn identifier(number: u128) -> String
+    ensures label { result ≡ [ 99 ] ++ specs.decimal number }
+{
+    let mut id = String::from("c");
+    id.push_str(number.to_string().as_str());
+    id
+}
+
+#[total]
+fn prefix(kind: &str, id: &str) -> String
+    ensures identity { result ≡ specs.prefix kind.now id.now }
+{
+    let mut out = String::from("{\"type\":");
+    out.push_str(kind);
+    out.push_str(",\"id\":");
+    out.push_str(id);
+    out
+}
+
+#[total]
+pub fn execute(id: &str, code: &str, timed: bool) -> String
+    ensures payload { result ≡ specs.execute id.now code.now timed }
+{
+    let mut out = prefix("\"execute\"", id);
+    out.push_str(",\"code\":");
+    out.push_str(code);
+    if timed { out.push_str(",\"background\":true"); }
+    out.push_str("}");
+    out
+}
+
+/// A manifest is written only by snapshot. Both operations enforce
+/// identical total and per-variable budgets, independent of input lengths.
+#[total]
+pub fn checkpoint(id: &str, path: &str, manifest: Option<&str>) -> String
+    ensures payload { result ≡ specs.checkpoint id.now path.now manifest }
+{
+    let kind = if manifest.is_some() { "\"snapshot\"" } else { "\"restore\"" };
+    let mut out = prefix(kind, id);
+    out.push_str(",\"path\":");
+    out.push_str(path);
+    if let Some(name) = manifest {
+        out.push_str(",\"manifest_path\":");
+        out.push_str(name);
+    }
+    out.push_str(",\"max_bytes\":16777216,\"max_variable_bytes\":4194304}");
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal { Interrupt, ListNamesRequest, Acknowledge, AcknowledgeStop }
+
+#[total]
+pub fn signal(event: Signal, id: &str) -> String
+    ensures frame { result ≡ specs.signal event id.now }
+{
+    let kind = match event {
+        Signal::Interrupt => "\"interrupt\"",
+        Signal::ListNamesRequest => "\"list_names\"",
+        Signal::Acknowledge => "\"cellAccepted\"",
+        Signal::AcknowledgeStop => "\"cellInterrupt\"",
+    };
+    let mut out = prefix(kind, id);
+    out.push_str("}");
+    out
+}
+
+#[total]
+pub fn tools(array: &str) -> String
+    ensures menu { result ≡ specs.tools array.now }
+{
+    let mut out = String::from("{\"type\":\"tools\",\"tools\":");
+    out.push_str(array);
+    out.push_str("}");
+    out
+}
+
+/// Measure recovery text before escaping. Only native startup supplies
+/// this optional field and an empty report omits it entirely.
+#[total]
+pub fn started(pid: u32, native: bool, bytes: usize, variables: &str) -> Option<String>
+    ensures report { result ≡ specs.started pid native bytes variables.now }
+{
+    if native & (bytes > 16384) { return None; }
+    let mut out = String::from("{\"event\":\"started\",\"pid\":");
+    out.push_str(pid.to_string().as_str());
+    if native & (bytes != 0) {
+        out.push_str(",\"variables\":");
+        out.push_str(variables);
+    }
+    out.push_str("}");
+    Some(out)
+}
+
+#[total]
+pub fn ended(id: &str, reason: &str, lost: bool) -> String
+    ensures report { result ≡ specs.ended id.now reason.now lost }
+{
+    let mut out = String::from("{\"event\":\"done\",\"id\":");
+    out.push_str(id);
+    out.push_str(",\"status\":\"error\",\"reason\":");
+    out.push_str(reason);
+    out.push_str(",\"stateLost\":");
+    if lost { out.push_str("true"); } else { out.push_str("false"); }
+    out.push_str("}");
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disclosure { InvalidKey, HideValue, HideError, ForwardValue, ForwardError }
+
+/// Check both the plaintext and the escaped spelling of a nonempty key.
+/// Refuse an exposed correlation id rather than echoing it in an error.
+#[total]
+pub fn disclosure(configured: bool, raw_key: bool, escaped_key: bool,
+                  raw_body: bool, escaped_body: bool, success: bool) -> Disclosure
+    ensures gate { result ≡ specs.disclosure configured raw_key escaped_key raw_body escaped_body success }
+{
+    if configured & (raw_key | escaped_key) { return Disclosure::InvalidKey; }
+    if configured & (raw_body | escaped_body) {
+        if success { Disclosure::HideValue } else { Disclosure::HideError }
+    } else if success { Disclosure::ForwardValue }
+    else { Disclosure::ForwardError }
+}
+
+/// Refused content is replaced in full. The adapter quotes an ordinary
+/// error before calling this encoder and passes successful JSON unchanged.
+#[total]
+pub fn response(id: &str, body: &str, decision: Disclosure) -> Option<String>
+    ensures frame { result ≡ specs.response id.now body.now decision }
+{
+    let mut out = prefix("\"host_reply\"", id);
+    out.push_str(",\"data\":{");
+    match decision {
+        Disclosure::InvalidKey => return None,
+        Disclosure::ForwardValue => {
+            out.push_str("\"status\":\"ok\",\"result\":");
+            out.push_str(body);
+        }
+        Disclosure::ForwardError => {
+            out.push_str("\"status\":\"error\",\"error\":");
+            out.push_str(body);
+        }
+        Disclosure::HideValue => {
+            out.push_str("\"status\":\"error\",\"error\":\"credential in host reply\"");
+        }
+        Disclosure::HideError => {
+            out.push_str("\"status\":\"error\",\"error\":\"credential in host error\"");
+        }
+    }
+    out.push_str("}}");
+    Some(out)
+}

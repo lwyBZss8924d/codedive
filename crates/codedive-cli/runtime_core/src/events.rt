@@ -1,0 +1,150 @@
+//! Cell v3 frame validation. The adapter supplies decoded keys, never
+//! just their source spelling. Reject duplicates before extracting a value.
+
+#[total]
+pub fn unique(name: &str) -> bool
+    ensures protectedkeys { result ≡ specs.unique name.now }
+{
+    (name == "event") | (name == "id") | (name == "data") |
+    (name == "status") | (name == "protocol") | (name == "cell_id") |
+    (name == "background") | (name == "stateLost") | (name == "variables")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hello { BadVersion, MissingOwner, InterruptedStartup, OldBridge, ReadyNative, ReadySingle }
+
+#[total]
+pub fn handshake(event: &str, protocol: Option<u64>, owner: bool, stopped: bool,
+                 native: bool, background: bool, timed: bool) -> Hello
+    ensures startup { result ≡ specs.handshake event.now protocol owner stopped native background timed }
+{
+    if (event != "ready") | !matches!(protocol, Some(3)) { return Hello::BadVersion; }
+    if !owner { return Hello::MissingOwner; }
+    if stopped { return Hello::InterruptedStartup; }
+    if native & background { Hello::ReadyNative }
+    else if timed { Hello::OldBridge }
+    else { Hello::ReadySingle }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event { StreamText, Display, HostRequest, Accepted, Value, Exception, Done, UnknownEvent }
+
+#[total]
+pub fn decode(name: &str) -> Event
+    ensures tag { result ≡ specs.decode name.now }
+{
+    if (name == "stdout") | (name == "stderr") { Event::StreamText }
+    else if name == "display" { Event::Display }
+    else if name == "host_request" { Event::HostRequest }
+    else if name == "accepted" { Event::Accepted }
+    else if name == "result" { Event::Value }
+    else if name == "error" { Event::Exception }
+    else if name == "done" { Event::Done }
+    else { Event::UnknownEvent }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Address { NullId, BadId, OldId, PendingId, DetachedId }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route { IgnoreOutput, RejectEvent, PendingJob, DetachedJob, ByCellId, ByPending }
+
+/// A missing id differs from a JSON null. A late result or completion
+/// can never be routed to the current owner. Host request ids name the
+/// callback, so they are never used to choose the request slot.
+#[total]
+pub fn route(event: Event, id: Address, native: bool, overlap: bool) -> Route
+    ensures owner { result ≡ specs.route event id native overlap }
+{
+    if matches!(event, Event::HostRequest) {
+        if native & overlap { return Route::ByCellId; }
+        return Route::ByPending;
+    }
+    let output = matches!(event, Event::StreamText | Event::Display);
+    match id {
+        Address::PendingId => Route::PendingJob,
+        Address::DetachedId => Route::DetachedJob,
+        Address::NullId if output => Route::IgnoreOutput,
+        Address::OldId if native & output => Route::IgnoreOutput,
+        _ => Route::RejectEvent,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frame {
+    RejectFrame, AdmitAndRenew, AdmitOnly, NeedText, NeedObject, NeedError, CheckCompletion,
+}
+
+/// Only error and done may arrive before timed admission. The interrupted
+/// job still needs its acceptance forwarded, without extending its grace.
+#[total]
+pub fn frame(event: Event, native: bool, timed: bool, admitted: bool, interrupted: bool) -> Frame
+    ensures transition { result ≡ specs.frame event native timed admitted interrupted }
+{
+    match event {
+        Event::Accepted => {
+            if !native | !timed | admitted { Frame::RejectFrame }
+            else if interrupted { Frame::AdmitOnly }
+            else { Frame::AdmitAndRenew }
+        }
+        Event::Exception => Frame::NeedError,
+        Event::Done => Frame::CheckCompletion,
+        Event::Display if admitted => Frame::NeedObject,
+        Event::StreamText | Event::Value if admitted => Frame::NeedText,
+        _ => Frame::RejectFrame,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completion { BadCompletion, SuccessAfterInterrupt, ReleaseOwner }
+
+/// A live callback blocks completion only for its own slot. Clear the
+/// owner after forwarding the validated frame to the output queue.
+#[total]
+pub fn done(status: &str, shell: bool, collector: bool, admitted: bool, interrupted: bool) -> Completion
+    ensures release { result ≡ specs.done status.now shell collector admitted interrupted }
+{
+    if shell | collector { return Completion::BadCompletion; }
+    if status == "error" { return Completion::ReleaseOwner; }
+    if (status != "ok") | !admitted { return Completion::BadCompletion; }
+    if interrupted { Completion::SuccessAfterInterrupt }
+    else { Completion::ReleaseOwner }
+}
+
+#[total]
+pub fn callback_key(key: &str, shell: bool, collector: bool) -> bool
+    ensures valid { (result ≡ true) ↔ ((0 < length key.now) × (length key.now ≤ 1024) × (shell ≡ false) × (collector ≡ false)) }
+{
+    !key.is_empty() & (key.len() <= 1024) & !shell & !collector
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    GroupDisabled, NextPage, BeginGroup, TurnRequired, SpawnChild,
+    ReadNotification, FileOperation, ShellOperation, HostOperation,
+}
+
+/// A new group call discards the previous snapshot before invoking the
+/// group reducer. A cursor continuation consumes the existing snapshot.
+#[total]
+pub fn target(name: &str, native: bool, turn: bool, denied: bool,
+              cursor: bool, file: bool, job: bool) -> Target
+    ensures dispatch { result ≡ specs.target name.now native turn denied cursor file job }
+{
+    let group = (name == "rlm.spawn_many") | (name == "rlm.collect") | (name == "rlm.list_subagents");
+    if native & group {
+        if !turn | denied { Target::GroupDisabled }
+        else if (name == "rlm.collect") & cursor { Target::NextPage }
+        else { Target::BeginGroup }
+    } else if native & (name == "rlm.run") {
+        if turn { Target::SpawnChild } else { Target::TurnRequired }
+    } else if native & (name == "codedive.read_open") {
+        Target::ReadNotification
+    } else if file {
+        Target::FileOperation
+    } else if job | (native & (name == "persistent_shells")) {
+        Target::ShellOperation
+    } else {
+        Target::HostOperation
+    }
+}

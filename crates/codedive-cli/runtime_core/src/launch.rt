@@ -1,0 +1,187 @@
+//! Native cell admission uses metadata supplied by the owning adapter.
+//! No command field on a client socket can select an interpreter or a path.
+
+#[total]
+pub fn private_directory(directory: bool, mode: u32, owner: u32, expected: u32) -> bool
+    ensures confined { (result ≡ true) ↔ ((directory ≡ true) × (mode % 64 ≡ 0) × (owner ≡ expected)) }
+{
+    directory & (mode % 64 == 0) & (owner == expected)
+}
+
+/// Group and other write bits must both be absent. Include file type and
+/// owner bits in the input without treating them as access by other users.
+#[total]
+fn protected(mode: u32) -> bool
+    ensures permissions { (result ≡ true) ↔ (((mode / 16) % 2 ≡ 0) × ((mode / 2) % 2 ≡ 0)) }
+{
+    ((mode / 16) % 2 == 0) & ((mode / 2) % 2 == 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settings { RejectMetadata, RequirePrivateMode, ReadSettings }
+
+/// The adapter opens without following links, reads at most LIMIT+1 and
+/// checks the original length before invoking the ordinary settings parser.
+#[total]
+pub fn settings(file: bool, links: u64, owner_matches: bool, size: u64,
+                mode: u32, strict: bool) -> Settings
+    ensures access { result ≡ specs.settings file links owner_matches size mode strict }
+{
+    if !file | (links != 1) | !owner_matches | (size > 67108864) {
+        return Settings::RejectMetadata;
+    }
+    if !protected(mode) | (strict & (mode % 64 != 0)) {
+        return Settings::RequirePrivateMode;
+    }
+    Settings::ReadSettings
+}
+
+/// Only compare bytes normalized by the same JSONC reader. Retain all
+/// whitespace in that comparison, including line breaks in block comments.
+#[total]
+pub fn unchanged(original: &str, private: &str, expected: u64, read: usize) -> bool
+    ensures stable { (result ≡ true) ↔ ((original.now ≡ private.now) × (expected ≡ read) × (expected ≤ 67108864)) }
+{
+    original.cmp(private).is_eq() & (expected == read as u64) & (expected <= 67108864)
+}
+
+#[total]
+pub fn location(path: &str, library: bool) -> bool
+    ensures absolute { result ≡ specs.location path.now library }
+{
+    let bytes = path.as_bytes();
+    if bytes.is_empty() { return false; }
+    if bytes[0] != 47 { return false; }
+    for &b in bytes {
+        if (b == 0) | (library & (b == 58)) { return false; }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Image { Unavailable, InvalidImage, Standalone, CheckChild }
+
+/// Absence disables the optional interpreter. A present but invalid
+/// library must fail configuration, including unexpected directory entries.
+#[total]
+pub fn image(present: bool, file: bool, mode: u32, directory: bool, dir_mode: u32,
+             module: bool, module_mode: u32, entries: usize) -> Image
+    ensures decision { result ≡ specs.image present file mode directory dir_mode module module_mode entries }
+{
+    let executable = (mode % 2 != 0) | ((mode / 8) % 2 != 0) | ((mode / 64) % 2 != 0);
+    if !present | !file | !executable { return Image::Unavailable; }
+    if !directory | !protected(dir_mode) | !module | !protected(module_mode) {
+        return Image::InvalidImage;
+    }
+    if entries == 1 { Image::Standalone }
+    else if entries == 2 { Image::CheckChild }
+    else { Image::InvalidImage }
+}
+
+#[total]
+pub fn child(directory: bool, mode: u32, entries: usize, file: bool,
+             child_id: (u64, u64), module_id: (u64, u64)) -> bool
+    ensures aliasing { (result ≡ true) ↔ ((directory ≡ true) × (specs.protected mode ≡ true) × (entries ≡ 1) × (file ≡ true) × (child_id.0 ≡ module_id.0) × (child_id.1 ≡ module_id.1)) }
+{
+    directory & protected(mode) & (entries == 1) & file &
+        (child_id.0 == module_id.0) & (child_id.1 == module_id.1)
+}
+
+/// Start with a closed search path. A parent containing a path separator
+/// must never inject an additional directory into the search list.
+#[total]
+pub fn search_path(parent: Option<&str>) -> String
+    ensures environment { result ≡ specs.searchPath parent }
+{
+    let mut path = String::new();
+    if let Some(bin) = parent {
+        for &b in bin.as_bytes() {
+            if b == 58 { return String::from("/usr/bin:/bin"); }
+        }
+        path.push_str(bin);
+        path.push_str(":");
+    }
+    path.push_str("/usr/bin:/bin");
+    path
+}
+
+/// Only the caller that checked the installed extension may supply child.
+#[total]
+pub fn interpreter(trusted: bool, child: Option<&str>) -> Vec<String>
+    ensures argv { result ≡ specs.interpreter trusted child }
+{
+    let mut args = Vec::new();
+    args.push(String::from("-P"));
+    args.push(String::from("-s"));
+    args.push(String::from("-B"));
+    args.push(String::from("-X"));
+    args.push(String::from("codedive-cell=3"));
+    if trusted {
+        args.push(String::from("-X"));
+        args.push(String::from("codedive-trusted-dill=1"));
+    }
+    if let Some(folder) = child {
+        let mut argument = String::from("codedive-rlm=");
+        argument.push_str(folder);
+        args.push(String::from("-X"));
+        args.push(argument);
+    }
+    args
+}
+
+/// The host supplies the already filtered function names in registration
+/// order. A denial of any shell operation suppresses the whole native group.
+#[total]
+pub fn capabilities(shell: bool, denied: bool, names: &[String], children: bool) -> Vec<String>
+    ensures argv { result ≡ specs.capabilities shell denied names.now children }
+{
+    let mut args = Vec::new();
+    if shell & !denied {
+        args.push(String::from("-X"));
+        args.push(String::from("codedive-bash=1"));
+    }
+    let mut value = String::from("codedive-functions=");
+    let mut first = true;
+    for name in names {
+        if !first { value.push_str(","); }
+        value.push_str(name.as_str());
+        first = false;
+    }
+    args.push(String::from("-X"));
+    args.push(value);
+    if children {
+        args.push(String::from("-X"));
+        args.push(String::from("codedive-children=1"));
+    }
+    args
+}
+
+/// Bind recovery to the leased journal. The adapter hashes this label
+/// before opening the checkpoint directory.
+#[total]
+pub fn journal(device: u64, inode: u64, name: &str) -> String
+    ensures identity { result ≡ specs.decimal device ++ [ 58 ] ++ specs.decimal inode ++ [ 58 ] ++ name.now }
+{
+    let mut out = device.to_string();
+    out.push_str(":");
+    out.push_str(inode.to_string().as_str());
+    out.push_str(":");
+    out.push_str(name);
+    out
+}
+
+#[total]
+pub fn recovery(folder: &str, reset: bool) -> Vec<String>
+    ensures argv { result ≡ specs.recovery folder.now reset }
+{
+    let mut variables = String::from("codedive-variables=");
+    variables.push_str(folder);
+    let mut args = Vec::new();
+    args.push(String::from("-X"));
+    args.push(variables);
+    if reset {
+        args.push(String::from("-X"));
+        args.push(String::from("codedive-reset=1"));
+    }
+    args
+}

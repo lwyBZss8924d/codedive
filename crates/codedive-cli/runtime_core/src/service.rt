@@ -1,0 +1,155 @@
+//! Decisions for one leased session, distinct from the manager socket.
+//! The adapter retains the directory descriptor until the endpoint is dropped.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe { Listening, Refused, Denied, Other }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketStep {
+    InspectAgain, RestoreMode, KeepListener, RemoveStale, PropagateError, Replaced,
+}
+
+/// A retry temporarily adds owner write permission. Restoration precedes
+/// identity checking, even when the second connection failed.
+#[total]
+pub fn probe(outcome: Probe, writable: bool, retried: bool, restored: bool,
+             same: bool) -> SocketStep
+    ensures order { result ≡ specs.socketStep outcome writable retried restored same }
+{
+    if retried & !restored { return SocketStep::RestoreMode; }
+    if matches!(outcome, Probe::Denied) & !writable & !retried {
+        return SocketStep::InspectAgain;
+    }
+    if !same { return SocketStep::Replaced; }
+    match outcome {
+        Probe::Listening => SocketStep::KeepListener,
+        Probe::Refused => SocketStep::RemoveStale,
+        _ => SocketStep::PropagateError,
+    }
+}
+
+/// Use only when the ordinary address cannot be represented in sun_path.
+#[total]
+pub fn alias(pid: u32, fd: u32, name: &str) -> String
+    ensures path { result ≡ specs.alias pid fd name.now }
+{
+    let mut path = String::from("/proc/");
+    path.push_str(pid.to_string().as_str());
+    path.push_str("/fd/");
+    path.push_str(fd.to_string().as_str());
+    path.push_str("/");
+    path.push_str(name);
+    path
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accept { EndBatch, SkipPeer, RejectFull, TakeSnapshot, ShareSnapshot }
+
+/// Charge each successful or interrupted accept to the same 16-slot batch.
+/// Check capacity before making the first snapshot.
+#[total]
+pub fn acceptance(attempt: usize, usable: bool, clients: usize, cached: bool) -> Accept
+    ensures selection { result ≡ specs.acceptance attempt usable clients cached }
+{
+    if attempt >= 16 { Accept::EndBatch }
+    else if !usable { Accept::SkipPeer }
+    else if clients >= 64 { Accept::RejectFull }
+    else if cached { Accept::ShareSnapshot }
+    else { Accept::TakeSnapshot }
+}
+
+/// Indices in the original vector, even while retaining fewer clients.
+/// The listener, chat and optional management descriptor occupy 0..3.
+#[total]
+pub fn positions(index: usize) -> Option<(usize, usize)>
+    ensures pair { index < 64 → result ≡ Some (3 + index * 2, 4 + index * 2) }
+    ensures capacity { 64 ≤ index → result ≡ None }
+{
+    if index >= 64 { None }
+    else { Some((3 + index * 2, 4 + index * 2)) }
+}
+
+/// All times are relative nanoseconds measured against one poll sample.
+/// No timer may extend another. A partially read message can be overdue.
+#[total]
+pub fn deadline(delay: u128, age: u128, limit: u128) -> u128
+    ensures expired { limit ≤ age → result ≡ 0 }
+    ensures earlier { age < limit → delay ≤ limit - age → result ≡ delay }
+    ensures timeout { age < limit → limit - age < delay → result ≡ limit - age }
+{
+    if age >= limit { return 0; }
+    if delay < limit - age { delay } else { limit - age }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase { PollPeer, Flushed, RequestsHandled, Published, Drained }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect { FlushOutput, ReadCommands, PollSide, KeepPeer, DropPeer }
+
+/// Update closed and writable after each successful effect. A failed write,
+/// read or cell broadcast drops the peer before any further effect.
+#[total]
+pub fn advance(phase: Phase, success: bool, closing: bool, closed: bool,
+               writable: bool, side: bool) -> Effect
+    ensures sequence { result ≡ specs.serviceEffect phase success closing closed writable side }
+{
+    if !success { return Effect::DropPeer; }
+    match phase {
+        Phase::PollPeer => {
+            if closing { Effect::KeepPeer }
+            else if writable { Effect::FlushOutput }
+            else { Effect::ReadCommands }
+        }
+        Phase::Flushed => Effect::ReadCommands,
+        Phase::RequestsHandled => {
+            if side & !closed { Effect::PollSide } else { Effect::KeepPeer }
+        }
+        Phase::Published => {
+            if writable { Effect::FlushOutput }
+            else if closed { Effect::DropPeer }
+            else { Effect::KeepPeer }
+        }
+        Phase::Drained => {
+            if closed & !writable { Effect::DropPeer } else { Effect::KeepPeer }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publication { SendEvent, SendCell, ReplaceSnapshot, FinishPeer }
+
+#[total]
+pub fn publish(closed: bool, event: bool, cell: bool, resync: bool) -> Publication
+    ensures delivery { result ≡ specs.publication closed event cell resync }
+{
+    if closed { Publication::FinishPeer }
+    else if event {
+        if cell { Publication::SendCell } else { Publication::SendEvent }
+    } else if resync { Publication::ReplaceSnapshot }
+    else { Publication::FinishPeer }
+}
+
+/// Strings passed here are JSON literals already escaped by the caller.
+#[total]
+pub fn greeting(socket: &str, id: &str, pid: u32) -> String
+    ensures frame { result ≡ specs.greeting socket.now id.now pid }
+{
+    let mut out = String::from("{\"socket\":");
+    out.push_str(socket);
+    out.push_str(",\"id\":");
+    out.push_str(id);
+    out.push_str(",\"activeSessionId\":");
+    out.push_str(id);
+    out.push_str(",\"pid\":");
+    out.push_str(pid.to_string().as_str());
+    out.push_str("}\n");
+    out
+}
+
+#[total]
+pub fn start_loop(managed: bool, flushed: bool) -> bool
+    ensures recoverable { (result ≡ true) ↔ ((managed ≡ true) ⊎ (flushed ≡ true)) }
+{
+    managed | flushed
+}

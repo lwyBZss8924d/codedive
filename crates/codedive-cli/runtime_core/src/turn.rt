@@ -1,0 +1,128 @@
+//! Queue ordering and stream boundaries for a single provider exchange.
+//! Keep the redacted final value separate from the untrusted partial stream.
+
+/// Longest proper prefix of the key at the end of the preview. A complete
+/// match is handled by the caller before this check. Compare bytes because
+/// the queue offset and the transport's batch size both count bytes.
+#[total]
+fn suffix(bytes: &[u8], key: &[u8], width: usize) -> bool
+    ensures overlap { result ≡ specs.suffix bytes.now key.now width }
+{
+    if (width > bytes.len()) | (width > key.len()) { return false; }
+    let base = bytes.len() - width;
+    for i in 0..width {
+        if bytes[base + i] != key[i] { return false; }
+    }
+    true
+}
+
+#[total]
+pub fn partial(text: &str, key: &str) -> usize
+    ensures held { result ≡ specs.partial text.now key.now 0 0 key.now }
+{
+    let mut held = 0;
+    for n in 1..key.len() {
+        if suffix(text.as_bytes(), key.as_bytes(), n) { held = n; }
+    }
+    held
+}
+
+/// The tentative end is already capped at the preview length by the
+/// chunk planner. Never offer a partial UTF-8 scalar to the queue.
+#[total]
+pub fn boundary(text: &str, cut: usize) -> usize
+    ensures prefix { result ≡ specs.cut text.now cut }
+    ensures bounded { (result ≤ length text.now) × (result ≤ cut) }
+{
+    let data = text.as_bytes();
+    if cut >= data.len() { return data.len(); }
+    let mut end = cut;
+    for _ in 0..3 {
+        if end == 0 { return 0; }
+        let b = data[end];
+        if (b < 128) | (b >= 192) { return end; }
+        end -= 1;
+    }
+    end
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Send { QueuePiece, SignalReader, CommitPiece, StopSending }
+
+/// One signal per successful enqueue. Only advance the sent prefix once
+/// the matching signal byte has been accepted.
+#[total]
+pub fn publication(queued: bool, signalled: bool, failed: bool) -> Send
+    ensures stopped { failed ≡ true → result ≡ types.StopSending }
+    ensures enqueue { failed ≡ false → queued ≡ false → result ≡ types.QueuePiece }
+    ensures signal { failed ≡ false → queued ≡ true → signalled ≡ false → result ≡ types.SignalReader }
+    ensures sent { failed ≡ false → queued ≡ true → signalled ≡ true → result ≡ types.CommitPiece }
+{
+    if failed { Send::StopSending }
+    else if !queued { Send::QueuePiece }
+    else if !signalled { Send::SignalReader }
+    else { Send::CommitPiece }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake { EndOfStream, Signal, WouldBlock, Interrupted, ReadError }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Update {
+    Cancelled, DeliverReply, LostWorker, DeliverPiece, MissingPiece, WaitForSignal, FailRead,
+}
+
+/// A buffered signal is paired with its own queue entry even if cancellation
+/// raced the read. Cancellation takes precedence over the terminal value.
+#[total]
+pub fn receive(wake: Wake, cancelled: bool, result_ready: bool, piece: bool) -> Update
+    ensures event { result ≡ specs.receive wake cancelled result_ready piece }
+{
+    match wake {
+        Wake::EndOfStream => {
+            if cancelled { Update::Cancelled }
+            else if result_ready { Update::DeliverReply }
+            else { Update::LostWorker }
+        }
+        Wake::Signal => {
+            if piece { Update::DeliverPiece } else { Update::MissingPiece }
+        }
+        Wake::WouldBlock | Wake::Interrupted => Update::WaitForSignal,
+        Wake::ReadError => Update::FailRead,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress { StopWorker, SendThinking, SendText, EndUpdate }
+
+#[total]
+pub fn progress(cancelled: bool, thinking_sent: bool, text_sent: bool) -> Progress
+    ensures stop { cancelled ≡ true → result ≡ types.StopWorker }
+    ensures first { cancelled ≡ false → thinking_sent ≡ false → result ≡ types.SendThinking }
+    ensures second { cancelled ≡ false → thinking_sent ≡ true → text_sent ≡ false → result ≡ types.SendText }
+    ensures complete { cancelled ≡ false → thinking_sent ≡ true → text_sent ≡ true → result ≡ types.EndUpdate }
+{
+    if cancelled { Progress::StopWorker }
+    else if !thinking_sent { Progress::SendThinking }
+    else if !text_sent { Progress::SendText }
+    else { Progress::EndUpdate }
+}
+
+#[total]
+pub fn tool_line(name: &str, arguments: &str) -> String
+    ensures preview { result ≡ name.now ++ [ 32 ] ++ arguments.now }
+{
+    let mut line = String::from(name);
+    line.push_str(" ");
+    line.push_str(arguments);
+    line
+}
+
+/// The native row contains JSON-escaped text. The adapter removes the
+/// enclosing quotes from the JSON representation of the credential.
+#[total]
+pub fn retain_row(row: &str, marker: &str) -> bool
+    ensures allowed { specs.absent row.now marker.now result }
+{
+    marker.is_empty() || !row.contains(marker)
+}
