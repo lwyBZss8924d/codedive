@@ -435,9 +435,11 @@ export function validate(files: Sources, inventory: Inventory) {
       !Array.isArray(inventory.missingProved)) throw Error("inventory schema");
   const targets = discover(files, inventory.missingProved);
   const remaining = new Set(targets.keys());
+  const listedPackages = new Set<string>();
   const claim = (label: string, proved?: boolean) => {
     const rule = targets.get(label);
     if (!rule || !remaining.delete(label) || rule.proved !== proved) throw Error("inventory mismatch " + label);
+    listedPackages.add(rule.pkg);
     return rule;
   };
   for (const [label, kind] of Object.entries(inventory.support)) {
@@ -445,19 +447,20 @@ export function validate(files: Sources, inventory: Inventory) {
   }
   let proved = 0;
   const missingProved: string[] = [];
+  function checkProved(rule: Rule) {
+    for (const file of rule.files) {
+      const raw = files.get(file)!;
+      if (/\b(unconfined|unsafe|extern)\b/.test(raw) &&
+          /#\s*!?\s*\[\s*unconfined\b|\bunsafe\b|\bextern\s+literal\b/.test(codeOnly(raw))) {
+        throw Error("unconfined or foreign code in proved target " + file);
+      }
+    }
+    if (rule.defaulted) missingProved.push(rule.label);
+    else proved++;
+  }
   for (const [pkg, names] of Object.entries(inventory.proved)) {
     if (!Array.isArray(names) || !names.length) throw Error("invalid package " + pkg);
-    for (const name of names) {
-      const rule = claim(pkg + ":" + name, true);
-      for (const file of rule.files) {
-        const raw = files.get(file)!;
-        if (raw.includes("unconfined") && /#\s*!?\s*\[\s*unconfined\b/.test(codeOnly(raw))) {
-          throw Error("unconfined " + file);
-        }
-      }
-      if (rule.defaulted) missingProved.push(rule.label);
-      else proved++;
-    }
+    for (const name of names) checkProved(claim(pkg + ":" + name, true));
   }
   if (inventory.adapters.length > 30) throw Error("adapter count exceeds 30");
   const hosted = new Set<string>();
@@ -494,20 +497,34 @@ export function validate(files: Sources, inventory: Inventory) {
     }
     if (t.root && !isProbe(t)) for (const file of t.files) hosted.add(file);
   }
-  if (remaining.size) throw Error("unclassified target " + remaining.values().next().value);
+  // A newly added library package can supply its own complete inventory when
+  // every library and test explicitly requests proofs. Existing packages,
+  // binaries, shells and support rules always need an exact manifest entry.
+  const addedFiles = new Set<string>();
+  for (const label of remaining) {
+    const t = targets.get(label)!;
+    if (listedPackages.has(t.pkg) || !t.proved || t.defaulted ||
+        (t.kind !== "rattle_library" && t.kind !== "rattle_test")) {
+      throw Error("unclassified target " + label);
+    }
+    checkProved(t);
+    for (const file of t.files) addedFiles.add(file);
+  }
   const products = [...targets.values()].filter(t => t.root && !isProbe(t));
   const productionCode = production(files, products);
-  let nonTestLoc = 0, hostedLoc = 0, ffiLoc = 0;
+  let nonTestLoc = 0, hostedLoc = 0, ffiLoc = 0, addedProvedLoc = 0;
   for (const file of ffiModules) ffiLoc += ffiLines(file, productionCode.get(file) ?? "");
   for (const [f, code] of productionCode) {
     const loc = code.split("\n").length;
     nonTestLoc += loc;
+    if (addedFiles.has(f)) addedProvedLoc += loc;
     if (hosted.has(f)) hostedLoc += loc;
   }
   const glueLoc = hostedLoc - ffiLoc;
   const support = Object.keys(inventory.support).length;
   const rattleTargets = targets.size - support;
   return { proved, adapters: inventory.adapters.length, testHarnesses: inventory.testHarnesses.length, support,
+    addedProvedTargets: [...remaining].sort(), addedProvedLoc,
     rattleTargets, explicitProved: rattleTargets - missingProved.length, missingProved: missingProved.sort(),
     explicit_proved_gate_met: missingProved.length === 0,
     nonTestLoc, hostedLoc, ffiLoc, glueLoc, ...glueBudget({ glueLoc, nonTestLoc }, inventory.glueRatchet) };

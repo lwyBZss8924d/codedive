@@ -138,6 +138,32 @@ test("new, duplicated, missing and reclassified rules fail closed", () => {
   expect(() => validate(files, data)).toThrow("inventory mismatch");
 });
 
+test("a new explicitly proved package is inventoried without exempting an unknown shell", () => {
+  const pkg = "crates/example";
+  const rules = [
+    'load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test", "rattle_binary")',
+    'rattle_library(name="policy", proved=True)',
+    'rattle_test(name="checks", crate=":policy", proved=True)',
+  ].join("\n");
+  const lib = "fn policy() {\n    check();\n}\n#[test]\nfn example()\n{ check(); }";
+  const added = (build: string, src = lib) => new Map(files)
+    .set(pkg + "/BUILD.bazel", build).set(pkg + "/src/lib.rt", src);
+  const before = validate(files, inventory);
+  const after = validate(added(rules), inventory);
+  expect(after.addedProvedTargets).toContain("//crates/example:policy");
+  expect(after.addedProvedTargets).toContain("//crates/example:checks");
+  expect(after.addedProvedLoc - before.addedProvedLoc).toBe(3);
+  expect(after.nonTestLoc - before.nonTestLoc).toBe(3);
+  expect(after.glueLoc).toBe(before.glueLoc);
+  expect(() => glueBudget(before, after)).toThrow("glue exceeds ratchet");
+  expect(() => validate(added(rules.replace(", proved=True", "")), inventory)).toThrow("needs explicit");
+  expect(() => validate(added(rules.replaceAll("=True", "=False")), inventory)).toThrow("unclassified");
+  const binary = 'rattle_binary(name="helper", root="src/lib.rt", proved=True)';
+  expect(() => validate(added(rules + "\n" + binary), inventory)).toThrow("unclassified");
+  expect(() => validate(added(rules, "#[unconfined]\n" + lib), inventory)).toThrow("unconfined");
+  expect(() => validate(added(rules, "fn escape() { unsafe { call() } }"), inventory)).toThrow("foreign");
+});
+
 test("no proof escape hatches in BUILD, specification or kernel", () => {
   for (const field of ["axioms", "unproved", "unproved_tests"]) {
     expect(() => validate(changed(build, "proved = True,", field + ' = ["x"], proved = True,'), inventory)).toThrow("forbidden");

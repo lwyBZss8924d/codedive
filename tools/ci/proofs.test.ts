@@ -7,19 +7,32 @@ import { terminalPath, terminalWithPolicy } from "../proofs/inventory.test";
 
 const path = "docs/PROOF_INVENTORY.json";
 const inventory: Inventory = JSON.parse(readFileSync(root + "/" + path, "utf8"));
-const live = validate(inputs(), inventory);
+const files = inputs();
+const live = validate(files, inventory);
 
-function previousInventory(): Inventory | undefined {
+// The checked-in snapshot may predate a new, entirely proved library. Measure
+// the actual comparison tree too, so deleting that library cannot relax the ratio.
+function previousInventory() {
   const base = process.env.BASE_SHA;
   if (!base || /^0{40}$/.test(base)) return;
   if (!/^[0-9a-f]{40}$/.test(base)) throw Error("invalid BASE_SHA");
-  const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", ...args], { cwd: root, encoding: "utf8" });
+  const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", ...args],
+    { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   if (!git("ls-tree", "--name-only", base, "--", path)) return;
-  return JSON.parse(git("show", base + ":" + path));
+  const previous: Inventory = JSON.parse(git("show", base + ":" + path));
+  const paths = new Set(git("ls-tree", "-rz", "--name-only", base, "--", "crates").split("\0"));
+  const prior = new Map(files);
+  const changed = git("diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--", "crates");
+  for (const file of changed.split("\0")) {
+    if (!/\.(rt|antt)$|\/BUILD\.bazel$/.test(file)) continue;
+    if (paths.has(file)) prior.set(file, git("show", base + ":" + file));
+    else prior.delete(file);
+  }
+  return { previous, measured: validate(prior, previous) };
 }
 
 test("the live inventory records all progress without increasing glue or missing declarations", () => {
-  const previous = previousInventory();
+  const base = previousInventory();
   const initial = inventory.initialBaseline;
   expect(initial).toMatchObject({
     dev: "f0b982c1e0c015dd9f0d5cfadbb587f08e6237db",
@@ -27,11 +40,13 @@ test("the live inventory records all progress without increasing glue or missing
     allowance_lines: 7704, outstanding_excess_lines: 5935, milestone_15pct_gate_met: false,
   });
   const { glueLoc, nonTestLoc, missingProved } = live;
-  expect(inventory.glueRatchet).toEqual({ glueLoc, nonTestLoc });
+  expect(inventory.glueRatchet).toEqual({ glueLoc, nonTestLoc: nonTestLoc - live.addedProvedLoc });
   expect(inventory.missingProved).toEqual(missingProved);
-  if (previous) {
+  if (base) {
+    const { previous, measured } = base;
     for (const label of missingProved) expect(previous.missingProved).toContain(label);
-    glueBudget(live, previous.glueRatchet);
+    glueBudget(inventory.glueRatchet, previous.glueRatchet);
+    glueBudget(live, measured);
   }
   glueBudget(live, initial);
   expect(missingProved.length).toBeLessThanOrEqual(9);
