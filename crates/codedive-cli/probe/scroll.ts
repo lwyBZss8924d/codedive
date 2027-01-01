@@ -261,7 +261,8 @@ try {
     baseUrl: `http://127.0.0.1:${server.port}/v1`, api: "openai-completions",
     models: [{ id: model, name: model, contextWindow: 200000, maxTokens: 80000 }],
   } } }));
-  writeFileSync(join(state, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: model }));
+  // This case checks the incomplete prefix after one cut. retry.ts checks replay.
+  writeFileSync(join(state, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: model, retry: { enabled: false } }));
   mkdirSync(join(state, "models"));
   writeFileSync(join(state, "models/provider-model-catalog.v1.json"),
     JSON.stringify({ models: [{ provider: "fixture", id: model, contextWindow: 10000 }] }));

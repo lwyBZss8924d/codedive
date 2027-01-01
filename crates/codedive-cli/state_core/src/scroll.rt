@@ -25,6 +25,8 @@ pub struct Scroll {
     raw: String,
     current: usize,
     section: &'static str,
+    committed_section: &'static str,
+    attempt: Vec<(usize, usize)>,
     rows: Vec<String>,
     width: usize,
     through: usize,
@@ -67,11 +69,61 @@ impl Scroll {
             self.raw.push('\n');
         }
         self.section = "";
+        self.commit_attempt();
         self.dirty = true;
     }
 
     pub fn append(&mut self, kind: &'static str, text: &str) {
         if text.is_empty() { return; }
+        self.push(kind, text);
+        self.committed_section = kind;
+    }
+
+    /// Mark only bytes rendered for this provider attempt. Durable output
+    /// can still arrive between its deltas, for example from a detached cell.
+    pub fn append_attempt(&mut self, kind: &'static str, text: &str) {
+        if text.is_empty() { return; }
+        let start = self.raw.len();
+        self.push(kind, text);
+        let end = self.raw.len();
+        if let Some(last) = self.attempt.last_mut().filter(|last| last.1 == start) {
+            last.1 = end;
+        } else {
+            self.attempt.push((start, end));
+        }
+    }
+
+    pub fn commit_attempt(&mut self) {
+        self.attempt.clear();
+        self.committed_section = self.section;
+    }
+
+    pub fn discard_attempt(&mut self) {
+        let Some(&(first, _)) = self.attempt.first() else { return; };
+        // The usual case is one suffix. Copy any intervening durable spans
+        // without copying the transcript before the first discarded byte.
+        let mut retained = String::new();
+        let mut from = first;
+        let mut needs_newline = first != 0 && !self.raw[..first].ends_with('\n');
+        let last = self.raw.len();
+        for (start, end) in self.attempt.iter().copied().chain(std::iter::once((last, last))) {
+            if from < start {
+                let text = &self.raw[from..start];
+                if needs_newline && !text.starts_with('\n') { retained.push('\n'); }
+                retained.push_str(text);
+                needs_newline = !text.ends_with('\n');
+            }
+            from = end;
+        }
+        self.raw.truncate(first);
+        self.raw.push_str(&retained);
+        self.attempt.clear();
+        self.section = self.committed_section;
+        if first < self.through { self.width = 0; }
+        self.dirty = true;
+    }
+
+    fn push(&mut self, kind: &'static str, text: &str) {
         if self.section != kind {
             if !self.section.is_empty() && !self.raw.ends_with('\n') { self.raw.push('\n'); }
             match kind {
@@ -270,6 +322,33 @@ mod tests {
                 assert_eq!(rows.concat(), format!("Tool · {}", report.replace('\n', "")));
             }
         }
+    }
+
+    #[test]
+    fn discarding_a_laid_out_attempt_keeps_prior_rows_and_interleaved_results() {
+        let mut scroll = Scroll::default();
+        scroll.restore(vec![
+            codedive_session::SavedText { kind: "user", text: "older prompt".into() },
+            codedive_session::SavedText { kind: "answer", text: "older 界 answer\n".repeat(240) },
+        ]);
+        scroll.begin("current prompt", false);
+        scroll.append_attempt("answer", "completed reply\n");
+        scroll.commit_attempt();
+        scroll.append("tool", "completed call");
+        scroll.append_attempt("thinking", "failed thought\n");
+        scroll.append("result", "interleaved committed result\n");
+        scroll.append_attempt("answer", &format!("~~~\n{}", "failed 界 reply\n".repeat(140)));
+
+        scroll.top = Some(20);
+        let before = scroll.visible(36, 12).0.to_vec();
+        scroll.discard_attempt();
+        assert_eq!(scroll.visible(36, 12).0, before.as_slice());
+        assert!(scroll.raw.contains("completed reply"));
+        assert!(scroll.raw.contains("completed call\ninterleaved committed result"));
+        assert!(!scroll.raw.contains("failed"));
+        scroll.append_attempt("answer", "replacement reply");
+        scroll.top = None;
+        assert_eq!(scroll.visible(36, 12).0.last().unwrap(), "replacement reply");
     }
 
     #[test]

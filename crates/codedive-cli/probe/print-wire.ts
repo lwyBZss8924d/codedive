@@ -89,7 +89,7 @@ try {
   writeFileSync(join(root, "models.json"), JSON.stringify({
     providers: { parity: { apiKey: marker, baseUrl: "http://127.0.0.1:1" } },
   }));
-  writeFileSync(join(root, "settings.json"), '{"defaultProvider":"parity","defaultModel":"other"}');
+  writeFileSync(join(root, "settings.json"), '{"defaultProvider":"parity","defaultModel":"other","retry":{"enabled":false}}');
   writeFileSync(join(root, "img.png"), Buffer.from("89504e470d0a1a0a", "hex"));
   answer(await run((s, body) => {
     assert.equal(body.messages[0].role, "system");

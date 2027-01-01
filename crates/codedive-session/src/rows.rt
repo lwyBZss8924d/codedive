@@ -272,6 +272,7 @@ pub struct Stats {
     pub last_tokens: Option<u64>,
     pub total_tokens: u64,
     pub unknown: u64,
+    pub retry_attempts: u64,
     pub last_answer: Option<String>,
     /// Reported auxiliary tokens. These never change the last main answer.
     pub side_tokens: u64,
@@ -286,6 +287,9 @@ pub(super) struct History {
     pub context: String,
     pub users: BTreeSet<String>,
     pub unanswered: bool,
+    /// Only a new-format receipt proves a retry was still waiting. Historical
+    /// receipts without a following dispatch marker are ambiguous.
+    pub retry_waiting: Option<String>,
     pub retryable: Option<(String, String)>,
     pending_calls: Vec<(String, String)>,
     display: Option<Vec<crate::SavedText>>,
@@ -461,6 +465,7 @@ impl History {
                 self.users.insert(id.clone());
             }
             self.parent = Some(id);
+            self.retry_receipt(&row);
             match row.kind().as_deref() {
                 Some("session_info") => self.stats.name = row.value().get("name").and_then(Value::text),
                 Some("compaction") => {
@@ -472,6 +477,12 @@ impl History {
                     if let Some(data) = row.value().get("data") {
                         let n = crate::metadata::reported(data);
                         match data.get("source").and_then(Value::text).as_deref() {
+                            Some("retry_attempt") => {
+                               self.stats.retry_attempts += 1;
+                               if data.get("usageKnown").and_then(Value::boolean) == Some(true) {
+                                   self.stats.total_tokens = self.stats.total_tokens.saturating_add(n);
+                               } else { self.stats.unknown += 1; }
+                            }
                             Some("side_question") => self.stats.side_tokens = self.stats.side_tokens.saturating_add(n),
                             Some("compaction_discarded") => self.stats.summary_tokens = self.stats.summary_tokens.saturating_add(n),
                             _ => {}
@@ -486,6 +497,20 @@ impl History {
             }
         }
         true
+    }
+
+    fn retry_receipt(&mut self, row: &SessionRow) {
+        let custom = row.kind().as_deref() == Some("custom");
+        let tag = if custom { row.value().get("customType").and_then(Value::text) } else { None };
+        let data = row.value().get("data");
+        let receipt = tag.as_deref() == Some("model_usage") && data.and_then(|v| v.get("source"))
+            .and_then(Value::text).as_deref() == Some("retry_attempt");
+        let pending = data.and_then(|v| v.get("retryPending")).and_then(Value::boolean) == Some(true);
+        let clear = tag.as_deref() == Some("retry_dispatch") ||
+            row.message().is_some_and(|m| matches!(m.role(), Some(Role::User | Role::Assistant)));
+        if !crate::receipt::waiting(self.retry_waiting.is_some(), receipt, pending, clear) {
+            self.retry_waiting = None;
+        } else if receipt { self.retry_waiting = self.parent.clone(); }
     }
 
     fn message(&mut self, message: Message<'_>) -> io::Result<()> {

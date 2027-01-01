@@ -99,6 +99,7 @@ fn failure(status: u16, retry: Option<&str>, data: &[u8], key: &str) -> Rejected
 
 pub fn stream(
     cfg: &Settings, body: &str, batch: usize, context_rejected: &mut bool,
+    retry_floor: &mut Option<u64>, reported: &mut Option<String>,
     connected: impl FnOnce(&TcpStream) -> io::Result<()>,
     mut progress: impl FnMut(&str, &str) -> io::Result<()>,
 ) -> io::Result<Answer> {
@@ -120,11 +121,15 @@ pub fn stream(
     let mut raw = Vec::new();
     let streaming = |h: &http::Headers| h.content_type.split(';').next()
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+    let mut saw_chat_stream = false;
     let read = http::read(&mut socket, |h, bytes| {
         if h.status == 200 && (native.is_some() || streaming(h)) {
             let done = match &mut native {
                 Some(reader) => reader.push(bytes).unwrap_or_else(|reason| { refused = Some(reason); true }),
-                None => events.push(bytes)?,
+                None => {
+                    saw_chat_stream = true;
+                    events.push(bytes)?
+                }
             };
             let (visible, thinking) = native.as_ref().map_or((events.visible(), events.thinking()),
                 |reader| (reader.text.as_str(), reader.thinking.as_str()));
@@ -140,20 +145,46 @@ pub fn stream(
     });
     let headers = match read {
         Ok(headers) => headers,
-        Err(e) => return events.reject(e),
+        Err(e) => {
+            if saw_chat_stream && events.unfinished_text() &&
+                matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) {
+                *retry_floor = Some(0);
+            }
+            *reported = events.reported_usage().map(String::from);
+            return events.reject(e);
+        }
     };
     if headers.status != 200 {
+        *reported = Document::parse_bytes(&raw).ok()
+            .and_then(|doc| live::rejection_usage(cfg.codec.as_ref(), doc.root()));
         let rejected = failure(headers.status, headers.retry_after.as_deref(), &raw, cfg.secret());
         *context_rejected = overflow(&rejected);
+        if headers.status == 429 {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let fields = [("retry-after", headers.retry_after.as_deref().unwrap_or("")),
+                ("retry-after-ms", headers.retry_after_ms.as_deref().unwrap_or("")),
+                ("content-type", headers.content_type.as_str())];
+            *retry_floor = codedive_retry::Failure::http(429, &fields, &raw, now.as_millis() as u64).single_route_floor();
+        }
         return Err(io::Error::other(rejected.to_string()));
     }
+    // The native reader's error text can follow partial tool data. The
+    // structured HTTP rejection above is the only native retry signal.
     if let Some(reader) = native {
-        return refused.map_or_else(|| reader.finish(), Err).map(Answer::from).map_err(|reason| {
+        return refused.map_or_else(|| reader.finish_with_usage(reported), Err).map(Answer::from).map_err(|reason| {
             *context_rejected = codedive_compact::overflow(0, &reason);
             io::Error::other(format!("provider error: {}", diagnostic(&reason, cfg.secret())))
         });
     }
-    let result = if streaming(&headers) { events.finish()? } else { answer::complete(&raw)? };
+    let result = if streaming(&headers) {
+        match events.finish_with_usage(reported) {
+            Ok(answer) => answer,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::UnexpectedEof { *retry_floor = Some(0); }
+                return Err(e);
+            }
+        }
+    } else { answer::complete(&raw)? };
     if !result.tools.is_empty() { return Ok(result); }
     if let Some(error) = &result.error {
         return Err(io::Error::other(format!("provider error: {}", diagnostic(error, cfg.secret()))));

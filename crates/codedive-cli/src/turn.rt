@@ -25,6 +25,7 @@ pub struct Reply {
     pub truncated: bool,
     pub overflow: bool,
     pub row: Option<String>,
+    pub resend: Option<(u64, Arc<String>)>,
 }
 
 impl Reply {
@@ -83,23 +84,25 @@ impl Preview {
     }
 }
 
-fn run(request: &str, cfg: &Settings, batch: usize, first: bool, output: &UnixStream, queue: &SyncSender<Update>,
+fn run(request: Arc<String>, cfg: &Settings, batch: usize, first: bool, output: &UnixStream, queue: &SyncSender<Update>,
        control: &Shared) -> Reply {
     let mut visible = Preview::default();
     let mut reasoning = Preview::default();
     let key = cfg.secret();
     let mut overflow = false;
-    let result = transport::stream(cfg, request, batch, &mut overflow, |socket| control.connect(socket), |text, thinking| {
+    let mut retry_floor = None;
+    let mut reported = None;
+    let result = transport::stream(cfg, &request, batch, &mut overflow, &mut retry_floor, &mut reported, |socket| control.connect(socket), |text, thinking| {
         if control.cancelled.load(Ordering::SeqCst) { return Err(io::Error::other("cancelled")); }
         reasoning.push(output, queue, Update::Thinking, thinking, key, false)?;
         visible.push(output, queue, Update::Text, text, key, false)
     });
     if control.cancelled.load(Ordering::SeqCst) { return Reply::failed("cancelled"); }
     match result {
-        Err(e) => Reply { overflow,
+        Err(e) => Reply { overflow, usage: reported, resend: retry_floor.map(|floor| (floor, request)),
             ..Reply::failed(&transport::redact(&e.to_string(), key)) },
         Ok(answer) => {
-            let calls = match Calls::read(&answer, key, request) {
+            let calls = match Calls::read(&answer, key, &request) {
                 Ok(plan) => plan,
                 Err(e) => return Reply::failed(&e.to_string()),
             };
@@ -124,7 +127,8 @@ fn run(request: &str, cfg: &Settings, batch: usize, first: bool, output: &UnixSt
             }).collect::<Vec<_>>().join("\n");
             let marker = quote(key);
             let row = answer.row.filter(|row| key.is_empty() || !row.contains(&marker[1..marker.len() - 1]));
-            Reply { text, thinking, tools, calls, usage: answer.usage, truncated: answer.stop == "length", overflow: false, error, row }
+            Reply { text, thinking, tools, calls, usage: answer.usage, truncated: answer.stop == "length",
+                    overflow: false, error, row, resend: None }
         }
     }
 }
@@ -138,7 +142,8 @@ pub struct Feed {
 pub enum Update { Text(String), Thinking(String), End(Reply), Wait }
 
 impl Feed {
-    pub fn start(cfg: Arc<Settings>, request: String, batch: usize, first: bool) -> io::Result<Self> {
+    pub fn start(cfg: Arc<Settings>, request: impl Into<Arc<String>>, batch: usize, first: bool) -> io::Result<Self> {
+        let request = request.into();
         let (input, output) = UnixStream::pair()?;
         input.set_nonblocking(true)?;
         let shared = Arc::new(Shared {
@@ -147,7 +152,7 @@ impl Feed {
         let control = shared.clone();
         let (sender, messages) = mpsc::sync_channel(16);
         std::thread::Builder::new().spawn(move || {
-            let result = run(&request, &cfg, batch, first, &output, &sender, &control);
+            let result = run(request, &cfg, batch, first, &output, &sender, &control);
             let _ = control.result.set(result);
             drop(output);
         })?;
