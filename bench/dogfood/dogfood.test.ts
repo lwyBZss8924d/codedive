@@ -1,0 +1,148 @@
+import { afterAll, expect, test } from "bun:test";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { knownDefects, seal, sha256 } from "./verify-receipt";
+
+// Exercise the real ancestry and file checks in an isolated repository, including in source archives.
+const repo = mkdtempSync(join(tmpdir(), "dogfood-git-"));
+afterAll(() => rmSync(repo, { recursive: true, force: true }));
+const dir = join(repo, "bench/dogfood");
+mkdirSync(dir, { recursive: true });
+for (const name of ["dogfood.ts", "verify-receipt.ts"])
+  copyFileSync(join(import.meta.dir, name), join(dir, name));
+const { verifyDogfoodPair }: typeof import("./verify-receipt") = await import(join(dir, "verify-receipt.ts"));
+function git(...args: string[]) {
+  const result = Bun.spawnSync(["git", ...args], { cwd: repo, env: {
+    PATH: process.env.PATH, HOME: repo, GIT_CONFIG_NOSYSTEM: "1",
+  } });
+  if (result.exitCode !== 0) throw Error("fixture git " + args[0]);
+  return result.stdout.toString().trim();
+}
+git("init", "-q");
+writeFileSync(join(repo, "case.test.ts"), knownDefects.map(d => `test("${d.id}", () => {});`).join("\n"));
+git("add", "case.test.ts");
+git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "Regression fixture");
+const candidate = git("rev-parse", "HEAD");
+const digest = sha256("fixture");
+const other = sha256("other");
+const third = sha256("third");
+
+function receipt(role: "builder" | "verifier") {
+  const date = role === "builder" ? "2000-01-01" : "2000-01-02";
+  const evidence = [
+    { diagnosis: "invoice.py:2 adds price and count instead of multiplying. test_invoice.py:6 expected 12, got 7.",
+      failing_test: "test_three" },
+    { regression: "test_empty", tests_passed: 2, red: true, green: true },
+    { detached: true, same_worker: true, journal_intact: true, verified: true, verify_exit: 0 },
+    { cols: 120, rows: 36, turns: 100, transcript_bytes: 150001,
+      frames: { top: digest, middle: other, tail: third, return: third },
+      manual_compact: true, summary_reused: true, summary_posts: 2 },
+    { tree: [20, 21, 22], surviving_pids: [], killed_worker: 8, replacement: 24, recovered: true },
+    { clients: [digest, digest], invalid_json: true, mcp_errors: 1, recovered: true },
+  ];
+  return seal({
+    schema: "dogfood.v1", run_id: crypto.randomUUID(), role, platform: "linux-x64",
+    scratch: "/tmp/dogfood-" + role, started_at: date + "T00:00:00.000Z", finished_at: date + "T00:01:00.000Z",
+    candidate_sha: candidate, binary_sha256: digest, cells_sha256: digest, python_sha256: digest,
+    harness_sha256: digest, open_defects: 0, passed: 6, dogfood_passed: false,
+    defects: knownDefects.map(d => ({ ...d, status: "closed", regression: {
+      path: "case.test.ts", test: d.id, commit: candidate, red_sha256: digest, green_sha256: other,
+    } })),
+    leaked_pids: [], daemon_panics: 0, duplicate_posts: 0, pipe_holds_over_100ms: 0,
+    tasks: evidence.map((e, i) => ({
+      id: i + 1, completed_turns: [2, 2, 2, 101, 2, 4][i], posts: [4, 6, 2, 103, 4, 8][i],
+      evidence: { ...e, journal_sha256: sha256(role + i) }, passed: true, failures: [], daemon_panics: 0,
+      leaked_pids: [], duplicate_posts: 0, pipe_ms: [0, 1, 100], max_pipe_ms: 100,
+    })),
+  });
+}
+
+test("only a matching clean pair can supply the manifest boolean", () => {
+  const a = receipt("builder"), b = receipt("verifier");
+  expect(verifyDogfoodPair(a, b)).toMatchObject({ dogfood_passed: true, passed: 12 });
+  for (const pair of [[a], [a, a], [b, a], [null, b], [a, {}], [undefined, b]])
+    expect(verifyDogfoodPair(pair[0], pair[1]).dogfood_passed).toBe(false);
+  b.tasks[0].pipe_ms[0] = 1;
+  expect(verifyDogfoodPair(a, b).dogfood_passed).toBe(false);
+});
+
+type Data = Record<string, any>;
+const mutations: Record<string, (b: Data, a: Data) => void> = {
+  role: b => b.role = "builder",
+  "same run": (b, a) => b.run_id = a.run_id,
+  "same journal": (b, a) => b.tasks[0].evidence.journal_sha256 = a.tasks[0].evidence.journal_sha256,
+  "same directory": (b, a) => b.scratch = a.scratch,
+  "same timestamp": (b, a) => b.started_at = a.started_at,
+  "invalid date": b => b.finished_at = "yesterday",
+  candidate: b => b.candidate_sha = "2".repeat(40),
+  binary: b => b.binary_sha256 = other,
+  "invalid digest": b => b.binary_sha256 = "invalid",
+  bridge: b => b.cells_sha256 = other,
+  harness: b => b.harness_sha256 = other,
+  "wrong count": b => b.passed = 5,
+  "missing task": b => b.tasks.pop(),
+  "repeated task": b => b.tasks[5] = b.tasks[4],
+  "failed task": b => b.tasks[0].passed = false,
+  "unreported failure": b => b.tasks[1].failures.push("bad edit"),
+  "missing metric": b => delete b.tasks[0].daemon_panics,
+  panic: b => b.tasks[0].daemon_panics++,
+  "leaked child": b => b.tasks[2].leaked_pids.push(33),
+  "held pipe": b => b.tasks[3].pipe_ms.push(101),
+  "no pipe samples": b => b.tasks[1].pipe_ms = [],
+  "duplicate POST": b => b.tasks[2].duplicate_posts++,
+  "no diagnosis": b => delete b.tasks[0].evidence.diagnosis,
+  "green without red": b => b.tasks[1].evidence.red = false,
+  "different worker": b => b.tasks[2].evidence.same_worker = false,
+  "failed verify": b => b.tasks[2].evidence.verify_exit = 1,
+  "99 turns": b => Object.assign(b.tasks[3].evidence, { turns: 99 }),
+  "150000 bytes": b => b.tasks[3].evidence.transcript_bytes = 150000,
+  "string bytes": b => b.tasks[3].evidence.transcript_bytes = "999999",
+  "repeated frame": b => b.tasks[3].evidence.frames.middle = digest,
+  "automatic compaction": b => b.tasks[3].evidence.manual_compact = false,
+  "lost summary": b => b.tasks[3].evidence.summary_reused = false,
+  "surviving grandchild": b => b.tasks[4].evidence.surviving_pids.push(22),
+  "no replacement": b => b.tasks[4].evidence.replacement = 8,
+  "divergent clients": b => b.tasks[5].evidence.clients[1] = other,
+  "one client": b => b.tasks[5].evidence.clients.pop(),
+  "unwired MCP": b => b.tasks[5].evidence.mcp_errors = 0,
+  "missing INVALID_JSON": b => delete b.tasks[5].evidence.invalid_json,
+  "open defect": b => b.open_defects = 1,
+  "hidden open defect": b => b.defects.push({ id: "broken", status: "open" }),
+  "no regression": b => b.defects.push({ id: "broken", status: "closed" }),
+  "omitted known defect": b => b.defects.pop(),
+  "uncommitted regression": b => b.defects[0].regression.commit = "3".repeat(40),
+  "missing regression file": b => b.defects[0].regression.path = "missing.test.ts",
+  "missing regression case": b => b.defects[1].regression.test = "nonexistent",
+  "reused regression evidence": b => b.defects[0].regression.red_sha256 = other,
+};
+
+for (const [name, change] of Object.entries(mutations)) {
+  test("reject even after recomputing the digest: " + name, () => {
+    const a = receipt("builder"), b = receipt("verifier");
+    change(b, a);
+    if (name.includes("defect") || name.includes("regression")) a.defects = b.defects;
+    expect(verifyDogfoodPair(seal(a), seal(b)).dogfood_passed).toBe(false);
+  });
+}
+
+test("CLI prints one fail-closed JSON verdict and exits 1 for missing, corrupt or mismatched receipts", () => {
+  const root = mkdtempSync(join(tmpdir(), "dogfood-test-"));
+  try {
+    const a = join(root, "a"), b = join(root, "b");
+    writeFileSync(a, JSON.stringify(receipt("builder")));
+    const invoke = (code: number, ...files: string[]) => {
+      const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files]);
+      expect(run.exitCode).toBe(code);
+      expect(JSON.parse(run.stdout.toString()).dogfood_passed).toBe(code === 0);
+    };
+    invoke(1, a);
+    invoke(1, a, b);
+    writeFileSync(b, "{");
+    invoke(1, a, b);
+    writeFileSync(b, JSON.stringify(receipt("verifier")));
+    invoke(0, a, b);
+    invoke(1, a, a);
+    invoke(1, a, b, b);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
