@@ -37,7 +37,6 @@ pub struct Product {
     pub agent: PathBuf,
     pub project: PathBuf,
     binary: PathBuf,
-    port: String,
     daemon: Mutex<Option<Child>>,
 }
 
@@ -110,9 +109,7 @@ impl Product {
             std::fs::set_permissions(agent.join(name), std::fs::Permissions::from_mode(0o600))
                 .expect("private fixture settings");
         }
-        let port = provider.strip_prefix("http://127.0.0.1:").and_then(|s| s.strip_suffix("/v1"))
-            .and_then(|s| s.parse::<u16>().ok()).unwrap_or(0).to_string();
-        Self { root, agent, project, extra_env: vec![], binary: binary(), port, daemon: Mutex::new(None) }
+        Self { root, agent, project, extra_env: vec![], binary: binary(), daemon: Mutex::new(None) }
     }
 
     fn socket(&self) -> PathBuf { self.root.join("door.sock") }
@@ -140,7 +137,7 @@ impl Product {
                         cmd.arg("ui").arg(&self.agent).args(["--sync", "--catalog"]).args(args);
                     }
                     ["shutdown"] => { cmd.arg("shutdown").arg(&self.agent); }
-                    ["serve"] => { cmd.arg("serve").arg(&self.agent).args(["--local", &self.port, "--model", "fake-1"]); }
+                    ["serve"] => { cmd.arg("serve").arg(&self.agent); }
                     _ => { cmd.args(args); }
                 }
             }
