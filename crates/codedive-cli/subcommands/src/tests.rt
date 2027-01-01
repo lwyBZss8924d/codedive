@@ -1,0 +1,338 @@
+#![dialect(Rust)]
+
+use super::*;
+use codedive_factory_runner::{Child, Dispatcher};
+use codedive_message::SessionRow;
+use codedive_rpc::{Command, Event, Poll};
+use std::collections::VecDeque;
+use std::fs::{self, DirBuilder};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn words(args: &[&str]) -> Vec<String> { args.iter().map(|s| s.to_string()).collect() }
+
+#[test]
+fn chat_and_session_arguments_are_opaque() {
+    for args in [
+        &[][..], &["hello", "update"], &["-p", "doctor"], &["--print", "--", "--mode", "bad"],
+        &["--mode", "text"], &["--mode", "daemon", "--daemon-socket", "door.sock"],
+        &["--socket", "door.sock", "ui", "home", "--sync", "--catalog", "--resume", "file"],
+        &["--socket", "door.sock", "serve", "state", "--local", "42", "--model", "fake"],
+        &["--socket", "door.sock", "shutdown", "home"], &["--resume", "factory"],
+        &["session", "serve"], &["session"], &["sessions", "--json"], &["/fork"],
+        &["--socket", "door.sock", "rename", "id", "title", "--json"],
+        &["--socket", "door.sock", "list", "--all", "--json"], &["/import", "file.jsonl"],
+        &["--version"], &["--no-session"], &["--model", "logs"], &["--socket", "doctor", "list"], &["-p", "logs", "status"], &["--", "update"],
+    ] {
+        assert!(matches!(parse(&words(args)), Subcommand::None), "{args:?}");
+    }
+}
+
+#[test]
+fn malformed_invocations_are_usage_errors() {
+    for args in [
+        &["--mode"][..], &["--mode", ""], &["--mode", "RPC"], &["--mode", "rpc", "--mode", "acp"],
+        &["--mode", "a2a", "--a2a-host", "bad"], &["--mode", "a2a", "--a2a-port", "65536"],
+        &["--mode", "a2a", "--a2a-port"], &["--mode", "a2a", "--token", "x"],
+        &["--mode", "a2a", "--a2a-port", "1", "--a2a-port", "2"], &["-p", "--mode", "bad"],
+        &["package", "install"], &["packages", "list", "extra"], &["packages", "update", "--local", "--local"],
+        &["doctor", "--fix", "--fix"], &["health", "--fix"], &["incident", "--until"],
+        &["update", "--archive"], &["update", "--rollback", "--archive", "file"],
+        &["session", "export"], &["--export", "file"], &["/export", "one", "two"], &["factory"], &["factory", "validate"], &["factory", "list", "extra"], &["/factory", "enable"],
+    ] {
+        assert!(matches!(parse(&words(args)), Subcommand::Usage(_)), "{args:?}");
+    }
+}
+
+const JOURNAL: &str = r#"{"type":"session","version":3,"id":"source","timestamp":"2026-01-01T00:00:00Z","cwd":"/project"}
+{"type":"message","id":"q","parentId":null,"message":{"role":"user","content":"what?"}}
+{"type":"message","id":"other","parentId":"q","message":{"role":"assistant","content":"off-branch"}}
+{"type":"message","id":"a","parentId":"q","message":{"role":"assistant","content":"<script>α</script>"}}
+"#;
+
+struct Fixture {
+    dir: PathBuf,
+    pending: VecDeque<Poll>,
+    submitted: usize,
+    children: usize,
+    live: bool,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("commands-{name}-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        Self { dir, pending: VecDeque::new(), submitted: 0, children: 0, live: false }
+    }
+
+    fn call(&mut self, state: &mut Machines, args: &[&str], input: &[u8]) -> io::Result<(Option<i32>, String, String)> {
+        let dir = self.dir.clone();
+        let mut ctx = Context {
+            home: &dir.join("home"), project: &dir, install: &dir, runtime: &dir, now_ms: 1_700_000_000_000,
+            stop: &AtomicBool::new(false), token: None, owner: "owner", machines: &["outline"], viewport: (100, 24),
+            runs: &dir, run_id: "run", factory: state, package_run: |_, _, _| panic!("unexpected external command"),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = dispatch(&words(args), &mut ctx, self, input, &mut out, &mut err)?;
+        Ok((code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap()))
+    }
+
+    fn run(&mut self, args: &[&str]) -> String {
+        let (code, out, err) = self.call(&mut Machines::default(), args, b"").unwrap();
+        assert_eq!(code, Some(0), "{err}");
+        out
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); }
+}
+
+impl codedive_rpc::Session for Fixture {
+    fn submit(&mut self, command: Command) -> io::Result<()> {
+        assert_eq!(command.verb(), "prompt");
+        assert_eq!(command.payload().get("message").unwrap().text().unwrap(), "hello");
+        self.submitted += 1;
+        self.pending.push_back(Poll::Response(command, Ok(None)));
+        self.pending.push_back(Poll::Event(1, Event::agent_start()?));
+        self.pending.push_back(Poll::Event(2, Event::parse(
+            r#"{"type":"message_end","message":{"role":"assistant","content":"reply"}}"#)?));
+        self.pending.push_back(Poll::Event(3, Event::agent_end(&[], false)?));
+        Ok(())
+    }
+
+    fn poll(&mut self) -> io::Result<Poll> { Ok(self.pending.pop_front().unwrap_or(Poll::Idle)) }
+}
+
+impl Dispatcher for Fixture {
+    fn submit(&mut self, _: &Child<'_>) -> io::Result<()> { self.children += 1; Ok(()) }
+    fn collect(&mut self, _: &str) -> io::Result<String> { Ok("{}".into()) }
+}
+
+impl codedive_logs::LivenessProbe for Fixture {
+    fn process_alive(&self, _: u32, _: Option<u64>) -> io::Result<bool> { Ok(self.live) }
+    fn socket_alive(&self, _: &Path) -> io::Result<bool> { Ok(self.live) }
+}
+
+struct Echo;
+
+impl codedive_a2a::Agent for Echo {
+    type Session = ();
+    fn open(&self, _: &str) -> io::Result<()> { Ok(()) }
+    fn run(&self, _: &mut (), turn: &codedive_a2a::Turn) -> io::Result<()> { turn.emit(&turn.prompt) }
+}
+
+impl Host for Fixture {
+    type Agent = Echo;
+    type Events = &'static [u8];
+    type Commands = Vec<u8>;
+    fn agent(&mut self) -> io::Result<Echo> { Ok(Echo) }
+    fn bridge(&mut self) -> io::Result<(Self::Events, Self::Commands, bool)> { Ok((b"", Vec::new(), false)) }
+    fn peer_pid(&self, path: &Path) -> io::Result<u32> {
+        assert!(self.live && path == self.dir.join("door.sock"));
+        Ok(1321)
+    }
+    fn header(&self) -> io::Result<SessionRow> { Ok(SessionRow::parse(JOURNAL.lines().next().unwrap()).unwrap()) }
+    fn snapshot(&self, source: Option<&str>) -> io::Result<(PathBuf, Vec<u8>)> {
+        let path = source.map(PathBuf::from).unwrap_or_else(|| self.dir.join("sessions/input.jsonl"));
+        let bytes = fs::read(&path)?;
+        Ok((path, bytes))
+    }
+}
+
+#[test]
+fn pass_through_is_silent_and_mode_refusal_is_deterministic() {
+    let mut f = Fixture::new("usage");
+    let state = &mut Machines::default();
+    assert_eq!(f.call(state, &["-p", "update"], b"").unwrap(), (None, String::new(), String::new()));
+    let bad = f.call(state, &["--mode", "bogus"], b"").unwrap();
+    assert_eq!(bad, (Some(2), String::new(),
+        "Invalid --mode \"bogus\". Valid values: text, json, rpc, acp, a2a, daemon\n".into()));
+    assert_eq!(f.submitted, 0);
+}
+
+#[test]
+fn malformed_rpc_does_not_consume_the_next_turn() {
+    let mut f = Fixture::new("stdio");
+    let state = &mut Machines::default();
+    let rpc = b"bad\n{\"type\":\"prompt\",\"id\":\"request\",\"message\":\"hello\"}\n";
+    let (code, output, err) = f.call(state, &["--mode", "rpc"], rpc).unwrap();
+    assert_eq!(code, Some(0));
+    assert!(err.is_empty());
+    let mut lines = output.lines();
+    assert!(lines.next().unwrap().contains(r#""success":false"#));
+    let reply = lines.next().unwrap();
+    assert!(reply.contains(r#""id":"request""#) && reply.contains(r#""success":true"#));
+    assert!(lines.any(|s| s.contains("message_end") && s.contains("reply")));
+    let json = f.run(&["-p", "--mode", "json", "hello"]);
+    assert!(json.lines().any(|s| s.contains("message_end") && s.contains("reply")));
+    let init = b"{\"jsonrpc\":\"2.0\",\"id\":58,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n";
+    let (code, acp, err) = f.call(state, &["--mode", "acp"], init).unwrap();
+    assert_eq!(code, Some(0));
+    assert!(err.is_empty() && acp.contains(r#""id":58"#) && acp.contains(r#""protocolVersion":1"#));
+    assert_eq!(f.submitted, 2);
+}
+
+#[test]
+fn a2a_card_and_task_stream_share_the_selected_listener() {
+    let args = words(&["--mode", "a2a", "--a2a-host", "127.0.0.1", "--a2a-port", "0"]);
+    let Subcommand::A2a(addr) = parse(&args) else { panic!() };
+    assert!(addr.ip().is_loopback() && addr.port() == 0);
+    let server = codedive_a2a::Server::bind(addr, None, Echo).unwrap();
+    let bound = server.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = stop.clone();
+    let task = thread::spawn(move || server.serve(&signal));
+    let request = |line: &str, body: &str| {
+        let mut stream = TcpStream::connect(bound).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "{line} HTTP/1.1\r\nHost: {bound}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut result = String::new();
+        stream.read_to_string(&mut result).unwrap();
+        result
+    };
+    let card = request("GET /.well-known/agent-card.json", "");
+    let events = request("POST /", r#"{"jsonrpc":"2.0","id":1,"method":"message/stream","params":{"message":{"role":"user","parts":[{"text":"ping"}]}}}"#);
+    stop.store(true, Ordering::Release);
+    task.join().unwrap().unwrap();
+    assert!(card.starts_with("HTTP/1.1 200") && card.contains(r#""streaming":true"#) && card.contains("\"name\""));
+    assert!(events.contains("text/event-stream") && events.contains("ping") && events.contains("completed"));
+}
+
+#[test]
+fn diagnostic_repair_preserves_live_sockets_and_reports_stale_ones() {
+    let mut f = Fixture::new("doctor");
+    let socket = f.dir.join("door.sock");
+    let path = socket.to_str().unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    f.live = true;
+    let status = f.run(&["--socket", path, "status"]);
+    assert!(status.contains("current") && status.contains("1321"));
+    f.run(&["--socket", path, "doctor", "--fix"]);
+    assert!(socket.exists());
+    drop(listener);
+    f.live = false;
+    assert!(f.run(&["--socket", path, "status"]).contains("unreachable"));
+    assert!(f.run(&["doctor"]).contains("stale_socket"));
+    assert!(f.call(&mut Machines::default(), &["--socket", "wrong", "doctor", "--fix"], b"").is_err());
+    assert!(socket.exists());
+    assert!(f.run(&["--socket", path, "doctor", "--fix"]).contains("reaped"));
+    assert!(!socket.exists());
+    assert!(f.run(&["incident", "--since", "1h", "--json"]).contains("socket_reclaimed"));
+    assert!(f.run(&["health", "--json"]).contains("\"door\""));
+    assert_eq!(f.run(&["logs"]), f.run(&["/logs"]));
+}
+
+#[test]
+fn corrupt_archive_preserves_the_installed_launcher() {
+    let mut f = Fixture::new("update");
+    let archive = f.dir.join("bad.tar.gz");
+    fs::write(&archive, b"\x1f\x8b\x08\x00truncated").unwrap();
+    let args = ["update", "--archive", archive.to_str().unwrap()];
+    let error = f.call(&mut Machines::default(), &args, b"").unwrap_err();
+    assert!(error.to_string().contains("missing input"));
+    fs::write(f.dir.join("publisher.pub"), [0; 32]).unwrap();
+    let target = format!("release-{}/codedive", "a".repeat(64));
+    let launcher = f.dir.join("codedive");
+    std::os::unix::fs::symlink(&target, &launcher).unwrap();
+    let result = f.call(&mut Machines::default(), &args, b"");
+    assert!(result.unwrap_err().to_string().contains("invalid archive"));
+    assert_eq!(fs::read_link(launcher).unwrap(), Path::new(&target));
+    assert!(matches!(parse(&words(&["update", "--check"])), Subcommand::Update { check: true, .. }));
+    assert!(matches!(parse(&words(&["update", "--rollback"])),
+        Subcommand::Update { source: codedive_update::Source::Rollback, .. }));
+}
+
+#[test]
+fn package_changes_stay_in_the_selected_store() {
+    let mut f = Fixture::new("package");
+    let source = f.dir.join("addon");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("AGENTS.md"), "Initial").unwrap();
+    f.run(&["package", "install", "addon", "--local"]);
+    assert!(f.run(&["packages", "list"]).contains("addon"));
+    fs::write(source.join("AGENTS.md"), "Updated").unwrap();
+    f.run(&["packages", "update", "addon", "--local"]);
+    f.run(&["package", "remove", "addon", "--local"]);
+    assert!(!f.run(&["package", "list"]).contains("addon"));
+    assert_eq!(fs::read_to_string(source.join("AGENTS.md")).unwrap(), "Updated");
+}
+
+#[test]
+fn export_uses_one_branch_and_never_replaces_a_destination() {
+    let mut f = Fixture::new("export");
+    assert!(matches!(parse(&words(&["/export"])), Subcommand::Export { source: None, output: None }));
+    fs::create_dir(f.dir.join("sessions")).unwrap();
+    let source = f.dir.join("sessions/input.jsonl");
+    fs::write(&source, JOURNAL).unwrap();
+    let jsonl = f.dir.join("saved.jsonl");
+    let html = f.dir.join("page.html");
+    let md = f.dir.join("chat.md");
+    let slash = ["/export", jsonl.to_str().unwrap()];
+    f.run(&slash);
+    let saved = fs::read_to_string(&jsonl).unwrap();
+    assert!(saved.contains("what?") && saved.contains("<script>α</script>") && !saved.contains("off-branch"));
+    f.run(&["session", "export", source.to_str().unwrap(), html.to_str().unwrap()]);
+    let page = fs::read_to_string(html).unwrap();
+    assert!(!page.contains("<script>α</script>"));
+    let data = page.split_once(r#"<script id="session-data" type="application/json">"#).unwrap().1;
+    let body = codedive_images::base64::decode(data.split_once("</script>").unwrap().0).unwrap();
+    let decoded = String::from_utf8(body).unwrap();
+    assert!(decoded.contains("<script>α</script>") && !decoded.contains("off-branch"));
+    f.run(&["export", source.to_str().unwrap(), md.to_str().unwrap()]);
+    let markdown = fs::read_to_string(md).unwrap();
+    assert!(markdown.contains("## Assistant\n\n    <script>α</script>") && !markdown.contains("off-branch"));
+    assert!(f.call(&mut Machines::default(), &slash, b"").is_err());
+    assert_eq!(fs::read_to_string(jsonl).unwrap(), saved);
+    assert_eq!(fs::read_to_string(source).unwrap(), JOURNAL);
+}
+
+#[test]
+fn factory_toggle_precedes_resolution_and_child_dispatch() {
+    let mut f = Fixture::new("factory");
+    let state = &mut Machines::default();
+    let missing = f.dir.join("absent");
+    let run = ["factory", "run", missing.to_str().unwrap()];
+    let refused = f.call(state, &run, b"").unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    assert!(refused.to_string().contains("factory is disabled") && refused.to_string().contains("/factory on"));
+    assert!(f.call(state, &["/factory"], b"").unwrap().1.contains("[off]"));
+    f.call(state, &["/factory", "on"], b"").unwrap();
+    let error = f.call(state, &run, b"").unwrap_err().to_string();
+    assert!(error.contains("absent") && error.contains("not found") && !error.contains("disabled"));
+    assert_eq!(f.children, 0);
+    let page = f.call(state, &["factory", "page"], b"").unwrap().1;
+    assert!(page.contains("[on]") && page.contains("outline"));
+    let machine = f.dir.join("machine.toml");
+    fs::write(&machine, r#"format = 1
+name = "outline"
+version = 1
+description = "Outline"
+[states.plan]
+entry = true
+agent = { prompt = "plan.md" }
+"#).unwrap();
+    fs::write(f.dir.join("plan.md"), "Make a plan").unwrap();
+    let directory = f.dir.clone();
+    let name = directory.to_str().unwrap();
+    assert!(f.run(&["factory", "validate", name]).contains("valid"));
+    assert!(f.run(&["factory", "compile", name]).contains("Make a plan"));
+    let report = f.call(state, &["factory", "run", name], b"").unwrap().1;
+    assert!(report.contains("1 children"));
+    assert_eq!(f.children, 1);
+    f.call(state, &["/factory", "off"], b"").unwrap();
+    assert!(f.call(state, &run, b"").unwrap_err().to_string().contains("disabled"));
+    let legacy = f.dir.join("MACHINE.md");
+    fs::write(&legacy, "---\nname: outline\nversion: 1\ndescription: Outline\n---\n```machine-spec\n{\"nodes\":[{\"id\":\"plan\",\"subagent\":{\"prompt\":\"Plan\"}}]}\n```\n").unwrap();
+    let file = legacy.to_str().unwrap();
+    assert!(f.run(&["factory", "validate", file, "--json"]).contains("\"ok\":true"));
+    assert!(f.run(&["factory", "compile", file]).contains("nodes"));
+}
