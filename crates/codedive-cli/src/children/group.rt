@@ -80,9 +80,66 @@ impl Tree {
     }
 }
 
-pub enum Reply { Now(String), Later(Wait) }
+pub enum Reply { Now(Snapshot), Later(Wait) }
+
+// Keep the result of one observation, including the selector order and
+// aliases. Subsequent reads never reacquire the pool or release permits.
+const PAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PAGES: usize = 16;
+
+pub struct Snapshot {
+    pages: std::collections::VecDeque<(String, String)>,
+}
+
+impl Snapshot {
+    fn one(text: String) -> Self {
+        Self { pages: [(String::new(), text)].into() }
+    }
+
+    fn rows(list: bool, rows: impl Iterator<Item = io::Result<String>>, limit: usize) -> io::Result<Self> {
+        let mut out = Self { pages: std::collections::VecDeque::new() };
+        let mut body = String::new();
+        let mut cursor = String::new();
+        for row in rows {
+            let row = row?;
+            if row.len() > limit { return Err(io::Error::other("child result exceeds one page")); }
+            if !body.is_empty() && body.len() + 1 + row.len() > limit {
+                if list || out.pages.len() + 1 >= MAX_PAGES {
+                    return Err(io::Error::other("collect fewer children in one request"));
+                }
+                let next = unique()?;
+                // Never send a partial results array to older extensions.
+                let page = format!(r#"{{"page":[{body}],"cursor":{}}}"#, quote(&next));
+                out.pages.push_back((cursor, page));
+                cursor = next;
+                body.clear();
+            }
+            if !body.is_empty() { body.push(','); }
+            body.push_str(&row);
+        }
+        let field = if list { "subagents" } else { "results" };
+        out.pages.push_back((cursor, format!(r#"{{"{field}":[{body}]}}"#)));
+        Ok(out)
+    }
+
+    pub fn next(mut self, cursor: &str) -> io::Result<(String, Option<Self>)> {
+        let (expected, text) = self.pages.pop_front().ok_or_else(bad)?;
+        if cursor != expected { return Err(bad()); }
+        let more = (!self.pages.is_empty()).then_some(self);
+        Ok((text, more))
+    }
+
+    pub fn contains(&self, secret: &str) -> bool {
+        if secret.is_empty() { return false; }
+        let escaped = quote(secret);
+        self.pages.iter().any(|(_, text)| text.contains(secret) || text.contains(&escaped[1..escaped.len()-1]))
+    }
+}
 
 pub struct Wait {
+    lookup: Option<(Vec<String>, bool, Duration)>,
+    blocked_since: Option<Instant>,
+    anchor: Option<String>,
     ids: Vec<usize>,
     any: bool,
     until: Instant,
@@ -170,20 +227,12 @@ impl Tree {
             row.state.settled(), count("input"), count("output")))
     }
 
-    fn response(&self, pool: &Pool<Local>, ids: &[usize], list: bool) -> io::Result<String> {
-        let field = if list { "subagents" } else { "results" };
-        let mut body = format!("{{\"{field}\":[");
-        for (index, id) in ids.iter().enumerate() {
-            if index > 0 { body.push(','); }
+    fn response(&self, pool: &Pool<Local>, ids: &[usize], list: bool) -> io::Result<Snapshot> {
+        Snapshot::rows(list, ids.iter().map(|id| {
             let row = pool.get(*id)?;
             if row.parent != self.node { return Err(bad()); }
-            body.push_str(&self.describe(row, list)?);
-            if body.len() > 8 * 1024 * 1024 {
-                return Err(io::Error::other("collect fewer children in one request"));
-            }
-        }
-        body.push_str("]}");
-        Ok(body)
+            self.describe(row, list)
+        }), PAGE_BYTES)
     }
 
     fn collect(&mut self, args: Value<'_>, list: bool) -> io::Result<Reply> {
@@ -202,18 +251,21 @@ impl Tree {
             (args.get("timeout_ms").and_then(Value::unsigned).ok_or_else(bad)?,
              args.get("wait_any").and_then(Value::boolean).ok_or_else(bad)?)
         };
-        let mut pool = self.admission()?;
-        let ids = self.select(&pool, &targets)?;
         let now = Instant::now();
-        let until = now.checked_add(Duration::from_millis(timeout)).ok_or_else(bad)?;
-        // A snapshot never promotes a queued task or releases a permit.
-        // Resolve all selectors before the first side effect.
-        pool.collect(self.node, &[], agents::Mode::Snapshot, Duration::ZERO, || false)?;
-        if timeout == 0 || ids.is_empty() {
-            return self.response(&pool, &ids, list).map(Reply::Now);
+        let mut wait = Wait {
+            lookup: Some((targets, list, Duration::from_millis(timeout))),
+            blocked_since: None, anchor: self.anchor.clone(),
+            ids: Vec::new(), any, next: now, until: now,
+        };
+        match wait.advance(self)? {
+            Some(text) => Ok(Reply::Now(text)),
+            None => Ok(Reply::Later(wait)),
         }
+    }
+
+    fn permits(&self, pool: &mut Pool<Local>, ids: &[usize]) -> io::Result<()> {
         let mut permits = Vec::new();
-        for id in &ids {
+        for id in ids {
             let state = pool.get(*id)?.state;
             if state.settled() || state == State::Stopping { continue; }
             let task = self.local.task(*id)?;
@@ -228,20 +280,19 @@ impl Tree {
                 pool.request_cancel(id)?;
             }
         }
-        let mut wait = Wait { ids, any, next: now, until };
-        match wait.check(self, &pool)? {
-            Some(text) => Ok(Reply::Now(text)),
-            None => Ok(Reply::Later(wait)),
-        }
+        Ok(())
     }
 }
 
 const POLL: Duration = Duration::from_millis(25);
+// Reading the pool can include several large answers. Bound each continuous
+// contention interval separately from the time spent waiting for children.
+const POOL_WAIT: Duration = Duration::from_secs(2);
 
 impl Wait {
     pub fn deadline(&self) -> Instant { self.next }
 
-    fn check(&mut self, owner: &Tree, pool: &Pool<Local>) -> io::Result<Option<String>> {
+    fn check(&mut self, owner: &Tree, pool: &Pool<Local>) -> io::Result<Option<Snapshot>> {
         let mut settled = 0;
         for &id in &self.ids {
             if pool.get(id)?.state.settled() { settled += 1; }
@@ -254,17 +305,44 @@ impl Wait {
         Ok(None)
     }
 
-    pub fn poll(&mut self, tree: &Option<Tree>) -> io::Result<Option<String>> {
+    pub fn poll(&mut self, tree: &Option<Tree>) -> io::Result<Option<Snapshot>> {
         if Instant::now() < self.next { return Ok(None); }
-        let owner = tree.as_ref().ok_or_else(refused)?;
-        let mut pool = match owner.pool() {
-            Err(e) if e.to_string() == "session pool already owned" => {
-                self.next = Instant::now() + POLL;
+        self.advance(tree.as_ref().ok_or_else(refused)?)
+    }
+
+    fn advance(&mut self, owner: &Tree) -> io::Result<Option<Snapshot>> {
+        // Yield to the cell loop so it can interrupt or detach this request.
+        let started = Instant::now();
+        let opened = owner.pool();
+        // Include the full open and validation, plus all previous busy
+        // polls in this acquisition. Do not count settlement or paging.
+        let elapsed = self.blocked_since.unwrap_or(started).elapsed();
+        owner.collect_peak.set(owner.collect_peak.get().max(elapsed));
+        let mut pool = match opened {
+            Err(e) if pool_busy(&e) => {
+                let now = Instant::now();
+                let first = *self.blocked_since.get_or_insert(started);
+                if now.duration_since(first) >= POOL_WAIT { return Err(e); }
+                self.next = (now + POLL).min(first + POOL_WAIT);
                 return Ok(None);
             }
             result => result?,
         };
-        pool.tick()?;
+        self.blocked_since = None;
+        if let Some((targets, list, timeout)) = self.lookup.take() {
+            if owner.anchor != self.anchor { return Err(refused()); }
+            self.ids = owner.select(&pool, &targets)?;
+            // Positive waits start after selector resolution. Publish permits
+            // once, including when the first poll consumes the wait window.
+            self.until = Instant::now().checked_add(timeout).ok_or_else(bad)?;
+            pool.collect(owner.node, &[], agents::Mode::Snapshot, Duration::ZERO, || false)?;
+            if list || self.ids.is_empty() || timeout.is_zero() {
+                return owner.response(&pool, &self.ids, list).map(Some);
+            }
+            owner.permits(&mut pool, &self.ids)?;
+        } else {
+            pool.tick()?;
+        }
         self.check(owner, &pool)
     }
 }
@@ -273,9 +351,64 @@ pub fn call(tree: &mut Option<Tree>, name: &str, args: Value<'_>, secret: &str) 
     let owner = tree.as_mut().ok_or_else(refused)?;
     if owner.anchor.is_none() { return Err(refused()); }
     match name {
-        "rlm.spawn_many" => owner.many(args, secret).map(Reply::Now),
+        "rlm.spawn_many" => owner.many(args, secret).map(Snapshot::one).map(Reply::Now),
         "rlm.collect" => owner.collect(args, false),
         "rlm.list_subagents" => owner.collect(args, true),
         _ => Err(bad()),
+    }
+}
+
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    fn snapshot(rows: &[&str], limit: usize) -> io::Result<Snapshot> {
+        Snapshot::rows(false, rows.iter().map(|s| Ok(s.to_string())), limit)
+    }
+
+    #[test]
+    fn exact_fit_and_empty_keep_the_legacy_shape() {
+        for (rows, limit, expected) in [
+            (&[][..], 3, r#"{"results":[]}"#),
+            (&["1","2"][..], 3, r#"{"results":[1,2]}"#),
+        ] {
+            let (text, more) = snapshot(rows, limit).unwrap().next("").unwrap();
+            assert_eq!(text, expected);
+            assert!(more.is_none());
+        }
+    }
+
+    #[test]
+    fn cursors_advance_once_and_keep_order_and_whole_rows() {
+        let rows = [r#""雪""#, r#""🙂""#, r#""雪""#];
+        let pages = snapshot(&rows, 6).unwrap();
+        assert!(pages.contains("🙂"));
+        let (first, rest) = pages.next("").unwrap();
+        let get = |s: &str| {
+            let doc = Document::parse(s).unwrap();
+            let root = doc.root();
+            assert!(root.get("results").is_none());
+            (root.get("page").unwrap().raw().to_string(), root.get("cursor").unwrap().text().unwrap())
+        };
+        let (a, key) = get(&first);
+        assert_eq!(a, r#"["雪"]"#);
+        let (second, rest) = rest.unwrap().next(&key).unwrap();
+        let (b, next) = get(&second);
+        assert_eq!(b, r#"["🙂"]"#);
+        assert_ne!(key, next);
+        let (last, more) = rest.unwrap().next(&next).unwrap();
+        assert_eq!(last, r#"{"results":["雪"]}"#);
+        assert!(more.is_none());
+        let (_, rest) = snapshot(&rows, 6).unwrap().next("").unwrap();
+        assert!(rest.unwrap().next(&key).is_err());
+    }
+
+    #[test]
+    fn reject_unrepresentable_snapshots_before_returning_any_rows() {
+        assert!(snapshot(&["1234"], 3).is_err());
+        assert!(snapshot(&["1"; MAX_PAGES], 1).is_ok());
+        assert!(snapshot(&["1"; MAX_PAGES + 1], 1).is_err());
+        assert!(Snapshot::rows(true, ["1","2"].iter().map(|s| Ok(s.to_string())), 1).is_err());
     }
 }

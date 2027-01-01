@@ -26,6 +26,7 @@ const adjacent: Record<string, string[]> = {
   K1: ["rpc", "acp", "logs", "schedule", "update"], K3: ["mcp-auth"],
   K5: ["keys"], K8: ["goals"],
 };
+const wave3aPairs = { K1: 6, K2: 10, K3: 10, K4: 7, K5: 6, K7: 4, K8: 7 };
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message);
@@ -97,7 +98,7 @@ function inputs(crate: string, target: string) {
 type Target = ReturnType<typeof inputs>;
 
 function literalList(text: string) {
-  return text.split(", ").every(v => /^(?:true|false|0|[1-9]\d*|None|Some\(\d+\)|[A-Z]\w*::[A-Z]\w*|"[a-z0-9]*")$/.test(v));
+  return text.split(", ").every(v => /^(?:true|false|0|[1-9]\d*|None|Some\(\d+\)|[A-Z]\w*::[A-Z]\w*|"[\p{L}0-9]*")$/u.test(v));
 }
 
 const clause = /^ +(?:ensures(?: ([a-z_0-9]+))?|requires(?: [a-z_0-9]+)?|spec) \{([^{}]+)\}$/gm;
@@ -105,9 +106,11 @@ const clause = /^ +(?:ensures(?: ([a-z_0-9]+))?|requires(?: [a-z_0-9]+)?|spec) \
 export function mutate(source: string, fn: string, edit: Edit) {
   fields(edit, "from to goal args before after");
   const { from, to, goal, args, before, after } = edit;
-  const result = (s: string) => literalList(s.startsWith("(") && s.endsWith(")") ? s.slice(1, -1) : s);
+  const result = (s: string) => /^Some\((?:\(\d+, \d+\)|\[\d*\])\)$/.test(s) ||
+    literalList(s.startsWith("(") && s.endsWith(")") ? s.slice(1, -1) : s);
   check(Object.values(edit).every(v => typeof v === "string" && v.trim() && v.length <= 256) &&
-    literalList(args) && result(before) && result(after) && before !== after, `invalid witness for ${fn}`);
+    (literalList(args) || /^&\[\d+\]$/.test(args)) && result(before) && result(after) && before !== after,
+    `invalid witness for ${fn}`);
   check([from, to].every(s => /^[\w (),.:&|!<>=+*-]+$/.test(s)) &&
     from.replaceAll(" ", "") !== to.replaceAll(" ", ""), `invalid edit for ${fn}`);
   check(/^[a-z][a-z_0-9]*$/.test(fn), "invalid function");
@@ -177,7 +180,9 @@ type Case = Plan["cases"][number];
 
 export function witness(c: Case, baseline: boolean) {
   const { args, before, after } = c.edit;
-  return `let observed = ${c.fn}(${args}); assert!(matches!(observed, ${baseline ? before : after}));` +
+  // Match the exact ancestry slice without moving the vector out of its Option.
+  const slice = [before, after].some(s => s.startsWith("Some([")) ? "let observed = observed.as_deref();" : "";
+  return `let observed = ${c.fn}(${args}); ${slice} assert!(matches!(observed, ${baseline ? before : after}));` +
     (baseline ? "" : ` assert!(!matches!(observed, ${before}));`);
 }
 
@@ -319,7 +324,7 @@ export function classify(c: Case, r: Result) {
   const location = `${margin}--> src/${c.t.root}:${c.lines.declaration}:1\n`;
   const goals = [...stderr.matchAll(/^    goal ([\w-]+), line (\d+) : (.+)$/gm)];
   check(status === 1 && stdout === "" && stderr.startsWith(header + location) && stderr.trimEnd().endsWith("\nfound 1 error") &&
-    !/^\s*(?:error|fatal|warning):|\bpanic(?:ked)?\b|segmentation fault|timed? ?out|out of memory|\boom\b|killed|internal error|step limit/im.test(stderr.slice(header.length)) &&
+    !/^\s*(?:error|fatal|warning):|\bpanic(?:ked)?\b|segmentation fault|timed? ?out|out of memory|\boom\b|killed|internal error|(?:step|resource|own) limit|broke off|unproved module/im.test(stderr.slice(header.length)) &&
     goals.some(([, goal, line, obligation]) => goal === c.edit.goal && Number(line) >= c.lines.first &&
       Number(line) <= c.lines.last && (c.lines.io ? obligation.startsWith(c.lines.proposition) :
         obligation.split(" where ")[0] === c.lines.proposition)),
@@ -424,6 +429,9 @@ export function receipt(p: Plan, evidence: { baselines: Evidence[]; mutants: Evi
     return { id: c.id, family: c.family, polarity: c.polarity, goal: c.edit.goal,
       mutant_sha256: c.mutant_sha256, diagnostic_sha256: sha(e.stderr), outcome, evidence: e };
   });
+  // Interfaces and contracts can stay identical. Each witnessed body must compile to a distinct artifact.
+  const bodies = [...baselines, ...mutants].map(e => e.bodies_sha256);
+  check(new Set(bodies).size === bodies.length, "reused Stage-5 body evidence");
   const survivors = results.filter(r => r.outcome === "survived").length;
   const critical = cases.filter(c => c.critical);
   const criticalKills = results.filter((r, i) => cases[i].critical && r.outcome === "killed_by_proof").length;
@@ -447,6 +455,8 @@ export function receipt(p: Plan, evidence: { baselines: Evidence[]; mutants: Evi
     wave_1_passed: survivors === 0 && functions >= 18 && cases.length >= 36,
     wave_2_passed: survivors === 0 && criticalFunctions >= 27 && criticalKills >= 54 && adjacentKills >= 28 &&
       ["K3", "K4", "K5", "K8"].every(f => families.includes(f)),
+    wave_3a_passed: survivors === 0 && adjacentKills >= 28 && Object.entries(wave3aPairs).every(([family, pairs]) =>
+      new Set(critical.filter(c => c.family === family).map(c => c.id)).size >= pairs),
     milestone_72_gate_met: milestone, proof_mutation_gate_passed: milestone, inputs, results,
   };
   return { ...body, receipt_sha256: hash(body) };
@@ -465,7 +475,7 @@ export function verifyReceipt(candidate: ReturnType<typeof receipt>) {
 }
 
 export function exitCode(result: ReturnType<typeof receipt>, milestone: boolean) {
-  return (milestone ? result.proof_mutation_gate_passed : result.wave_2_passed) ? 0 : 1;
+  return (milestone ? result.proof_mutation_gate_passed : result.wave_3a_passed) ? 0 : 1;
 }
 
 if (import.meta.main) {

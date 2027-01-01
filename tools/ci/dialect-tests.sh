@@ -7,6 +7,26 @@ cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
+
+# Build and test the executable subset. Stage 5 checks the original contracts.
+cli_core() {
+    local core=$1 lib=codedive_cli_$1 path dep
+    shift
+    mkdir "$scratch/$core"
+    for path in "crates/codedive-cli/$core/src/"*.rt; do
+        sed -e '1{/^#!\[dialect(Rust)\]$/d;}' -e '/^#\[total\]$/d' \
+            -e '/^    ensures [a-z][a-z]* { .* }$/d' "$path" > "$scratch/$core/$(basename "$path" .rt).rs"
+    done
+    local flags=(--edition 2024 --crate-name "$lib" -D warnings -L "dependency=$scratch" "$scratch/$core/lib.rs")
+    for dep in "$@"; do
+        flags+=(--extern "codedive_$dep=$scratch/libcodedive_$dep.rlib")
+    done
+    rustc "+$toolchain" "${flags[@]}" --crate-type lib -o "$scratch/lib$lib.rlib"
+    rustc "+$toolchain" "${flags[@]}" --test -o "$scratch/test-$lib"
+    "$scratch/test-$lib" --nocapture
+    args+=(--extern "$lib=$scratch/lib$lib.rlib")
+}
+
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
 # Compile the executable part of the subcommand graph. Bazel checks the contracts.
@@ -132,6 +152,10 @@ for unit in json subagents jobs message session compact edit tui files http tls 
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib"
                --extern "codedive_tls=$scratch/libcodedive_tls.rlib" -L "dependency=$scratch")
+        cli_core core json
+        cli_core render_core compact json message session tui
+        cli_core session_core compact files http json message session tui
+        cli_core state_core json session tui
     fi
     if [[ $unit == cli ]]; then
         if [[ $(uname -sm) == "Linux x86_64" ]]; then
