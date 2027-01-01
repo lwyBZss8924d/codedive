@@ -1,144 +1,10 @@
 //! Session-owned completion facts and one prepared follow-up. No process control.
-use codedive_json::{Document, Kind, Value, quote};
-use codedive_session::checksum;
-use std::collections::BTreeMap;
+use codedive_cli_state_core::notices_core::{bad, binding, stale, State, MAX_FILE};
+pub use codedive_cli_state_core::notices_core::{Delays, NoticeBatch};
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-
-const WINDOW_MS: u64 = 1000;
-const MAX_JOBS: usize = 256;
-const MAX_BATCH: usize = 12;
-const MAX_SUMMARY: usize = 512;
-const MAX_FILE: u64 = 512 * 1024;
-
-fn bad() -> io::Error { io::Error::new(ErrorKind::InvalidData, "invalid shell notice state") }
-fn stale() -> io::Error { io::Error::other("shell notice identity changed") }
-
-pub use codedive_cli_state_core::notices_core::Delays;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct End {
-    at_ms: u64,
-    exit: Option<i32>,
-}
-
-#[derive(PartialEq, Eq)]
-struct Job {
-    summary: String,
-    end: Option<End>,
-}
-
-#[derive(Default, PartialEq, Eq)]
-struct State {
-    high: u64,
-    committed: Option<String>,
-    prepared: Vec<u64>,
-    jobs: BTreeMap<u64, Job>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct NoticeBatch {
-    pub ticket: String,
-    pub jobs: Vec<u64>,
-    pub text: String,
-}
-
-fn valid_exit(exit: i32) -> bool { (-255..=255).contains(&exit) }
-fn valid_ticket(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn summary(command: &str) -> String {
-    let mut text = String::new();
-    for c in command.trim().chars() {
-        let c = if c.is_control() { ' ' } else { c };
-        if text.len() + c.len_utf8() > MAX_SUMMARY { break; }
-        text.push(c);
-    }
-    if text.trim().is_empty() { String::from("(command omitted)") } else { text }
-}
-
-impl State {
-    fn encode(&self, binding: &str) -> String {
-        let previous = self.committed.as_ref().map_or_else(|| "null".into(), |id| quote(id));
-        let ids = self.prepared.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-        let jobs = self.jobs.iter().map(|(id, job)| {
-            let end = job.end.map_or_else(|| "null".into(), |end| {
-                let code = end.exit.map_or_else(|| "null".into(), |code| code.to_string());
-                format!("[{},{}]", end.at_ms, code)
-            });
-            format!("[{},{},{}]", id, quote(&job.summary), end)
-        }).collect::<Vec<_>>().join(",");
-        format!("[\"job-notices.v1\",{},{},{},[{}],[{}]]\n", quote(binding), self.high, previous, ids, jobs)
-    }
-
-    fn decode(raw: &str, binding: &str) -> io::Result<Self> {
-        let doc = Document::parse(raw).map_err(|_| bad())?;
-        let row = doc.root();
-        let mut state = Self { high: row.at(2).and_then(Value::unsigned).ok_or_else(bad)?, ..Self::default() };
-        let previous = row.at(3).ok_or_else(bad)?;
-        if previous.kind() != Kind::Null {
-            state.committed = Some(previous.text().filter(|id| valid_ticket(id)).ok_or_else(bad)?);
-        }
-        for item in row.at(5).ok_or_else(bad)?.items() {
-            let id = item.at(0).and_then(Value::unsigned).filter(|n| *n > 0 && *n <= state.high).ok_or_else(bad)?;
-            let text = item.at(1).and_then(Value::text).filter(|s| !s.is_empty() && s.len() <= MAX_SUMMARY &&
-                !s.chars().any(char::is_control)).ok_or_else(bad)?;
-            let end = item.at(2).ok_or_else(bad)?;
-            let end = if end.kind() == Kind::Null { None } else {
-                let status = end.at(1).ok_or_else(bad)?;
-                let exit = if status.kind() == Kind::Null { None } else {
-                    Some(status.raw().parse().ok().filter(|n| valid_exit(*n)).ok_or_else(bad)?)
-                };
-                Some(End { at_ms: end.at(0).and_then(Value::unsigned).ok_or_else(bad)?, exit })
-            };
-            if state.jobs.len() >= MAX_JOBS || state.jobs.insert(id, Job { summary: text, end }).is_some() {
-                return Err(bad());
-            }
-        }
-        for value in row.at(4).ok_or_else(bad)?.items() {
-            let id = value.unsigned().ok_or_else(bad)?;
-            if state.prepared.len() >= MAX_BATCH || state.prepared.contains(&id) ||
-                !state.jobs.get(&id).is_some_and(|job| job.end.is_some()) { return Err(bad()); }
-            state.prepared.push(id);
-        }
-        if state.encode(binding) != raw { return Err(bad()); }
-        Ok(state)
-    }
-
-    fn candidates(&self, now_ms: u64, delays: Delays) -> Option<(u64, Vec<u64>)> {
-        if !delays.enabled { return None; }
-        let mut finished: Vec<(u64, u64, bool)> = self.jobs.iter().filter_map(|(id, job)| {
-            job.end.map(|end| (end.at_ms, *id, end.exit == Some(0)))
-        }).collect();
-        finished.sort_unstable();
-        let first = finished.first()?.0;
-        let clock_moved_back = first > now_ms;
-        let mut due = u64::MAX;
-        let mut jobs = Vec::new();
-        for (at_ms, id, success) in finished.into_iter().take(MAX_BATCH) {
-            if at_ms - first >= WINDOW_MS || (!clock_moved_back && at_ms > now_ms) { break; }
-            let hold = if success { delays.success_hold_ms } else { delays.idle_debounce_ms };
-            due = due.min(at_ms.saturating_add(hold));
-            jobs.push(id);
-        }
-        Some((if clock_moved_back { now_ms } else { due }, jobs))
-    }
-
-    fn batch(&self, binding: &str) -> Option<NoticeBatch> {
-        if self.prepared.is_empty() { return None; }
-        let digest = checksum(&format!("job-notice.v1 {} {:?}", binding, self.prepared));
-        let mut text = String::from("Background shell jobs finished.");
-        for id in &self.prepared {
-            let job = self.jobs.get(id)?;
-            let status = job.end?.exit.map_or_else(|| "outcome unknown".into(), |n| format!("exit {}", n));
-            text.push_str(&format!("\njob-{} ({}): {}", id, status, job.summary));
-        }
-        Some(NoticeBatch { ticket: digest[..32].to_string(), jobs: self.prepared.clone(), text })
-    }
-}
 
 fn identity(meta: &Metadata) -> (u64, u64, u32) { (meta.dev(), meta.ino(), meta.uid()) }
 fn private_file(meta: &Metadata, owner: u32) -> bool {
@@ -168,7 +34,7 @@ impl NoticeStore {
         let journal = parent.join(name);
         let meta = fs::symlink_metadata(&journal)?;
         if !meta.is_file() || meta.nlink() != 1 || meta.uid() != root_meta.uid() { return Err(stale()); }
-        let binding = checksum(&format!("{} {} {} {}", meta.dev(), meta.ino(), name, route));
+        let binding = binding(meta.dev(), meta.ino(), name, route);
         let path = root.join(format!("job-notices-{}.v1", binding));
         let mut store = Self { root, journal, root_id: identity(&root_meta), journal_id: identity(&meta),
             path, binding, data: State::default() };
@@ -210,9 +76,7 @@ impl NoticeStore {
         State::decode(&raw, &self.binding)
     }
 
-    fn write(&self, data: &State) -> io::Result<()> {
-        let text = data.encode(&self.binding);
-        if text.len() as u64 > MAX_FILE { return Err(bad()); }
+    fn write(&self, text: &str) -> io::Result<()> {
         let stage = self.path.with_extension("new");
         match fs::symlink_metadata(&stage) {
             Ok(meta) if private_file(&meta, self.root_id.2) => fs::remove_file(&stage)?,
@@ -233,9 +97,10 @@ impl NoticeStore {
     fn update<T>(&mut self, change: impl FnOnce(&mut State, &str) -> io::Result<T>) -> io::Result<T> {
         let directory = self.lock()?;
         let mut data = self.read()?;
-        let before = data.encode(&self.binding);
+        let before = data.encode(&self.binding)?;
         let result = change(&mut data, &self.binding)?;
-        if data.encode(&self.binding) != before { self.write(&data)?; }
+        let after = data.encode(&self.binding)?;
+        if after != before { self.write(&after)?; }
         // A repeated update also settles an earlier rename whose directory sync failed.
         directory.sync_all()?;
         self.data = data;
@@ -244,101 +109,50 @@ impl NoticeStore {
 
     /// Register an already reserved job index before releasing the command.
     pub fn register(&mut self, index: u64, redacted_command: &str) -> io::Result<()> {
-        let text = summary(redacted_command);
-        self.update(|data, _| {
-            if let Some(job) = data.jobs.get(&index) {
-                return if job.summary == text { Ok(()) } else { Err(stale()) };
-            }
-            if index <= data.high { return Err(stale()); }
-            if data.jobs.len() == MAX_JOBS { return Err(io::Error::other("shell notice store is full")); }
-            data.jobs.insert(index, Job { summary: text, end: None });
-            data.high = index;
-            Ok(())
-        })
+        self.update(|data, _| data.register(index, redacted_command))
     }
 
-    /// IDs whose monitor outcome is still unknown locally.
-    pub fn unsettled(&self) -> Vec<u64> {
-        self.data.jobs.iter().filter_map(|(id, job)| job.end.is_none().then_some(*id)).collect()
-    }
+    pub fn unsettled(&self) -> Vec<u64> { self.data.unsettled() }
 
-    /// Retire a reservation only when the caller proves the command was never released.
     pub fn discard_unstarted(&mut self, index: u64) -> io::Result<bool> {
-        self.update(|data, _| {
-            if !data.jobs.get(&index).is_some_and(|job| job.end.is_none()) { return Ok(false); }
-            data.jobs.remove(&index);
-            Ok(true)
-        })
+        self.update(|data, _| data.discard_unstarted(index))
     }
 
     pub fn complete(&mut self, index: u64, at_ms: u64, exit: Option<i32>) -> io::Result<()> {
-        if index == 0 || exit.is_some_and(|code| !valid_exit(code)) { return Err(bad()); }
-        self.update(|data, _| {
-            let Some(job) = data.jobs.get_mut(&index) else {
-                return if index <= data.high { Ok(()) } else { Err(stale()) };
-            };
-            let end = End { at_ms, exit };
-            if job.end.is_some_and(|saved| saved != end) { return Err(stale()); }
-            job.end = Some(end);
-            Ok(())
-        })
+        self.update(|data, _| data.complete(index, at_ms, exit))
     }
 
     pub(super) fn rebind(&self, route: &str) -> io::Result<Self> {
         Self::open(&self.root, &self.journal, route)
     }
 
-    pub fn pending(&self) -> bool { !self.data.jobs.is_empty() }
+    pub fn pending(&self) -> bool { self.data.pending() }
 
-    pub fn contains(&self, id: u64) -> bool { self.data.jobs.contains_key(&id) }
+    pub fn contains(&self, id: u64) -> bool { self.data.contains(id) }
 
-    pub fn prepared(&self, id: u64) -> bool { self.data.prepared.contains(&id) }
+    pub fn prepared(&self, id: u64) -> bool { self.data.prepared(id) }
 
-    /// Suppress a terminal result already delivered in a tool response.
     pub fn observe(&mut self, index: u64) -> io::Result<bool> {
-        self.update(|data, _| {
-            if data.prepared.contains(&index) {
-                return Err(io::Error::new(ErrorKind::WouldBlock, "reconcile the prepared shell notice first"));
-            }
-            if !data.jobs.get(&index).is_some_and(|job| job.end.is_some()) { return Ok(false); }
-            data.jobs.remove(&index);
-            Ok(true)
-        })
+        self.update(|data, _| data.observe(index))
     }
 
     pub fn deadline_ms(&self, now_ms: u64, delays: Delays) -> Option<u64> {
-        if !self.data.prepared.is_empty() { return Some(now_ms); }
-        self.data.candidates(now_ms, delays).map(|(due, _)| due)
+        self.data.deadline_ms(now_ms, delays)
     }
 
     pub fn prepare(&mut self, now_ms: u64, delays: Delays) -> io::Result<Option<NoticeBatch>> {
         if self.deadline_ms(now_ms, delays).is_none_or(|due| due > now_ms) { return Ok(None); }
-        self.update(|data, binding| {
-            if data.prepared.is_empty() {
-                if let Some((due, jobs)) = data.candidates(now_ms, delays) {
-                    if due <= now_ms { data.prepared = jobs; }
-                }
-            }
-            Ok(data.batch(binding))
-        })
+        self.update(|data, binding| data.prepare(binding, now_ms, delays))
     }
 
-    /// Call only after the matching waiting ticket or journal user row is durable.
     pub fn commit(&mut self, ticket: &str) -> io::Result<()> {
-        self.update(|data, binding| {
-            if data.committed.as_deref() == Some(ticket) { return Ok(()); }
-            let batch = data.batch(binding).filter(|batch| batch.ticket == ticket).ok_or_else(stale)?;
-            for id in batch.jobs { data.jobs.remove(&id); }
-            data.prepared.clear();
-            data.committed = Some(batch.ticket);
-            Ok(())
-        })
+        self.update(|data, binding| data.commit(binding, ticket))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codedive_json::Document;
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -378,7 +192,8 @@ mod tests {
         let ready = store.prepare(1100, config).unwrap().unwrap();
         assert_eq!(ready.jobs, [1, 2, 3]);
         assert!(ready.text.contains("job-2 (exit 7): command 2"));
-        assert!(valid_ticket(&ready.ticket));
+        assert_eq!(ready.ticket.len(), 32);
+        assert!(ready.ticket.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         drop(store);
         let mut reopened = fixture.open();
         assert_eq!(reopened.prepare(9999, config).unwrap().as_ref(), Some(&ready));
@@ -436,12 +251,57 @@ mod tests {
     }
 
     #[test]
+    fn reopening_rejects_invalid_prepared_jobs_without_rewriting_the_file() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        store.register(1, "finished").unwrap();
+        store.register(2, "pending").unwrap();
+        store.complete(1, 100, Some(0)).unwrap();
+        let batch = store.prepare(1100, Delays::default()).unwrap().unwrap();
+        let original = fs::read_to_string(&store.path).unwrap();
+        assert!(original.contains(",[1],"));
+        for ids in ["[1,1]", "[2]", "[3]", "[0]"] {
+            let corrupt = original.replacen(",[1],", &format!(",{ids},"), 1);
+            fs::write(&store.path, &corrupt).unwrap();
+            assert!(NoticeStore::open(&fixture.root, &fixture.log, "fixture").is_err());
+            assert_eq!(store.commit(&batch.ticket).unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(fs::read_to_string(&store.path).unwrap(), corrupt);
+        }
+        fs::write(&store.path, &original).unwrap();
+        let mut reopened = fixture.open();
+        assert_eq!(reopened.prepare(5000, Delays::default()).unwrap().as_ref(), Some(&batch));
+        reopened.commit(&batch.ticket).unwrap();
+        fixture.open().commit(&batch.ticket).unwrap();
+        assert_eq!(fixture.open().unsettled(), [2]);
+    }
+    #[test]
+    fn prepared_ids_must_fit_one_batch_even_when_every_job_finished() {
+        let fixture = Fixture::new();
+        let mut store = fixture.open();
+        for id in 1..=13 {
+            store.register(id, "test").unwrap();
+            store.complete(id, 100, Some(0)).unwrap();
+        }
+        let batch = store.prepare(1100, Delays::default()).unwrap().unwrap();
+        assert_eq!(batch.jobs.len(), 12);
+        let current = fs::read_to_string(&store.path).unwrap();
+        let excess = current.replacen(",11,12],", ",11,12,13],", 1);
+        assert_ne!(current, excess);
+        fs::write(&store.path, &excess).unwrap();
+        assert!(NoticeStore::open(&fixture.root, &fixture.log, "fixture").is_err());
+        assert!(store.prepare(1100, Delays::default()).is_err());
+        assert_eq!(fs::read_to_string(&store.path).unwrap(), excess);
+        assert!(!store.path.with_extension("new").exists());
+    }
+    #[test]
     fn summary_is_bounded_and_corrupt_state_fails_closed() {
         let fixture = Fixture::new();
         let mut store = fixture.open();
-        store.register(1, &("x\n".to_string() + &"🦀".repeat(MAX_SUMMARY))).unwrap();
-        let job = store.data.jobs.get(&1).unwrap();
-        assert!(job.summary.starts_with("x ") && job.summary.len() <= MAX_SUMMARY);
+        store.register(1, &("x\n".to_string() + &"🦀".repeat(512))).unwrap();
+        let raw = fs::read_to_string(&store.path).unwrap();
+        let doc = Document::parse(&raw).unwrap();
+        let job = doc.root().at(5).unwrap().at(0).unwrap();
+        assert_eq!(job.at(1).unwrap().text().unwrap(), format!("x {}", "🦀".repeat(127)));
         assert!(private_file(&fs::symlink_metadata(&store.path).unwrap(), store.root_id.2));
         fs::write(&store.path, "[1]\n").unwrap();
         assert!(NoticeStore::open(&fixture.root, &fixture.log, "fixture").is_err());
