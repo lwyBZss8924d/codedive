@@ -9,7 +9,8 @@ const binary = Bun.argv[2];
 assert(isAbsolute(binary));
 process.umask(0o077);
 const root = mkdtempSync("/tmp/codedive-turn-");
-const marker = "x-" + crypto.randomUUID().slice(0, 12);
+// The final "ok" answer is a possible credential prefix until completion.
+const marker = "ok-" + crypto.randomUUID().slice(0, 12);
 let posts = 0, fault: unknown;
 const data = (value: object) => "data: " + JSON.stringify(value) + "\n\n";
 const fragment = (content: string) => data({ choices: [{ delta: { content } }] });
