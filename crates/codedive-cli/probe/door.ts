@@ -312,10 +312,34 @@ try {
     } catch (error) { faults.push(error); return new Response(null, { status: 400 }); }
   } });
 
-  const state = scope("main", mock.port), first = await foreground(state);
+  const state = { ...scope("main", mock.port), door: join(root, "selected.sock") };
+  const first = await foreground(state);
   let door = first.door;
   const one = await open(state, door), two = await open(state, door), rooms = [one, two];
   assert(one.id !== two.id && one.process.pid !== two.process.pid);
+  // Same ID in two roots, with the manager socket in neither directory.
+  const shadow = scope("shadow", mock.port);
+  const selected = { ...shadow, door: state.door };
+  const journal = (s: Scope) => join(s.state, "sessions", one.id + ".jsonl");
+  mkdirSync(join(shadow.state, "sessions"), { mode: 0o700 });
+  copyFileSync(journal(state), journal(shadow));
+  const original = readFileSync(journal(state));
+  for (const [path, args, status] of [
+    [state.door, ["rename", one.id, "--json"], 2], [state.door, ["rename", one.id, "--"], 2],
+    [state.door, ["list", "--all"], 2], ["--bad", ["list", "--all", "--json"], 2],
+    [join(root, "missing.sock"), ["rename", one.id, "wrong"], 1],
+  ] as const) {
+    const denied = launch({ ...state, door: path }, [...args]);
+    assert.equal(await denied.exited, status);
+    assert.equal(await new Response(denied.stdout).text(), "");
+    assert.deepEqual(readFileSync(journal(state)), original);
+  }
+  assert.equal(await call(selected, ["rename", one.id, "--", "--json"]), "--json\n");
+  const renamed = JSON.parse(await call(selected, ["rename", one.id, "selected", "--json"]));
+  assert.equal(renamed.command, "name");
+  const inventory = JSON.parse(await call(selected, ["list", "--all", "--json"]));
+  assert.equal(inventory.sessions.find((s: any) => s.activeSessionId === one.id).name, "selected");
+  assert.deepEqual(readFileSync(journal(shadow)), original);
   const initial = await list(state);
   assert.equal(initial.pid, door.pid);
   roster(initial, rooms);

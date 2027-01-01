@@ -137,7 +137,8 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         command_library codedive_logs logs lib log_policy codedive_json
         command_library codedive_packages packages lib package_policy codedive_json
         command_library codedive_update update lib update_policy
-        command_library codedive_cli_subcommands cli/subcommands lib codedive_a2a codedive_acp codedive_export \
+        cli_core state_core json session tui
+        command_library codedive_cli_subcommands cli/subcommands lib codedive_cli_state_core codedive_a2a codedive_acp codedive_export \
             codedive_factory codedive_factory_page codedive_factory_runner codedive_fork codedive_images codedive_json \
             codedive_logs codedive_message codedive_packages codedive_rpc codedive_session codedive_tui codedive_update
         args+=(--extern "codedive_cli_subcommands=$scratch/libcodedive_cli_subcommands.rlib"
@@ -155,7 +156,6 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         cli_core core json
         cli_core render_core compact json message session tui
         cli_core session_core compact files http json message session tui
-        cli_core state_core json session tui
     fi
     if [[ $unit == cli ]]; then
         if [[ $(uname -sm) == "Linux x86_64" ]]; then

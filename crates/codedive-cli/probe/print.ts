@@ -1,6 +1,6 @@
 // Offline Step 3 print-mode probe. The synthetic provider binds only IPv4 loopback.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 const [binary, option, ...extra] = Bun.argv.slice(2);
@@ -31,7 +31,7 @@ async function bounded<T>(label: string, task: Promise<T>, timeout = 10_000): Pr
 type Input = string | Uint8Array | null;
 
 async function invoke(args: string[], input?: Input, earlyClose = false, timeout?: number) {
-  if (args.includes("-p")) args = ["--no-session", ...args];
+  if (args.includes("-p") && !args.includes("--mode")) args = ["--no-session", ...args];
   const variables: Record<string, string> = { ...env, FIXTURE_CREDENTIAL: marker };
   if (args.includes("PROMPT57")) {
     delete variables.CODEDIVE_HOME;
@@ -146,7 +146,7 @@ function newText(rows: { role?: string; content?: unknown }[]) {
 }
 
 type Plan = {
-  prompt: string; contents?: string[]; model?: string; key?: string;
+  prompt: string; content?: unknown; contents?: string[]; model?: string; key?: string;
   response: () => Response | Promise<Response>;
 };
 let active: Plan | undefined;
@@ -172,6 +172,7 @@ async function requestHandler(request: Request) {
     assert(!JSON.stringify(body).includes(marker), "decoded request body disclosed the synthetic marker");
     assert.equal(body.model, expected.model ?? "fake-1");
     assert.equal(body.stream, true);
+    if (expected.content !== undefined) assert.deepEqual(body.messages.at(-1).content, expected.content);
     const tail = newText(body.messages);
     for (const text of [expected.prompt, ...(expected.contents ?? [])]) {
       assert(tail.includes(text), "provider did not receive a complete print input");
@@ -333,6 +334,22 @@ try {
       [], undefined, false, 60_000), "Many reasoning events complete.");
   }
 
+  const journals = () => existsSync(join(home, "sessions")) ? readdirSync(join(home, "sessions")).sort() : [];
+  const before = journals();
+  for (const words of [[], [""], ["  "], ["hello", "--unknown"], ["hello", "--model"], ["hello", "--model", "--offline"],
+    ["hello", "--resume", "s", "--no-session"], ["--", " "]]) {
+    const bad = await invoke(["-p", "--mode", "json", ...words]);
+    assert.equal(bad.code, 2);
+    assert(!bad.stdout && bad.stderr);
+  }
+  for (const prompt of ["hello", "-leading"]) {
+    active = { prompt, content: prompt, model: "fake-2", response: () => answer("ok") };
+    const args = ["--offline", "--model", "fake-2", "--no-session"];
+    const run = await invoke(["-p", "--mode", "json", ...(prompt === "hello" ? [prompt, ...args] : [...args, "--", prompt])]);
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(JSON.parse(run.stdout.trimEnd().split("\n").at(-1)!).type, "agent_end");
+  }
+  assert.deepEqual(journals(), before);
   // Exercise a real ACP answer after loading a session, including the
   // distinction between replayed messages and the new text update.
   Object.assign(env, { PI_OFFLINE: "1" });
@@ -353,11 +370,28 @@ try {
   assert.deepEqual(lines.filter(v => v.params?.update?.sessionUpdate === "agent_message_chunk")
     .map(v => v.params.update.content.text), ["previous answer", "new answer"]);
   assert.equal(lines.at(-1).result.stopReason, "end_turn");
+  const gif = "R0lGODlhAwACAPAAAAAAgAAAACH5BAAAAAAALAAAAAADAAIAAAIChF8AOw==";
+  for (const text of ["describe", ""]) {
+    const words = text ? [{ type: "text", text }] : [];
+    active = { prompt: text, content: [...words, { type: "image_url", image_url: { url: "data:image/gif;base64," + gif } }],
+      response: () => answer("image received") };
+    const input = frames.split("\n").slice(0, 2).join("\n") + "\n" + JSON.stringify({
+      jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId,
+        prompt: [...words, { type: "image", data: gif, mimeType: "image/gif" }] },
+    }) + "\n";
+    const result = await invoke(["--mode", "acp"], input);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout.trimEnd().split("\n").at(-1)!).result.stopReason, "end_turn");
+  }
   active = undefined;
 
   const beforeExternal = contacts;
   models("http://0.0.0.0:" + server.port + "/v1");
-  const offline = await invoke(["--mode", "json", "blocked"]);
+  Reflect.deleteProperty(env, "PI_OFFLINE");
+  const offline = await invoke(["--mode", "json", "blocked", "--offline", "--no-session"]);
+  const terminal = JSON.parse(offline.stdout.trimEnd().split("\n").at(-1)!);
+  assert.equal(terminal.type, "agent_end");
+  assert.equal(terminal.messages[0].stopReason, "error");
   assert.notEqual(offline.code, 0);
   assert.match(offline.stderr, /offline mode permits only a loopback endpoint/);
   assert.equal(contacts, beforeExternal);
