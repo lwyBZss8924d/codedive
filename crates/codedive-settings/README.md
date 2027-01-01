@@ -27,7 +27,7 @@ Both files accept line and block comments and trailing commas. Edits keep the or
 
 The policy subcrate uses total Rattle functions. AnTT checks the decoded key predicate against its UTF-8 specification and proves a rejection lemma for each forbidden key. The loader calls it on every decoded top-level project key before merging, including duplicate and escaped names. Warnings name the blocked key and omit its value.
 
-The same subcrate decides which project root to consult, when to inherit, replace or recurse, label admission, model API precedence, effort rank and support, and tier admission. The host supplies decoded strings, Unicode trim and control facts, file presence and JSON kinds. It performs the reads, applies the merge and searches the effort ladder.
+The same subcrate decides which project root to consult, when to inherit, replace or recurse, label admission, model API precedence, effort rank and support, and tier admission. The proved `codedive_settings_core` library handles JSONC parsing, diagnostics, token replacement, scope merging and catalog selection. It supplies the decoded keys, Unicode trim facts and JSON kinds to the policy. The host resolves the paths, reads each file and publishes changes under the writer lock.
 
 Global dotfiles may be links. A project target must resolve within the project root. Use a stable directory hierarchy during reads. Atomic replacement updates the canonical target of a symlink. Other hard links keep their previous snapshot.
 
@@ -38,7 +38,7 @@ Global dotfiles may be links. A project target must resolve within the project r
 From the repository root with the pinned compiler available, run
 
 ```sh
-bazel build //crates/codedive-settings/policy:codedive_settings_policy
+bazel build //crates/codedive-settings/policy:codedive_settings_policy //crates/codedive-settings:codedive_settings_core
 bazel test //crates/codedive-settings/policy:settings_policy_test //crates/codedive-settings:settings_test
 bazel build //crates/codedive-settings/probe:settings_writer
 ```

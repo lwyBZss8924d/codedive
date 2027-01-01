@@ -1,14 +1,13 @@
 #![dialect(Rust)]
 
 //! One Streamable HTTP client per user-configured MCP server and chat.
-mod catalog;
-mod config;
-mod protocol;
+mod endpoint;
 mod wire;
 
-use codedive_json::{Document, Kind, Value, quote};
+use codedive_json::{Document, Value, quote};
 use codedive_tls::Context;
-use codedive_mcp_codec::{self as codec, object};
+use codedive_mcp_codec::{Input, arguments};
+use codedive_mcp_http_core::{catalog, protocol};
 use codedive_mcp_policy as policy;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,44 +15,8 @@ use protocol::Inventory;
 use wire::Deadline;
 
 pub use catalog::{Plugin, search_plugins};
-pub use config::{CALL_MS, Config, STARTUP_MS};
-pub type Result<T> = std::result::Result<T, Error>;
-
-/// Only fixed diagnostics and numeric HTTP status codes can cross the host boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    Usage, Config, Disabled, NotFound, ToolNotFound, Credential, SignIn, Http(u16),
-    Timeout, Transport, Expired, Tls, TlsRequired, Rpc, ToolFailed, Unsupported, Protocol, Limit,
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::SignIn => f.write_str("MCP HTTP 401. Sign in via /mcp or set the configured bearer token environment variable."),
-            Error::Credential => f.write_str("Check the MCP sign-in, header environment variables and credential isolation."),
-            Error::Expired => f.write_str("MCP session expired (HTTP 404). The next call will start a new session."),
-            Error::Transport => f.write_str("MCP transport failed before a complete reply. Check the connection."),
-            Error::Tls => f.write_str("MCP TLS verification or handshake failed."),
-            Error::TlsRequired => f.write_str("Use HTTPS for credentials and custom headers outside loopback."),
-            Error::Protocol => f.write_str("Invalid or incomplete MCP reply."),
-            Error::Timeout => f.write_str("MCP deadline exceeded."),
-            Error::Http(code) => write!(f, "MCP HTTP {code}"),
-            _ => write!(f, "MCP {self:?}"),
-        }
-    }
-}
-
-impl From<codec::Error> for Error {
-    fn from(error: codec::Error) -> Self {
-        match error {
-            codec::Error::Protocol => Error::Protocol,
-            codec::Error::Unsupported => Error::Unsupported,
-            codec::Error::Rpc(_) => Error::Rpc,
-            codec::Error::Limit => Error::Limit,
-            codec::Error::ToolFailed => Error::ToolFailed,
-        }
-    }
-}
+pub use codedive_mcp_http_core::{Error, Result, config::{CALL_MS, STARTUP_MS}};
+pub use endpoint::Config;
 
 pub struct Client {
     config: Config,
@@ -94,7 +57,7 @@ impl Client {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             initialized: self.negotiated.is_some(), has_session: self.session.is_some(),
-            uses_bearer: self.config.bearer_env.is_some(),
+            uses_bearer: self.config.http.bearer_env.is_some(),
         }
     }
 
@@ -128,17 +91,17 @@ impl Client {
 
     fn execute(&mut self, call: Option<(&str, &str)>) -> Result<String> {
         if self.negotiated.is_none() {
-            let startup = Deadline::after(self.config.startup);
+            let startup = Deadline::after(self.config.http.startup);
             let reply = self.rpc("initialize", protocol::INIT, startup)?;
             self.negotiated = Some(protocol::negotiate(reply.root().get("result").ok_or(Error::Protocol)?)?);
             self.post(protocol::READY, None, startup)?;
             self.discover(startup)?;
         } else if call.is_none() {
-            self.discover(Deadline::after(self.config.call))?;
+            self.discover(Deadline::after(self.config.http.call))?;
         }
         let Some((name, arguments)) = call else { return Ok(self.tools.json()); };
         if !self.tools.has(name) { return Err(Error::ToolNotFound); }
-        let end = Deadline::after(self.config.call);
+        let end = Deadline::after(self.config.http.call);
         let params = format!(r#"{{"name":{},"arguments":{arguments}}}"#, quote(name));
         let reply = self.rpc("tools/call", &params, end)?;
         let value = protocol::output(reply.root().get("result").ok_or(Error::Protocol)?)?;
@@ -147,7 +110,7 @@ impl Client {
     }
 
     fn run(&mut self, call: Option<(&str, &str)>) -> Result<String> {
-        if !self.config.enabled || call.is_some_and(|(name, _)| !self.config.allows(name)) {
+        if !self.config.http.enabled || call.is_some_and(|(name, _)| !self.config.allows(name)) {
             return Err(Error::Disabled);
         }
         let result = self.execute(call);
@@ -167,11 +130,7 @@ impl Client {
     }
 
     fn invoke(&mut self, tool: &str, args: Option<Value<'_>>) -> Result<String> {
-        if tool.trim().is_empty() { return Err(Error::Usage); }
-        let raw = match args {
-            Some(v) if v.kind() != Kind::Null => { object(v).map_err(|_| Error::Usage)?; v.raw() }
-            _ => "{}",
-        };
+        let raw = arguments(tool, args).ok_or(Error::Usage)?;
         self.run(Some((tool, raw)))
     }
 }
@@ -209,42 +168,21 @@ impl McpManager {
     fn dispatch(&mut self, function: &str, input: &str, positional: bool) -> Result<String> {
         if input.len() > protocol::LIMIT { return Err(Error::Limit); }
         let doc = Document::parse(input).map_err(|_| Error::Usage)?;
-        let value = doc.root();
-        let indexed = positional && value.kind() == Kind::Array;
-        let (min, max) = match function {
-            "mcp.search_plugins" => (1, 2),
-            "mcp.list_tools" => (1, 1),
-            "mcp.call_tool" => (2, 3),
-            _ => return Err(Error::Usage),
-        };
-        if indexed {
-            if value.len() < min || value.len() > max { return Err(Error::Usage); }
-        } else {
-            object(value).map_err(|_| Error::Usage)?;
-            for (key, _) in value.members() {
-                let valid = match function {
-                    "mcp.list_tools" => key == "server",
-                    "mcp.call_tool" => matches!(key.as_str(), "server" | "tool" | "arguments"),
-                    _ => matches!(key.as_str(), "query" | "limit"),
-                };
-                if !valid { return Err(Error::Usage); }
-            }
-        }
-        let arg = |key, n| if indexed { value.at(n) } else { value.get(key) };
+        let params = Input::parse(function, doc.root(), positional, true).ok_or(Error::Usage)?;
         if function == "mcp.search_plugins" {
-            let query = arg("query", 0).and_then(|v| v.text())
+            let query = params.arg("query", 0).and_then(|v| v.text())
                 .filter(|s| !s.trim().is_empty()).ok_or(Error::Usage)?;
-            let limit = match arg("limit", 1) {
+            let limit = match params.arg("limit", 1) {
                 None => 10,
                 Some(n) => n.unsigned().filter(|n| *n > 0).ok_or(Error::Usage)?.min(50) as usize,
             };
             return Ok(catalog::json(&query, limit));
         }
-        let server = arg("server", 0).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        let server = params.arg("server", 0).and_then(|v| v.text()).ok_or(Error::Usage)?;
         let client = self.server(&server)?;
         if function == "mcp.list_tools" { return client.list_tools(); }
-        let name = arg("tool", 1).and_then(|v| v.text()).ok_or(Error::Usage)?;
-        client.invoke(&name, arg("arguments", 2))
+        let name = params.arg("tool", 1).and_then(|v| v.text()).ok_or(Error::Usage)?;
+        client.invoke(&name, params.arg("arguments", 2))
     }
 }
 

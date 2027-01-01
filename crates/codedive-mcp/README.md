@@ -100,8 +100,10 @@ Only configure programs trusted to run with the user's privileges.
 
 ## Verification
 
-Both transports use `codedive_mcp_codec` for JSONC, handshake and frame decoding,
-inventory and output. The codec has a checked Rattle theorem. The stronger
+Both transports use `codedive_mcp_codec` for JSONC, direct and cell arguments,
+handshake and frame decoding, inventory and output. The stdio library
+`codedive_mcp_core` handles line framing, registry edits and server configuration.
+Rattle checks both libraries independently of the host. The stronger
 behavioral guarantees apply to the `#[total]` functions in `codedive_mcp_policy`.
 Their AnTT contracts cover the exact four revisions, numeric ID correlation,
 reply and method classification, edit conflicts, server and tool admission,
@@ -114,6 +116,7 @@ echo and stall fixtures. Supply these two synthetic variables to test mapping
 and isolation. It also uses GNU timeout as a foreground process-group wrapper.
 
 ```sh
+bazel build //crates/codedive-mcp:codedive_mcp_core
 bazel test //crates/codedive-mcp/policy:mcp_policy_test //crates/codedive-mcp:mcp_codec_test
 bazel test //crates/codedive-mcp:mcp_test
 MCP_UNLISTED=fixture VISIBLE_SOURCE=allowed bazel run //crates/codedive-mcp:mcp_integration

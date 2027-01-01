@@ -1,18 +1,16 @@
 #![dialect(Rust)]
 
 use codedive_tls::{Origin, SystemConnector};
+use oauth_codec::Address;
 use oauth_policy::{header_bytes, header_size, reserved, target};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Trusted configuration supplies the entire endpoint. Never follow redirects.
 pub struct Endpoint {
-    authority: String,
-    target: String,
+    address: Address,
     origin: Origin,
-    port: u16,
-    tls: bool,
 }
 
 pub fn valid_headers(headers: &[(&str, &str)]) -> bool {
@@ -29,43 +27,21 @@ pub fn valid_headers(headers: &[(&str, &str)]) -> bool {
 }
 
 impl Endpoint {
-    /// Plain HTTP is restricted to explicit loopback addresses for local services.
     pub fn parse(url: &str) -> Option<Self> {
         if !target(url.as_bytes()) { return None; }
-        let (scheme, rest) = url.split_once("://")?;
-        let tls = match scheme { "https" => true, "http" => false, _ => return None };
-        let split = rest.find(['/', '?']).unwrap_or(rest.len());
-        let authority = &rest[..split];
-        let tail = &rest[split..];
-        let target = if tail.starts_with('/') { tail.to_string() } else { format!("/{}", tail) };
-        let (host, suffix) = if let Some(v6) = authority.strip_prefix('[') {
-            let (ip, suffix) = v6.split_once(']')?;
-            if !ip.parse::<IpAddr>().ok()?.is_ipv6() { return None; }
-            (ip, suffix)
-        } else {
-            authority.split_at(authority.find(':').unwrap_or(authority.len()))
-        };
-        let port = if suffix.is_empty() {
-            if tls { 443 } else { 80 }
-        } else {
-            let digits = suffix.strip_prefix(':')?;
-            if !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
-            digits.parse::<u16>().ok()?
-        };
-        if port == 0 || (!tls && host != "127.0.0.1" && host != "::1") { return None; }
-        let origin = Origin::new(host).ok()?;
-        Some(Self { authority: authority.to_string(), target, origin, port, tls })
+        let (address, host) = Address::parse(url)?;
+        Some(Self { address, origin: Origin::new(host).ok()? })
     }
 
     fn connect(&self, limit: Duration) -> io::Result<Channel> {
         let start = Instant::now();
         let host = self.origin.dns_name();
-        if self.tls {
-            return try_routes((host, self.port).to_socket_addrs()?, start, limit, |addr, remaining| {
+        if self.address.tls {
+            return try_routes((host, self.address.port).to_socket_addrs()?, start, limit, |addr, remaining| {
                 SystemConnector::new(addr).connect(&self.origin, remaining).ok().map(Channel::Tls)
             });
         }
-        let addr = SocketAddr::new(host.parse().map_err(|_| failed())?, self.port);
+        let addr = SocketAddr::new(host.parse().map_err(|_| failed())?, self.address.port);
         Ok(Channel::Local(TcpStream::connect_timeout(&addr, left(start, limit)?)?, start, limit))
     }
 
@@ -75,26 +51,16 @@ impl Endpoint {
 
     pub fn post_with(&self, body: &str, json: bool, headers: &[(&str, &str)], limit: Duration) -> io::Result<Reply> {
         if !valid_headers(headers) { return Err(failed()); }
-        let content = if json { "application/json" } else { "application/x-www-form-urlencoded" };
-        let mut header = format!(concat!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n",
-            "Accept: application/json\r\nContent-Type: {}\r\n",
-            "Content-Length: {}\r\nConnection: close\r\n"
-        ), self.target, self.authority, content, body.len());
-        for (k, v) in headers { header.push_str(&format!("{k}: {v}\r\n")); }
-        header.push_str("\r\n");
+        let header = self.address.post_head(body.len(), json, headers);
         exchange(self.connect(limit)?, &header, body.as_bytes())
     }
 
     pub fn get(&self, path: &str, bearer: &str, expires: u64, limit: Duration) -> io::Result<Reply> {
-        if self.target != "/" || !target(path.as_bytes()) || !path.starts_with('/') || path.starts_with("//")
+        if self.address.target != "/" || !target(path.as_bytes()) || !path.starts_with('/') || path.starts_with("//")
             || !oauth_policy::bearer(bearer.as_bytes()) {
             return Err(failed());
         }
-        let header = format!(concat!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n",
-            "Authorization: Bearer {}\r\nConnection: close\r\n\r\n"
-        ), path, self.authority, bearer);
+        let header = self.address.get_head(path, bearer);
         let remaining = || {
             let at = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| failed())?;
             Duration::from_secs(expires).checked_sub(at).filter(|d| !d.is_zero()).ok_or_else(failed)

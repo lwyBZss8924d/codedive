@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+use crate::{Error, Result, Server, Summary};
+use codedive_json::Document;
+use codedive_mcp_core::registry::{self, SETTINGS_LIMIT, addition, change, edit, jsonc, name_ok};
+use codedive_sys::Program;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn writer_lock(dir: &Path) -> Result<File> {
+    let path = dir.join("settings.json.lock");
+    if let Ok(m) = path.symlink_metadata() {
+        if !m.is_file() || m.nlink() != 1 { return Err(Error::Config); }
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
+        .open(&path).map_err(|_| Error::SettingsIo)?;
+    for attempt in 0..10 {
+        match file.try_lock() {
+            Ok(()) => {
+                let m = path.symlink_metadata().map_err(|_| Error::SettingsIo)?;
+                let opened = file.metadata().map_err(|_| Error::SettingsIo)?;
+                if !m.is_file() || m.nlink() != 1 || m.dev() != opened.dev() || m.ino() != opened.ino() {
+                    return Err(Error::Config);
+                }
+                return Ok(file);
+            }
+            Err(TryLockError::WouldBlock) if attempt < 9 => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => return Err(Error::Busy),
+            Err(TryLockError::Error(_)) => return Err(Error::SettingsIo),
+        }
+    }
+    Err(Error::Busy)
+}
+
+pub(super) fn program(server: &Server, workspace: &Path) -> Result<Program> {
+    if !server.enabled { return Err(Error::Disabled); }
+    let cwd = match &server.cwd {
+        Some(dir) => workspace.join(dir),
+        None => workspace.to_path_buf(),
+    };
+    let mut vars = BTreeMap::new();
+    for key in ["HOME", "PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR"] {
+        if let Ok(value) = env::var(key) { vars.insert(key.to_string(), value); }
+    }
+    for (child, source) in &server.env {
+        vars.insert(child.clone(), env::var(source).map_err(|_| Error::MissingEnv)?);
+    }
+    let command = Path::new(&server.command);
+    let path = if command.is_absolute() { command.to_path_buf() }
+    else if server.command.contains('/') { cwd.join(command) }
+    else {
+        // Do not resolve a bare program against an untrusted working directory.
+        let search = vars.get("PATH").map(|s| s.as_str()).unwrap_or("/usr/bin:/bin");
+        env::split_paths(search).filter(|dir| dir.is_absolute()).map(|dir| dir.join(command))
+            .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
+            .ok_or(Error::Launch)?
+    };
+    // The monitor needs a lifetime, independent of individual RPC deadlines.
+    Ok(Program { path, cwd, args: server.args.clone(), env: vars.into_iter().collect(),
+        timeout: Duration::from_secs(u32::MAX as u64) })
+}
+
+/// The only configuration source is an explicit trusted user settings directory.
+/// There is deliberately no merged-settings or project-config constructor.
+#[derive(Clone)]
+pub struct Registry {
+    dir: PathBuf,
+}
+
+impl Registry {
+    pub fn user(dir: &Path) -> Result<Self> {
+        if !dir.is_absolute() { return Err(Error::Config); }
+        Ok(Self { dir: dir.to_path_buf() })
+    }
+
+    pub fn from_environment() -> Result<Self> {
+        for key in ["CODEDIVE_HOME", "CODEDIVE_STATE_DIR", "HOME"] {
+            if let Some(dir) = env::var_os(key).filter(|s| !s.is_empty()) {
+                let path = PathBuf::from(dir);
+                return Self::user(&if key == "HOME" { path.join(".codedive/agent") } else { path });
+            }
+        }
+        Err(Error::Config)
+    }
+
+    // Allow aliases above the root. A scoped .codedive path must stay under it.
+    fn check_scope(&self) -> Result<()> {
+        if self.dir.ends_with(".codedive/agent") {
+            let config = self.dir.parent().ok_or(Error::Config)?;
+            let root = config.parent().ok_or(Error::Config)?;
+            for dir in [config, self.dir.as_path()] {
+                if dir.is_symlink() {
+                    let target = dir.canonicalize().map_err(|_| Error::Config)?;
+                    if !target.starts_with(root.canonicalize().map_err(|_| Error::Config)?) {
+                        return Err(Error::Config);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self) -> Result<(String, Document)> {
+        let path = self.dir.join("settings.json");
+        self.check_scope()?;
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(("{}".to_string(), jsonc("{}")?)),
+            Err(_) => return Err(Error::SettingsIo),
+            Ok(m) => m,
+        };
+        if !meta.is_file() || meta.nlink() != 1 { return Err(Error::Config); }
+        let mut bytes = Vec::new();
+        let file = File::open(path).map_err(|_| Error::SettingsIo)?;
+        let opened = file.metadata().map_err(|_| Error::SettingsIo)?;
+        if opened.ino() != meta.ino() || opened.dev() != meta.dev() || opened.nlink() != 1 {
+            return Err(Error::Config);
+        }
+        file.take(SETTINGS_LIMIT as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|_| Error::SettingsIo)?;
+        if bytes.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
+        let source = String::from_utf8(bytes).map_err(|_| Error::Config)?;
+        let doc = jsonc(&source)?;
+        Ok((source, doc))
+    }
+
+    pub(super) fn entry(&self, name: &str) -> Result<String> {
+        if !name_ok(name, false) { return Err(Error::Name); }
+        let (_, doc) = self.read()?;
+        registry::entry(&doc, name)
+    }
+
+    pub fn mcp_get(&self, name: &str) -> Result<Server> { Server::parse(&self.entry(name)?) }
+
+    pub fn mcp_list(&self) -> Result<Vec<Summary>> {
+        let (_, doc) = self.read()?;
+        registry::summaries(&doc)
+    }
+
+    fn update(&self, name: &str, data: Option<&str>, force: bool) -> Result<bool> {
+        self.check_scope()?;
+        fs::create_dir_all(&self.dir).map_err(|_| Error::SettingsIo)?;
+        let _lock = writer_lock(&self.dir)?;
+        let (mut output, doc) = self.read()?;
+        let old = edit(&mut output, &doc, name, data, force)?;
+        if output.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
+        jsonc(&output)?;
+        let temp = self.dir.join(".settings.json.mcp-new");
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)
+            .map_err(|e| if e.kind() == ErrorKind::AlreadyExists { Error::Busy } else { Error::SettingsIo })?;
+        let write = || {
+            file.write_all(output.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| Error::SettingsIo)?;
+            drop(file);
+            fs::rename(&temp, self.dir.join("settings.json")).map_err(|_| Error::SettingsIo)?;
+            Ok(old)
+        };
+        let result = write();
+        if result.is_err() { let _ = fs::remove_file(temp); }
+        result
+    }
+
+    /// Returns true on replacement. Opaque future fields are preserved.
+    pub fn mcp_add(&self, name: &str, config_json: &str, force: bool) -> Result<bool> {
+        if !name_ok(name, true) { return Err(Error::Name); }
+        if config_json.len() > SETTINGS_LIMIT { return Err(Error::Limit); }
+        Server::parse(config_json)?;
+        self.update(name, Some(config_json), force)
+    }
+
+    pub fn mcp_remove(&self, name: &str) -> Result<()> {
+        if !name_ok(name, false) { return Err(Error::Name); }
+        self.update(name, None, false).map(|_| ())
+    }
+}
+
+impl Registry {
+    /// Pass the words after "mcp". Options after the separator belong to the child.
+    pub fn manage(&self, args: &[&str]) -> Result<String> {
+        let mut words = Vec::new();
+        let (mut json, mut options) = (false, true);
+        for &arg in args {
+            if arg == "--" { options = false; }
+            if options && arg == "--json" {
+                if json { return Err(Error::Usage); }
+                json = true;
+            } else { words.push(arg); }
+        }
+        match words.as_slice() {
+            ["list"] => {
+                let entries = self.mcp_list()?;
+                let lines: Vec<_> = entries.iter().map(|entry| entry.format(json)).collect();
+                if json { Ok(format!("[{}]", lines.join(","))) }
+                else if entries.is_empty() { Ok("No user-configured MCP servers.".to_string()) }
+                else { Ok(lines.join("\n")) }
+            }
+            ["get", name] => Ok(Summary::from(name, &self.entry(name)?)?.format(json)),
+            ["remove", name] => {
+                self.mcp_remove(name)?;
+                Ok(change("Removed", name, json))
+            }
+            ["add", name, rest @ ..] => {
+                let (raw, force) = addition(rest)?;
+                let replaced = self.mcp_add(name, &raw, force)?;
+                Ok(change(if replaced { "Replaced" } else { "Added" }, name, json))
+            }
+            _ => Err(Error::Usage),
+        }
+    }
+}

@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! OAuth messages and grant data. The host owns time, storage and TLS origin validation.
+use codedive_json::{Document, Kind, Value, quote};
+use std::fmt;
+use std::net::IpAddr;
+
+pub const MAX_HEAD: usize = 8192;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Never attach a remote response, callback URL, request body or token to an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Configuration, Random, Callback, State, Denied, Expired, Timeout, Transport,
+    InvalidResponse, Storage, Busy, SignInRequired,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Configuration => "Invalid OAuth configuration",
+            Self::Random => "Secure randomness unavailable",
+            Self::Callback => "Invalid sign-in callback",
+            Self::State => "Sign-in state missing or mismatched",
+            Self::Denied => "Sign-in denied",
+            Self::Expired => "Device code expired",
+            Self::Timeout => "Sign-in timed out",
+            Self::Transport => "Account service unavailable",
+            Self::InvalidResponse => "Invalid account service response",
+            Self::Storage => "Cannot access private credential store",
+            Self::Busy => "Credential store busy",
+            Self::SignInRequired => "Please sign in again",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub struct Profile<'a> {
+    pub client_id: &'a str,
+    pub scope: &'a str,
+    pub authorization_endpoint: Option<&'a str>,
+    pub device_authorization_endpoint: Option<&'a str>,
+    pub token_endpoint: &'a str,
+    pub resource_origin: &'a str,
+}
+
+pub fn profile_binding(p: &Profile<'_>) -> Result<String> {
+    if p.client_id.trim().is_empty() || p.client_id.chars().any(char::is_control)
+        || p.scope.chars().any(char::is_control)
+        || p.authorization_endpoint.is_none() && p.device_authorization_endpoint.is_none() {
+        return Err(Error::Configuration);
+    }
+    if p.resource_origin.split_once("://").ok_or(Error::Configuration)?.1.contains(['/', '?']) {
+        return Err(Error::Configuration);
+    }
+    Ok([p.client_id, p.token_endpoint, p.resource_origin, p.scope,
+        p.authorization_endpoint.unwrap_or(""), p.device_authorization_endpoint.unwrap_or("")].join("\n"))
+}
+
+pub struct PkceConfig<'a> {
+    pub callback_port: Option<u16>,
+    pub callback_host: &'a str,
+    pub callback_path: &'a str,
+}
+
+impl Default for PkceConfig<'_> {
+    fn default() -> Self {
+        Self { callback_port: None, callback_host: "127.0.0.1", callback_path: "/callback" }
+    }
+}
+
+/// Applied only to the token endpoint, never the authorization URL or the store.
+#[derive(Default)]
+pub struct TokenOptions<'a> {
+    pub json: bool,
+    pub client_secret: Option<&'a str>,
+    pub headers: &'a [(&'a str, &'a str)],
+}
+
+pub fn token_body(options: &TokenOptions<'_>, fields: &[(&str, &str)]) -> String {
+    let mut params = fields.to_vec();
+    if let Some(secret) = options.client_secret { params.push(("client_secret", secret)); }
+    if options.json {
+        let pairs = params.iter().map(|(k, v)| format!("{}:{}", quote(k), quote(v)));
+        format!("{{{}}}", pairs.collect::<Vec<_>>().join(","))
+    } else {
+        form(&params)
+    }
+}
+
+pub fn ascii(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| Error::InvalidResponse)
+}
+
+pub fn form(fields: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for &(key, value) in fields {
+        if !out.is_empty() { out.push('&'); }
+        out.push_str(key);
+        out.push('=');
+        for b in value.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                out.push(b as char);
+            } else if b == b' ' {
+                out.push('+');
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+pub fn decode(value: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    let mut input = value.bytes();
+    while let Some(b) = input.next() {
+        bytes.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let mut hex = || input.next().and_then(|c| (c as char).to_digit(16)).ok_or(Error::Callback);
+                (hex()? * 16 + hex()?) as u8
+            }
+            _ => b,
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| Error::Callback)?;
+    if text.chars().any(char::is_control) { return Err(Error::Callback); }
+    Ok(text)
+}
+
+pub fn object(bytes: &[u8]) -> Result<Document> {
+    let doc = Document::parse_bytes(bytes).map_err(|_| Error::InvalidResponse)?;
+    let root = doc.root();
+    let mut names = std::collections::BTreeSet::new();
+    if root.kind() != Kind::Object || root.members().any(|(name, _)| !names.insert(name)) {
+        return Err(Error::InvalidResponse);
+    }
+    Ok(doc)
+}
+
+pub fn text(v: Value<'_>, key: &str) -> Result<String> {
+    v.get(key).and_then(Value::text)
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .ok_or(Error::InvalidResponse)
+}
+
+pub fn optional(v: Value<'_>, key: &str) -> Result<Option<String>> {
+    if v.get(key).is_none() { Ok(None) } else { text(v, key).map(Some) }
+}
+
+pub fn seconds(v: Value<'_>, key: &str) -> Result<u64> {
+    v.get(key).and_then(Value::unsigned).filter(|n| *n > 0).ok_or(Error::InvalidResponse)
+}
+
+pub fn callback_query<'a>(head: &'a str, authority: &str, route: &str) -> Result<&'a str> {
+    let mut lines = head.split("\r\n");
+    let line = lines.next().ok_or(Error::Callback)?;
+    let path = line.strip_prefix("GET ").and_then(|s| s.strip_suffix(" HTTP/1.1"))
+        .ok_or(Error::Callback)?;
+    let query = path.strip_prefix(route).and_then(|s| s.strip_prefix('?')).ok_or(Error::Callback)?;
+    let mut host = None;
+    for line in lines {
+        if line.is_empty() { break; }
+        let (key, value) = line.split_once(':').ok_or(Error::Callback)?;
+        if key.trim() != key || key.is_empty() || value.contains(['\n', '\r']) {
+            return Err(Error::Callback);
+        }
+        if key.eq_ignore_ascii_case("host") && host.replace(value.trim()).is_some() {
+            return Err(Error::Callback);
+        }
+    }
+    if host != Some(authority) { return Err(Error::Callback); }
+    Ok(query)
+}
+
+pub fn query_params(query: &str) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut params = std::collections::BTreeMap::new();
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').ok_or(Error::Callback)?;
+        if params.insert(decode(key)?, decode(value)?).is_some() { return Err(Error::Callback); }
+    }
+    Ok(params)
+}
+
+/// A successful response ends polling. Pending and slow-down responses schedule the next attempt.
+pub fn next_interval(status: u16, body: &[u8], interval: u64) -> Result<Option<u64>> {
+    if !matches!(status, 200 | 400) { return Err(Error::Denied); }
+    let doc = object(body)?;
+    match optional(doc.root(), "error")?.as_deref() {
+        None if status == 200 => Ok(None),
+        Some("authorization_pending") => Ok(Some(interval)),
+        Some("slow_down") => interval.checked_add(5).map(Some).ok_or(Error::Expired),
+        Some("expired_token") => Err(Error::Expired),
+        _ => Err(Error::Denied),
+    }
+}
+
+pub fn revoked(status: u16, body: &[u8]) -> bool {
+    status == 401 || status == 400 && object(body).is_ok_and(|d| {
+        d.root().get("error").and_then(Value::text).as_deref() == Some("invalid_grant")
+    })
+}
+
+// A token never implements Display or Debug. Refresh responses may omit a new
+// refresh token or scope, in which case the previous grant still supplies it.
+pub struct Grant {
+    pub access: String,
+    pub refresh: Option<String>,
+    pub scope: String,
+    pub issued: u64,
+    pub expires: u64,
+}
+
+pub fn token_fields(v: Value<'_>) -> Result<(String, Option<String>)> {
+    if v.get("error").is_some() || !text(v, "token_type")?.eq_ignore_ascii_case("Bearer") {
+        return Err(Error::InvalidResponse);
+    }
+    let access = text(v, "access_token")?;
+    Ok((access, optional(v, "refresh_token")?))
+}
+
+pub struct TokenResponse {
+    pub access: String,
+    pub refresh: Option<String>,
+    pub scope: String,
+    pub lifetime: u64,
+}
+
+impl TokenResponse {
+    pub fn parse(v: Value<'_>, old: Option<String>, scope: &str) -> Result<Self> {
+        let (access, refresh) = token_fields(v)?;
+        let scope = optional(v, "scope")?.unwrap_or_else(|| scope.to_string());
+        let lifetime = if v.get("expires_in").is_none() { 3600 } else { seconds(v, "expires_in")? };
+        Ok(Self { access, refresh: refresh.or(old), scope, lifetime })
+    }
+}
+
+impl Grant {
+    pub fn encode(&self, binding: &str) -> String {
+        let refresh = match &self.refresh {
+            Some(value) => format!(r#","refresh_token":{}"#, quote(value)),
+            None => String::new(),
+        };
+        format!(concat!(
+            r#"{{"profile":{},"access_token":{},"token_type":"Bearer","scope":{},"#,
+            r#""issued_at":{},"expires_at":{}{}}}"#
+        ), quote(binding), quote(&self.access), quote(&self.scope), self.issued, self.expires, refresh)
+    }
+}
+
+pub struct Address {
+    authority: String,
+    pub target: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
+impl Address {
+    /// Plain HTTP is restricted to explicit loopback addresses for local services.
+    pub fn parse(url: &str) -> Option<(Self, &str)> {
+        let (scheme, rest) = url.split_once("://")?;
+        let tls = match scheme { "https" => true, "http" => false, _ => return None };
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let authority = &rest[..split];
+        let tail = &rest[split..];
+        let target = if tail.starts_with('/') { tail.to_string() } else { format!("/{}", tail) };
+        let (host, suffix) = if let Some(v6) = authority.strip_prefix('[') {
+            let (ip, suffix) = v6.split_once(']')?;
+            if !ip.parse::<IpAddr>().ok()?.is_ipv6() { return None; }
+            (ip, suffix)
+        } else {
+            authority.split_at(authority.find(':').unwrap_or(authority.len()))
+        };
+        let port = if suffix.is_empty() {
+            if tls { 443 } else { 80 }
+        } else {
+            let digits = suffix.strip_prefix(':')?;
+            if !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            digits.parse::<u16>().ok()?
+        };
+        if port == 0 || (!tls && host != "127.0.0.1" && host != "::1") { return None; }
+        Some((Self { authority: authority.to_string(), target, port, tls }, host))
+    }
+
+    pub fn post_head(&self, length: usize, json: bool, headers: &[(&str, &str)]) -> String {
+        let content = if json { "application/json" } else { "application/x-www-form-urlencoded" };
+        let mut header = format!(concat!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n",
+            "Accept: application/json\r\nContent-Type: {}\r\n",
+            "Content-Length: {}\r\nConnection: close\r\n"
+        ), self.target, self.authority, content, length);
+        for (k, v) in headers { header.push_str(&format!("{k}: {v}\r\n")); }
+        header.push_str("\r\n");
+        header
+    }
+
+    pub fn get_head(&self, path: &str, token: &str) -> String {
+        format!(concat!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: codedive/0.1.0\r\n",
+            "Authorization: Bearer {}\r\nConnection: close\r\n\r\n"
+        ), path, self.authority, token)
+    }
+}
