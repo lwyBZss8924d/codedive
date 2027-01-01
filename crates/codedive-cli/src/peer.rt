@@ -1,287 +1,131 @@
-use std::collections::VecDeque;
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
-use std::sync::Arc;
-use std::time::Instant;
-
-const FRAME_LIMIT: usize = 128 * 1024;
-const READ_CHUNK: usize = 4096;
-const IO_BUDGET: usize = 32 * 1024;
-const IO_ATTEMPTS: usize = 64;
-const READ_LINES: usize = 32;
-const EVENT_FRAMES: usize = 256;
-// Enough for a maximum-size program event, its envelope and ordinary
-// control events. Cell, chat and reply queues have independent limits.
-const CELL_BYTES: usize = crate::cell_wire::LIMIT + FRAME_LIMIT;
-const CELL_FRAMES: usize = 4096;
-const REPLY_FRAMES: usize = 64;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Reply,
-    Event,
-    Cell,
-    Snapshot,
-}
-
-struct Frame {
-    kind: Kind,
-    data: Arc<Vec<u8>>,
-}
-
-#[derive(Default)]
-struct Backlog {
-    bytes: usize,
-    frames: usize,
-}
-
-impl Backlog {
-    fn would_overflow(&self, bytes: usize, frame_limit: usize) -> bool {
-        self.frames >= frame_limit || bytes > FRAME_LIMIT.saturating_sub(self.bytes)
-    }
-
-    fn push(&mut self, bytes: usize) {
-        self.bytes += bytes;
-        self.frames += 1;
-    }
-
-    fn pop(&mut self, bytes: usize) {
-        self.bytes -= bytes;
-        self.frames -= 1;
-    }
-}
+//! Nonblocking JSONL transport. Each call drains at most one I/O budget.
+use crate::chat::Line;
+use codedive_cli_session_core::peer::{self, ATTEMPTS, BUDGET, FRAME, LINES, Lane, Output};
+use std::{io::{self, ErrorKind, Read, Write}, os::{fd::AsRawFd, unix::net::UnixStream}, time::Instant};
 
 pub struct Peer {
     pub side: crate::side::Thread,
     socket: UnixStream,
-    input: Vec<u8>,
-    complete: usize,
-    started: Option<Instant>,
-    read_closed: bool,
-    output: VecDeque<Frame>,
-    offset: usize,
-    replies: Backlog,
-    events: Backlog,
-    cells: Backlog,
-    needs_snapshot: bool,
-    snapshot_pending: bool,
+    input: peer::Input,
+    out: Output,
 }
 
 impl Peer {
     pub fn new(socket: UnixStream) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
-        Ok(Self {
-            side: crate::side::Thread::default(),
-            socket,
-            input: Vec::new(),
-            complete: 0,
-            started: None,
-            read_closed: false,
-            output: VecDeque::new(),
-            offset: 0,
-            replies: Backlog::default(),
-            events: Backlog::default(),
-            cells: Backlog::default(),
-            needs_snapshot: true,
-            snapshot_pending: false,
-        })
+        Ok(Self { socket, side: Default::default(), input: Default::default(), out: Output::default() })
     }
 
-    pub fn fd(&self) -> i32 {
-        self.socket.as_raw_fd()
-    }
+    pub fn fd(&self) -> i32 { self.socket.as_raw_fd() }
+    pub fn wants_write(&self) -> bool { !self.out.queue.is_empty() }
+    pub fn ready(&self) -> bool { self.input.complete != 0 }
+    pub fn since(&self) -> Option<Instant> { self.input.started }
+    pub fn read_closed(&self) -> bool { self.input.closed }
 
-    pub fn wants_write(&self) -> bool {
-        !self.output.is_empty()
-    }
-
-    pub fn ready(&self) -> bool {
-        self.complete != 0
-    }
-
-    /// Timestamp of the first byte of the incomplete tail, if one exists.
-    pub fn since(&self) -> Option<Instant> {
-        self.started
-    }
-
-    /// Clean input EOF. Pending replies can still be flushed.
-    pub fn read_closed(&self) -> bool {
-        self.read_closed
-    }
-
-    /// Returns complete lines without their LF terminator.
+    /// Drain complete lines before checking EOF, even after the last read attempt.
     pub fn pull(&mut self, now: Instant) -> io::Result<Vec<Vec<u8>>> {
+        let input = &mut self.input;
         let mut lines = Vec::new();
-        self.take_lines(&mut lines);
-        let mut buffer = [0; READ_CHUNK];
-        let mut budget = IO_BUDGET;
-        for _ in 0..IO_ATTEMPTS {
-            if self.read_closed || budget == 0 || lines.len() == READ_LINES {
-                break;
+        let mut buffer = [0; 4096];
+        let mut budget = BUDGET;
+        for attempt in 0..=ATTEMPTS {
+            let mut used = 0;
+            for line in input.bytes[..input.complete].split_inclusive(|&b| b == b'\n').take(LINES - lines.len()) {
+                lines.push(line[..line.len() - 1].to_vec());
+                used += line.len();
             }
-            let read_limit = budget.min(buffer.len());
-            match self.socket.read(&mut buffer[..read_limit]) {
+            input.bytes.drain(..used);
+            input.complete -= used;
+            if input.closed || budget == 0 || lines.len() == LINES || attempt == ATTEMPTS { break; }
+            let limit = budget.min(buffer.len());
+            let n = match self.socket.read(&mut buffer[..limit]) {
                 Ok(0) => {
-                    self.read_closed = true;
-                    if !self.input.is_empty() {
-                        return Err(io::Error::new(ErrorKind::UnexpectedEof, "incomplete JSONL frame"));
-                    }
-                    break;
+                    input.closed = true;
+                    if input.bytes.is_empty() { break; }
+                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "incomplete JSONL frame"));
                 }
-                Ok(count) => {
-                    budget -= count;
-                    self.ingest(&buffer[..count], now)?;
-                    self.take_lines(&mut lines);
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            budget -= n;
+            let (mut end, mut complete, mut started) = (input.bytes.len(), input.complete, input.started);
+            for part in buffer[..n].split_inclusive(|&b| b == b'\n') {
+                let terminated = part.ends_with(b"\n");
+                if !peer::fits_line(end - complete, part.len(), terminated) {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "JSONL frame exceeds 128 KiB"));
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                end += part.len();
+                if terminated { complete = end; started = None; }
+                else { started.get_or_insert(now); }
             }
+            input.bytes.extend_from_slice(&buffer[..n]);
+            (input.complete, input.started) = (complete, started);
         }
         Ok(lines)
     }
 
-    fn ingest(&mut self, bytes: &[u8], now: Instant) -> io::Result<()> {
-        let base = self.input.len();
-        let mut complete = self.complete;
-        let mut partial = base - complete;
-        let mut started = self.started;
-        for (index, &byte) in bytes.iter().enumerate() {
-            if byte == b'\n' {
-                complete = base + index + 1;
-                partial = 0;
-                started = None;
-                continue;
-            }
-            if partial == 0 {
-                started = Some(now);
-            }
-            partial += 1;
-            if partial >= FRAME_LIMIT {
-                return Err(io::Error::new(ErrorKind::InvalidData, "JSONL frame exceeds 128 KiB"));
-            }
-        }
-        self.input.extend_from_slice(bytes);
-        self.complete = complete;
-        self.started = started;
-        Ok(())
+    fn enqueue(&mut self, lane: Lane, data: Line) -> bool {
+        let used = &mut self.out.usage[lane as usize];
+        let (frames, bytes) = peer::limits(lane, used.frames, crate::cell_wire::LIMIT + FRAME);
+        if !peer::reserve(used, data.len(), frames, bytes) { return false; }
+        self.out.queue.push_back((Some(lane), data));
+        true
     }
 
-    fn take_lines(&mut self, lines: &mut Vec<Vec<u8>>) {
-        let mut used = 0;
-        for end in 0..self.complete {
-            if self.input[end] == b'\n' {
-                lines.push(self.input[used..end].to_vec());
-                used = end + 1;
-                if lines.len() == READ_LINES {
-                    break;
-                }
-            }
-        }
-        if used != 0 {
-            drop(self.input.drain(..used));
-            self.complete -= used;
-        }
+    pub fn reply(&mut self, data: Line) -> io::Result<()> {
+        if self.enqueue(Lane::Reply, data) { return Ok(()); }
+        Err(io::Error::new(ErrorKind::WouldBlock, "reply backlog is full"))
     }
 
-    /// Outbound frames are pre-encoded by the caller, including the final LF.
-    pub fn reply(&mut self, data: Arc<Vec<u8>>) -> io::Result<()> {
-        let size = data.len();
-        // A get_queue response may contain all 32 accepted frames. Allow
-        // one such view on an empty path, never a backlog of large views.
-        let whole_queue = self.replies.frames == 0 && size <= 33 * FRAME_LIMIT;
-        if !whole_queue && self.replies.would_overflow(size, REPLY_FRAMES) {
-            return Err(io::Error::new(ErrorKind::WouldBlock, "reply backlog is full"));
-        }
-        self.replies.push(size);
-        self.output.push_back(Frame { kind: Kind::Reply, data });
-        Ok(())
+    /// Only unsent chat events can be replaced by a snapshot.
+    pub fn event(&mut self, data: Line) {
+        if !self.out.synced || self.enqueue(Lane::Event, data) { return; }
+        let out = &mut self.out;
+        out.synced = false;
+        let mut partial = out.offset != 0;
+        out.queue.retain(|(lane, data)| {
+            if std::mem::take(&mut partial) || *lane != Some(Lane::Event) { return true; }
+            peer::release(&mut out.usage[Lane::Event as usize], data.len());
+            false
+        });
     }
 
-    pub fn event(&mut self, data: Arc<Vec<u8>>) {
-        if self.needs_snapshot {
-            return;
-        }
-        let size = data.len();
-        if self.events.would_overflow(size, EVENT_FRAMES) {
-            self.discard_events();
-            self.needs_snapshot = true;
-            return;
-        }
-        self.events.push(size);
-        self.output.push_back(Frame { kind: Kind::Event, data });
+    pub fn cell(&mut self, data: Line) -> io::Result<()> {
+        if self.enqueue(Lane::Cell, data) { return Ok(()); }
+        Err(io::Error::new(ErrorKind::WouldBlock, "cell subscriber is too far behind"))
     }
 
-    /// A snapshot cannot reconstruct live cell output. Keep the original
-    /// frame in sequence, sharing its bytes across subscribers. The caller
-    /// disconnects an over-budget peer before it can see a misleading done.
-    pub fn cell(&mut self, data: Arc<Vec<u8>>) -> io::Result<()> {
-        let size = data.len();
-        if self.cells.frames >= CELL_FRAMES || size > CELL_BYTES - self.cells.bytes {
-            return Err(io::Error::new(ErrorKind::WouldBlock, "cell subscriber is too far behind"));
-        }
-        self.cells.push(size);
-        self.output.push_back(Frame { kind: Kind::Cell, data });
-        Ok(())
-    }
+    pub fn resync(&self) -> bool { peer::resync(self.out.synced, self.out.offset, self.out.pending) }
 
-    fn discard_events(&mut self) {
-        for index in 0..self.output.len() {
-            let frame = self.output.pop_front().expect("queued frame");
-            if frame.kind == Kind::Event && (index != 0 || self.offset == 0) {
-                self.events.pop(frame.data.len());
-            } else {
-                self.output.push_back(frame);
-            }
-        }
-    }
-
-    /// True when a snapshot can be queued without interrupting a frame.
-    pub fn resync(&self) -> bool {
-        self.needs_snapshot && self.offset == 0 && !self.snapshot_pending
-    }
-
-    /// Queue the initial or recovery snapshot when `resync()` is true.
-    pub fn snapshot(&mut self, data: Arc<Vec<u8>>) {
+    pub fn snapshot(&mut self, data: Line) {
         if self.resync() {
-            self.output.push_back(Frame { kind: Kind::Snapshot, data });
-            self.needs_snapshot = false;
-            self.snapshot_pending = true;
+            self.out.queue.push_back((None, data));
+            self.out.synced = true;
+            self.out.pending = true;
         }
     }
 
     pub fn flush(&mut self) -> io::Result<()> {
-        let mut budget = IO_BUDGET;
-        for _ in 0..IO_ATTEMPTS {
-            if budget == 0 {
-                break;
-            }
-            let Some(frame) = self.output.front() else {
-                break;
-            };
-            let size = frame.data.len();
-            let limit = self.offset + (size - self.offset).min(budget);
-            match self.socket.write(&frame.data[self.offset..limit]) {
+        let out = &mut self.out;
+        let mut budget = BUDGET;
+        for _ in 0..ATTEMPTS {
+            let Some((lane, data)) = out.queue.front() else { break; };
+            if budget == 0 { break; }
+            let end = data.len().min(out.offset + budget);
+            match self.socket.write(&data[out.offset..end]) {
                 Ok(0) => return Err(io::Error::new(ErrorKind::WriteZero, "cannot write JSONL frame")),
-                Ok(count) => {
-                    budget -= count;
-                    self.offset += count;
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Ok(n) => { budget -= n; out.offset += n; }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-            if self.offset == size {
-                let frame = self.output.pop_front().expect("written frame");
-                self.offset = 0;
-                match frame.kind {
-                    Kind::Reply => self.replies.pop(size),
-                    Kind::Event => self.events.pop(size),
-                    Kind::Cell => self.cells.pop(size),
-                    Kind::Snapshot => self.snapshot_pending = false,
-                }
-            }
+            if out.offset != data.len() { continue; }
+            if let Some(lane) = *lane { peer::release(&mut out.usage[lane as usize], data.len()); }
+            else { out.pending = false; }
+            out.queue.pop_front();
+            out.offset = 0;
         }
         Ok(())
     }

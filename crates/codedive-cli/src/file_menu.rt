@@ -1,93 +1,71 @@
-//! The file picker changes the draft. It never reads attachments into a
-//! model request. One cancellable directory walk belongs to one open menu.
-
-use codedive_cli_session_core::file_menu_core::{Menu as State, Page};
+//! A walk belongs to one open menu. Dropping the channels cancels it.
+use codedive_cli_session_core::{file_menu_core::{Menu as State, Page}, picker};
 use codedive_files::FileWalkSession;
 use codedive_tui::{editor::Editor, keys::Action};
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
-use std::time::{Duration, Instant};
+use std::{io, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 
-struct Search {
-    project: PathBuf,
-    requests: SyncSender<String>,
-    replies: Receiver<io::Result<Page>>,
-}
-
-fn run(project: &Path, requests: Receiver<String>, out: &SyncSender<io::Result<Page>>) -> io::Result<()> {
-    let mut walk = FileWalkSession::new(project)?;
-    let mut first = true;
-    while let Ok(mut query) = requests.recv() {
-        let mut publish = Instant::now();
-        loop {
-            // Never rescan the tree for each character. Coalesce obsolete
-            // requests and publish shallow results before the full walk.
-            match requests.try_recv() {
-                Ok(next) => { query = next; publish = Instant::now(); }
-                Err(TryRecvError::Disconnected) => return Ok(()),
-                Err(TryRecvError::Empty) => {}
-            }
-            if !walk.done() { walk.step_batch(if first { 64 } else { 256 }); }
-            first = false;
-            if walk.done() || Instant::now() >= publish {
-                let names = walk.search(&query, 128).into_iter().map(str::to_owned).collect();
-                let page = Page { query: query.clone(), names, done: walk.done(),
-                    incomplete: walk.truncated() || walk.skipped() != 0 };
-                if out.send(Ok(page)).is_err() { return Ok(()); }
-                if walk.done() { break; }
-                publish = Instant::now() + Duration::from_millis(40);
-            }
-        }
-    }
-    Ok(())
-}
-
-struct Job {
-    root: PathBuf,
-    input: Receiver<String>,
-    output: SyncSender<io::Result<Page>>,
-}
-
-impl Job {
-    fn execute(self) {
-        if let Err(e) = run(&self.root, self.input, &self.output) { let _ = self.output.send(Err(e)); }
-    }
-}
-
-/// Reserve one thread after first paint. It sleeps without opening a
-/// project until the editor actually asks for a completion. Each opening
-/// builds a fresh index, with its own cancellation and result channels.
+type Job = Box<dyn FnOnce() + Send>;
 pub struct Worker(SyncSender<Job>);
 
 impl Worker {
+    /// The warm worker sleeps until the first request. A zero-capacity
+    /// handoff prevents a retiring walk from holding up the next menu.
     pub fn start() -> io::Result<Self> {
-        // Hand off only to a waiting worker. A walk still retiring from a
-        // different project must not delay the next visible completion.
         let (send, receive) = mpsc::sync_channel::<Job>(0);
-        std::thread::Builder::new().spawn(move || {
-            while let Ok(job) = receive.recv() { job.execute(); }
-        })?;
+        std::thread::Builder::new().spawn(move || { for job in receive { job(); } })?;
         Ok(Self(send))
     }
 }
 
-impl Search {
-    fn start(project: &Path, worker: Option<&Worker>) -> io::Result<Self> {
+/// Both pickers use a single request slot and a single result slot.
+pub(super) struct Search<Q = String, R = Page> {
+    pub project: PathBuf,
+    pub requests: SyncSender<Q>,
+    pub replies: Receiver<io::Result<R>>,
+}
+
+impl<Q: Send + 'static, R: Send + 'static> Search<Q, R> {
+    pub fn start(dir: &Path, worker: Option<&Worker>, run: fn(&Path, Receiver<Q>, SyncSender<io::Result<R>>)) -> io::Result<Self> {
         let (requests, input) = mpsc::sync_channel(1);
         let (output, replies) = mpsc::sync_channel(1);
-        let job = Job { root: project.to_path_buf(), input, output };
-        let pending = match worker {
-            None => Some(job),
-            Some(worker) => match worker.0.try_send(job) {
-                Ok(()) => None,
-                Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => Some(job),
+        let root = dir.to_owned();
+        let job: Job = Box::new(move || run(&root, input, output));
+        let search = Self { project: dir.to_owned(), requests, replies };
+        let job = if let Some(worker) = worker {
+            match worker.0.try_send(job) {
+                Ok(()) => return Ok(search),
+                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => job,
             }
-        };
-        if let Some(job) = pending {
-            std::thread::Builder::new().spawn(move || job.execute())?;
+        } else { job };
+        std::thread::Builder::new().spawn(job)?;
+        Ok(search)
+    }
+}
+
+fn walk(root: &Path, requests: Receiver<String>, out: SyncSender<io::Result<Page>>) {
+    let mut walk = match FileWalkSession::new(root) {
+        Ok(walk) => walk,
+        Err(e) => { let _ = out.send(Err(e)); return; }
+    };
+    let mut first = true;
+    while let Ok(mut query) = requests.recv() {
+        let mut publish = Instant::now();
+        loop {
+            match requests.try_recv() {
+                Ok(next) => { query = next; publish = Instant::now(); }
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {}
+            }
+            if !walk.done() { walk.step_batch(picker::walk_batch(std::mem::take(&mut first))); }
+            if !picker::publish(walk.done(), Instant::now() >= publish) { continue; }
+            let names = walk.search(&query, 128).into_iter().map(str::to_owned).collect();
+            let page = Page { query: query.clone(), names, done: walk.done(),
+                incomplete: walk.truncated() || walk.skipped() != 0 };
+            if out.send(Ok(page)).is_err() { return; }
+            if walk.done() { break; }
+            publish = Instant::now() + Duration::from_millis(40);
         }
-        Ok(Self { project: project.to_path_buf(), requests, replies })
     }
 }
 
@@ -98,56 +76,38 @@ pub struct Menu {
 }
 
 impl Menu {
-    pub fn clear(&mut self) {
-        self.search = None;
-        self.state.clear();
-    }
-
-    pub fn visible(&self) -> bool { self.state.visible() }
-
+    pub fn clear(&mut self) { *self = Self::default(); }
     pub fn loading(&self) -> bool { self.state.loading() }
+    pub fn dismiss(&mut self) { self.search = None; self.state.dismiss(); }
 
     pub fn update(&mut self, draft: &Editor, project: Option<&Path>, worker: Option<&Worker>) -> io::Result<bool> {
-        // Check the token before asking for the working directory. A dismissed
-        // menu or an ordinary draft must not start a walk or report a path error.
+        // Resolve the working directory only after checking for an active token.
         let previous = self.search.as_ref().map(|s| s.project.as_path());
         let mut changed = self.state.update(draft, project.or(previous).unwrap_or(Path::new("")));
-        if !self.visible() {
-            self.search = None;
-            return Ok(changed);
-        }
-
-        let current;
-        let dir = match project {
-            Some(path) => path,
-            None => { current = std::env::current_dir()?; &current }
-        };
+        if !self.state.visible() { self.search = None; return Ok(changed); }
+        let cwd = if project.is_none() { Some(std::env::current_dir()?) } else { None };
+        let dir = project.or(cwd.as_deref()).unwrap();
         if previous != Some(dir) {
             self.search = None;
-            // A new directory invalidates even a page for the same query.
             if project.is_none() { changed |= self.state.update(draft, dir); }
-            self.search = Some(Search::start(dir, worker)?);
+            self.search = Some(Search::start(dir, worker, walk)?);
         }
         let search = self.search.as_ref().unwrap();
+        let closed = || io::Error::other("file search closed");
         if let Some(query) = self.state.pending() {
             match search.requests.try_send(query.to_owned()) {
                 Ok(()) => self.state.sent(),
-                Err(mpsc::TrySendError::Full(_)) => {}
-                Err(mpsc::TrySendError::Disconnected(_)) => return Err(io::Error::other("file search closed")),
+                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => return Err(closed()),
             }
         }
         loop {
             match search.replies.try_recv() {
                 Ok(result) => changed |= self.state.page(result?),
                 Err(TryRecvError::Empty) => return Ok(changed),
-                Err(TryRecvError::Disconnected) => return Err(io::Error::other("file search closed")),
+                Err(TryRecvError::Disconnected) => return Err(closed()),
             }
         }
-    }
-
-    pub fn dismiss(&mut self) {
-        self.search = None;
-        self.state.dismiss();
     }
 
     pub fn handle(&mut self, key: &Action, draft: &mut Editor) -> bool {
@@ -155,13 +115,11 @@ impl Menu {
         if self.state.project().is_none() { self.search = None; }
         handled
     }
-
-    pub fn lines(&self, limit: usize) -> Vec<String> { self.state.lines(limit) }
 }
 
 impl codedive_cli_state_core::viewport::Menu for Menu {
-    fn visible(&self) -> bool { self.visible() }
-    fn lines(&self, limit: usize) -> Vec<String> { self.lines(limit) }
+    fn visible(&self) -> bool { self.state.visible() }
+    fn lines(&self, limit: usize) -> Vec<String> { self.state.lines(limit) }
 }
 
 #[cfg(test)]
@@ -173,13 +131,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("file-menu-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let worker = Worker::start().unwrap();
-        let first = Search::start(&dir, Some(&worker)).unwrap();
+        let first = Search::start(&dir, Some(&worker), walk).unwrap();
         first.requests.send(String::from("one")).unwrap();
         let first_page = first.replies.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
         assert_eq!(first_page.query, "one");
         // Keep the first walk waiting for another query while the new
         // menu asks for its own results. It must never queue behind it.
-        let second = Search::start(&dir, Some(&worker)).unwrap();
+        let second = Search::start(&dir, Some(&worker), walk).unwrap();
         second.requests.send(String::from("two")).unwrap();
         let result = second.replies.recv_timeout(Duration::from_secs(3));
         drop(first);
@@ -206,11 +164,31 @@ mod tests {
         assert!(menu.loading());
         output.send(Ok(Page { query: "ab".into(), names: vec!["abc".into()], done: true, incomplete: false })).unwrap();
         assert!(menu.update(&draft, Some(project), None)?);
-        assert_eq!(menu.lines(1), ["> abc"]);
+        assert_eq!(menu.state.lines(1), ["> abc"]);
         assert!(menu.handle(&Action::Stop, &mut draft));
         assert!(matches!(input.try_recv(), Err(TryRecvError::Disconnected)));
         assert!(!menu.update(&draft, None, None)?);
         assert!(menu.search.is_none());
         Ok(())
     }
+}
+
+#[test]
+fn changing_project_drops_pages_even_for_the_same_token() -> io::Result<()> {
+    let draft = Editor::with_text("@a".into());
+    let root = std::env::temp_dir().join(format!("menu-project-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let (requests, input) = mpsc::sync_channel(1);
+    let (output, replies) = mpsc::sync_channel(1);
+    let mut menu = Menu::default();
+    menu.search = Some(Search { project: ".".into(), requests, replies });
+    menu.update(&draft, Some(Path::new(".")), None)?;
+    assert_eq!(input.recv().unwrap(), "a");
+    output.send(Ok(Page { query: "a".into(), names: vec!["another-project".into()],
+        done: true, incomplete: false })).unwrap();
+    assert!(menu.update(&draft, Some(&root), None)?);
+    assert!(menu.state.lines(1).is_empty());
+    assert!(matches!(input.try_recv(), Err(TryRecvError::Disconnected)));
+    menu.clear();
+    std::fs::remove_dir(root)
 }

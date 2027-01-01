@@ -1,0 +1,127 @@
+//! JSONL budgets. A partial write still occupies its entire allocation.
+//! Only an empty reply queue can take a view of all 32 requests at once.
+
+use crate::side_core::Line;
+use std::collections::VecDeque;
+
+pub const FRAME: usize = 128 * 1024;
+pub const LINES: usize = 32;
+pub const ATTEMPTS: usize = 64;
+pub const BUDGET: usize = 32 * 1024;
+
+pub use crate::Lane;
+
+#[derive(Default)]
+pub struct Backlog {
+    pub frames: usize,
+    pub bytes: usize,
+}
+
+/// Only the adapter reads the clock. A buffered complete prefix has no deadline.
+#[derive(Default)]
+pub struct Input {
+    pub bytes: Vec<u8>,
+    pub complete: usize,
+    pub started: Option<std::time::Instant>,
+    pub closed: bool,
+}
+
+/// Snapshots have their own single slot and no lane charge.
+#[derive(Default)]
+pub struct Output {
+    pub queue: VecDeque<(Option<Lane>, Line)>,
+    pub offset: usize,
+    pub usage: [Backlog; 3],
+    pub synced: bool,
+    pub pending: bool,
+}
+
+#[total]
+pub fn fits_line(partial: usize, chunk: usize, terminated: bool) -> bool
+    ensures line { (result ≡ true) ↔ specs.LineFits partial chunk terminated }
+{
+    let total = partial as u128 + chunk as u128;
+    (total < FRAME as u128) | (terminated & (total == FRAME as u128))
+}
+
+#[total]
+pub fn limits(lane: Lane, count: usize, cell_bytes: usize) -> (usize, usize)
+    ensures slots { result.0 ≡ specs.slots lane }
+    ensures bytes { result.1 ≡ specs.capacity lane count cell_bytes }
+{
+    match lane {
+        Lane::Reply => (64, if count == 0 { (LINES + 1) * FRAME } else { FRAME }),
+        Lane::Event => (256, FRAME),
+        Lane::Cell => (4096, cell_bytes),
+    }
+}
+
+/// Reject atomically. The byte room of an already oversized view is zero.
+#[total]
+pub fn reserve(used: &mut Backlog, size: usize, frames: usize, capacity: usize) -> bool
+    ensures fits { (result ≡ true) ↔ specs.Reservable used.old.frames used.old.bytes size frames capacity }
+    ensures charged { result ≡ true → (used.new.frames ≡ used.old.frames + 1) × (used.new.bytes ≡ used.old.bytes + size) }
+    ensures refused { result ≡ false → used.new ≡ used.old }
+{
+    let room = if used.bytes < capacity { capacity - used.bytes } else { 0 };
+    if used.frames >= frames || size > room { return false; }
+    used.frames += 1;
+    used.bytes += size;
+    true
+}
+
+#[total]
+pub fn release(used: &mut Backlog, size: usize)
+    ensures frames { used.new.frames ≡ used.old.frames - 1 }
+    ensures bytes { used.new.bytes ≡ used.old.bytes - size }
+{
+    if used.frames > 0 { used.frames -= 1; }
+    used.bytes = if used.bytes > size { used.bytes - size } else { 0 };
+}
+
+#[total]
+pub fn resync(synced: bool, offset: usize, pending: bool) -> bool
+    ensures ready { (result ≡ true) ↔ specs.Resync synced offset pending }
+{
+    !synced & (offset == 0) & !pending
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_terminator_can_use_the_last_byte() {
+        assert!(fits_line(FRAME - 2, 1, false));
+        assert!(!fits_line(FRAME - 1, 1, false));
+        assert!(fits_line(FRAME - 1, 1, true));
+        assert!(!fits_line(FRAME - 1, 2, true));
+        assert!(!fits_line(usize::MAX, 1, true));
+    }
+
+    #[test]
+    fn quotas_do_not_borrow_from_another_lane() {
+        assert_eq!(limits(Lane::Reply, 0, 7), (64, 4325376));
+        assert_eq!(limits(Lane::Reply, 1, 7), (64, 131072));
+        assert_eq!(limits(Lane::Event, 0, 7), (256, 131072));
+        assert_eq!(limits(Lane::Cell, 0, 7), (4096, 7));
+    }
+
+    #[test]
+    fn admission_and_release_account_for_a_whole_queue_view() {
+        let mut used = Backlog::default();
+        let view = 33 * FRAME;
+        assert!(!reserve(&mut used, view + 1, 64, limits(Lane::Reply, 0, 0).1));
+        assert!(reserve(&mut used, view, 64, limits(Lane::Reply, 0, 0).1));
+        assert!(!reserve(&mut used, 1, 64, limits(Lane::Reply, 1, 0).1));
+        assert_eq!((used.frames, used.bytes), (1, view));
+        release(&mut used, view);
+        assert!(reserve(&mut used, FRAME, 1, FRAME));
+        assert!(!reserve(&mut used, 0, 1, FRAME));
+        assert_eq!((used.frames, used.bytes), (1, FRAME));
+        assert!(resync(false, 0, false));
+        assert!(!resync(false, 1, false));
+        assert!(!resync(false, 0, true));
+        assert!(!resync(true, 0, false));
+    }
+}
