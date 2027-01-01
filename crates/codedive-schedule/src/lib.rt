@@ -296,19 +296,30 @@ impl Door {
     /// The callback acknowledges a durable inbox append, never a full model turn.
     /// Do not reenter the scheduler while holding this delivery lock.
     pub fn tick(&self, now: u64, enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<usize> {
-        let (sent, failure) = self.dispatch(|| Ok(now), enqueue)?;
+        let (sent, failure) = self.dispatch(None, || Ok(now), enqueue)?;
         match failure { Some(e) => Err(e), None => Ok(sent) }
     }
 
-    fn dispatch(&self, mut clock: impl FnMut() -> io::Result<u64>, mut enqueue: impl FnMut(&Job) -> io::Result<()>)
+    /// An idle session worker has room for one turn. Leave other sessions' claims untouched.
+    pub fn tick_session(&self, session: &str, enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<()> {
+        let (_, failure) = self.dispatch(Some(session), now_ms, enqueue)?;
+        match failure { Some(e) => Err(e), None => Ok(()) }
+    }
+
+    fn dispatch(&self, session: Option<&str>, mut clock: impl FnMut() -> io::Result<u64>,
+                mut enqueue: impl FnMut(&Job) -> io::Result<()>)
         -> io::Result<(usize, Option<Error>)> {
         let mut tx = self.transaction()?;
         let mut sent = 0;
         let mut failure = None;
         let mut i = 0;
         while i < tx.state.jobs.len() {
-            let now = clock()?;
             let j = &tx.state.jobs[i];
+            if session.is_some_and(|id| id != j.session_id) {
+                i += 1;
+                continue;
+            }
+            let now = clock()?;
             if !j.pending && !is_due(j.next_due_ms, now, false, false) {
                 i += 1;
                 continue;
@@ -321,6 +332,7 @@ impl Door {
             }
             if let Err(e) = enqueue(&tx.state.jobs[i]) {
                 failure = Some(e);
+                if session.is_some() { break; }
                 i += 1;
                 continue;
             }
@@ -343,6 +355,7 @@ impl Door {
             }
             tx.commit(false)?;
             sent += 1;
+            if session.is_some() { break; }
         }
         Ok((sent, failure))
     }
@@ -350,7 +363,7 @@ impl Door {
     /// Run on the door's timer thread independently of attached clients.
     pub fn serve(&self, mut shutdown: impl FnMut() -> bool, mut enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<()> {
         while !shutdown() {
-            let (_, failure) = self.dispatch(now_ms, &mut enqueue)?;
+            let (_, failure) = self.dispatch(None, now_ms, &mut enqueue)?;
             sleep(Duration::from_millis(if failure.is_some() { 1000 } else { 200 }));
         }
         Ok(())
@@ -664,6 +677,30 @@ mod tests {
         let t = Trial::new();
         for now in [5000, 5001] { assert!(t.open().add("s", AT, "ask60", now).is_err()); }
         assert!(t.open().list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_worker_claims_one_matching_firing_and_retries_the_same_ticket() {
+        let trial = Trial::new();
+        let door = trial.open();
+        door.add("other", AT, "ignore", 0).unwrap();
+        door.add("here", AT, "first", 0).unwrap();
+        door.add("here", AT, "second", 0).unwrap();
+        let mut ticket = String::new();
+        assert!(door.tick_session("here", |job| {
+            assert_eq!(job.prompt, "first");
+            ticket = job.firing_id();
+            Err(io::Error::other("busy"))
+        }).is_err());
+        let jobs = door.list().unwrap();
+        assert_eq!(jobs.iter().filter(|j| j.pending).count(), 1);
+        trial.open().tick_session("here", |job| {
+            assert_eq!(job.firing_id(), ticket);
+            Ok(())
+        }).unwrap();
+        let jobs = door.list().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|j| !j.pending && j.epoch == 0));
     }
 
     #[test]
@@ -1176,7 +1213,7 @@ mod tests {
         let d = t.open();
         d.heartbeat("s", "10s", "tick", 0).unwrap();
         let mut times = [10_000, 1_010_001].into_iter();
-        let (count, error) = d.dispatch(|| Ok(times.next().unwrap()), |_| Ok(())).unwrap();
+        let (count, error) = d.dispatch(None, || Ok(times.next().unwrap()), |_| Ok(())).unwrap();
         assert!(error.is_none());
         assert_eq!(count, 1);
         assert_eq!(d.list().unwrap()[0].next_due_ms, 1_020_001);

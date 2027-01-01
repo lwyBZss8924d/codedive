@@ -589,14 +589,32 @@ impl Chat {
         Ok(())
     }
 
-    pub fn print(mut self, content: &str) -> io::Result<crate::answer::Answer> {
+    pub fn print(mut self, mut content: String, options: codedive_cli_automation::Options<'_>)
+        -> io::Result<crate::answer::Answer>
+    {
         // The foreground driver and live socket share admission, execution,
         // durability and recovery. Discard intermediate display events only.
         if !self.queue.is_empty() {
             return Err(io::Error::other("resume the live session to finish waiting prompts before printing"));
         }
         self.foreground = true;
-        self.begin(1, "", content, &[])?;
+        let mut turns = automation_runtime::Turns::new(options, self.log.stats());
+        loop {
+            self.print_turn(turns.number, &content)?;
+            let next = turns.after(self.log.stats(), &self.text, |command| {
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                Ok(autonomous_shell::check(&std::env::current_dir()?, command, Duration::from_secs(300), &stop)?.code)
+            })?;
+            let Some(prompt) = next else { break; };
+            content = prompt;
+        }
+        let stop = if self.truncated { "length" } else { "stop" };
+        Ok(crate::answer::Answer { text: self.text, thinking: self.thinking, stop: stop.into(),
+                                  ..crate::answer::Answer::default() })
+    }
+
+    fn print_turn(&mut self, turn: u64, content: &str) -> io::Result<()> {
+        self.begin(turn, "", content, &[])?;
         while !self.idle() {
             let mut interests = vec![(self.fd(), true, false)];
             self.cells.watch(&mut interests);
@@ -612,10 +630,8 @@ impl Chat {
                 return Err(io::Error::other("could not confirm saved answer or tool result"));
             }
         }
-        if let Some(reason) = self.last_error { return Err(io::Error::other(reason)); }
-        let stop = if self.truncated { "length" } else { "stop" };
-        Ok(crate::answer::Answer { text: self.text, thinking: self.thinking, stop: stop.into(),
-                                  ..crate::answer::Answer::default() })
+        if let Some(reason) = self.last_error.take() { return Err(io::Error::other(reason)); }
+        Ok(())
     }
 
     fn start_summary(&mut self, reason: Trigger<'_>) -> io::Result<bool> {
@@ -780,11 +796,25 @@ impl Chat {
         let text = transport::redact(&batch.text, self.settings.secret());
         // The prepared batch is already on disk. Do not create a second
         // waiting ticket. A restart checks the exact original user row.
-        if let Some(ticket) = self.log.prepared_notice(self.next, &batch.ticket, &text)? {
-            self.begin(self.next, &text, &quote(&text), &[ticket])?;
+        self.deliver(&batch.ticket, &text)?;
+        self.jobs.delivered(&batch.ticket)
+    }
+
+    fn deliver(&mut self, id: &str, text: &str) -> io::Result<()> {
+        if let Some(ticket) = self.log.prepared_notice(self.next, id, text)? {
+            self.begin(self.next, text, &quote(text), &[ticket])?;
             self.next += 1;
         }
-        self.jobs.delivered(&batch.ticket)
+        Ok(())
+    }
+
+    pub fn scheduled(&mut self, timer: &mut automation_runtime::Timer) {
+        if let Err(e) = timer.poll(self.notice_ready(), |id, text| {
+            self.validate(text)?;
+            self.deliver(id, text)
+        }) {
+            let _ = writeln!(io::stderr(), "codedive: schedule delivery: {}", e);
+        }
     }
 
     /// The original tool call receives one result at timeout. Completion
