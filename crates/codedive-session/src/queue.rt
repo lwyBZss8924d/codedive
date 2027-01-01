@@ -2,7 +2,7 @@
 //! together by rename. Explicit swaps checkpoint the order of ticket slots,
 //! never the prompts themselves. A move to another lane gets a fresh slot.
 
-use crate::{Session, Transcript, broken, checksum, nonce, private_dir, regular, rows};
+use crate::{Prompt, Session, Transcript, broken, checksum, nonce, private_dir, regular, rows};
 use codedive_json::{Document, Kind, Value, quote};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -24,7 +24,7 @@ impl Lane {
 
 pub struct Waiting {
     pub turn: u64,
-    pub text: String,
+    pub prompt: Prompt,
     pub lane: Lane,
     slot: u64,
     pub(super) ticket: String,
@@ -36,6 +36,10 @@ impl Waiting {
 }
 
 fn invalid() -> io::Error { io::Error::other("invalid private prompt queue") }
+
+fn preference_record(path: &Path, selection: &str) -> String {
+    format!("[{},\"{}\"]\n", selection, checksum(&format!("{:?}:{}", path, selection)))
+}
 
 // Keep reading the original two-field layout. A new envelope cannot fall
 // back to that format if a field, digest or final newline goes missing.
@@ -56,9 +60,9 @@ fn checked_layout(doc: &Document) -> io::Result<Value<'_>> {
 fn read(path: &Path) -> io::Result<Document> {
     let file = regular(path)?;
     let meta = file.metadata()?;
-    if meta.mode() & 0o077 != 0 || meta.len() > 1024 * 1024 { return Err(invalid()); }
+    if meta.mode() & 0o077 != 0 || !session_policy::record(meta.len()) { return Err(invalid()); }
     let mut bytes = Vec::new();
-    file.take(1024 * 1024).read_to_end(&mut bytes)?;
+    file.take(meta.len()).read_to_end(&mut bytes)?;
     Document::parse_bytes(&bytes).map_err(|_| invalid())
 }
 
@@ -110,6 +114,7 @@ impl Session {
             let number = |name| root.get(name).and_then(|v| v.unsigned()).ok_or_else(invalid);
             let turn = number("turn")?;
             let text = root.get("text").and_then(|v| v.text()).ok_or_else(invalid)?;
+            let typed = root.get("typed").map(|v| v.text().ok_or_else(invalid)).transpose()?;
             // Earlier tickets had just a FIFO turn number.
             let lane = match root.get("lane") {
                 None => Lane::FollowUp,
@@ -129,7 +134,7 @@ impl Session {
                 return Err(io::Error::other("waiting prompts require the original provider, model and settings"));
             }
             if !turns.insert(turn) || !slots.insert(slot) { return Err(invalid()); }
-            queue.push(Waiting { turn, text, ticket, lane, slot });
+            queue.push(Waiting { turn, prompt: Prompt::saved(text, typed), ticket, lane, slot });
         }
         let parked = session_policy::parked(parked, queue.len());
         if queue.is_empty() { self.remove("layout")?; }
@@ -144,19 +149,24 @@ impl Session {
     fn publish(&self, name: &str, body: &str, replace: bool) -> io::Result<()> {
         let folder = self.folder()?;
         private_dir(&folder)?;
+        self.publish_at(&folder.join(name), body, replace, || Ok(()))
+    }
+
+    fn publish_at(&self, target: &Path, body: &str, replace: bool,
+                  commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let stage = self.lease.scratch("codedive-waiting.new")?;
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage)?;
-        let target = folder.join(name);
         let result = (|| {
             file.write_all(body.as_bytes())?;
             file.sync_all()?;
-            let directory = File::open(&folder)?;
+            let directory = File::open(target.parent().ok_or_else(broken)?)?;
+            commit()?;
             self.lease.check()?;
             if !replace && target.try_exists()? { return Err(invalid()); }
-            fs::rename(&stage, &target)?;
+            fs::rename(&stage, target)?;
             if let Err(e) = directory.sync_all() {
                 if !replace {
-                    fs::remove_file(&target)?;
+                    fs::remove_file(target)?;
                     directory.sync_all()?;
                 }
                 return Err(e);
@@ -167,13 +177,23 @@ impl Session {
         result
     }
 
+    // Keep the worker checkpoint outside the ticket directory and the
+    // portable transcript. A copied chat can have the same header ID.
+    fn preference_path(&self) -> io::Result<PathBuf> {
+        let root = self.path.parent().and_then(Path::parent).ok_or_else(broken)?;
+        let meta = self.file.metadata()?;
+        let key = checksum(&format!("{:?}", (&self.path, &self.id, meta.dev(), meta.ino())));
+        Ok(root.join(format!("preferences-{key}")))
+    }
+
     fn save_ticket(&self, route: &str, item: Waiting, replace: bool) -> io::Result<Waiting> {
-        if !session_policy::ticket(item.turn, item.slot, 0) || item.text.trim().is_empty() { return Err(invalid()); }
+        if !session_policy::ticket(item.turn, item.slot, 0) || item.prompt.text.trim().is_empty() { return Err(invalid()); }
         let meta = self.file.metadata()?;
         let body = format!(concat!("{{\"turn\":{},\"ticket\":{},\"route\":{},",
-            "\"device\":{},\"inode\":{},\"lane\":\"{}\",\"slot\":{},\"text\":{}}}\n"),
+            "\"device\":{},\"inode\":{},\"lane\":\"{}\",\"slot\":{},\"text\":{}{}}}\n"),
             item.turn, quote(&item.ticket), quote(route), meta.dev(), meta.ino(),
-            item.lane.name(), item.slot, quote(&item.text));
+            item.lane.name(), item.slot, quote(&item.prompt.text), rows::original(item.prompt.typed().as_deref()));
+        if !session_policy::record(body.len() as u64) { return Err(io::Error::other("a waiting prompt with its skills can hold 1 MiB")); }
         self.publish(&item.ticket, &body, replace)?;
         Ok(item)
     }
@@ -181,6 +201,40 @@ impl Session {
 
 impl Transcript {
     fn durable(&self) -> io::Result<&Session> { self.saved.as_ref().ok_or_else(invalid) }
+
+    /// Stage before updating user defaults. A rejected write leaves the
+    /// previous worker checkpoint in place. Acknowledge only after both syncs.
+    pub fn save_preferences(&self, selection: &str, commit: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let Some(log) = &self.saved else { return commit(); };
+        let path = log.preference_path()?;
+        let body = preference_record(&path, selection);
+        if body.len() > 1024 * 1024 { return Err(invalid()); }
+        log.publish_at(&path, &body, true, commit)
+    }
+
+    pub fn recover_preferences(&self) -> io::Result<Option<Document>> {
+        let log = self.durable()?;
+        let path = log.preference_path()?;
+        let doc = match read(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let selection = doc.root().at(0).ok_or_else(invalid)?.raw();
+        if doc.raw() != preference_record(&path, selection) { return Err(invalid()); }
+        Ok(Some(Document::parse(selection).map_err(|_| invalid())?))
+    }
+
+    /// A normal open starts a new supervision lifetime with its own defaults.
+    pub fn reset_preferences(&self) -> io::Result<()> {
+        let log = self.durable()?;
+        let path = log.preference_path()?;
+        if path.try_exists()? {
+            log.lease.check()?;
+            fs::remove_file(&path)?;
+            File::open(path.parent().ok_or_else(broken)?)?.sync_all()?;
+        }
+        Ok(())
+    }
 
     pub fn restore_queue(&self, route: &str) -> io::Result<(VecDeque<Waiting>, bool)> {
         self.durable()?.load(route)
@@ -196,8 +250,8 @@ impl Transcript {
         log.publish("layout", &layout, true)
     }
 
-    pub fn queue_prompt(&self, route: &str, turn: u64, text: String, lane: Lane) -> io::Result<Waiting> {
-        self.durable()?.save_ticket(route, Waiting { turn, text, lane, slot: turn, ticket: nonce()? }, false)
+    pub fn queue_prompt(&self, route: &str, turn: u64, prompt: Prompt, lane: Lane) -> io::Result<Waiting> {
+        self.durable()?.save_ticket(route, Waiting { turn, prompt, lane, slot: turn, ticket: nonce()? }, false)
     }
 
     /// A prepared notification already has its own durable record. It
@@ -221,14 +275,14 @@ impl Transcript {
             return Ok(None);
         }
         if session.folder()?.join(ticket).try_exists()? { return Err(invalid()); }
-        Ok(Some(Waiting { turn, text: text.to_string(), lane: Lane::FollowUp,
+        Ok(Some(Waiting { turn, prompt: text.into(), lane: Lane::FollowUp,
                           slot: turn, ticket: ticket.to_string() }))
     }
 
-    pub fn revise(&self, route: &str, item: &Waiting, text: String, lane: Lane, next: u64) -> io::Result<Waiting> {
+    pub fn revise(&self, route: &str, item: &Waiting, prompt: Prompt, lane: Lane, next: u64) -> io::Result<Waiting> {
         let slot = session_policy::revision(lane == item.lane, item.slot, next).ok_or_else(invalid)?;
         self.durable()?.save_ticket(route, Waiting {
-            turn: item.turn, ticket: item.ticket.clone(), text, lane, slot,
+            turn: item.turn, ticket: item.ticket.clone(), prompt, lane, slot,
         }, true)
     }
 
@@ -243,7 +297,7 @@ impl Transcript {
         let mut data = String::new();
         for item in group {
             if log.history.users.contains(&item.ticket) || !ids.insert(item.ticket.as_str()) { return Err(invalid()); }
-            let entry = rows::user_ticket(parent, &quote(&item.text), Some(&item.ticket))?;
+            let entry = rows::user_ticket(parent, &quote(&item.prompt.text), item.prompt.typed().as_deref(), Some(&item.ticket))?;
             data.push_str(&entry.data);
             parent = Some(&item.ticket);
         }
@@ -253,8 +307,8 @@ impl Transcript {
 
     pub fn waiting(&self, route: &str) -> io::Result<VecDeque<Waiting>> { Ok(self.restore_queue(route)?.0) }
 
-    pub fn enqueue(&self, route: &str, turn: u64, text: String) -> io::Result<Waiting> {
-        self.queue_prompt(route, turn, text, Lane::FollowUp)
+    pub fn enqueue(&self, route: &str, turn: u64, prompt: Prompt) -> io::Result<Waiting> {
+        self.queue_prompt(route, turn, prompt, Lane::FollowUp)
     }
 
     pub fn promote(&mut self, item: &Waiting) -> io::Result<()> {

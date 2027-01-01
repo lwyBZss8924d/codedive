@@ -45,6 +45,31 @@ fn shelf_refresh_checks_files_and_titles_on_the_selected_branch() -> io::Result<
 }
 
 #[test]
+fn a_loaded_skill_is_shown_as_the_word_that_named_it() {
+    let block = |name: &str| format!("<skill name=\"{}\" location=\"/s/SKILL.md\">\nlong text\n</skill>", name);
+    for (saved, shown) in [
+        ("plain </skill>".to_string(), "plain </skill>"),
+        (block("one"), "/skill:one"),
+        (format!("{}\n\nrest of it", block("one")), "/skill:one rest of it"),
+        (format!("{}\n\n{}\n\nuse /skill:one and /skill:two", block("one"), block("two")), "use /skill:one and /skill:two"),
+        (format!("{}\n\n/skill:ones", block("one")), "/skill:one /skill:ones"),
+        ("<skill name=\"cut".to_string(), "<skill name=\"cut"),
+    ] {
+        assert_eq!(rows::told(saved), shown);
+    }
+    for (input, text) in [
+        ("plain", "plain".to_string()),
+        ("/skill:one now", format!("{}\n\nnow", block("one"))),
+        ("/skill:one compare /skill:one", format!("{}\n\ncompare /skill:one", block("one"))),
+        ("/summary apples", "Summarize apples".to_string()),
+        (&block("one"), block("one")),
+    ] {
+        let prompt = Prompt { text, shown: input.to_string() };
+        assert_eq!(Prompt::saved(prompt.text.clone(), prompt.typed()), prompt);
+    }
+}
+
+#[test]
 fn time_and_lease_key_boundaries() {
     assert_eq!(time::timestamp(0), "1970-01-01T00:00:00.000Z");
     assert_eq!(time::timestamp(951782400007), "2000-02-29T00:00:00.007Z");
@@ -100,11 +125,13 @@ fn recovery_closes_the_turn_once_and_never_replays_calls() -> io::Result<()> {
         let mut session = Session::open(&root, None, false)?;
         let path = session.path().to_path_buf();
         let file = path.to_str().unwrap();
-        session.admit(r#""once""#)?;
+        session.admit(r#""once""#, Some("/do once"))?;
         let id = session.history.parent.clone().unwrap();
         drop(session);
         let mut reopened = Transcript::new(Some(Session::open(&root, Some(file), false)?));
-        assert_eq!(reopened.interrupt("test", "test")?, Some((id, "once".into())));
+        let prompt = Prompt { text: "once".into(), shown: "/do once".into() };
+        assert_eq!(reopened.interrupt("test", "test")?, Some((id, prompt)));
+        assert!(!reopened.context().contains("/do"));
         let cut = fs::read_to_string(&path)?;
         assert_eq!(cut.matches("[interrupted]").count(), 1);
         assert!(!reopened.context().contains("[interrupted]"));
@@ -112,7 +139,7 @@ fn recovery_closes_the_turn_once_and_never_replays_calls() -> io::Result<()> {
 
         let mut session = Session::open(&root, Some(file), false)?;
         assert!(!session.history.unanswered);
-        session.admit(r#""act""#)?;
+        session.admit(r#""act""#, None)?;
         let turn = Assistant { provider: "test", model: "test", text: "", thinking: "", usage: None,
             truncated: false, error: None };
         session.push_calls(&turn, &[call_fixture("unconfirmed", "{}")])?;
@@ -338,7 +365,7 @@ fn a_native_answer_keeps_its_own_message_only_with_exactly_its_calls() -> io::Re
 
     // A chat that is not saved still gives its rows to the next request.
     let mut log = Transcript::new(None);
-    log.admit("\"start\"")?;
+    log.admit("\"start\"", None)?;
     log.push_native(&turn, "x-api", Some(own), &[call_fixture("a", "{}")])?;
     assert!(log.push_native(&turn, "x-api", None, &[]).is_err());
     log.push_result("a", "echo", "found", false)?;
@@ -420,7 +447,7 @@ fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> 
         let follow = log.enqueue("model", 10, "later".into())?;
         let old = log.queue_prompt("model", 11, "old".into(), Lane::Steering)?;
         let first = log.queue_prompt("model", 12, "first".into(), Lane::Steering)?;
-        let edited = log.revise("model", &old, "revised".into(), Lane::Steering, 13)?;
+        let edited = log.revise("model", &old, Prompt { text: "revised".into(), shown: "/do it".into() }, Lane::Steering, 13)?;
         assert_eq!(edited.ticket, old.ticket);
         let list = std::collections::VecDeque::from(vec![first, edited, follow]);
         log.layout(&list, true)?;
@@ -440,12 +467,14 @@ fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> 
         let mut log = Transcript::new(Some(Session::open(&dir, Some(path_text), false)?));
         let (mut queue, parked) = log.restore_queue("model")?;
         assert!(parked);
-        assert_eq!(queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["first", "revised", "later"]);
+        assert_eq!(queue.iter().map(|p| p.prompt.text.as_str()).collect::<Vec<_>>(), vec!["first", "revised", "later"]);
+        assert_eq!(queue.iter().map(|p| p.prompt.shown.as_str()).collect::<Vec<_>>(), vec!["first", "/do it", "later"]);
         let changed = log.revise("model", &queue[2], "last".into(), Lane::Steering, 13)?;
         let _ = log.revise("model", &changed, "final".into(), Lane::FollowUp, 14)?;
         let _ = log.queue_prompt("model", 15, "tail".into(), Lane::Steering)?;
+        assert!(log.queue_prompt("model", 16, "x".repeat(1024 * 1024).as_str().into(), Lane::Steering).is_err(), "could not be read again");
         queue = log.waiting("model")?;
-        assert_eq!(queue.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["first", "revised", "tail", "final"]);
+        assert_eq!(queue.iter().map(|p| p.prompt.text.as_str()).collect::<Vec<_>>(), vec!["first", "revised", "tail", "final"]);
         log.layout(&queue, false)?;
         let group = queue.drain(..3).collect::<Vec<_>>();
         log.promote_group(&group)?;
@@ -456,7 +485,9 @@ fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> 
         assert_eq!(rest.len(), 1);
         assert!(!parked);
         assert_eq!(rest[0].turn, 10);
-        assert_eq!(rest[0].text, "final");
+        assert_eq!(rest[0].prompt.text, "final");
+        let screen = rows::screen(&path, 0, &fs::read(&path)?);
+        assert_eq!(screen[screen.len() - 3..].iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), vec!["first", "/do it", "tail"]);
         assert!(log.context().ends_with(concat!(
             r#"{"role":"user","content":"first"},{"role":"user","content":"revised"},"#,
             r#"{"role":"user","content":"tail"},"#)));

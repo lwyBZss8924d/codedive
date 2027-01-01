@@ -372,16 +372,25 @@ test("unsafe code in the CLI never receives a foreign deduction", () => {
   expect(after.glueLoc).toBe(before.glueLoc + 1);
 });
 
-test("monitor field and encode account for 25 lines of safe glue", () => {
+test("only the monitor adapter counts as glue after field and encode move to policy", () => {
   const path = "crates/codedive-sys/src/monitor.rt";
   const text = files.get(path)!;
-  const helpers = text.slice(text.indexOf("fn field("), text.indexOf("pub(super) fn receive("));
-  expect(helpers).toContain("pub(super) fn encode(");
+  const adapter = text.slice(text.indexOf("pub(super) fn encode("), text.indexOf("pub(super) fn receive("));
+  expect(adapter).toContain("policy::encode(");
   const before = validate(files, inventory);
-  const after = validate(changed(path, helpers, ""), inventory);
-  expect(before.glueLoc - after.glueLoc).toBe(25);
-  expect(before.nonTestLoc - after.nonTestLoc).toBe(25);
+  const after = validate(changed(path, adapter, ""), inventory);
+  expect(before.glueLoc - after.glueLoc).toBe(4);
+  expect(before.nonTestLoc - after.nonTestLoc).toBe(4);
   expect(after.ffiLoc).toBe(before.ffiLoc);
+
+  const policy = "crates/codedive-sys/policy/src/lib.rt";
+  const source = files.get(policy)!;
+  const helpers = source.slice(source.indexOf("pub fn field("), source.indexOf("pub fn stop("));
+  expect(helpers).toContain("pub fn encode(");
+  const without = measureFixture(policy, source.replace(helpers, ""));
+  expect(without.glueLoc).toBe(before.glueLoc);
+  expect(without.ffiLoc).toBe(before.ffiLoc);
+  expect(without.nonTestLoc).toBeLessThan(before.nonTestLoc);
 });
 
 // Replacing a whole module also changes the denominator. Measure fixture

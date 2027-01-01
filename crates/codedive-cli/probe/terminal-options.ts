@@ -1,16 +1,16 @@
 // Synthetic providers bind loopback only. The manager and all clients use a private state directory.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { TerminalScreen } from "../../../bench/c01-runner/pty";
 
 const [, , bin, only, ...extra] = Bun.argv;
 assert(process.platform === "linux" && bin && isAbsolute(bin) && !extra.length &&
-  (!only || ["route", "draft", "margin"].includes(only)), "usage: bun terminal-options.ts /absolute/codedive [route|draft|margin]");
+  (!only || ["route", "draft", "margin", "fallback"].includes(only)), "usage: bun terminal-options.ts /absolute/codedive [route|draft|margin|fallback]");
 process.umask(0o077);
 const root = realpathSync(mkdtempSync("/tmp/cd-options-"));
-const state = join(root, "state"), socket = join(state, "door.sock");
-const env = { HOME: root, CODEDIVE_HOME: state, TMPDIR: root, PATH: "/usr/bin:/bin", TERM: "xterm-256color" };
+const home = join(root, "home"), state = join(home, ".codedive"), socket = join(state, "door.sock");
+const env: Record<string, string> = { HOME: root, CODEDIVE_HOME: state, TMPDIR: root, PATH: "/usr/bin:/bin", TERM: "xterm-256color" };
 const args = (...words: string[]) => [bin, "--socket", socket, ...words];
 const posts: string[] = [], faults: unknown[] = [];
 const live = (p: Bun.Subprocess) => p.exitCode === null && p.signalCode === null;
@@ -99,8 +99,49 @@ async function refuse(options: string[]) {
   await ui.close();
   conflicts++;
 }
-try {
-  mkdirSync(state, { mode: 0o700 });
+async function fallback() {
+  env.HOME = home;
+  delete env.CODEDIVE_HOME;
+  const profile = join(home, ".prime/agent"), settings = join(profile, "settings.json");
+  mkdirSync(profile, { recursive: true, mode: 0o700 });
+  const original = { defaultProvider: "fixture", defaultModel: "first", unrelated: 17 };
+  writeFileSync(settings, JSON.stringify(original));
+  writeFileSync(join(profile, "models.json"), JSON.stringify({ providers: { fixture: {
+    api: "openai-completions", baseUrl: first.url.origin + "/v1", models: [{ id: "first" }, { id: "second" }],
+  } } }));
+  const before = posts.length;
+  await start(["--offline"]);
+  const ui = await one(["--offline"]);
+  await ui.seen("fallback startup", f => f.includes("ready>"));
+  ui.send("/settings\r");
+  await ui.seen("initial setting", f => /Quiet startup\s+false/.test(f));
+  ui.send("\r");
+  await ui.seen("toggled setting", f => /Quiet startup\s+true/.test(f));
+  assert.deepEqual(JSON.parse(readFileSync(settings, "utf8")), { ...original, quietStartup: true });
+  assert(!existsSync(join(state, "settings.json")), "partial user settings would shadow the fallback");
+  ui.send("\x1b");
+  await ui.seen("closed settings", f => f.includes("ready>") && !f.includes("Quiet startup"));
+  await ui.close();
+  await stop();
+
+  // A new manager and terminal must resolve the same catalog without any model flags.
+  await start(["--offline"]);
+  const fresh = await one(["--offline"]);
+  await fresh.seen("restart with saved profile", f => f.includes("ready>"));
+  fresh.send("/model\r");
+  await fresh.seen("fallback catalog", f => f.includes("fixture/first") && f.includes("fixture/second"));
+  fresh.send("second\r");
+  await fresh.seen("worker accepted fallback model", f => f.includes("Saved preferences for second"));
+  const saved = JSON.parse(readFileSync(settings, "utf8"));
+  assert.equal(saved.defaultModel, "second");
+  assert.equal(saved.quietStartup, true);
+  assert(!existsSync(join(state, "settings.json")) && !existsSync(join(profile, "sessions")));
+  assert.equal(posts.length, before);
+  assert(existsSync(join(state, "sessions")));
+  await fresh.close();
+  await stop();
+}
+async function terminalOptions() {
   await start(initial);
   if (!only || only === "route") {
     await refuse(["--model", "second"]);
@@ -144,8 +185,13 @@ try {
     await refuse(["--offline"]);
     assert.deepEqual((await control("list", "--json")).sessions, []);
   }
-  assert.deepEqual(faults, []);
   await stop();
+}
+try {
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  if (only !== "fallback") await terminalOptions();
+  if (!only || only === "fallback") await fallback();
+  assert.deepEqual(faults, []);
   console.log(JSON.stringify({ conflicts, providerPosts: posts.length, checked: only || "all" }));
 } finally {
   for (const screen of screens) {

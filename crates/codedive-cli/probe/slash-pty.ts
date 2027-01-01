@@ -204,21 +204,30 @@ try {
   await action("mod", "menu filters independently of the editor", value => ready(value, "/mod") &&
     menu(value).length === 1 && menu(value)[0] === "/model");
   await action("\t", "Tab completes /model", value => ready(value, "/model"));
-  await action("\r", "local unsupported model notice", value => /\/model.{0,45}(?:not available|unavailable|unsupported|not implemented)/i.test(value));
+  await action("\r", "model picker", value => value.includes("Search models") && value.includes("fixture/" + model));
+  await action("no-such-model\r", "empty search cannot select", value => panelOpen(value) && value.includes("No matches"));
+  await action("\x1b", "dismiss model picker", value => ready(value) && !panelOpen(value));
+  await panel("/settings", /Type to search/, value => /Quiet startup\s+false/.test(value));
+  await action("/reload\r", "keybindings reload", value => ready(value) && value.includes("Reloaded keybindings"));
+  for (const input of ["/effort HIGH", "/thinking unknown", "/tier scale"]) {
+    await action(input, "preference draft", value => ready(value, input));
+    await action("\r", "invalid preference", value => ready(value) && value.includes("Invalid preference"));
+    assert.deepEqual(JSON.parse(readFileSync(join(state, "settings.json"), "utf8")),
+      { defaultProvider: "fixture", defaultModel: model });
+  }
   countPosts(0);
   await empty();
   // Pin the public spellings independently of the command implementation.
   // None of these requests is allowed to fall through to a provider.
   const pending = [
-    "settings", "effort", "fast", "tier", "export", "import", "share", "logs",
+    "fast", "export", "import", "share", "logs",
     "traces", "telemetry", "update", "nightly", "fork", "clone", "tree", "login",
     "logout", "mcp", "plugins", "refine", "goal", "autonomous", "rlm-max-depth",
-    "heartbeat", "heartbeats", "factory", "reload", "speed",
+    "heartbeat", "heartbeats", "factory", "speed",
   ];
-  const recognized = pending.map(name => [name, name]).concat([["thinking", "effort"]]);
-  for (const [typed, canonical] of recognized) {
+  for (const typed of pending) {
     await action("/" + typed + "\r", "recognized /" + typed, value =>
-      ready(value) && value.includes("/" + canonical + " is not available in this build"));
+      ready(value) && value.includes("/" + typed + " is not available in this build"));
     countPosts(0);
   }
   await action("/compact\r", "nothing to compact yet", view =>

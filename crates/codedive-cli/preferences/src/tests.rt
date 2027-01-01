@@ -180,3 +180,198 @@ fn reload_replaces_both_quit_paths_and_rejects_bad_json_atomically() {
     assert_eq!(key(&keys, 5, false), AppAction::Continue);
     assert_eq!(key(&keys, 4, false), AppAction::Exit);
 }
+
+fn catalog() -> codedive_settings_core::Catalog {
+    codedive_settings_core::Catalog::new(Vec::new()).unwrap().with_custom(&Document::parse(r#"
+        {"providers":{"openrouter":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1234/v1","models":[
+            {"id":"plain"},{"id":"group/reason","name":"Explorer","reasoning":true,"contextWindow":8192},
+            {"id":"other-origin","baseUrl":"https://elsewhere.example/v1"},{"id":"other-api","api":"openai-responses"}
+        ]}}}"#).unwrap()).unwrap()
+}
+
+#[test]
+fn filtered_selection_cycles_and_restores_only_the_committed_model() {
+    use codedive_tui::keys::Action as Key;
+    let catalog = catalog();
+    let user = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"plain","defaultThinkingLevel":"high"}"#).unwrap();
+    let mut panel = Panel::new(Action::Pick, &catalog, Document::parse("{}").unwrap());
+    panel.key(Key::Up);
+    panel.key(Key::Paste("EXPLORE".into()));
+    assert_eq!(panel.draw().1, "> openrouter/group/reason");
+    let Effect::Send(line) = panel.key(Key::Enter) else { panic!("selection expected") };
+    let inference = Inference::new(None, None, user.root(), true);
+    let active = Active { model: "plain", provider: "custom", inference: &inference,
+        base: "http://127.0.0.1:1234/v1", offline: true, keyless: true };
+    for pick in [&line[..], "/model prev", "/model next"] {
+        let (write, next) = active.plan(&catalog, &user, pick).unwrap();
+        assert!(matches!(write, Write::Select(id) if id == "openrouter/group/reason"));
+        assert_eq!((&next.model[..], next.window, next.inference.as_deref()), ("group/reason", 8192, Some("high")));
+    }
+    let selected = Active { model: "group/reason", ..active };
+    let (write, next) = selected.plan(&catalog, &user, "/tier flex").unwrap();
+    assert!(matches!(write, Write::Set("defaultServiceTier", token) if token == quote("flex")));
+    assert_eq!(next.inference.with_tier(String::new()), ",\"service_tier\":\"flex\"");
+    let (write, _) = selected.plan(&catalog, &user, "/effort next").unwrap();
+    assert!(matches!(write, Write::Set("defaultThinkingLevel", token) if token == quote("off")));
+    let saved = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"group/reason",
+        "recentModels":["openrouter/group/reason"],"defaultThinkingLevel":"high","defaultServiceTier":"flex"}"#).unwrap();
+    let duplicate = Document::parse(r#"{"defaultProvider":"openai","defaultProvider":"openai"}"#).unwrap();
+    assert!(active.plan(&catalog, &duplicate, "/model next").is_err());
+    assert!(active.restore(&catalog, &duplicate, || panic!("unnecessary transcript scan")).is_none());
+    assert!(active.restore(&catalog, &saved, || Some("plain".into())).is_none());
+    let again = active.restore(&catalog, &saved, || Some("group/reason".into())).unwrap();
+    assert_eq!((again.inference.as_deref(), again.inference.service_tier.as_deref()), (Some("high"), Some("flex")));
+}
+
+#[test]
+fn worker_recovery_uses_the_effective_route_even_when_only_one_field_changed() {
+    let catalog = catalog();
+    let user = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"plain",
+        "defaultThinkingLevel":"medium","defaultServiceTier":"flex"}"#).unwrap();
+    let low = Inference::new(Some("low".into()), None, user.root(), true);
+    let active = Active { model: "plain", provider: "openrouter", inference: &low,
+        base: "http://127.0.0.1:1234/v1", offline: true, keyless: true };
+    for provider in ["openrouter", "custom"] {
+        let start = Active { provider, ..active };
+        let selected = Active { model: "group/reason", ..start };
+        for (worker, command, level) in [
+            (&start, "/model next", Some("low")),
+            (&selected, "/effort high", Some("high")),
+            (&selected, "/effort off", None),
+        ] {
+            let (_, next) = worker.plan(&catalog, &user, command).unwrap();
+            let bind = |u: &Update| start.route_key("system", "profile", &u.model, &u.inference);
+            let saved = Document::parse(&next.checkpoint(&bind(&next))).unwrap();
+            let recovered = start.recover(&catalog, saved.root(), bind).unwrap();
+            assert_eq!(recovered.model, "group/reason");
+            assert_eq!(recovered.inference.as_deref(), level);
+            assert_eq!(recovered.inference.service_tier.as_deref(), Some("flex"));
+            assert_eq!(recovered.window, 8192);
+            assert!(start.recover(&catalog, saved.root(), |_| "other route".into()).is_err());
+            for wrong in [Active { provider: "other", ..start }, Active { base: "elsewhere", ..start }] {
+                assert!(wrong.recover(&catalog, saved.root(), bind).is_err());
+            }
+            if provider == "custom" {
+                let keyed = Active { keyless: false, ..start };
+                assert!(keyed.recover(&catalog, saved.root(), bind).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_and_terminal_encode_the_same_pins_without_disclosing_inputs() {
+    let doc = Document::parse("{}").unwrap();
+    let inference = Inference::new(None, None, doc.root(), true);
+    let active = Active { provider: "custom", model: "chosen", base: "http://127.0.0.1:1234/v1",
+        inference: &inference, offline: true, keyless: true };
+    let digest = |text: &str| text.len().to_string();
+    let requested = pins([None, Some("chosen"), None, Some("off"), None], true, digest);
+    assert_eq!(requested, r#"{"model":"6","thinking":"3","offline":"required"}"#);
+    let worker = active.worker_route("private", digest);
+    assert_eq!(worker, r#"{"provider":"6","model":"6","base":"24","thinking":"3","system":"7","offline":"required"}"#);
+    require_route(Document::parse(&requested).unwrap().root(), Document::parse(&worker).unwrap().root(), true).unwrap();
+}
+
+#[test]
+fn acknowledged_pins_allow_resync_without_relaxing_or_adding_other_requirements() {
+    let pins = Document::parse(r#"{"model":"first","thinking":"low","base":"here","offline":"required"}"#).unwrap();
+    let snapshot = Document::parse(r#"{"route":{"model":"next","thinking":"high","provider":"local","base":"here","offline":"required"}}"#).unwrap();
+    let mut chat = Controls::default();
+    assert!(chat.check_snapshot(Some(&pins), snapshot.root()).is_err());
+    chat.acknowledge(&pins, snapshot.root().get("route").unwrap()).unwrap();
+    chat.check_snapshot(Some(&pins), snapshot.root()).unwrap();
+    for rejected in [
+        r#"{"model":"first","thinking":"low","base":"elsewhere","offline":"required"}"#,
+        r#"{"model":"first","thinking":"low","base":"here"}"#,
+        r#"{"model":"first","base":"here","offline":"required"}"#,
+        r#"{"model":"first","model":"other","thinking":"low","base":"here","offline":"required"}"#,
+        r#"{"model":"first","thinking":"low","base":"here","base":"other","offline":"required"}"#,
+    ] {
+        assert!(chat.acknowledge(&pins, Document::parse(rejected).unwrap().root()).is_err());
+        chat.check_snapshot(Some(&pins), snapshot.root()).unwrap();
+    }
+    let model_only = Document::parse(r#"{"model":"first"}"#).unwrap();
+    let mut other = Controls::default();
+    other.acknowledge(&model_only, snapshot.root().get("route").unwrap()).unwrap();
+    let partial = Document::parse(r#"{"route":{"model":"next"}}"#).unwrap();
+    other.check_snapshot(Some(&model_only), partial.root()).unwrap();
+    assert!(chat.check_snapshot(Some(&pins), partial.root()).is_err());
+}
+
+#[test]
+fn only_the_edited_chat_can_reconnect_with_its_acknowledged_pins() {
+    let launch = Document::parse(r#"{"model":"before","thinking":"low","system":"fixed"}"#).unwrap();
+    let initial = Document::parse(&format!(r#"{{"route":{}}}"#, launch.raw())).unwrap();
+    for (model, effort) in [("before", "high"), ("next", "low"), ("next", "high")] {
+        let edited = Document::parse(&format!(
+            r#"{{"route":{{"model":"{model}","thinking":"{effort}","system":"fixed"}}}}"#)).unwrap();
+        let mut chat = Controls::default();
+        chat.acknowledge(&launch, edited.root().get("route").unwrap()).unwrap();
+        let fresh = Controls::default();
+        chat.check_snapshot(Some(&launch), edited.root()).unwrap();
+        assert!(chat.check_snapshot(Some(&launch), initial.root()).is_err());
+        fresh.check_snapshot(Some(&launch), initial.root()).unwrap();
+        assert!(fresh.check_snapshot(Some(&launch), edited.root()).is_err());
+        for invalid in [r#"{"route":{"model":"before","thinking":"low","system":"changed"}}"#,
+                        r#"{"route":{"model":"before","thinking":"low"}}"#, "{}"] {
+            assert!(fresh.check_snapshot(Some(&launch), Document::parse(invalid).unwrap().root()).is_err());
+        }
+    }
+}
+
+#[test]
+fn only_the_manager_may_defer_missing_non_offline_pins() {
+    let empty = Document::parse("{}").unwrap();
+    for key in ["model", "thinking", "provider", "system", "base", "offline"] {
+        let pin = Document::parse(&format!(r#"{{"{key}":"required"}}"#)).unwrap();
+        let conflict = Document::parse(&format!(r#"{{"{key}":"other"}}"#)).unwrap();
+        for snapshot in [false, true] {
+            require_route(pin.root(), pin.root(), snapshot).unwrap();
+            assert!(require_route(pin.root(), conflict.root(), snapshot).is_err());
+            assert_eq!(require_route(pin.root(), empty.root(), snapshot).is_ok(), !snapshot && key != "offline");
+        }
+    }
+}
+
+#[test]
+fn switching_checks_the_worker_and_exact_profile_before_any_write() {
+    for mask in 0..32 {
+        assert_eq!(can_switch(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0, mask & 16 != 0), mask == 3);
+    }
+    let user = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"plain"}"#).unwrap();
+    let inference = Inference::new(None, None, user.root(), true);
+    let active = Active { model: "plain", provider: "openrouter", inference: &inference,
+        base: "http://127.0.0.1:1234/v1", offline: false, keyless: false };
+    for line in ["/select openrouter/other-origin", "/select openrouter/other-api", "/select plain",
+        "/select openrouter/gro", "/tier scale", "/effort low extra", "/model", "/reload"] {
+        assert!(active.plan(&catalog(), &user, line).is_err());
+    }
+    for wrong in [Active { provider: "different", ..active }, Active { base: "https://other.example/v1", ..active },
+        Active { provider: "custom", offline: true, ..active }] {
+        assert!(wrong.plan(&catalog(), &user, "/model next").is_err());
+    }
+}
+
+#[test]
+fn toggles_use_the_displayed_value_and_rebinding_preserves_the_editor() {
+    use codedive_tui::keys::Action as Key;
+    let doc = Document::parse(r#"{"emojiShortcodes":false,"quietStartup":true}"#).unwrap();
+    let mut panel = Panel::new(Action::Settings, &catalog(), doc);
+    panel.key(Key::Char('4'));
+    assert!(panel.draw().1.contains("Emoji shortcodes  false"));
+    panel.key(Key::Char('1'));
+    panel.key(Key::Char('q'));
+    assert!(matches!(panel.key(Key::Enter), Effect::Toggle("quietStartup", value) if value == "false"));
+    assert!(matches!(panel.key(Key::Stop), Effect::Draw));
+    assert!(matches!(panel.key(Key::Stop), Effect::Close));
+    assert!(matches!(instruction("/thinking low"), Some(Effect::Send(s)) if s == "/effort low"));
+    let mut keys = Controls::default();
+    assert!(matches!(keys.control(12), Control::Select));
+    assert!(matches!(keys.control(3), Control::Consumed));
+    assert!(matches!(keys.control(3), Control::Exit));
+    keys.keys.replace(r#"{"app.exit":["ctrl+e"]}"#).unwrap();
+    assert!(matches!(keys.control(4), Control::Consumed));
+    assert!(matches!(keys.control(5), Control::Exit));
+    assert!(matches!(keys.control(1), Control::Pass));
+}

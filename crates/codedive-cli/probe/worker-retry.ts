@@ -106,25 +106,35 @@ async function bounded<T>(promise: Promise<T>, label: string, ms = 5000): Promis
 }
 
 const encoder = new TextEncoder();
-function data(text: string, finish_reason: string | null = null) {
-  return "data: " + JSON.stringify({ id: "worker-retry", model, choices: [{ index: 0,
+function data(text: string, finish_reason: string | null = null, selected = model) {
+  return "data: " + JSON.stringify({ id: "worker-retry", model: selected, choices: [{ index: 0,
     delta: { content: text }, finish_reason }] }) + "\n\n";
 }
-const done = (text: string) => data(text, "stop") + "data: [DONE]\n\n";
+const done = (text: string, selected = model) => data(text, "stop", selected) + "data: [DONE]\n\n";
 const sse = (body: string | ReadableStream<Uint8Array>) => new Response(body, { headers: { "content-type": "text/event-stream" } });
 type Child = ReturnType<typeof Bun.spawn>;
 const alive = (child: Child) => child.exitCode === null && !child.signalCode;
 
-async function scenario(withhold: boolean) {
-  const base = join(root, withhold ? "missing" : "retry"), state = join(base, "agent"), cwd = join(base, "project");
-  const moved = join(base, "temporarily-away"), home = join(base, "home"), socket = join(state, "door.sock");
-  for (const dir of [base, state, cwd, home]) mkdirSync(dir, { mode: 0o700 });
-  const env = { HOME: home, CODEDIVE_HOME: state, TMPDIR: base, XDG_RUNTIME_DIR: base,
+const pins = {
+  none: [], model: ["--model", "before"], thinking: ["--thinking", "low"],
+  both: ["--model", "before", "--thinking", "low"],
+};
+type Mode = "retry" | "missing" | "unchanged" | "effort" | "model" | "both";
+async function scenario(source: "local" | "named" | "fallback", startup: keyof typeof pins, mode: Mode = "retry") {
+  const withhold = mode === "missing", switching = mode !== "retry" && !withhold;
+  const conflict = switching && startup === "none", freshPrompt = "fresh draft";
+  const base = join(root, [source, startup, mode].join("-")), cwd = join(base, "project");
+  const moved = join(base, "temporarily-away"), home = join(base, "home");
+  const state = source === "fallback" ? join(home, ".codedive") : join(base, "agent");
+  const profile = source === "fallback" ? join(home, ".prime/agent") : state, socket = join(state, "door.sock");
+  for (const dir of [home, state, cwd, profile]) mkdirSync(dir, { mode: 0o700, recursive: true });
+  const env: Record<string, string> = { HOME: home, TMPDIR: base, XDG_RUNTIME_DIR: base,
     PI_OFFLINE: "1", PATH: "/usr/bin:/bin", LC_ALL: "C", TERM: "xterm-256color" };
+  if (source !== "fallback") env.CODEDIVE_HOME = state;
   const cmd = (...args: string[]) => [binary, "--socket", socket, ...args];
-  const expected = withhold ? [ask, queued, ask] : [ask, queued, ask, next];
+  const expected = switching ? (conflict ? [] : [freshPrompt]) : withhold ? [ask, queued, ask] : [ask, queued, ask, next];
   const posts: string[] = [], faults: unknown[] = [], known: Identity[] = [];
-  let allowed = 1, attempts = 0, closing = false, hiddenAt = 0, missingMs = 0;
+  let allowed = switching ? 0 : 1, attempts = 0, closing = false, hiddenAt = 0, missingMs = 0;
   let server: ReturnType<typeof Bun.serve> | undefined, terminal: Bun.Terminal | undefined;
   let door: Child | undefined, ui: Child | undefined, manager: Identity | undefined;
   let cut: Identity | undefined, queueStream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -160,11 +170,12 @@ async function scenario(withhold: boolean) {
     screen.input();
     terminal.write(value);
   }
-  async function roster() {
+  async function roster(previous?: string) {
     const value = await exchange(socket, { op: "list", cwd });
     if (!value) return;
-    assert(door && value.pid === door.pid && Array.isArray(value.sessions) && value.sessions.length <= 1, "wrong manager or extra worker");
-    const room = value.sessions[0];
+    assert(door && value.pid === door.pid && Array.isArray(value.sessions) &&
+      value.sessions.length <= (previous ? 2 : 1), "wrong manager or extra worker");
+    const room = value.sessions.find((entry: { activeSessionId: string }) => entry.activeSessionId !== previous);
     if (!room) return;
     assert(typeof room.activeSessionId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(room.activeSessionId) &&
       typeof room.socket === "string" && isAbsolute(room.socket) && Number.isSafeInteger(room.pid) &&
@@ -192,8 +203,18 @@ async function scenario(withhold: boolean) {
             new URL(request.url).pathname === "/v1/chat/completions" && !request.headers.has("authorization") &&
             !request.headers.has("proxy-authorization"), "unexpected, early, or duplicate provider request");
           const body = await request.json(), user = body.messages.at(-1);
+          if (switching) {
+            assert.equal(body.model, "before");
+            assert.equal(body.reasoning_effort, "low");
+            assert.equal(body.stream, true);
+            assert.deepEqual(body.messages.filter((m: { role: string }) => m.role !== "system"),
+              [{ role: "user", content: freshPrompt }]);
+            posts.push(user.content);
+            return sse(done(nextAnswer, "before"));
+          }
           assert(body.model === model && body.stream === true && user.role === "user" && user.content === expected[index] &&
             !JSON.stringify(body).includes(draft), `wrong prompt or leaked draft at POST ${index + 1}`);
+          if (!withhold) assert.equal(body.reasoning_effort, "high", "worker lost the accepted effort");
           if (index === 1) {
             assert(cut && !hiddenAt, "queue ran before crash recovery");
             const old = proc(cut.pid);
@@ -211,13 +232,20 @@ async function scenario(withhold: boolean) {
         } catch (error) { faults.push(error); return new Response(null, { status: 400 }); }
       },
     });
-    writeFileSync(join(state, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: model }), { mode: 0o600 });
-    writeFileSync(join(state, "models.json"), JSON.stringify({ providers: { fixture: {
+    const settings = join(profile, "settings.json");
+    const defaults = withhold ? { defaultModel: model } : { defaultModel: "before", defaultThinkingLevel: "low" };
+    writeFileSync(settings, JSON.stringify({ defaultProvider: "fixture", ...defaults }), { mode: 0o600 });
+    writeFileSync(join(profile, "models.json"), JSON.stringify({ providers: { fixture: {
       baseUrl: `http://127.0.0.1:${server.port}/v1`, api: "openai-completions",
-      models: [{ id: model, name: model, contextWindow: 20000, maxTokens: 1000 }],
+      models: ["before", model].map(id => ({ id, reasoning: true, contextWindow: 20000, maxTokens: 1000 })),
     } } }), { mode: 0o600 });
-    const local = ["--local", String(server.port), "--model", model];
-    door = Bun.spawn(cmd("serve", state, ...local), { cwd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const route = source === "local" ? ["--local", String(server.port)] :
+      source === "named" ? ["--provider", "fixture"] : ["--offline"];
+    const initial = withhold ? ["--model", model] : pins[startup];
+    // Retain the unpinned manager with a pinned display. In every other
+    // case serve gets exactly the options it would inherit on UI launch.
+    const display = startup === "none" ? pins.both : initial;
+    door = Bun.spawn(cmd("serve", state, ...route, ...initial), { cwd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     await wait("private manager socket", () => {
       assert(door && alive(door), "foreground manager exited before binding");
       return lstatSync(socket, { throwIfNoEntry: false })?.isSocket() ? true : undefined;
@@ -231,8 +259,72 @@ async function scenario(withhold: boolean) {
       try { screen.write(bytes, (reply: string) => { term.write(reply); }); }
       catch (error) { faults.push(error); }
     } });
-    ui = Bun.spawn(cmd("ui", state, ...local, "--sync"), { cwd, env, terminal });
+    ui = Bun.spawn(cmd("ui", state, ...route, ...display, "--sync"), { cwd, env, terminal });
     await draw("ready editor", value => line(value, emptyEditor));
+    const original = switching ? await wait("initial room", roster) : undefined;
+    const initialSnapshot = original && await exchange(original.socket);
+    const effortEdit = mode === "retry" || mode === "effort" || mode === "both";
+    const modelEdit = mode === "retry" || mode === "model" || mode === "both";
+    if (effortEdit) {
+      send("/effort high\r");
+      await draw("accepted effort", value => value.includes("Saved preferences for before"));
+    }
+    if (modelEdit) {
+      send("/model next\r");
+      await draw("accepted model", value => value.includes("Saved preferences for " + model));
+    }
+    if (!withhold) {
+      const saved = JSON.parse(readFileSync(settings, "utf8"));
+      assert.deepEqual([saved.defaultModel, saved.defaultThinkingLevel], [modelEdit ? model : "before", effortEdit ? "high" : "low"]);
+      if (source === "fallback") assert(!lstatSync(join(state, "settings.json"), { throwIfNoEntry: false }));
+      assert.equal(attempts, 0);
+    }
+    if (switching) {
+      assert(original && initialSnapshot?.id === original.activeSessionId && initialSnapshot.model === "before");
+      known.push(worker(original.pid, manager, cwd));
+      const edited = await exchange(original.socket);
+      const hash = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+      assert.equal(edited.model, modelEdit ? model : "before");
+      assert.deepEqual(edited.route, { ...initialSnapshot.route, model: hash(edited.model), thinking: hash(effortEdit ? "high" : "low") });
+      const at = mark;
+      send(conflict ? "/new -- " + freshPrompt + "\r" : "/new\r");
+      const room = await wait("second live room", () => roster(original.activeSessionId));
+      assert.notEqual(room.pid, original.pid);
+      assert.notEqual(basename(room.socket), basename(original.socket));
+      known.push(worker(room.pid, manager, cwd));
+      const fresh = await exchange(room.socket);
+      assert.equal(fresh.id, room.activeSessionId);
+      assert.equal(fresh.model, conflict ? model : "before");
+      assert.deepEqual(fresh.route, conflict ? edited.route : initialSnapshot.route);
+      assert.equal(attempts, 0);
+      if (conflict) {
+        // An unpinned manager picked up the saved defaults. The terminal's
+        // original requirements must still block even an inline prompt.
+        await draw("real conflict", value => value.includes("settings conflict") && line(value, "offline> " + freshPrompt));
+        send("\x01\x0b");
+        await draw("cleared blocked prompt", value => line(value, "offline>"));
+      } else {
+        // With no edits, /new can leave the entire ready screen unchanged.
+        await draw("new chat ready", value => (mode === "unchanged" || mark > at) && line(value, emptyEditor) &&
+          !value.includes("starting a new session") && !value.includes("Saved preferences"));
+        const beforeTyping = mark;
+        send(freshPrompt);
+        await draw("same display ready after /new", value => mark > beforeTyping && line(value, "ready> " + freshPrompt));
+        allowed = 1;
+        send("\r");
+        await draw("first answer on the original route", value => idle(value) && once(value, nextAnswer) && line(value, emptyEditor));
+      }
+      const prior = await exchange(original.socket);
+      assert.deepEqual(prior.route, edited.route);
+      assert.equal(prior.turn, 0);
+      assert.equal((await exchange(room.socket)).turn, expected.length);
+      send("\x04");
+      assert.equal(await bounded(ui.exited, "same display detach"), 0);
+      assert(!ui.signalCode);
+      assert.deepEqual(posts, expected);
+      assert.equal(attempts, expected.length);
+      return { source, startup, mode, posts: posts.length, conflict };
+    }
     send(ask + "\r");
     await draw("streaming prefix", value => active(value) && once(value, partial));
     send(queued + "\x1b\r");
@@ -246,6 +338,13 @@ async function scenario(withhold: boolean) {
     const dir = join(state, "sessions"), [file, ...extraFiles] = readdirSync(dir).filter(name => name.endsWith(".jsonl"));
     assert(file && extraFiles.length === 0);
     const journal = join(dir, file), originalBytes = readFileSync(journal), originalInode = image(journal);
+    assert(!originalBytes.toString().split("\n").some(row => row && JSON.parse(row).message?.role === "assistant"));
+    const acknowledged = await exchange(before.socket);
+    assert.equal(acknowledged.model, model);
+    if (source === "named" && startup === "both") {
+      // Simulate another chat changing both user defaults after our ack.
+      writeFileSync(settings, JSON.stringify({ defaultProvider: "fixture", ...defaults }));
+    }
     if (withhold) { renameSync(cwd, moved); hiddenAt = performance.now(); }
     const beforeCut = mark;
     killWorker(old, manager, withhold ? moved : cwd);
@@ -281,6 +380,7 @@ async function scenario(withhold: boolean) {
     await wait("Ctrl+R hint after interruption", () => hintAt > beforeCut ? true : undefined);
     const snapshot = await exchange(replacement.socket);
     assert(snapshot?.id === before.activeSessionId && typeof snapshot.interrupted === "string");
+    assert.deepEqual(snapshot.route, acknowledged.route);
     const retry = { type: "retry", id: snapshot.interrupted };
     allowed = 3;
     if (withhold) {
@@ -309,7 +409,15 @@ async function scenario(withhold: boolean) {
     send("\x04");
     assert.equal(await bounded(ui.exited, "display detach"), 0);
     assert(!ui.signalCode);
-    return { posts: posts.length, missingMs: Math.round(missingMs) };
+    if (startup === "both") {
+      const other = await exchange(socket, { op: "open", cwd });
+      assert(other?.activeSessionId && other.activeSessionId !== before.activeSessionId);
+      known.push(worker(other.pid, manager, cwd));
+      const fresh = await exchange(other.socket);
+      assert.equal(fresh.model, "before");
+      assert.notEqual(fresh.route.thinking, snapshot.route.thinking);
+    }
+    return { source, startup, posts: posts.length, missingMs: Math.round(missingMs) };
   } catch (error) { failure = error; throw error; }
   finally {
     closing = true;
@@ -334,8 +442,28 @@ async function scenario(withhold: boolean) {
 try {
   copyFileSync(realpathSync(candidate), binary, constants.COPYFILE_EXCL);
   chmodSync(binary, 0o700);
-  const retry = await scenario(false), missing = await scenario(true);
-  assert(retry.posts === 4 && missing.posts === 3);
+  const digest = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
+  const binarySha256 = digest(binary);
+  assert.equal(binarySha256, digest(candidate));
+  const matrix = [];
+  for (const source of ["local", "named", "fallback"] as const) {
+    for (const startup of ["none", "model", "thinking", "both"] as const) {
+      matrix.push(await scenario(source, startup));
+    }
+  }
+  const missing = await scenario("local", "model", "missing");
+  assert(matrix.every(row => row.posts === 4) && missing.posts === 3);
+  const runs = matrix.length + 1, recoveryPosts = matrix.reduce((n, row) => n + row.posts, missing.posts);
+  const fresh = [];
+  for (const source of ["local", "named", "fallback"] as const) {
+    for (const edit of ["unchanged", "effort", "model", "both"] as const) {
+      fresh.push(await scenario(source, "both", edit));
+    }
+  }
+  const refused = await scenario("named", "none", "both");
+  assert(fresh.every(row => row.posts === 1) && refused.posts === 0);
+  const providerPosts = recoveryPosts + fresh.length;
   rmSync(root, { recursive: true, force: true });
-  console.log(JSON.stringify({ providerPosts: 7, explicitRetries: 2, racingClients: 2, staleRefusals: 2, automaticQueuedRuns: 2, missingProjectMs: missing.missingMs }));
+  console.log(JSON.stringify({ binarySha256, matrix, fresh, refused, recoveryPosts, providerPosts, updatedPinsRecovered: true,
+    explicitRetries: runs, racingClients: 2, staleRefusals: runs, automaticQueuedRuns: runs, missingProjectMs: missing.missingMs }));
 } finally { libc.close(); }
