@@ -1016,6 +1016,16 @@ const failures = [
 
 // Reuse a complete series for the single-trial fault checks below.
 let control: Awaited<ReturnType<typeof runBenchmark>> | undefined;
+const mockDelayUs = 4000;
+const equalTime = { numerator: mockDelayUs, denominator: mockDelayUs };
+const frozenProtocol = {
+  measurements_admitted: true,
+  acceptance: {
+    target_status: "frozen",
+    target_ratio: { numerator: 5, denominator: 4 },
+    scenario_floors: Object.fromEntries(scenarios.map(id => [id, equalTime])),
+  },
+};
 for (const fast of [true, false]) {
   test("33 paired blocks, " + (fast ? "faster" : "slower") + " mock Codedive", async () => {
     let observations;
@@ -1026,12 +1036,21 @@ for (const fast of [true, false]) {
       expect(await child.exited).toBe(0);
       observations = await Bun.file(output).json();
     } else {
-      observations = await runBenchmark(config(client(0), client(4000)));
+      observations = await runBenchmark(config(client(0), client(mockDelayUs)));
     }
     const result = scoreObservations(observations);
     if (result.status !== "scored") throw new Error(result.reason);
     console.log("Mock paired ratio", result.point_estimate.toFixed(2), result.scenarios.map(s => s.paired_ratio_p50.toFixed(2)));
-    expect(result.meets_point_target).toBe(fast);
+    expect(result.meets_frozen_target).toBeNull();
+    expect(result.meets_point_target).toBe(result.meets_reference_v1);
+    expect(scoreObservations(observations, frozenProtocol)).toMatchObject({
+      status: "scored", target_status: "frozen", meets_frozen_target: null,
+    });
+    const manifest = { ...observations.manifest, protocol_parity_passed: true };
+    expect(scoreObservations({ ...observations, manifest }, frozenProtocol)).toMatchObject({
+      protocol_parity_passed: true, renderer_rss_spread_bytes: null, meets_frozen_target: null,
+    });
+    expect(result.point_estimate > 1).toBe(fast);
     expect(result.measured_blocks).toBe(30);
     expect(result.warmup_blocks).toBe(3);
     expect(observations.manifest.deadline_ns).toBe(120_000_000_000);

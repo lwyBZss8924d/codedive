@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import publicContract from "../../workspace/harness-config/goal-contract.json";
+import milestones from "../../workspace/harness-config/milestones.json";
 import { validateGoalContract } from "./goal";
 
 const cli = fileURLToPath(new URL("./goal.ts", import.meta.url));
@@ -16,8 +17,9 @@ test("validates the public GoalContract and permits order-independent additions"
     })).toEqual([]);
 });
 
-test("requires each of the ten acceptance gates independently", () => {
-    expect(publicContract.required_gates).toHaveLength(10);
+test("requires each acceptance gate independently", () => {
+    expect(publicContract.required_gates).toContain("speed-target-frozen-and-met");
+    expect(publicContract.required_gates).toContain("swarm-score-ge-1.30-no-quality-loss");
     for (const missing of publicContract.required_gates) {
         const errors = validateGoalContract({
             ...publicContract,
@@ -25,6 +27,38 @@ test("requires each of the ten acceptance gates independently", () => {
         });
         expect(errors).toContain(`required_gates must include "${missing}".`);
     }
+});
+
+test("milestones cover all three pillars and keep hillclimb after acceptance", () => {
+    const gates = milestones.sprints.flatMap(sprint => Object.keys(sprint.gate_cards));
+    expect(gates.sort()).toEqual([...publicContract.required_gates].sort());
+    const client = milestones.sprints.find(sprint => sprint.scope === "codedive-0-1")!;
+    const cards = client.gate_cards;
+    expect(cards["rattle-proof-completeness"]).toContain("C01-RATTLE-PROOF-HARNESS");
+    expect(cards["proof-mutation-refusal"]).toContain("C01-PROOF-MUTATION-GATE");
+    expect(cards["self-hosted-dogfood"]).toContain("C01-DOGFOOD");
+    expect(cards["standalone-rattle-delivery"]).toContain("REVIEW-SEATS");
+    expect(cards["speed-target-frozen-and-met"]).toEqual([
+        "C01-TARGET-PROPOSAL", "C01-METRICS-FREEZE-V5", "C01-BENCH-GATE",
+    ]);
+    expect(cards["pure-rattle-parity"]).toContain("C01-PROTOCOL-PARITY");
+    expect(client.post_acceptance).toContain("C01-HILLCLIMB");
+    expect(Object.values(cards).flat()).not.toContain("C01-HILLCLIMB");
+    const swarm = milestones.sprints.find(sprint => sprint.scope === "codedive-0-2")!;
+    expect(swarm.gate_cards["bitter-lesson-swarm"]).toContain("C02-BITTER-LESSON-SWARM");
+});
+
+test("the public contract retains the ratified minimums and human control of 0.2 changes", () => {
+    const evidence = publicContract.required_evidence.join("\n");
+    for (const rule of [
+        "PF-T1", "PF-T2", "PF-T3", "PF-T4", "upward-only", "non-founder", "K1..K8",
+        ">= 36 proved #[total]", ">= 72 dual-polarity", "67/67", "128 commands", "20 events", "11 errors",
+        "12/12", ">= 5/4", "95% LCB > 1.00x", "floors >= 1/1", "peak tree RSS <= Prime", "< 10 MiB",
+        "1.05 * Prime p95", "0.95 * Prime p05", "air-gapped", "BL-01", "BL-02", "BL-03", "BL-04", "BL-05",
+        "BL-06", "<= 1500 UTF-8 bytes", ">= 1.30x for point and one-sided 95% LCB", "P_ON >= P_Prime",
+    ]) expect(evidence).toContain(rule);
+    expect(publicContract.objective).toContain("10.0x version 1 reference without gating");
+    expect(publicContract.objective).toContain("written direct_human_hitl order");
 });
 
 test("rejects malformed, ambiguous and unrecognized schema fields", () => {

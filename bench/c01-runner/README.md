@@ -1,6 +1,6 @@
 # C01 paired client runner 0.1
 
-Run the [frozen protocol](../c01-scorer/protocol.json) with Bun 1.3.14 and native PTYs. The harness uses only Bun and operating system facilities. Use Linux x86-64 for matched measurements. macOS is useful for development and replay.
+Run the [measurement protocol](../c01-scorer/protocol.json) with Bun 1.3.14 and native PTYs. Register each series before block 1. Freeze the targets in `C01-METRICS-FREEZE-V5` before any scored candidate trial. The harness uses only Bun and operating system facilities. Use Linux x86-64 for matched measurements. macOS is useful for development and replay.
 
 The tests compile a small mock client once in a temporary directory with `cc`. They use CommonCrypto on macOS and OpenSSL development headers and `libcrypto` on Linux. Tests run sequentially, including two full 33-block comparisons with real PTYs and fresh processes. Only these comparisons inject latency. The slower mock Prime waits 160 ms for cold start and 16 ms for warm actions. The slower mock Codedive waits 4 ms. Throughput divides that delay across 25 selections per client.
 
@@ -12,7 +12,7 @@ bun bench/c01-runner/cli.ts --config manifest.json --out observations.json --sco
 bun bench/c01-scorer/cli.ts observations.json
 ```
 
-Use fresh output paths. The runner writes `codedive.c01-observations.v3` before the optional report. Exit 0 means scored, including a miss on the 10× target. Exit 1 means invalid observations. If trial directory allocation or process cleanup fails, the runner saves the completed prefix, the failure and remaining `not_run` rows. Exit 2 indicates an invocation, initial configuration or I/O error. Preserve the input manifest, fixture tree, adapter sources, binaries and outputs together.
+Use fresh output paths. The runner writes `codedive.c01-observations.v3` before the optional report. Exit 0 means scoring completed, even when the target is unfrozen or the score misses it. The 10.0× version 1 reference is informational. Exit 1 means invalid observations. If trial directory allocation or process cleanup fails, the runner saves the completed prefix, the failure and remaining `not_run` rows. Exit 2 indicates an invocation, initial configuration or I/O error. Preserve the input manifest, fixture tree, adapter sources, binaries and outputs together.
 
 ## Exercise the native client
 
@@ -40,6 +40,8 @@ medium corpora, both verified packages and functional parity.
 ## Input
 
 The commands in this example stand for local, instrumented launchers for the two products. Supply your own commands, medium corpus and actual source revision. Leave `functional_parity_passed` false until executable parity has been established separately.
+
+The current runner supplies diagnostic observations. It does not yet collect the [five Pillar 1 receipts and renderer measurements](../c01-scorer/README.md#input). Its cold usage marker and reconnect transcript checks alone cannot establish scripted editor acceptance or zero duplicate provider POSTs. Its reports therefore withhold a frozen pass.
 
 ```json
 {
@@ -132,7 +134,7 @@ Resource figures include setup. Linux uses process statistics and macOS uses lib
 
 Keep workers within the trial's process groups and private working directories. On success and failure the runner scans for detached workers in the trial directory, stops the process tree and rescans before starting another trial. The cleanup loop has a five-second deadline. A cleanup failure stops the series.
 
-The manifest records hashes of the command executables, harness and fixtures. With a launcher, retain the underlying product hashes separately. The pinned Prime release digest, source identities, allocation and parity are operator declarations. A score cannot establish their provenance or independent acceptance. The offline tests exercise both directions of the threshold and failure handling. Their timings describe mock clients only.
+The manifest records hashes of the command executables, harness and fixtures. With a launcher, retain the underlying product hashes separately. The pinned Prime release digest, source identities, allocation and parity are operator declarations. A score cannot establish their provenance or independent acceptance. The offline tests exercise both sides of the version 1 reference and failure handling. Their timings describe mock clients only.
 
 ## Test data license
 
