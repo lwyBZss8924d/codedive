@@ -2,6 +2,7 @@
 //! screen connects directly to its session, so manager loss cannot end a turn.
 
 use crate::{catalog, commands, config, door, registry, roster, viewport::{Lane, Queue, Queued, View}};
+use codedive_cli_subcommands::{Browser, Effect};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::{guard, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
@@ -377,15 +378,16 @@ struct Preview {
 }
 
 struct Selection {
-    row: roster::Row,
+    item: std::sync::Arc<codedive_session::Listing>,
+    pid: Option<i32>,
     key: String,
     lane: Option<Lane>,
 }
 
 impl Selection {
     fn request(&self) -> io::Result<String> {
-        let saved = &self.row.item.saved;
-        let pid = self.row.pid.map_or_else(String::new, |n| format!(",\"pid\":{}", n));
+        let saved = &self.item.saved;
+        let pid = self.pid.map_or_else(String::new, |n| format!(",\"pid\":{}", n));
         let path = saved.path.to_str().ok_or_else(bad)?;
         Ok(format!("S{{\"path\":{},\"cwd\":{},\"key\":{}{}}}\n",
                    quote(path), quote(saved.project()), quote(&self.key), pid))
@@ -446,6 +448,7 @@ struct Ui {
     pending: Option<Pending>,
     switching: Option<commands::New>,
     picker: roster::Picker,
+    browser: Browser,
     reading: Option<Preview>,
     selecting: Option<Selection>,
     parked: std::collections::BTreeMap<String, Editor>,
@@ -472,7 +475,7 @@ impl Ui {
         Self {
             root, report, route: None, view: View::default(), saved: None, opening: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
             switching: None, switch_sent: false, clipboard: None,
-            picker: roster::Picker::default(), reading: None, selecting: None,
+            browser: Browser::default(), picker: roster::Picker::default(), reading: None, selecting: None,
             parked: std::collections::BTreeMap::new(), initial_picker: false, current: None, draft_key: None,
             replies: VecDeque::new(), side_active: false, deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
@@ -501,8 +504,8 @@ impl Ui {
         let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
         let socket = string(doc.root(), "socket").ok_or_else(bad)?;
         let channel = Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
-        self.draft_key = codedive_session::Saved::attached(&self.root, &id, channel)
-            .and_then(|item| item.recovery_key()).ok();
+        if self.saved.is_none() { self.saved = codedive_session::Saved::attached(&self.root, &id, channel).ok(); }
+        self.draft_key = self.saved.as_ref().and_then(|item| item.recovery_key().ok());
         self.current = Some((id, doc.root().get("pid").and_then(Value::unsigned).ok_or_else(bad)? as i32));
         Ok(())
     }
@@ -909,7 +912,7 @@ impl Ui {
                 self.clipboard = Some(wire);
                 self.view.notice = String::from("Clipboard request sent to terminal (OSC 52)");
             }
-            "name" => self.view.notice = body,
+            "name" | "factory" => self.view.notice = body,
             "context" => {
                 if let Some(n) = self.view.window { body.push_str(&format!("\nContext window  {} tokens", n)); }
                 self.panel("Context and usage", body);
@@ -921,6 +924,33 @@ impl Ui {
             _ => return Err(bad()),
         }
         Ok(())
+    }
+
+    fn local(&mut self, key: Option<&Action>) -> bool {
+        let effect = self.browser.input(key, self.draft.text(), &self.root, self.saved.as_ref());
+        match effect {
+            Ok(Effect::Pass) => return false,
+            Ok(Effect::Factory(arg)) => self.inspect("factory", &arg, Reply::Info("factory")),
+            Ok(Effect::Panel(body)) => {
+                if key.is_none() { self.acknowledge_draft(); }
+                self.panel("Fork · ↑/↓ choose · Enter edit · Esc cancel", body);
+            }
+            Ok(Effect::Close) => self.view.panel = None,
+            Ok(Effect::Notice(text)) => self.command(commands::Command::Notice(text)),
+            Ok(Effect::Open(item, draft)) => {
+                self.view.panel = None;
+                self.acknowledge_draft();
+                match item.saved.recovery_key() {
+                    Ok(key) => {
+                        self.parked.insert(key.clone(), Editor::with_text(draft));
+                        self.selecting = Some(Selection { key, item, pid: None, lane: None });
+                    }
+                    Err(e) => self.refused(e.to_string()),
+                }
+            }
+            Err(e) => { self.view.panel = None; self.refused(e.to_string()); }
+        }
+        true
     }
 
     fn command(&mut self, command: commands::Command) {
@@ -976,7 +1006,7 @@ impl Ui {
                 self.picker.close();
                 return Ok(());
             }
-            self.selecting = Some(Selection { key: saved.recovery_key()?, row, lane: None });
+            self.selecting = Some(Selection { key: saved.recovery_key()?, item: row.item, pid: Some(pid), lane: None });
             return Ok(());
         }
         row.item.current()?;
@@ -1060,7 +1090,7 @@ impl Ui {
                     return;
                 }
                 let lane = if key == Action::Enter { Lane::Steering } else { Lane::FollowUp };
-                self.selecting = Some(Selection { row: preview.row.clone(),
+                self.selecting = Some(Selection { item: preview.row.item.clone(), pid: preview.row.pid,
                     key: preview.identity.clone().unwrap(), lane: Some(lane) });
                 preview.view.notice = String::from("opening saved session");
             }
@@ -1103,13 +1133,13 @@ impl Ui {
 
     fn selected(&mut self, doc: &Document) -> io::Result<Link> {
         let choice = self.selecting.as_ref().ok_or_else(bad)?;
-        let saved = &choice.row.item.saved;
+        let saved = &choice.item.saved;
         let id = string(doc.root(), "activeSessionId").ok_or_else(bad)?;
         let socket = string(doc.root(), "socket").ok_or_else(bad)?;
         let pid = doc.root().get("pid").and_then(Value::unsigned).ok_or_else(bad)? as i32;
         if saved.id != id || saved.socket_name()?.as_str() !=
            Path::new(&socket).file_name().and_then(|s| s.to_str()).ok_or_else(bad)? ||
-           choice.row.pid.is_some_and(|expected| expected != pid) { return Err(bad()); }
+           choice.pid.is_some_and(|expected| expected != pid) { return Err(bad()); }
         let confirmed = codedive_session::Saved::attached(&self.root, &id, &saved.socket_name()?)?;
         if confirmed.recovery_key()? != choice.key { return Err(bad()); }
         if choice.lane.is_some() && !self.reading.as_ref().is_some_and(|preview|
@@ -1194,7 +1224,7 @@ impl Ui {
                         "\"command\":{},\"excludeFromContext\":{}}}"), quote(command), exclude));
                 }
             } else if let Some(command) = commands::parse(self.draft.text()) {
-                self.command(command);
+                if !self.local(None) { self.command(command); }
             } else { self.prompt(lane); }
         }
     }
@@ -1245,6 +1275,7 @@ impl Ui {
                 continue;
             }
             if self.reading.is_some() { self.preview_key(key); continue; }
+            if self.view.panel.is_some() && self.local(Some(&key)) { continue; }
             if let Some((_, panel)) = self.view.panel.as_mut() {
                 match key {
                     Action::PageUp | Action::Up => { panel.page(true); continue; }

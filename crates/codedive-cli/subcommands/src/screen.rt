@@ -1,0 +1,91 @@
+#![dialect(Rust)]
+
+use super::{Local, local, transcript};
+use codedive_fork::Tree;
+use codedive_session::{Listing, Saved, Shelf};
+use codedive_tui::keys::Action;
+use std::io::{self, Error};
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Default)]
+pub struct Browser {
+    fork: Option<(Tree, usize)>,
+}
+
+pub enum Effect {
+    Pass,
+    Notice(String),
+    Panel(String),
+    Close,
+    Factory(String),
+    Open(Arc<Listing>, String),
+}
+
+impl Browser {
+    /// A fork holds the exact snapshot used to display the choices. Publication
+    /// rechecks the source before linking a new journal into the session store.
+    pub fn input(&mut self, key: Option<&Action>, draft: &str, root: &Path, saved: Option<&Saved>) -> io::Result<Effect> {
+        let open = |tree: Tree, draft: String| {
+            let (items, _) = Shelf::default().scan(root)?;
+            let item = items.into_iter().find(|item| item.saved.path == tree.path())
+                .ok_or_else(|| Error::other("cannot open the new session"))?;
+            item.current()?;
+            Ok(Effect::Open(item, draft))
+        };
+        if let Some((tree, index)) = self.fork.take() {
+            let count = tree.prompts().count();
+            let next = match key.ok_or_else(|| Error::other("choose a prompt"))? {
+                Action::Stop | Action::Interrupt => return Ok(Effect::Close),
+                Action::Enter => {
+                    let (branch, text) = tree.fork(index + 1)?;
+                    return open(branch, text);
+                }
+                Action::Down => (index + 1).min(count - 1),
+                Action::Up => index.saturating_sub(1),
+                _ => index,
+            };
+            self.fork = Some((tree, next));
+        } else {
+            if key.is_some() { return Ok(Effect::Pass); }
+            let (head, arg) = draft.trim().split_once(char::is_whitespace)
+                .map_or((draft.trim(), ""), |(h, rest)| (h, rest.trim()));
+            let current = || saved.ok_or_else(|| Error::other("open a session first"));
+            match local(head, arg) {
+                Local::Factory => return Ok(Effect::Factory(arg.into())),
+                Local::Fork => {
+                    if !arg.is_empty() { return Err(Error::other("/fork takes no arguments")); }
+                    let tree = Tree::resume(&current()?.path)?;
+                    if tree.prompts().next().is_none() { return Err(Error::other("no prompts to fork")); }
+                    self.fork = Some((tree, 0));
+                }
+                Local::Import => {
+                    if arg.is_empty() { return Err(Error::other("expected /import FILE")); }
+                    let dir = root.join("sessions");
+                    codedive_session::private_dir(&dir)?;
+                    return open(Tree::shell_fork(Path::new(arg), &dir)?, String::new());
+                }
+                Local::Export => {
+                    let path = &current()?.path;
+                    let tree = Tree::resume(path)?;
+                    let mut data = String::new();
+                    for row in std::iter::once(tree.header()).chain(tree.entries().map(|p| p.0)) {
+                        row.write(&mut data);
+                        data.push('\n');
+                    }
+                    let dest = transcript::export(path, data.as_bytes(), (!arg.is_empty()).then_some(arg))?;
+                    return Ok(Effect::Notice(format!("Exported {}", dest.display())));
+                }
+                _ => return Ok(Effect::Pass),
+            }
+        }
+        let (tree, index) = self.fork.as_ref().unwrap();
+        let start = index.saturating_sub(4);
+        let lines = tree.prompts().enumerate().skip(start).take(9).map(|(i, row)| {
+            let text = row.message().and_then(|m| m.text()).unwrap_or_default();
+            let safe: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(96).collect();
+            format!("{} {}", if i == *index { "›" } else { " " }, safe)
+        }).collect::<Vec<_>>();
+        Ok(Effect::Panel(lines.join("\n")))
+    }
+}

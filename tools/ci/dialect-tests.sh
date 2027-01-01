@@ -9,6 +9,26 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
+# Compile the executable part of the subcommand graph. Bazel checks the contracts.
+command_library() {
+    local name=$1 dir=crates/codedive-$2 root=$3 file dep
+    shift 3
+    mkdir -p "$scratch/$name"
+    while IFS= read -r -d '' file; do
+        file=${file#"$dir/src/"}
+        mkdir -p "$scratch/$name/$(dirname "$file")"
+        sed -E '/^#!\[(dialect|targets)\(/d; /^#!?\[total\]$/d; /^ *(requires|ensures|decreases|spec) .*\}$/d' \
+            "$dir/src/$file" > "$scratch/$name/${file%.rt}.rs"
+    done < <(find "$dir/src" -name '*.rt' -type f -print0)
+    local flags=(--edition 2024 --crate-name "$name" -D warnings -L "dependency=$scratch" "$scratch/$name/$root.rs")
+    for dep in "$@"; do flags+=(--extern "$dep=$scratch/lib$dep.rlib"); done
+    rustc "+$toolchain" "${flags[@]}" --crate-type lib -o "$scratch/lib$name.rlib"
+    if [[ $name == codedive_cli_subcommands ]]; then
+        rustc "+$toolchain" "${flags[@]}" --test -o "$scratch/test-$name"
+        "$scratch/test-$name" --nocapture
+    fi
+}
+
 for unit in json subagents jobs message session compact edit tui files http tls \
             anthropic responses google-mistral bedrock providers cli; do
     src=crates/codedive-$unit/src
@@ -78,7 +98,30 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         done
     fi
     if [[ $unit == cli ]]; then
-        args+=(--extern "codedive_compact=$scratch/libcodedive_compact.rlib"
+        for unit_name in rpc acp factory factory-runner fork update; do
+            command_library "${unit_name//-/_}_policy" "$unit_name" policy
+        done
+        command_library log_policy logs policy
+        command_library package_policy packages policy
+        command_library codedive_images_policy images/policy lib
+        command_library rpc_wire rpc wire codedive_json codedive_message
+        command_library codedive_rpc rpc lib rpc_policy rpc_wire codedive_json codedive_message
+        command_library codedive_acp acp lib acp_policy codedive_json
+        command_library codedive_a2a a2a lib codedive_json
+        command_library codedive_export export lib codedive_json codedive_message
+        command_library codedive_factory factory lib factory_policy codedive_json
+        command_library codedive_factory_runner factory-runner lib factory_runner_policy codedive_json
+        command_library codedive_factory_page factory-page lib codedive_tui
+        command_library codedive_fork fork lib fork_policy codedive_json codedive_message codedive_session
+        command_library codedive_images images lib codedive_images_policy codedive_json codedive_message
+        command_library codedive_logs logs lib log_policy codedive_json
+        command_library codedive_packages packages lib package_policy codedive_json
+        command_library codedive_update update lib update_policy
+        command_library codedive_cli_subcommands cli/subcommands lib codedive_a2a codedive_acp codedive_export \
+            codedive_factory codedive_factory_page codedive_factory_runner codedive_fork codedive_images codedive_json \
+            codedive_logs codedive_message codedive_packages codedive_rpc codedive_session codedive_tui codedive_update
+        args+=(--extern "codedive_cli_subcommands=$scratch/libcodedive_cli_subcommands.rlib"
+               --extern "codedive_compact=$scratch/libcodedive_compact.rlib"
                --extern "codedive_edit=$scratch/libcodedive_edit.rlib"
                --extern "codedive_files=$scratch/libcodedive_files.rlib"
                --extern "codedive_http=$scratch/libcodedive_http.rlib"
