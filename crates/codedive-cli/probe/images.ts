@@ -171,8 +171,18 @@ try {
       { id: "fake-2", supportsImages: true }],
   };
   configure(cross, profiles);
-  const other = single(await run(cross, withPng, ["--no-session", "--api-key", "fixture-source"]),
-    "vision-only", imageReply);
+  // A fresh fallback re-resolves the destination. Preserve the input flags
+  // until the destination composes the system message, including their order.
+  const rules = join(project, "AGENTS.md");
+  writeFileSync(rules, "ignored image rule", { flag: "wx", mode: 0o600 });
+  const other = single(await run(cross, withPng, ["--no-session", "--api-key", "fixture-source",
+    "-nc", "--system-prompt", "inspect pixels", "--append-system-prompt", "first addition",
+    "--append-system-prompt", "second addition"]), "vision-only", imageReply);
+  unlinkSync(rules);
+  const system = other.messages[0];
+  assert(system?.role === "system" && typeof system.content === "string");
+  assert(system.content.startsWith("inspect pixels") && !system.content.includes("ignored image rule"));
+  assert(system.content.endsWith("first addition\n\nsecond addition"));
   assert.deepEqual(urls(other), [pngUrl]);
   assert(!JSON.stringify(other).includes("fixture-source"));
   // A model may change the destination inside one provider profile. Never
@@ -191,6 +201,32 @@ try {
   assert.equal(reflected.requests.length, 0);
   assert.match(reflected.stderr, /configured credential/);
   assert(!reflected.stderr.includes("fixture-source"));
+
+  // Expansion can drop unused arguments while a saved turn keeps the
+  // original user command. Check both identities before opening a journal.
+  const typed = settings("typed-image", false, "second/vision-only");
+  configure(typed, profiles);
+  mkdirSync(join(typed, "prompts"), { mode: 0o700 });
+  writeFileSync(join(typed, "prompts", "view.md"), "Inspect $1", { mode: 0o600 });
+  const route = ["--api-key", "fixture-source"];
+  const typedFiles = () => readdirSync(typed).includes("sessions")
+    ? readdirSync(join(typed, "sessions")).filter(file => file.endsWith(".jsonl")) : [];
+  for (const marker of ["fixture-source", "fixture-destination"]) {
+    const denied = await run(typed, ["/view", "pixels", marker, "@shot.png"], route);
+    assert.deepEqual([denied.requests.length, typedFiles().length], [0, 0], "rejected template must not send or save");
+    assert.notEqual(denied.code, 0);
+    assert.match(denied.stderr, /configured credential/);
+    assert(!denied.stderr.includes(marker) && !denied.stdout.includes(marker));
+  }
+  const safe = single(await run(typed, ["/view", "pixels", "unused", "@shot.png"], route),
+    "vision-only", imageReply);
+  assert.deepEqual(urls(safe), [pngUrl]);
+  assert(JSON.stringify(safe.messages.at(-1)).includes("Inspect pixels"));
+  assert(!JSON.stringify(safe).includes("unused"));
+  assert.equal(typedFiles().length, 1);
+  const retained = readFileSync(join(typed, "sessions", typedFiles()[0]!), "utf8");
+  assert(retained.includes("/view pixels unused") && !retained.includes("fixture-source")
+    && !retained.includes("fixture-destination"));
 
   const ambiguous = settings("ambiguous", false, "fake-2");
   configure(ambiguous, profiles);
@@ -308,8 +344,8 @@ try {
     assert.match(attempt.stderr, /configured credential/);
     assert(!attempt.stderr.includes("fixture-source"));
   }
-  assert.equal(posts.length, 14);
-  report = { posts: posts.length, direct: "fake-1", fallback: "fake-2", textFollowup: "fake-1",
+  assert.equal(posts.length, 15);
+  report = { posts: posts.length, typedRejections: 2, direct: "fake-1", fallback: "fake-2", textFollowup: "fake-1",
     matchedPng: true, refusalsWithoutPosts: 18, directPolicies: 4, legacyFallback: true, conflictingMetadataRejected: true, historicalImageRetained: true, restored: true,
     crossProvider: true, modelOverride: true, projectAndUserBlocks: true };
 } finally {

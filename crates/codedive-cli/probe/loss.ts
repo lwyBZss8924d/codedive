@@ -246,6 +246,12 @@ async function scenario(fault: "owner" | "worker") {
       worker.group !== session.identity.group && image("/proc/" + worker.pid + "/exe") === binaryImage);
     const workerArgs = argv(worker);
     assert(workerArgs[1] === "__persistent" && workerArgs[4] === initial.handle);
+    const defaults = ["NO_COLOR=1", "CLICOLOR=0", "FORCE_COLOR=0", "GIT_TERMINAL_PROMPT=0",
+      "GIT_TERMINAL_PROMPTS=0", "GIT_ASKPASS=false", "SSH_ASKPASS_REQUIRE=never", "EDITOR=true",
+      "VISUAL=true", "GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=true", "PAGER=cat", "GIT_PAGER=cat",
+      "DEBIAN_FRONTEND=noninteractive"];
+    const vars = readFileSync("/proc/" + worker.pid + "/environ", "utf8").split("\0");
+    for (const pair of defaults) assert(vars.includes(pair), "persistent worker lost " + pair);
     const monitor = proc(leader.parent);
     assert(monitor && monitor.parent === worker.pid && image("/proc/" + monitor.pid + "/exe") === binaryImage &&
       argv(monitor)[1] === "--codedive-process-monitor" &&

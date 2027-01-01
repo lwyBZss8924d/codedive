@@ -1,0 +1,236 @@
+use crate::argv::*;
+
+fn words(tail: &[&str]) -> Vec<String> {
+    tail.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn main_dispatch_matches_ordered_slice_patterns() {
+    let names = ["", "__persistent", "__screen", "run", "resume", "session", "serve",
+        "worker", "help", "--version", "-v", "-h", "--help", "user"];
+    let values = ["", "serve", "help", "-h", "--help", "--state-dir", "--task", "-v", "value"];
+    assert_eq!(entry(&[]), Entry::Launch);
+    for head in names {
+        for sub in values {
+            let args = words(&[head, sub, "--help"]);
+            for n in 1..=3 {
+                let expected = match (head, sub, n) {
+                    ("__persistent", _, _) => Entry::Persistent,
+                    ("__screen", _, _) => Entry::Screen,
+                    ("run" | "resume", "--state-dir" | "--task", 2 | 3) => Entry::ReplayTask,
+                    ("session", "serve", 2 | 3) => Entry::ServeSession,
+                    ("worker", _, _) => Entry::Worker,
+                    ("-v" | "--version", _, 1) => Entry::Version,
+                    ("--help" | "-h" | "help", _, 1) => Entry::Help,
+                    ("help", _, 2) => Entry::HelpSecond,
+                    (_, "-h" | "--help", 2) => Entry::HelpFirst,
+                    _ => Entry::Launch,
+                };
+                assert_eq!(entry(&args[..n]), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn topics_preserve_aliases_and_reject_option_values() {
+    for name in ["", "help", "print", "-p", "--print", "open", "stop", "shutdown", "serve", "ui"] {
+        assert_eq!(help(name), Topic::General);
+    }
+    for name in ["run", "resume"] { assert_eq!(help(name), Topic::Journal); }
+    for name in ["agents", "list", "sessions"] { assert_eq!(help(name), Topic::Roster); }
+    assert_eq!(help("session"), Topic::Session);
+    assert_eq!(help("attach"), Topic::Attach);
+    for name in ["--help", "--resume", "Session", "ui ", "worker", "attaché"] {
+        assert_eq!(help(name), Topic::Unknown);
+    }
+}
+
+#[test]
+fn socket_and_daemon_consume_only_complete_prefixes() {
+    for mode in ["--mode", "mode"] {
+        for value in ["daemon", "json"] {
+            for flag in ["--socket", "--daemon-socket", "socket"] {
+                let args = words(&[mode, value, flag, "--help", "serve"]);
+                for n in 0..=5 {
+                    assert_eq!(daemon(&args[..n]),
+                        n >= 4 && mode == "--mode" && value == "daemon" && flag == "--daemon-socket");
+                }
+                assert_eq!(socket_prefix(&args[2..]), if flag == "socket" { 0 } else { 2 });
+                assert_eq!(socket_prefix(&args[2..3]), 0);
+            }
+        }
+    }
+    assert_eq!(socket_prefix(&[]), 0);
+}
+
+#[test]
+fn live_list_and_interactive_resume_bypass_roster_printing() {
+    for tty in [false, true] {
+        assert_eq!(roster(&[], tty), None);
+        for op in ["list", "agents", "sessions", "--resume", "resume", "session"] {
+            let known = matches!(op, "list" | "agents" | "sessions" | "--resume");
+            assert_eq!(roster(&words(&[op]), tty), (known && !(tty && op == "--resume")).then_some(false));
+            assert_eq!(roster(&words(&[op, "--json"]), tty), (known && op != "list").then_some(true));
+            assert_eq!(roster(&words(&[op, "x"]), tty), None);
+            assert_eq!(roster(&words(&[op, "--json", "x"]), tty), None);
+        }
+    }
+}
+
+#[test]
+fn attach_and_screen_keep_opaque_identifiers() {
+    assert_eq!(attach_id(&[]), None);
+    for id in ["", "--", "--model", "-h", "-", "-v", "name", "π", "--route"] {
+        let plain = words(&[id]);
+        let escape = words(&["--", id, "--catalog"]);
+        assert_eq!(attach_id(&plain), (!id.starts_with("--") && id != "-h").then_some(0));
+        assert_eq!(attach_id(&escape), Some(1));
+        let linked = words(&["/state", "--linked", id, "--browse", "--sync"]);
+        for n in 0..=5 {
+            assert_eq!(screen_start(&linked[..n]), if n >= 4 { 4 } else { 0 });
+        }
+    }
+    assert_eq!(screen_start(&words(&["root", "id", "--linked", "x"])), 0);
+}
+
+#[test]
+fn implicit_and_explicit_launch_match_option_consumption() {
+    use OptionStep::*;
+    let flags = ["--sync", "--catalog", "--local", "--model", "--provider", "--base-url",
+        "--thinking", "--system-prompt", "--offline", "--resume", "--continue", "-p",
+        "--print", "--no-session", "--", "resume", "value", ""];
+    for tty in [false, true] {
+        for print in [false, true] {
+            assert_eq!(implicit(&[], tty, print), tty && !print);
+            for (index, flag) in flags.iter().enumerate() {
+                assert_eq!(implicit(&words(&[flag, "--model"]), tty, print), tty && !print && index < 11);
+            }
+        }
+    }
+    for (index, flag) in flags.iter().enumerate() {
+        assert_eq!(screen_flag(flag), index < 2);
+        assert_eq!(provider_pair(flag), (3..8).contains(&index));
+        assert_eq!(print_only(flag), (11..14).contains(&index));
+        for selected in [false, true] {
+            for explicit in [false, true] {
+                for next in [None, Some(""), Some("--"), Some("--sync"), Some("-h"), Some("π")] {
+                    let mut args = words(&[flag]);
+                    if let Some(s) = next { args.push(s.to_string()); }
+                    let expected = match *flag {
+                        "--sync" | "--catalog" => ForwardScreen,
+                        "--continue" if !selected => ContinueLast,
+                        "--resume" if !selected => match next {
+                            None => BrowseSaved,
+                            Some("") => InvalidOption,
+                            Some(s) if s.starts_with("--") => BrowseSaved,
+                            _ => ResumeId,
+                        },
+                        "--offline" => Offline,
+                        "--local" | "--model" | "--provider" | "--base-url" | "--thinking" | "--system-prompt" =>
+                            if next.is_some() { Pair } else { InvalidOption },
+                        _ if explicit => InvalidOption,
+                        _ => FallThrough,
+                    };
+                    assert_eq!(option(&args, selected, explicit), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_only_prefixes_and_service_bounds() {
+    for managed in [false, true] {
+        for name in ["--opening-id", "--reopen-bind", "--select-bind", "--managed-by", "--model"] {
+            let args = words(&[name, "--opening-id", "origin"]);
+            for n in 0..=3 {
+                assert_eq!(opening_id(&args[..n], managed), managed && n >= 2 && name == "--opening-id");
+                assert_eq!(managed_by(&args[..n], managed), managed && n == 3 && name == "--managed-by");
+                let expected = match name {
+                    "--reopen-bind" if managed && n >= 2 => Some(true),
+                    "--select-bind" if managed && n >= 2 => Some(false),
+                    _ => None,
+                };
+                assert_eq!(binding(&args[..n], managed), expected);
+            }
+        }
+    }
+    for ms in [0, 1, 10_000, 60_000, 60_001, u64::MAX] {
+        assert_eq!(message_timeout(ms), (1..=60_000).contains(&ms));
+    }
+    for no in [false, true] {
+        for print in [false, true] {
+            for n in [0, 1, usize::MAX] {
+                assert_eq!(serve_options(no, print, n), !(no || print || n > 0));
+            }
+        }
+    }
+}
+
+#[test]
+fn manager_arity_after_json_removal() {
+    use Operand::*;
+    for op in ["open", "stop", "shutdown", "list", "other"] {
+        for state in [false, true] {
+            for first in ["", "x", "--resume", "--force"] {
+                for id in ["", "x", "--force"] {
+                    let values = [first, id, "extra"];
+                    for n in 0..=3 {
+                        let clean = &values[..n];
+                        let expected = match (op, clean) {
+                            ("list" | "open", []) => WithoutId,
+                            ("stop", [s]) if !s.is_empty() => FirstId,
+                            ("open", ["--resume", s]) if !s.is_empty() => SecondId,
+                            ("shutdown", ["--force"]) => WithoutId,
+                            ("shutdown", []) if state => WithoutId,
+                            ("shutdown", _) => NeedsForce,
+                            _ => Usage,
+                        };
+                        assert_eq!(operand(op, clean, state), expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_owned_commands_resolve_optional_state_paths() {
+    use ManagerCommand::*;
+    for op in ["", "serve", "shutdown", "open", "list", "stop", "ui", "attach", "help", "serve "] {
+        assert_eq!(manager_command(op), match op {
+            "serve" => Serve,
+            "shutdown" => ShutdownDoor,
+            "open" | "list" | "stop" => Request,
+            _ => NotManaged,
+        });
+    }
+    assert!(!state_path(&[]));
+    for arg in ["", "-", "--", "--force", "a", "/tmp", "日本", "−suffix"] {
+        assert_eq!(state_path(&words(&[arg, "other"])), !arg.starts_with('-'));
+    }
+}
+
+#[test]
+fn print_input_and_answer_preserve_whitespace_and_warning_priority() {
+    for text in ["", " ", "\n", "0", "Σ"] {
+        for blank in [false, true] {
+            for print in [false, true] {
+                let expected = match (text, blank, print) {
+                    ("", true, false) => PrintInput::ShowUsage,
+                    ("", true, true) => PrintInput::MissingPrompt,
+                    _ => PrintInput::ReadContent,
+                };
+                assert_eq!(print_input(text, blank, print), expected);
+            }
+        }
+        for stop in ["", "length", "length ", "stop", "error"] {
+            assert_eq!(print_answer(text, stop), match (text, stop) {
+                ("", _) => PrintAnswer::NoAnswer,
+                (_, "length") => PrintAnswer::CutShort,
+                _ => PrintAnswer::CompleteAnswer,
+            });
+        }
+    }
+}

@@ -94,7 +94,7 @@ try {
   writeFileSync(join(root, "img.png"), Buffer.from(png, "base64"));
   answer(await run((s, body) => {
     assert.equal(body.messages[0].role, "system");
-    assert.equal(body.messages[0].content, "system");
+    assert(body.messages[0].content.startsWith("system\n\nCurrent date: "));
     assert.equal(body.reasoning_effort, "high");
     const parts = body.messages.at(-1).content;
     assert(parts[0].text.includes("image prompt"));
