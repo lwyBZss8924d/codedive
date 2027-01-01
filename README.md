@@ -43,7 +43,7 @@ printf '%s\n' 'a = 6 * 7' | codedive --offline \
   --base-url http://127.0.0.1:8080/v1 --model example-model
 ```
 
-`--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. An `http://` connection is not encrypted. Keep credentials and private material off untrusted networks. The command sends your input to the server. The server can request visible files in the project directory. Use a trusted server and check the [tool permissions](#tool-permissions) before sharing a project.
+`--offline` allows only loopback connections from the client. `PI_OFFLINE=1` has the meaning it has in Prime Agent: no requests at startup. Codedive makes none. Earlier builds read that variable as `--offline`, so pass the flag if you relied on it. Prompts that such a build left waiting run only with the flag. A server running on loopback can have its own network access. An `http://` connection is not encrypted. Keep credentials and private material off untrusted networks. The command sends your input to the server. The server can request visible files in the project directory. Use a trusted server and check the [tool permissions](#tool-permissions) before sharing a project.
 
 An `https://` server needs a certificate that matches its host name and that this system trusts. `NODE_EXTRA_CA_CERTS` can name a PEM file with a private CA. The first HTTPS request loads OpenSSL 3 (`libssl.so.3`) from the system. TLS 1.2 and 1.3 are accepted and a refused certificate never leads to an unencrypted retry.
 

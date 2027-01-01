@@ -188,6 +188,8 @@ try {
   assert.equal(first.proc.signalCode, "SIGKILL");
   held.resolve();
   await refuse("session", "serve", ...project, "--model", "b", "--resume", first.id);
+  // What an offline session left waiting never runs with fewer limits.
+  await refuse("session", "serve", ...project.slice(1), "--model", "a", "--resume", first.id);
   await refuse("-p", ...project, "--model", "a", "--resume", first.id, "jump the queue");
   const resumed = await serve(first.id);
   const rows = () => readFileSync(journal, "utf8").trimEnd().split("\n").slice(1).map(s => JSON.parse(s));
