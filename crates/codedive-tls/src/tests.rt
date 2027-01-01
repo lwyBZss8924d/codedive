@@ -2,6 +2,7 @@
 
 //! Test-only OpenSSL peer. Keys are generated in memory and never exported.
 use super::*;
+use std::ffi::c_void;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
@@ -180,7 +181,7 @@ fn serve(listener: TcpListener, ctx: Context, version: c_long, alpn: Alpn, named
     socket.set_write_timeout(Some(LIMIT)).unwrap();
     let ssl = unsafe { SSL_new(ctx.0) };
     assert!(!ssl.is_null());
-    let mut peer = Stream { ssl, socket, started: Instant::now(), limit: LIMIT, verified: false, eof: false };
+    let mut peer = Stream { ssl, socket, started: Instant::now(), limit: LIMIT, verified: false, eof: false, idle: false };
     let mut received = Vec::new();
     unsafe {
         assert_eq!(SSL_ctrl(ssl, MIN_VERSION, version, ptr::null_mut()), 1);
@@ -287,6 +288,43 @@ fn long_stream(leaf: &Identity, trusted: &Context) {
     assert!(request.starts_with(b"POST /v1/responses HTTP/1.1\r\nHost: [::1]\r\n"));
 }
 
+// The pieces of an answer may together take longer than the limit of one wait.
+fn idle_and_cancelled(leaf: &Identity, trusted: &Context) {
+    for cancel in [false, true] {
+        let listener = listener();
+        let route = listener.local_addr().unwrap();
+        let server = leaf.server(Alpn::None);
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let thread = thread::spawn(move || serve(listener, server, TLS13, Alpn::None, false, |peer| {
+            for _ in 0..4 {
+                thread::sleep(Duration::from_millis(100));
+                peer.write_all(b"x").unwrap();
+            }
+            let _ = hold.recv();
+        }));
+        let limit = if cancel { LIMIT } else { Duration::from_millis(300) };
+        let mut tls = trusted.connect(route, &Origin::new("::1").unwrap(), LIMIT).unwrap().with_idle_limit(limit);
+        codedive_http::post(&mut tls, "::1", "/", None, b"{}").unwrap();
+        let mut piece = [0u8; 8];
+        for _ in 0..4 { assert_eq!(tls.read(&mut piece).unwrap(), 1); }
+        let start = Instant::now();
+        if cancel {
+            let socket = tls.socket().try_clone().unwrap();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                socket.shutdown(std::net::Shutdown::Both).unwrap();
+            });
+        }
+        let error = tls.read(&mut piece).unwrap_err();
+        let waited = start.elapsed();
+        println!("Silent answer, cancelled {}: {:?} after {} ms", cancel, error.kind(), waited.as_millis());
+        assert_eq!(error.kind() == io::ErrorKind::TimedOut, !cancel);
+        assert!(if cancel { waited < LIMIT / 2 } else { waited >= limit });
+        drop(release);
+        thread.join().unwrap();
+    }
+}
+
 struct Directory(PathBuf);
 
 impl Drop for Directory {
@@ -365,6 +403,7 @@ fn row53_private_authority_and_process_cache() {
     exchange(&v6, Some(&trusted), TLS13, Alpn::Http, "::2", Err(WrongService));
     exchange(&v6, Some(&plain), TLS13, Alpn::Http, "::2", Err(WrongService));
     long_stream(&v6, &trusted);
+    idle_and_cancelled(&v6, &trusted);
     let mut pem = ca.pem();
     pem.extend_from_slice(b"-----BEGIN CERTIFICATE-----\nbroken\n-----END CERTIFICATE-----\n");
     fs::write(&extra, pem).unwrap();

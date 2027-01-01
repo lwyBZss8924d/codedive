@@ -1,5 +1,8 @@
 # HTTP/1.1 and server-sent events
 
+`endpoint::Endpoint::parse` splits an `https://` or `http://` base address into
+its parts and `target` adds a resource to its path. The library resolves no name.
+
 This Rattle library reads a single GET or POST response from a `Read` stream.
 `post` validates headers and the request target, then buffers the headers
 and JSON body for one `write_all` call. For HTTPS, authenticate with
