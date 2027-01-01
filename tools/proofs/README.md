@@ -28,6 +28,10 @@ unmodified targets before trying any changes. Reused body digests invalidate
 the run. The Rust control checks the exact contents of the session path and
 both ends of each selection.
 
+On Darwin, set `RECEIPT` to the Linux x86-64 Stage-5 receipt path.
+Compare `shasum -a 256 "$RECEIPT"` with the published file digest.
+`--verify-receipt <path>` exits 2 without checking the file.
+For Wave 3A, expect exit 0 and byte-identical output from `--verify`.
 Run `bun tools/proofs/mutation-gate.ts --verify "$RECEIPT"` to recheck the
 receipt against the checkout. Adding `--require-milestone-floor` exits 1
 for Wave 3A even with 128 refusals. The milestone requires all eight
