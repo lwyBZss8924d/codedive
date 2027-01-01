@@ -125,8 +125,16 @@ try {
   const bin = join(scratch, "tests");
   execFileSync(compiler, ["--edition", "2024", "-D", "warnings", "--test", join(scratch, "lib.rs"), "-o", bin],
     { stdio: "inherit" });
-  const run = (id: number, filter: string) => spawnSync(bin, ["--test-threads=1", filter],
-    { encoding: "utf8", env: { ...process.env, CHAT_MUTATION: String(id) }, timeout: 30000 });
+  const run = (id: number, filter: string) => {
+    // A notice mismatch prints both byte vectors and can exceed 1 MiB.
+    const result = spawnSync(bin, ["--test-threads=1", filter], {
+      encoding: "utf8", env: { ...process.env, CHAT_MUTATION: String(id) },
+      timeout: 30000, maxBuffer: 4 * 1024 * 1024,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null, `selector ${id} terminated by ${result.signal}`);
+    return result;
+  };
   const baseline = run(0, "");
   assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
   assert.match(baseline.stdout, /test result: ok\. [1-9]\d* passed; 0 failed/);
