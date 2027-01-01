@@ -1,31 +1,33 @@
 //! One connection to a provider, through TLS for an https:// address.
 
-use codedive_http::endpoint::Endpoint;
+use codedive_http::{endpoint::Endpoint, proxy::{Proxy, VARIABLES, opened}};
 use codedive_tls::{ConnectError, Context, Origin, Stream};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONNECT: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(300);
 
-pub enum Link { Plain(TcpStream), Secure(Stream) }
+pub enum Link { Plain(TcpStream, Option<Proxy>), Secure(Stream) }
 
 impl Link {
-    pub fn socket(&self) -> &TcpStream {
-        match self { Self::Plain(socket) => socket, Self::Secure(stream) => stream.socket() }
+    /// Writes the head of a request. Without TLS the proxy reads it too and needs the full address.
+    pub fn head(&mut self, endpoint: &Endpoint, head: &str) -> io::Result<()> {
+        if let Self::Plain(socket, Some(proxy)) = self { return socket.write_all(proxy.forward(endpoint, head).as_bytes()); }
+        self.write_all(head.as_bytes())
     }
 }
 
 impl Read for Link {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        match self { Self::Plain(socket) => socket.read(data), Self::Secure(stream) => stream.read(data) }
+        match self { Self::Plain(socket, _) => socket.read(data), Self::Secure(stream) => stream.read(data) }
     }
 }
 
 impl Write for Link {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        match self { Self::Plain(socket) => socket.write(data), Self::Secure(stream) => stream.write(data) }
+        match self { Self::Plain(socket, _) => socket.write(data), Self::Secure(stream) => stream.write(data) }
     }
 
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
@@ -54,24 +56,46 @@ fn routes(endpoint: &Endpoint, offline: bool) -> io::Result<Vec<SocketAddr>> {
     Ok((endpoint.host.as_str(), port).to_socket_addrs()?.collect())
 }
 
+fn tunnel(mut socket: &TcpStream, proxy: &Proxy, endpoint: &Endpoint) -> io::Result<()> {
+    let end = Instant::now() + CONNECT;
+    socket.write_all(proxy.tunnel(endpoint).as_bytes())?;
+    let (mut head, mut byte) = (Vec::new(), [0]);
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() == 16384 || Instant::now() > end || socket.read_exact(&mut byte).is_err() {
+            return Err(io::Error::other("the proxy closed the connection or did not answer"));
+        }
+        head.push(byte[0]);
+    }
+    opened(&head).map_err(io::Error::other)
+}
+
+/// A proxy variable that is not valid text has to fail later. It must not count as missing.
+pub fn variable(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
 /// Try each address in turn. A refused certificate is final and never leads to plaintext.
-pub fn connect(endpoint: &Endpoint, offline: bool) -> io::Result<Link> {
-    for address in routes(endpoint, offline)? {
-        if endpoint.secure {
-            let origin = Origin::new(&endpoint.host).map_err(refused)?;
-            match Context::system().and_then(|tls| tls.connect(address, &origin, CONNECT)) {
-                Ok(stream) => return Ok(Link::Secure(stream.with_idle_limit(IDLE))),
-                Err(ConnectError::Transport | ConnectError::Timeout) => {}
-                Err(error) => return Err(refused(error)),
-            }
-        } else if let Ok(socket) = TcpStream::connect_timeout(&address, CONNECT) {
-            socket.set_read_timeout(Some(IDLE))?;
-            socket.set_write_timeout(Some(IDLE))?;
-            socket.set_nodelay(true)?;
-            return Ok(Link::Plain(socket));
+/// `opened` gets each connection before its first byte, so that a stop can close it at any time.
+pub fn connect(endpoint: &Endpoint, offline: bool, opened: impl Fn(&TcpStream) -> io::Result<()>) -> io::Result<Link> {
+    let proxy = if offline { None } else { Proxy::select(endpoint, VARIABLES.map(variable)).map_err(io::Error::other)? };
+    let origin = endpoint.secure.then(|| Origin::new(&endpoint.host)).transpose().map_err(refused)?;
+    for address in routes(proxy.as_ref().map_or(endpoint, |proxy| &proxy.endpoint), offline)? {
+        let Ok(socket) = TcpStream::connect_timeout(&address, CONNECT) else { continue };
+        opened(&socket)?;
+        let limit = if origin.is_some() { CONNECT } else { IDLE };
+        socket.set_read_timeout(Some(limit))?;
+        socket.set_write_timeout(Some(limit))?;
+        socket.set_nodelay(true)?;
+        let Some(origin) = &origin else { return Ok(Link::Plain(socket, proxy)); };
+        if let Some(proxy) = &proxy { tunnel(&socket, proxy, endpoint)?; }
+        match Context::system().and_then(|tls| tls.secure(socket, origin, CONNECT)) {
+            Ok(stream) => return Ok(Link::Secure(stream.with_idle_limit(IDLE))),
+            Err(ConnectError::Transport | ConnectError::Timeout) => {}
+            Err(error) => return Err(refused(error)),
         }
     }
-    Err(io::Error::other("could not connect to the selected provider"))
+    Err(io::Error::other(if proxy.is_some() { "could not connect through the proxy" }
+        else { "could not connect to the selected provider" }))
 }
 
 #[test]

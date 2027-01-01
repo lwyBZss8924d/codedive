@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,20 +33,35 @@ impl Reply {
     }
 }
 
-struct Shared {
+/// Ends the request of another thread, also while that thread waits for data.
+#[derive(Default)]
+pub struct Control {
     cancelled: AtomicBool,
-    connection: OnceLock<TcpStream>,
-    result: OnceLock<Reply>,
+    connection: Mutex<Option<TcpStream>>,
 }
 
-impl Shared {
-    fn connect(&self, socket: &TcpStream) -> io::Result<()> {
-        self.connection.set(socket.try_clone()?).map_err(|_| io::Error::other("duplicate connection"))?;
+impl Control {
+    /// Takes the newest connection of the request. A stop may have come before it.
+    pub fn connect(&self, socket: &TcpStream) -> io::Result<()> {
+        *self.connection.lock().unwrap_or_else(PoisonError::into_inner) = Some(socket.try_clone()?);
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(io::Error::other("cancelled"));
         }
         Ok(())
     }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(socket) = self.connection.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    control: Control,
+    result: OnceLock<Reply>,
 }
 
 #[derive(Default)]
@@ -84,7 +99,7 @@ impl Preview {
 }
 
 fn run(request: &str, cfg: &Settings, batch: usize, first: bool, output: &UnixStream, queue: &SyncSender<Update>,
-       control: &Shared) -> Reply {
+       control: &Control) -> Reply {
     let mut visible = Preview::default();
     let mut reasoning = Preview::default();
     let key = cfg.secret();
@@ -141,14 +156,12 @@ impl Feed {
     pub fn start(cfg: Arc<Settings>, request: String, batch: usize, first: bool) -> io::Result<Self> {
         let (input, output) = UnixStream::pair()?;
         input.set_nonblocking(true)?;
-        let shared = Arc::new(Shared {
-            cancelled: AtomicBool::new(false), connection: OnceLock::new(), result: OnceLock::new(),
-        });
-        let control = shared.clone();
+        let shared = Arc::new(Shared::default());
+        let worker = shared.clone();
         let (sender, messages) = mpsc::sync_channel(16);
         std::thread::Builder::new().spawn(move || {
-            let result = run(&request, &cfg, batch, first, &output, &sender, &control);
-            let _ = control.result.set(result);
+            let result = run(&request, &cfg, batch, first, &output, &sender, &worker.control);
+            let _ = worker.result.set(result);
             drop(output);
         })?;
         Ok(Self { input, shared, messages })
@@ -156,18 +169,13 @@ impl Feed {
 
     pub fn fd(&self) -> i32 { self.input.as_raw_fd() }
 
-    pub fn cancel(&self) {
-        self.shared.cancelled.store(true, Ordering::SeqCst);
-        if let Some(socket) = self.shared.connection.get() {
-            let _ = socket.shutdown(Shutdown::Both);
-        }
-    }
+    pub fn cancel(&self) { self.shared.control.cancel(); }
 
     pub fn read(&mut self) -> io::Result<Update> {
         let mut bytes = [0; 1];
         match self.input.read(&mut bytes) {
             Ok(0) => {
-                if self.shared.cancelled.load(Ordering::SeqCst) {
+                if self.shared.control.cancelled.load(Ordering::SeqCst) {
                     return Ok(Update::End(Reply::failed("cancelled")));
                 }
                 let reply = self.shared.result.get().cloned()
@@ -198,4 +206,18 @@ fn a_preview_shows_all_but_a_key_that_arrives_in_pieces() {
     assert_eq!(steps[..6], ["s", "s", "say", "say ", "say ", "say "]);
     assert!(steps[6..].iter().all(|step| step == "say "));
     assert_eq!(push("say [redacted] now", true), "say [redacted] now");
+}
+
+#[cfg(test)]
+#[test]
+fn a_stop_ends_the_newest_connection_and_any_later_one() {
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = || TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    let (control, first, second) = (Control::default(), open(), open());
+    for socket in [&first, &second] { assert!(control.connect(socket).is_ok()); }
+    // Darwin refuses to set a timeout on a socket that is already shut down.
+    second.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    control.cancel();
+    assert_eq!((&second).read(&mut [0]).unwrap(), 0);
+    assert!(control.connect(&open()).is_err());
 }
