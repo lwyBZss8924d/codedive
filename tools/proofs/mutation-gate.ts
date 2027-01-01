@@ -200,7 +200,8 @@ export function witness(c: Case, baseline: boolean) {
 
 type Result = { status: number; stderr: string; stdout: string };
 
-function command(cwd: string, file: string, args: string[], timeout = 120_000): Result {
+// Compiler wall time includes pauses while the container yields a build slot.
+function command(cwd: string, file: string, args: string[], timeout = 1_200_000): Result {
   const r = spawnSync(file, args, {
     cwd, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
     env: { PATH: process.env.PATH, HOME: process.env.HOME, RUSTUP_HOME: process.env.RUSTUP_HOME, LC_ALL: "C" },
@@ -237,10 +238,10 @@ const rattle = join(upstream, "rattle");
 const stage5 = join(rattle, "build/stage5");
 const compiler = join(stage5, "rattle");
 
-function step(dir: string, target: string, action: string, args: string[], timeout?: number) {
+function step(dir: string, target: string, action: string, args: string[]) {
   const out = `${target}.${action}`;
   // One worker keeps AnTT's low-memory scheduling notices out of proof diagnostics.
-  const r = command(dir, compiler, [action, "--crate-name", target, "--threads", "1", "--output", out, ...args], timeout);
+  const r = command(dir, compiler, [action, "--crate-name", target, "--threads", "1", "--output", out, ...args]);
   success(r, action);
   return artifact(dir, action === "logic" ? out + "/libraries" : out);
 }
@@ -268,7 +269,7 @@ function library(dir: string, proof: string[], name: string, below: string[], de
     ...below.flatMap(n => ["--contracts", join(dir, n + ".contracts")]),
     ...interfaces(below, ["alloc", "heap", "std"].includes(name)),
     ...(depth === undefined ? [] : ["--max-type-depth", String(depth)]),
-    ...modules.flatMap(f => ["--antt", `${f}=${join(specs, f)}`]), join(folder, "src/lib.rt")], 1_200_000);
+    ...modules.flatMap(f => ["--antt", `${f}=${join(specs, f)}`]), join(folder, "src/lib.rt")]);
 }
 
 function prepareStd(dir: string, proof: string[]) {
@@ -314,7 +315,7 @@ function prepare(dir: string, std: boolean) {
   check(sha(hashes) === "594b7a278027d0b69d339ed250c1ccbd0c09dc88aaf6ab6019e3d89fc8e5963f", "logic input drift");
   writeFileSync(flags[1], hashes);
   console.error("Checking Stage-5 logic");
-  step(dir, "core", "logic", flags, 1_200_000);
+  step(dir, "core", "logic", flags);
   const proof = [...flags, "--checked-logic", join(dir, "core.logic"), "--untracked"];
   console.error("Checking core contracts");
   library(dir, proof, "core", [], 2);

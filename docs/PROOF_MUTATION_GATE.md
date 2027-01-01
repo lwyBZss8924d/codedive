@@ -19,6 +19,8 @@ bun tools/proofs/mutation-gate.ts --verify "$RECEIPT" > /dev/null
 
 Progress goes to stderr. The gate logs the SHA-256 of each compiled witness program to stderr. A valid run prints one JSON object on stdout. Exit 0 means the requested floor passed. Exit 1 preserves the receipt for survivors or a missed floor. Exit 2 invalidates the run, including a failed baseline, a bad witness, a missing tool or an unrelated diagnostic. Discard incomplete output after a signal, timeout, container failure or OOM kill.
 
+Each compiler invocation has a 20-minute wall-clock limit, including time spent paused by the container scheduler. Each witness program has five seconds. A timeout invalidates the run.
+
 ## What counts
 
 1. Select an explicit `proved = True` library and a root function with `#[total]` or crate-wide `#![total]`. The gate reads literal build rules, including the PKCE root and proof lists, standard-library dependencies and direct file modules. An explicit source list must match the root and its modules. Unsupported attributes, nested file modules and ambiguous source sites fail closed.
