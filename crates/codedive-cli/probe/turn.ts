@@ -67,7 +67,17 @@ async function check(local: boolean) {
     client.on("data", chunk => {
       const lines = (buffer + chunk).split("\n");
       buffer = lines.pop()!;
-      for (const line of lines) rows.push(JSON.parse(line));
+      for (const line of lines) {
+        const row = JSON.parse(line);
+        // This short answer is entirely held until the redaction pass finishes.
+        if (row.type === "delta" && row.text === "ok") {
+          const journal = readFileSync(join(home, "sessions", id + ".jsonl"), "utf8");
+          const last = JSON.parse(journal.trimEnd().split("\n").at(-1)!).message;
+          assert.equal(last.role, "assistant");
+          assert.equal(last.content[0].text, row.text);
+        }
+        rows.push(row);
+      }
     });
     async function until(kind: string, after: number) {
       const stop = Date.now() + 4000;
