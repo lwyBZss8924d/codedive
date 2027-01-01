@@ -10,7 +10,8 @@ size and rejects out-of-range counts and timeouts.
 
 Service readiness records use a separate LF delimiter and may be empty.
 The current-image launcher accepts exact session, profile and development
-path names, including `SSL_CERT_FILE` and `SSL_CERT_DIR`. The selected Azure,
+path names, including `SSL_CERT_FILE` and `SSL_CERT_DIR`, and the proxy
+variables in both spellings, for example `HTTPS_PROXY` and `no_proxy`. The selected Azure,
 Vertex and Bedrock formats can pass their 13 fixed configuration and credential
 names to services only. Persistent workers also pass the fixed noninteractive
 defaults from `jobs::program`. These names
