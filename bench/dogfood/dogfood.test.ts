@@ -3,9 +3,9 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveEvidence, seatDigest } from "./dogfood";
-import { Provider, type Trial } from "./runtime";
+import { Provider, Trial } from "./runtime";
 import { tasks } from "./tasks";
-import { knownDefects, seal, sha256 } from "./verify-receipt";
+import { knownDefects, seal, sha256, taskPassed } from "./verify-receipt";
 
 // Exercise the real ancestry and file checks in an isolated repository, including in source archives.
 const repo = mkdtempSync(join(tmpdir(), "dogfood-git-"));
@@ -142,45 +142,113 @@ for (const [i, founder] of founders.entries()) {
   });
 }
 
-test("Task 6 requires the fixture RPC failure and keeps its message out of both clients, journal and model context", async () => {
+type Data = Record<string, any>;
+const remote = "fixture inventory unavailable", local = "MCP RPC error";
+
+async function exerciseInventory({ text = local, isError = true, saved = text, model = text,
+  lists = [1], event, statusOn, lateNotification }: {
+  text?: string; isError?: unknown; saved?: string; model?: string; lists?: readonly number[];
+  event?: Data; statusOn?: "client" | "peer"; lateNotification?: boolean;
+}) {
   const provider = new Provider();
   try {
-    const remote = "fixture inventory unavailable", local = "MCP RPC error";
     const bad = '{"command":';
     const invalid = (raw: string) => ({ isError: true, text: JSON.stringify({ error: "invalid tool arguments", raw }) });
-    async function exercise(text: string, isError: unknown = true, saved = text, model = text) {
-      const replies = [{ text, isError }, invalid(bad), invalid(JSON.stringify({ INVALID_JSON: bad })), { text: "healthy" }];
-      const frames = replies.flatMap((tool, seq) => [{ type: "toolResult", seq, ...tool }, { type: "done" }]);
-      const log = replies.map(tool => ({ message: { role: "toolResult", ...tool } }));
-      log[0].message = { role: "toolResult", isError: true, text: saved };
-      provider.posts = [{ messages: [{ role: "tool", content: model }] }];
-      const trial = {
-        provider, client: { frames }, connect: async () => ({ frames }), evidence: {}, failures: [],
-        turn: async () => [replies.shift()],
-        journal: () => [...log, { message: { content: "Both clients recovered." } }],
-      };
-      await tasks[5](trial as unknown as Trial);
-      expect(trial.evidence).toMatchObject({ invalid_json: true, recovered: true });
-      return trial.failures.length === 0;
-    }
-    expect(await exercise("Tool mcp.list_tools not found")).toBe(false);
-    expect(await exercise(local)).toBe(false);
-    const response = await provider.server.fetch(new Request(new URL("/mcp", provider.server.url), {
-      method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    const replies = [{ text, isError }, invalid(bad), invalid(JSON.stringify({ INVALID_JSON: bad })), { text: "healthy" }];
+    const log = replies.map(tool => ({ message: { role: "toolResult", ...tool } }));
+    log[0].message = { role: "toolResult", isError: true, text: saved };
+    const frames: Data[] = [], peer: Data[] = [];
+    if (statusOn) (statusOn === "client" ? frames : peer).push({ type: "status", detail: { error: remote } });
+    const emit = (row: Data) => { frames.push(row); peer.push({ ...row }); };
+    const rpc = (method: string, id?: number) => provider.server.fetch(new Request(new URL("/mcp", provider.server.url), {
+      method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id, method }),
     }));
-    expect(await response.json()).toMatchObject({ error: { code: -32603, message: remote } });
-    expect(await exercise(local)).toBe(true);
-    expect(await exercise(local, false)).toBe(false);
-    expect(await exercise(local, 1)).toBe(false);
-    expect(await exercise("Tool mcp.list_tools not found")).toBe(false);
-    expect(await exercise(remote)).toBe(false);
-    expect(await exercise(local + " " + remote)).toBe(false);
-    expect(await exercise(local, true, remote)).toBe(false);
-    expect(await exercise(local, true, local, remote)).toBe(false);
-  } finally { provider.server.stop(true); }
+    let seq = 0;
+    const client = { frames, send() {}, async until() {
+      const turn = trial.completed + 1;
+      for (const at of lists) {
+        if (at !== turn) continue;
+        const response = await rpc("tools/list", turn);
+        expect(await response.json()).toMatchObject({ error: { code: -32603, message: remote } });
+      }
+      if (lateNotification && turn === 2) expect((await rpc("notifications/initialized")).status).toBe(202);
+      const [call, answer] = provider.steps.splice(0, 2) as [Data, string];
+      const id = "tool-" + turn, tool = replies[turn - 1];
+      provider.posts.push({ messages: [{ role: "user", content: String(turn) }] },
+        { messages: [{ role: "tool", tool_call_id: id, content: turn === 1 ? model : tool.text }] });
+      emit({ type: "accepted", turn });
+      emit({ type: "start", turn, seq: ++seq });
+      if (turn === 1 && event) emit({ ...event, turn, seq: ++seq });
+      emit({ type: "toolResult", turn, seq: ++seq, id, name: call.name, ...tool });
+      emit({ type: "delta", turn, seq: ++seq, text: answer });
+      const done = { type: "done", turn, seq: ++seq, saved: true };
+      emit(done);
+      return done;
+    } };
+    const verifier = receipt("verifier"), row = verifier.tasks[5];
+    const trial = {
+      provider, client, connect: async () => ({ frames: peer }), evidence: {}, failures: row.failures,
+      completed: 0, turn: Trial.prototype.turn,
+      journal: () => [...log, { message: { content: "Both clients recovered." } }],
+    };
+    await tasks[5](trial as unknown as Trial);
+    expect(trial.evidence).toMatchObject({ invalid_json: true, recovered: true });
+    const { journal_sha256, archive_sha256 } = row.evidence;
+    row.evidence = { journal_sha256, archive_sha256, ...trial.evidence };
+    row.completed_turns = trial.completed;
+    row.posts = provider.posts.length;
+    row.passed = taskPassed(row);
+    verifier.passed = verifier.tasks.filter((t: Data) => t.passed).length;
+    return seal(verifier);
+  } finally { await provider.server.stop(true); }
+}
+
+test("Task 6 requires a typed local error and one inventory RPC during the first turn", async () => {
+  for (const options of [{ lists: [] }, { lists: [2] }, { lists: [1, 1] }, { isError: false }, { isError: 1 },
+    { text: "Tool mcp.list_tools not found" }, { text: remote }, { text: local + " " + remote },
+    { saved: remote }, { model: remote }, { lateNotification: true }]) {
+    const row = (await exerciseInventory(options)).tasks[5];
+    expect(row.failures.length).toBeGreaterThan(0);
+    expect(row.passed).toBe(false);
+  }
 });
 
-type Data = Record<string, any>;
+test("Task 6 detects unsequenced remote text on either subscriber alone", async () => {
+  for (const statusOn of ["client", "peer"] as const) {
+    const row = (await exerciseInventory({ statusOn })).tasks[5];
+    expect(row.evidence.clients[0]).toBe(row.evidence.clients[1]);
+    expect(row.evidence.mcp_remote_text).toBe(true);
+    expect(row.passed).toBe(false);
+  }
+});
+
+for (const [name, options, expected] of [
+  ["accepts one clean inventory failure", {}, { lists: 1, leaked: false, pass: true }],
+  ["rejects matching tool scrollback", { event: { type: "tool", text: remote } }, { lists: 1, leaked: true, pass: false }],
+  ["rejects matching toolOutput previews", { event: { type: "toolOutput", handle: "job-1", text: remote } },
+    { lists: 1, leaked: true, pass: false }],
+  ["rejects a second tools/list on turn two", { lists: [1, 2] }, { lists: 2, leaked: false, pass: false }],
+] as const) {
+  test("Task 6 " + name, async () => {
+    const { lists, leaked, pass } = expected;
+    const builder = receipt("builder"), verifier = await exerciseInventory(options);
+    const row = verifier.tasks[5];
+    expect(row.evidence.clients[0]).toBe(row.evidence.clients[1]);
+    const files = [builder, verifier].map(r => {
+      const path = join(repo, r.role + ".json");
+      writeFileSync(path, JSON.stringify(r));
+      return path;
+    });
+    const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files]);
+    expect({
+      task: row.passed, clean: row.failures.length === 0, pair: verifyDogfoodPair(builder, verifier).dogfood_passed,
+      cli: JSON.parse(run.stdout.toString()).dogfood_passed, exit: run.exitCode,
+    }).toEqual({ task: pass, clean: pass, pair: pass, cli: pass, exit: pass ? 0 : 1 });
+    expect(row).toMatchObject({ completed_turns: 4, posts: 8,
+      evidence: { inventory_requests: lists, mcp_errors: lists, mcp_rpc_error: true, mcp_remote_text: leaked } });
+  });
+}
+
 const mutations: Record<string, (b: Data, a: Data) => void> = {
   role: b => b.role = "builder",
   "same run": (b, a) => b.run_id = a.run_id,

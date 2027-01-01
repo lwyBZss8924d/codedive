@@ -94,13 +94,17 @@ export const answer = (text: string) => frame({ content: text }) + frame({}, "st
 export const call = (name: string, args: Row | string) => ({ name, args });
 type Step = ReturnType<typeof call> | string | ReadableStream;
 
+const inventoryError = "fixture inventory unavailable";
+
 export class Provider {
   posts: Row[] = [];
   requests: { path: string; body: string }[] = [];
   steps: Step[] = [];
   duplicates = 0;
   unexpected = 0;
+  inventoryRequests = 0;
   mcpErrors = 0;
+  mcpClosed = false;
   summaries: string[] = [];
   private seen = new Set<string>();
   server = Bun.serve({
@@ -108,6 +112,7 @@ export class Provider {
     fetch: async req => {
       const path = new URL(req.url).pathname;
       if (path === "/mcp") {
+        if (this.mcpClosed) this.unexpected++;
         if (req.method !== "POST") return new Response(null, { status: 405 });
         const body = await req.text();
         this.requests.push({ path, body });
@@ -117,9 +122,9 @@ export class Provider {
           protocolVersion: params.protocolVersion, capabilities: { tools: {} },
           serverInfo: { name: "fixture", version: "1" },
         } });
-        if (method === "tools/list") this.mcpErrors++;
-        return Response.json({ jsonrpc: "2.0", id,
-          error: { code: -32603, message: "fixture inventory unavailable" } });
+        if (method === "tools/list") this.inventoryRequests++;
+        this.mcpErrors++;
+        return Response.json({ jsonrpc: "2.0", id, error: { code: -32603, message: inventoryError } });
       }
       if (path !== "/v1/chat/completions" || req.method !== "POST") {
         this.unexpected++;
@@ -148,6 +153,12 @@ export class Provider {
       return new Response(step, { headers: { "content-type": "text/event-stream" } });
     },
   });
+
+  recordInventory(evidence: Row, ...outputs: unknown[]) {
+    evidence.inventory_requests = this.inventoryRequests;
+    evidence.mcp_errors = this.mcpErrors;
+    evidence.mcp_remote_text ||= JSON.stringify([this.posts, ...outputs]).includes(inventoryError);
+  }
 
   hold(prefix: string) {
     let writer: ReadableStreamDefaultController;
@@ -372,6 +383,9 @@ export class Trial {
     await this.provider.server.stop(true);
     const leaked = () => pids().filter(pid => !this.before.has(pid));
     await wait("descendants", () => !leaked().length, 2000).catch(() => {});
+    // Capture late requests and frames before sealing the trial.
+    if (id === 6) this.provider.recordInventory(this.evidence,
+      this.clients.map(c => c.frames), this.journalBytes?.toString());
     const { posts, unexpected, duplicates, steps } = this.provider;
     if (this.children.size) this.failures.push("unfinished CLI subprocess");
     if (unexpected || steps.length) this.failures.push("provider script mismatch");
