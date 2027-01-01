@@ -1,9 +1,82 @@
 //! Batch admission uses one tree commit. Each poll drops the pool lease
 //! before returning to the session loop so children can make progress.
 use super::*;
-use codedive_cli_state_core::groups::{self, Child, Outcome, Report, Request};
-pub use codedive_cli_state_core::groups::Snapshot;
+use codedive_cli_state_core::{groups, Outcome, Page};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn fields(value: Value<'_>, allowed: &[&str]) -> io::Result<()> {
+    let extra = value.members().any(|(k, _)| !allowed.contains(&k.as_str()));
+    if !groups::fields(value.kind() == Kind::Object, extra, false) { return Err(bad()); }
+    for key in allowed {
+        if !groups::fields(true, false, config::single(value, key)?.is_none()) { return Err(bad()); }
+    }
+    Ok(())
+}
+
+fn batch(payload: Value<'_>, secret: &str) -> io::Result<Vec<(String, String)>> {
+    fields(payload, &["type", "specs", "max_concurrency"])?;
+    let specs = payload.get("specs").ok_or_else(bad)?;
+    if !groups::batch(payload.get("max_concurrency").and_then(Value::unsigned), specs.kind() == Kind::Array) {
+        return Err(bad());
+    }
+    specs.items().map(|spec| {
+        fields(spec, &["name", "prompt"])?;
+        parse(spec, false, secret)
+    }).collect()
+}
+
+pub struct Snapshot(std::collections::VecDeque<(String, String)>);
+
+impl Snapshot {
+    fn handles(handles: &[String]) -> Self {
+        Self([(String::new(), groups::handles(&handles.join(",")))].into())
+    }
+
+    fn rows(list: bool, rows: impl Iterator<Item = io::Result<String>>, limit: usize,
+            mut next_cursor: impl FnMut() -> io::Result<String>) -> io::Result<Self> {
+        let mut pages = std::collections::VecDeque::new();
+        let (mut body, mut cursor) = (String::new(), String::new());
+        for row in rows {
+            let row = row?;
+            match groups::rows(list, pages.len(), body.len(), row.len(), limit) {
+                Page::Oversize => return Err(io::Error::other("child result exceeds one page")),
+                Page::Full => return Err(io::Error::other("collect fewer children in one request")),
+                Page::Split => {
+                    let next = next_cursor()?;
+                    pages.push_back((cursor, groups::seal(list, &body, Some(&quote(&next)))));
+                    cursor = next;
+                    body.clear();
+                }
+                Page::Append => if !body.is_empty() { body.push(','); },
+            }
+            body.push_str(&row);
+        }
+        pages.push_back((cursor, groups::seal(list, &body, None)));
+        Ok(Self(pages))
+    }
+
+    pub fn next(mut self, cursor: &str) -> io::Result<(String, Option<Self>)> {
+        let (expected, text) = self.0.pop_front().ok_or_else(bad)?;
+        let more = groups::next(&expected, cursor, self.0.len()).ok_or_else(bad)?;
+        Ok((text, more.then_some(self)))
+    }
+
+    pub fn contains(&self, secret: &str) -> bool {
+        let escaped = quote(secret);
+        self.0.iter().any(|(_, text)| groups::contains(text, secret, &escaped[1..escaped.len()-1]))
+    }
+}
+
+fn request(args: Value<'_>, list: bool) -> io::Result<(Vec<String>, Duration, bool)> {
+    fields(args, if list { &["type"] } else { &["type", "targets", "wait_any", "timeout_ms"] })?;
+    let values = args.get("targets");
+    let (ms, any) = groups::parse(list, values.is_some_and(|v| v.kind() == Kind::Array),
+        args.get("timeout_ms").and_then(Value::unsigned), args.get("wait_any").and_then(Value::boolean))
+        .ok_or_else(|| io::Error::other(groups::bad()))?;
+    let targets = values.into_iter().flat_map(|v| v.items())
+        .map(|v| v.text().and_then(|s| groups::target(&s)).ok_or_else(bad)).collect::<io::Result<_>>()?;
+    Ok((targets, Duration::from_millis(ms), any))
+}
 
 impl Tree {
     pub(super) fn add_group(&mut self, items: Vec<(String,String)>) -> io::Result<Vec<String>> {
@@ -19,13 +92,17 @@ impl Tree {
         let mut handles = Vec::new();
         let mut dirs = Vec::new();
         for (name, prompt) in items {
-            groups::reserve(&mut names, &name)?;
+            if let Some(reason) = groups::reserve(names.insert(name.clone()), name.chars().count(),
+                                                  name.chars().any(char::is_control), &quote(&name)) {
+                return Err(io::Error::other(reason));
+            }
             let token = unique()?;
-            let task = groups::task(&prompt, &token, anchor, &self.local.route, &self.local.boot,
-                                    cwd.to_str().ok_or_else(bad)?);
+            let task = groups::task(&quote(&prompt), &quote(&token), &quote(anchor), &quote(&self.local.route),
+                                    &quote(&self.local.boot), &quote(cwd.to_str().ok_or_else(bad)?));
             let dir = self.local.child_dir(&token)?;
             specs.push(Spec::new(self.node, &name, &task));
-            handles.push(groups::handle(&token, &name, dir.to_str().ok_or_else(bad)?, &self.model));
+            handles.push(groups::handle(&quote(&token), &quote(&name), &quote(dir.to_str().ok_or_else(bad)?),
+                                        &quote(&self.model)));
             dirs.push(dir);
         }
         // The leaf preflights the complete batch before any start. It
@@ -83,10 +160,17 @@ impl Tree {
     fn select(&self, pool: &Pool<Local>, targets: &[String]) -> io::Result<Vec<usize>> {
         let children = pool.list(self.node)?;
         if targets.is_empty() { return Ok(children.iter().map(|r| r.id).collect()); }
-        groups::select(targets, children.iter().map(|row| {
-            Ok(Child { id: row.id, name: &row.name,
-                token: text(self.local.task(row.id)?.root(), "token")?, session: self.session(row)? })
-        }))
+        let mut slots = vec![None; targets.len()];
+        for row in &children {
+            let token = text(self.local.task(row.id)?.root(), "token")?;
+            let session = self.session(row)?;
+            for (slot, target) in slots.iter_mut().zip(targets) {
+                if !groups::select(slot, target, row.id, &token, &row.name, session.as_deref()) {
+                    return Err(io::Error::other("ambiguous child selector"));
+                }
+            }
+        }
+        groups::resolve(&slots).ok_or_else(|| io::Error::other("unknown child selector"))
     }
 
     fn describe(&self, row: &agents::Session, list: bool) -> io::Result<String> {
@@ -103,15 +187,17 @@ impl Tree {
         let outcome = match row.state {
             State::Queued => Outcome::Queued,
             State::Running | State::Stopping => Outcome::Running,
-            State::Done => Outcome::Done(&row.notice),
-            State::Crashed => Outcome::Crashed(&row.notice),
-            State::Cancelled => Outcome::Cancelled(&row.notice),
+            State::Done => Outcome::Done,
+            State::Crashed => Outcome::Crashed,
+            State::Cancelled => Outcome::Cancelled,
         };
-        Ok(Report {
-            token: &token, name: &row.name, directory: dir.to_str().ok_or_else(bad)?,
-            session: session.as_deref(), active, outcome, started_ms: row.started_ms,
-            ended_ms: row.ended_ms, usage: usage.as_ref().map(Document::root),
-        }.encode(list, now))
+        let count = |key| usage.as_ref().and_then(|doc| doc.root().get(key))
+            .and_then(Value::unsigned).map_or_else(|| String::from("null"), |n| n.to_string());
+        let prefix: Vec<_> = row.notice.chars().take(321).collect();
+        Ok(groups::encode(list, outcome, active, &session.as_deref().map_or_else(|| "null".into(), quote),
+            &quote(&token), &quote(&row.name), &quote(dir.to_str().ok_or_else(bad)?),
+            &groups::elapsed(row.started_ms, row.ended_ms, now).to_string(), &quote(&row.notice),
+            &quote(&groups::preview(&prefix)), &count("tool_uses"), &count("input"), &count("output")))
     }
 
     fn response(&self, pool: &Pool<Local>, ids: &[usize], list: bool) -> io::Result<Snapshot> {
@@ -123,7 +209,7 @@ impl Tree {
     }
 
     fn collect(&mut self, args: Value<'_>, list: bool) -> io::Result<Reply> {
-        let Request { targets, timeout, any } = Request::parse(args, list)?;
+        let (targets, timeout, any) = request(args, list)?;
         let now = Instant::now();
         let mut wait = Wait {
             lookup: Some((targets, list, timeout)),
@@ -225,7 +311,7 @@ pub fn call(tree: &mut Option<Tree>, name: &str, args: Value<'_>, secret: &str) 
     if owner.anchor.is_none() { return Err(refused()); }
     match name {
         "rlm.spawn_many" => {
-            let items = groups::batch(args, |spec| parse(spec, false, secret))?;
+            let items = batch(args, secret)?;
             Ok(Reply::Now(Snapshot::handles(&owner.add_group(items)?)))
         }
         "rlm.collect" => owner.collect(args, false),
@@ -238,6 +324,67 @@ pub fn call(tree: &mut Option<Tree>, name: &str, args: Value<'_>, secret: &str) 
 mod snapshot_tests {
     use super::*;
     use groups::MAX_PAGES;
+
+    #[test]
+    fn admission_requires_exact_fields_and_a_positive_limit() {
+        let good = r#"{"type":"rlm.spawn_many","max_concurrency":2,"specs":[{"name":"a","prompt":"hi"}]}"#;
+        assert_eq!(batch(Document::parse(good).unwrap().root(), "").unwrap(),
+                   vec![("a".to_string(), "hi".to_string())]);
+        for changed in [
+            good.replace(":2", ":0"),
+            good.replace(":2", ":2,\"max_concurrency\":1"),
+            good.replace("\"name\":\"a\",", ""),
+            good.replace("\"name\":", "\"extra\":0,\"name\":"),
+            good.replace("\"name\":", "\"name\":\"b\",\"name\":"),
+        ] {
+            assert!(batch(Document::parse(&changed).unwrap().root(), "").is_err());
+        }
+        let one = Document::parse(r#"{"type":"rlm.spawn_many","max_concurrency":1,"specs":[]}"#).unwrap();
+        assert!(batch(one.root(), "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn task_and_handle_keep_exact_escaping_and_field_order() {
+        let task = groups::task(&quote("say \"hi\"\n"), &quote("t"), &quote("a"), &quote("r"), &quote("b"), &quote("/雪"));
+        assert_eq!(task, r#"{"prompt":"say \"hi\"\n","token":"t","anchor":"a","route":"r","boot":"b","cwd":"/雪"}"#);
+        let handle = groups::handle(&quote("t"), &quote("a\"b"), &quote("/雪"), &quote("m\\n"));
+        let (reply, more) = Snapshot::handles(&[handle]).next("").unwrap();
+        assert_eq!(reply, r#"{"handles":[{"rlm_child_id":"t","name":"a\"b","session_dir":"/雪","model":"m\\n"}]}"#);
+        assert!(more.is_none());
+        assert_eq!(Snapshot::handles(&[]).next("").unwrap().0, r#"{"handles":[]}"#);
+    }
+
+    #[test]
+    fn requests_preserve_order_and_resolve_aliases_once_per_child() {
+        let doc = Document::parse(r#"{"type":"rlm.collect","targets":[" b ","t","a","a"],"timeout_ms":9,"wait_any":true}"#).unwrap();
+        let (targets, timeout, any) = request(doc.root(), false).unwrap();
+        assert_eq!(timeout, Duration::from_millis(9));
+        assert!(any);
+        assert_eq!(targets, ["b", "t", "a", "a"]);
+        assert!(request(doc.root(), true).is_err());
+        let blank = Document::parse(r#"{"type":"rlm.collect","targets":[" "],"timeout_ms":0,"wait_any":false}"#).unwrap();
+        assert!(request(blank.root(), false).is_err());
+        let list = Document::parse(r#"{"type":"rlm.list_subagents"}"#).unwrap();
+        assert_eq!(request(list.root(), true).unwrap(), (Vec::new(), Duration::ZERO, false));
+    }
+
+    #[test]
+    fn paged_results_and_cursor_failures() {
+        let mut calls = 0;
+        let rows = ["1", "2", "3"].into_iter().map(|s| Ok(s.to_string()));
+        let pages = Snapshot::rows(false, rows, 3, || { calls += 1; Ok("key".into()) }).unwrap();
+        assert_eq!(calls, 1);
+        let (first, rest) = pages.next("").unwrap();
+        assert_eq!(first, r#"{"page":[1,2],"cursor":"key"}"#);
+        let (last, rest) = rest.unwrap().next("key").unwrap();
+        assert_eq!(last, r#"{"results":[3]}"#);
+        assert!(rest.is_none());
+        let rows = ["1", "2"].into_iter().map(|s| Ok(s.to_string()));
+        assert!(Snapshot::rows(false, rows, 1, || Err(io::Error::other("no cursor"))).is_err());
+        let pages = Snapshot::handles(&[quote("secret\"line\n")]);
+        assert!(pages.contains("secret\"line\n"));
+        assert!(!pages.contains(""));
+    }
 
     fn snapshot(rows: &[&str], limit: usize) -> io::Result<Snapshot> {
         Snapshot::rows(false, rows.iter().map(|s| Ok(s.to_string())), limit, unique)
