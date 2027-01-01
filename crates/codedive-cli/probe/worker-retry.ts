@@ -304,10 +304,12 @@ async function scenario(source: "local" | "named" | "fallback", startup: keyof t
         send("\x01\x0b");
         await draw("cleared blocked prompt", value => line(value, "offline>"));
       } else {
-        await draw("new chat ready", value => mark > at && line(value, emptyEditor) &&
+        // With no edits, /new can leave the entire ready screen unchanged.
+        await draw("new chat ready", value => (mode === "unchanged" || mark > at) && line(value, emptyEditor) &&
           !value.includes("starting a new session") && !value.includes("Saved preferences"));
+        const beforeTyping = mark;
         send(freshPrompt);
-        await draw("same display ready after /new", value => line(value, "ready> " + freshPrompt));
+        await draw("same display ready after /new", value => mark > beforeTyping && line(value, "ready> " + freshPrompt));
         allowed = 1;
         send("\r");
         await draw("first answer on the original route", value => idle(value) && once(value, nextAnswer) && line(value, emptyEditor));
