@@ -2,7 +2,7 @@
 //! and owned by this session. No program path comes from a socket request.
 
 use crate::{cell_wire::Wire, config, host, jobs};
-use codedive_cli_state_core::config_core::{LIMIT, jsonc, single};
+use codedive_cli_state_core::config_core::{LIMIT, single};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::Program;
 use std::fs::{self, OpenOptions};
@@ -44,15 +44,20 @@ fn strings(object: Value<'_>, key: &str) -> io::Result<Vec<String>> {
 }
 
 pub(super) fn trusted(root: &Path, shell: bool) -> io::Result<Document> {
+    let owner = fs::metadata("/proc/self")?.uid();
     let root_info = fs::symlink_metadata(root)?;
     if !root_info.is_dir() || root_info.mode() & 0o077 != 0 ||
-        root_info.uid() != fs::metadata("/proc/self")?.uid() { return Err(settings_error()); }
+        root_info.uid() != owner { return Err(settings_error()); }
     // Never inherit a project, remote or compatibility settings file.
     let file = OpenOptions::new().read(true).custom_flags(0o404000)
         .open(root.join("settings.json")).map_err(|_| settings_error())?;
+    private_settings(file, owner, shell)
+}
+
+fn private_settings(file: fs::File, owner: u32, shell: bool) -> io::Result<Document> {
     let m = file.metadata()?;
     if !m.is_file() || m.nlink() != 1 ||
-        m.uid() != fs::metadata("/proc/self")?.uid() || m.len() > LIMIT as u64 {
+        m.uid() != owner || m.len() > LIMIT as u64 {
         return Err(settings_error());
     }
     if m.mode() & (if shell { 0o077 } else { 0o022 }) != 0 {
@@ -61,7 +66,36 @@ pub(super) fn trusted(root: &Path, shell: bool) -> io::Result<Document> {
     let mut raw = String::new();
     file.take(LIMIT as u64 + 1).read_to_string(&mut raw)?;
     if raw.len() != m.len() as usize { return Err(settings_error()); }
-    jsonc(&raw)
+    // Policy compares the two normalized documents byte for byte.
+    config::jsonc(&raw)
+}
+
+#[cfg(test)]
+#[test]
+fn private_tool_settings_preserve_multiline_comments() -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let root = std::env::temp_dir().join(format!("cell-settings-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let path = root.join("settings.json");
+    let owner = fs::metadata(&root)?.uid();
+    let read = || private_settings(fs::File::open(&path)?, owner, true);
+    for newline in ["\n", "\r\n"] {
+        for key in ["allowShell", "allowEdit", "allowSubagents"] {
+            let raw = format!(r#"{{/*line{}break*/"tools":{{"{}":true}}}}"#, newline, key);
+            fs::write(&path, raw)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let ordinary = config::config(&root, "settings.json")?;
+            let private = read()?;
+            assert_eq!(private.root().raw(), ordinary.root().raw());
+            assert!(private.root().raw().contains(newline));
+            assert_eq!(private.root().get("tools").unwrap().get(key).unwrap().boolean(), Some(true));
+            fs::write(&path, "{}")?;
+            assert_ne!(read()?.root().raw(), ordinary.root().raw());
+        }
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert!(read().is_err());
+    fs::remove_dir_all(root)
 }
 
 struct Options {
