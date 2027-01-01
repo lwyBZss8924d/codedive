@@ -167,6 +167,7 @@ bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$librar
 bun crates/codedive-sys/cpython/probe/spawn.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-cli/probe/children.ts "$bin"
 bun crates/codedive-cli/probe/descendants.ts "$bin"
+bun crates/codedive-cli/probe/child-queued.ts "$bin"
 bun crates/codedive-sys/cpython/probe/background.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/notice-recovery.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$library"
