@@ -9,7 +9,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json message session edit tui files cli; do
+for unit in json message session compact edit tui files cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -23,6 +23,8 @@ for unit in json message session edit tui files cli; do
             # The external Rust control cannot check Rattle postconditions.
             # Bazel still verifies the original proved library.
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
+        elif [[ $unit/$module == compact/session.rt ]]; then
+            filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures { .* }$/d')
         fi
         sed -e "${filter[@]}" "$path" > "$scratch/$unit/${module%.rt}.rs"
     done < <(find "$src" -type f -name '*.rt' -print0)
@@ -36,11 +38,12 @@ for unit in json message session edit tui files cli; do
     if [[ $unit != json && $unit != tui && $unit != files ]]; then
         args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib")
     fi
-    if [[ $unit == session ]]; then
+    if [[ $unit == session || $unit == compact || $unit == cli ]]; then
         args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
     fi
     if [[ $unit == cli ]]; then
-        args+=(--extern "codedive_edit=$scratch/libcodedive_edit.rlib"
+        args+=(--extern "codedive_compact=$scratch/libcodedive_compact.rlib"
+               --extern "codedive_edit=$scratch/libcodedive_edit.rlib"
                --extern "codedive_files=$scratch/libcodedive_files.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
@@ -58,7 +61,8 @@ for unit in json message session edit tui files cli; do
     rustc "+$toolchain" "${args[@]}" --test -o "$scratch/test-$unit"
     if [[ $unit == session && $(uname -s) == Darwin ]]; then
         echo 'Linux only: live tool-journal recovery requires the writer birth time from /proc/self/stat'
-        "$scratch/test-$unit" --nocapture --skip tests::tool_appends_retry_and_reopen_preserve_confirmed_results
+        "$scratch/test-$unit" --nocapture --skip tests::tool_appends_retry_and_reopen_preserve_confirmed_results \
+            --skip metadata::tests::marker_retry_keeps_one_identity_and_never_enters_main_context
     else
         "$scratch/test-$unit" --nocapture
     fi

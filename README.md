@@ -121,13 +121,42 @@ Type `/` for the menu. Filter by name or alias, move with the arrow keys, then u
 | `/session` | Read the active session ID, file, name and message counts. |
 | `/context` or `/usage` | Read token totals from the current branch. Missing usage and unpriced costs are marked. `/context all` currently shows the same single session. |
 | `/system-prompt` | View the system text used by this worker. |
+| `/compact [focus]` | Summarize older messages and keep the recent conversation. |
+| `/btw What changed?` or `/side What changed?` | Ask a separate question while the main turn continues. Esc dismisses the answer panel. |
+| `/btw --cancel` | Stop the current side request and keep earlier exchanges. |
+| `/btw --close` | Stop and forget the side conversation for this display. |
 | `/copy` | Ask the terminal to copy the last assistant reply via OSC 52, up to 512 KiB. Your terminal may decline the request. |
 | `/hotkeys`, `/help`, `/changelog` | Show keyboard shortcuts, basic commands or release notes. |
 | `/quit` or `/exit` | Detach this display. |
 
 Codedive recognizes 41 built-in command names and five aliases from Prime Agent. Other recognized features show an availability notice. A near miss such as `/modle` suggests `/model` locally. An unrelated slash-prefixed message such as `/zzzz hello` goes to the model like ordinary text.
 
+A side question goes to the selected provider with a snapshot of the saved conversation and the side answers on this connection. The unfinished portion of a live answer stays outside that snapshot. Tools are disabled. The side conversation stays out of the main transcript, other displays and future main requests. Disconnecting discards it. The provider can still record and charge for each request.
+
+Each connection can have one side question running, up to two across the session. A side thread holds up to 32 answered questions, 64 KiB per question or answer, and 512 KiB of text overall. When the model asks for tools, the client replies with a refusal and allows at most three requests for the question, subject to the configured request limit. `/context` shows reported side tokens and requests without usage separately for the current worker. Once the main turn settles, the journal stores aggregate side usage without question or answer text. Saved summary and side tokens are separate from the main token count. Usage still pending when a worker crashes can be lost.
+
 With [shell access](docs/shell.md) explicitly enabled, enter `!pwd` to run a command. Its output is saved in the conversation and becomes part of later model input. Use `!!pwd` to exclude that command and its output from model context. Both forms are visible to other displays and saved locally. Keep secrets out of commands. Esc stops the running process group. Detaching leaves it running.
+
+### Summarize a long session
+
+Run `/compact` in an idle saved chat. Add a focus such as `/compact preserve the build errors and pending checks`. Codedive sends older turns to the current provider with tools disabled. Press Esc to cancel a running summary, including the first one after reopening a saved chat. Codedive appends the summary to the journal only after a successful response. The next model request uses the summary and the retained turns. The terminal and saved file still contain the original messages. A summary can omit details. Inspect the notice and keep critical instructions in the recent turns.
+
+Automatic compaction uses the selected model's `contextWindow` and `maxTokens` from the provider file. A positive `maxTokens` also sets the request's `max_tokens`. When the window is unknown, including an explicit URL without a matching profile, the threshold check is skipped. To change the defaults, add this section to the private session settings.
+
+```json
+{
+  "compaction": {
+    "enabled": true,
+    "thresholdPercent": 95,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  }
+}
+```
+
+Codedive estimates the next turn from the latest provider counts and newer messages. The planner also reserves answer space. The threshold can fall below the requested percentage. If the prompt and tools leave too little room for a summary, shorten the prompt or use a larger window.
+
+An HTTP 413 or an HTTP 400 with a context-length diagnostic can trigger one recovery attempt per turn. A failed summary leaves the last successful checkpoint in use. A summary that reaches its output limit can be requested once more at a shorter length. Summary requests and the retry count toward `tools.maxRequests`. Setting `enabled` to `false` disables automatic summary requests and overflow recovery. Manual `/compact` still works. Wait for a saved outcome after a storage warning. A pending sync retries the same bytes.
 
 ### Choose a provider
 
@@ -236,6 +265,8 @@ The first output line gives the session ID, process ID and local Unix socket. In
 * A prompt can select `"streamingBehavior":"steer"` or `"streamingBehavior":"followUp"`. The socket defaults to follow-up. A grouped `start` has the first turn number plus a `group` of additional numbers. One answer serves the group. Its other `done` events carry `batchTurn` and refer to the same usage.
 * Send `{"type":"get_queue"}` to inspect `steering`, `followUp` and `parked` in the reply's `data`. The same object appears as `queue` in snapshots and sequenced `queue_update` events. To edit a particular waiting prompt use `{"type":"mutate_queued_message","lane":"steering","index":0,"turn":2,"expectedText":"old","mutation":{"type":"replace","text":"new","lane":"followUp"}}`. Check for `data.status` of `applied` or `rejected`. Other mutations are `{"type":"delete"}` and `{"type":"move","direction":-1}`. Indexes start at zero. Use direction 1 to move down.
 * Send `{"type":"cancel","turn":1}` to cancel one turn. `{"type":"abort"}` also parks waiting prompts across restarts. Use `{"type":"resume_queue"}` to run them. `{"type":"abort_and_send_queued"}` stops the active turn and sends the current steering group together once. Send `{"type":"shutdown"}` when the session is idle to close it.
+* Send `{"type":"compact","instructions":"Keep the build errors"}` to an idle saved chat. The caller receives `compactStarted` on admission. The session publishes `compacting` and then `compacted` or `compactFailed` with the outcome in `message`. The `manual` flag distinguishes these from automatic compaction.
+* Send `{"type":"btw","text":"What changed?"}` and wait for a private `sideStarted`, then a `sideResult` with `text` and `error`. Use `{"type":"btw_cancel"}` to receive a cancelled result. Use `{"type":"btw_close"}` to discard the thread, including a pending request, and receive `sideClosed`. These replies have no public sequence number.
 * Request a local panel with `{"type":"info","command":"session","argument":""}`. Other values include `context`, `system-prompt`, `copy` and `name`. A name change requires an argument. Only an explicit terminal `/copy` initiates clipboard output.
 * Send `{"type":"shell","command":"pwd","excludeFromContext":true}` to an idle session with shell access. Wait for `shell_started`, stream the turn's `delta` events, then replace the preview with `shell_result` and wait for a saved `done`. A stop emits `shell_stopping`. Never resend a command after losing a reply without checking its effects.
 * A storage warning can leave visible text awaiting a file sync. Free space on the same filesystem and keep the session open. The server retries without resending the request. Wait for a saved completion before closing the process. A prompt already started can remain interrupted. Reopen the same session to process saved waiting prompts.
@@ -342,6 +373,9 @@ Run the manager crash probes inside a disposable Linux container with an init pr
 bun crates/codedive-cli/probe/worker-crash.ts "$bin"
 bun crates/codedive-cli/probe/worker-guard.ts "$bin"
 bun crates/codedive-cli/probe/worker-retry.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
+bun crates/codedive-cli/probe/side.ts "$bin"
+bun crates/codedive-cli/probe/compact.ts "$bin"
+bun crates/codedive-cli/probe/compact.ts "$bin" --extended
 bun crates/codedive-cli/probe/slash-pty.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 bun crates/codedive-cli/probe/bang-pty.ts "$bin"
 bun crates/codedive-cli/probe/reconnect.ts "$bin"

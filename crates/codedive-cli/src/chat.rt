@@ -5,6 +5,7 @@
 use crate::actions::{Batch, Detached, Policy};
 use crate::cell::Cells;
 use crate::config::Settings;
+use crate::compaction::{self, Trigger};
 use crate::steering::{self, Change, Command, Stop};
 use crate::transport;
 use crate::turn::{Feed, Reply, Update};
@@ -56,11 +57,16 @@ pub struct Chat {
     pub cells: Cells,
     pub jobs: crate::jobs::Jobs,
     policy: Policy,
+    sides: crate::side::Budget,
     batch: Option<Batch>,
     background: Option<Detached>,
     notice_retry: Option<Instant>,
     shell: Option<Shell>,
     rounds: usize,
+    summary: Option<compaction::Job>,
+    checkpoint: Option<compaction::Done>,
+    recovered_length: bool,
+    first_answer: bool,
     queue: VecDeque<Waiting>,
     parked: bool,
     queue_dirty: bool,
@@ -124,7 +130,8 @@ impl Chat {
         }
         Ok(Self {
             id, cells, jobs, policy, batch: None, shell: None, rounds: 0,
-            background: None, notice_retry: None,
+            summary: None, checkpoint: None, recovered_length: false, first_answer: true,
+            background: None, notice_retry: None, sides: crate::side::Budget::default(),
             settings: Arc::new(settings), before_turn: log.position(), log, foreground: false,
             route, queue, next, parked, queue_dirty: false, send: None, group: Vec::new(),
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
@@ -146,15 +153,16 @@ impl Chat {
     }
     pub fn deadline(&self) -> Option<Instant> {
         let wake = self.retry.or_else(|| self.batch.as_ref().and_then(Batch::deadline))
-            .or_else(|| (self.saving.is_some() || (self.idle() && !self.parked && !self.queue.is_empty()) ||
+            .or_else(|| (self.saving.is_some() || self.checkpoint.is_some() || (self.idle() && (self.sides.dirty() || (!self.parked && !self.queue.is_empty()))) ||
             self.batch.as_ref().is_some_and(|batch| !batch.waiting())).then(Instant::now));
         wake.into_iter().chain(self.notice_retry).min()
     }
 
-    pub fn idle(&self) -> bool { self.feed.is_none() && self.saving.is_none() && self.batch.is_none() && self.shell.is_none() && !self.cells.busy() }
+    pub fn idle(&self) -> bool { !self.sides.writing() && self.feed.is_none() && self.checkpoint.is_none() && self.saving.is_none() && self.batch.is_none() && self.shell.is_none() && !self.cells.busy() }
 
     pub fn snapshot(&self) -> Line {
-        let state = if self.saving.is_some() { "saving" }
+        let state = if self.summary.is_some() { "compacting" }
+            else if self.saving.is_some() || self.checkpoint.is_some() { "saving" }
             else if self.shell.as_ref().is_some_and(|s| s.entry.cancelled) { "stopping" }
             else if self.feed.is_some() || self.batch.is_some() || self.shell.is_some() { "running" } else { "idle" };
         let interrupted = self.interrupted.as_ref().map_or_else(|| String::from("null"), |(id, _)| quote(id));
@@ -191,12 +199,17 @@ impl Chat {
         self.emit("warning", self.current, &format!(",\"message\":{}", quote(reason)));
     }
 
-    pub fn request(&mut self, raw: &[u8]) -> io::Result<Line> {
+    pub fn request(&mut self, raw: &[u8], side: &mut crate::side::Thread) -> io::Result<Line> {
         let doc = Document::parse_bytes(raw).map_err(|_| io::Error::other("invalid JSON request"))?;
         let req = doc.root();
         if req.kind() != Kind::Object { return Err(io::Error::other("expected JSON command object")); }
-        if req.get("type").and_then(|v| v.text()).as_deref() == Some("cell") {
-            if self.closing || self.feed.is_some() || self.saving.is_some() || self.batch.is_some() || self.shell.is_some() {
+        let name = crate::config::single(req, "type")?.and_then(|v| v.text());
+        if matches!(name.as_deref(), Some("btw" | "btw_cancel" | "btw_close")) {
+            if self.closing { return Err(io::Error::other("session closing")); }
+            return side.control(req, &self.settings, &self.log, self.policy.requests, &self.sides);
+        }
+        if name.as_deref() == Some("cell") {
+            if self.closing || self.sides.writing() || self.feed.is_some() || self.checkpoint.is_some() || self.saving.is_some() || self.batch.is_some() || self.shell.is_some() {
                 return Err(io::Error::other("session is busy"));
             }
             if !self.policy.cell { return Err(io::Error::other("cell tool not enabled or denied by policy")); }
@@ -212,6 +225,13 @@ impl Chat {
                     return Err(io::Error::other("session is busy"));
                 }
                 self.admit(text, lane)
+            }
+            Command::Compact(instructions) => {
+                self.validate(&instructions)?;
+                if !self.idle() || !self.queue.is_empty() { return Err(io::Error::other("session is busy")); }
+                self.rounds = 0;
+                self.start_summary(Trigger::Manual(&instructions))?;
+                Ok(line(String::from("{\"type\":\"compactStarted\"}")))
             }
             Command::Shell(command, exclude) => self.shell(command, exclude),
             Command::Info(name, arg) => self.info(&name, &arg),
@@ -314,8 +334,9 @@ impl Chat {
                 let total = if stats.answers == stats.unknown { String::from("unknown") }
                     else if stats.unknown == 0 { stats.total_tokens.to_string() }
                     else { format!("{} reported, {} missing", stats.total_tokens, stats.unknown) };
-                format!("Current session  {}\nModel  {}\nLast response  {} tokens\nTotal tokens  {}\nCost  unavailable",
-                    self.id, self.settings.model, latest, total)
+                format!("Current session  {}\nModel  {}\nLast response  {} tokens\nTotal tokens  {}{}\nSaved side tokens  {}\nSaved summary tokens  {}\nCost  unavailable",
+                    self.id, self.settings.model, latest, total, self.sides.report(),
+                    stats.side_tokens, stats.summary_tokens)
             }
             "system-prompt" if arg.is_empty() => self.settings.system.clone(),
             "copy" if arg.is_empty() => stats.last_answer.as_deref().map(str::trim)
@@ -386,7 +407,8 @@ impl Chat {
             // Drop the receiver immediately. No buffered delta or partial
             // function argument may cross the stop boundary.
             feed.cancel();
-            self.saving = Some(Reply::failed("cancelled"));
+            if self.summary.is_some() { self.end_summary(Some("cancelled".to_string())); }
+            else { self.saving = Some(Reply::failed("cancelled")); }
         } else if let Some(batch) = &mut self.batch {
             batch.cancel(&mut self.cells, &mut self.jobs)?;
         } else if let Some(key) = cell {
@@ -464,7 +486,7 @@ impl Chat {
 
     fn check_waiting(&self, text: &str) -> io::Result<()> {
         if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
-        transport::request(&self.settings, self.log.context(), Some(&quote(text)), Some(&self.policy.schema))?;
+        transport::request(&self.settings, &compaction::history(&self.log)?, Some(&quote(text)), Some(&self.policy.schema))?;
         Ok(())
     }
 
@@ -495,14 +517,15 @@ impl Chat {
         // Build and validate the exact POST before acknowledging any row.
         // Joining prompts is for display only. The provider sees one user
         // message per ticket, the same sequence it sees after a restart.
+        let context = compaction::history(&self.log)?;
         let mut history = String::new();
         let previous = if group.len() > 1 {
-            history.push_str(self.log.context());
+            history.push_str(&context);
             for item in &group[..group.len() - 1] {
                 history.push_str(&format!("{{\"role\":\"user\",\"content\":{}}},", quote(&item.text)));
             }
             history.as_str()
-        } else { self.log.context() };
+        } else { context.as_ref() };
         let body = transport::request(&self.settings, previous, Some(content), Some(&self.policy.schema))?;
         let before = self.log.position();
         if group.is_empty() { self.log.admit(content)?; } else {
@@ -519,6 +542,8 @@ impl Chat {
         self.current = id;
         self.jobs.turn = id;
         self.rounds = 0;
+        self.recovered_length = false;
+        self.first_answer = true;
         self.prompt = prompt.to_string();
         self.text.clear();
         self.thinking.clear();
@@ -527,7 +552,11 @@ impl Chat {
         self.last_error = None;
         let display = if group.len() > 1 { quote(prompt) } else { content.to_string() };
         self.emit("start", id, &format!(",\"prompt\":{},\"group\":{:?}", display, self.group));
-        self.provider(body);
+        match self.start_summary(Trigger::Threshold) {
+            Ok(false) => self.provider(body),
+            Ok(true) => {}
+            Err(e) => self.saving = Some(Reply::failed(&e.to_string())),
+        }
         Ok(())
     }
 
@@ -560,9 +589,76 @@ impl Chat {
                                   ..crate::answer::Answer::default() })
     }
 
+    fn start_summary(&mut self, reason: Trigger<'_>) -> io::Result<bool> {
+        let Some(task) = compaction::Job::start(&self.log, &self.settings, &self.policy, reason,
+                                                self.group.len() + 1)? else { return Ok(false) };
+        // A manual summary may be the first action after a restart. Give it
+        // its own cancellation target, distinct from the last completed turn.
+        if task.manual && self.next == u64::MAX {
+            return Err(io::Error::other("turn number exhausted"));
+        }
+        let body = task.request(&self.settings, self.policy.requests.saturating_sub(self.rounds))?;
+        let feed = Feed::start(self.settings.clone(), body, 16384, true)?;
+        if task.manual {
+            self.current = self.next;
+            self.next += 1;
+        }
+        self.rounds += 1;
+        self.feed = Some(feed);
+        self.emit("compacting", self.current, &format!(",\"manual\":{}", task.manual));
+        self.summary = Some(task);
+        Ok(true)
+    }
+
+    fn next_summary(&mut self, reply: Reply) -> io::Result<()> {
+        let job = self.summary.as_mut().ok_or_else(|| io::Error::other("no summary in progress"))?;
+        if job.answered(&reply)? {
+            self.end_summary(None);
+        } else {
+            let body = job.request(&self.settings, self.policy.requests.saturating_sub(self.rounds))?;
+            self.feed = Some(Feed::start(self.settings.clone(), body, 16384, true)?);
+            self.rounds += 1;
+        }
+        Ok(())
+    }
+
+    fn end_summary(&mut self, why: Option<String>) {
+        if let Some(job) = self.summary.take() {
+            self.checkpoint = Some(job.finish(&mut self.log, &self.settings, why));
+        }
+    }
+
+    fn saved_summary(&mut self) -> io::Result<()> {
+        if self.log.needs_flush() { self.log.flush()?; }
+        let Some(done) = self.checkpoint.take() else { return Ok(()) };
+        let (event, notice) = match &done.result {
+            Ok(message) => ("compacted", message.as_str()),
+            Err(reason) => ("compactFailed", reason.as_str()),
+        };
+        self.emit(event, self.current, &format!(",\"manual\":{},\"message\":{}", done.manual, quote(notice)));
+        if !done.manual {
+            match done.result {
+                Err(reason) => self.saving = Some(Reply::failed(&reason)),
+                Ok(_) => self.continue_request(),
+            }
+        }
+        Ok(())
+    }
+
+    fn continue_request(&mut self) {
+        if self.rounds >= self.policy.requests {
+            self.saving = Some(Reply::failed("provider request budget exhausted"));
+            return;
+        }
+        match compaction::body(&self.log, &self.settings, &self.policy) {
+            Ok(body) => self.provider(body),
+            Err(error) => self.saving = Some(Reply::failed(&error.to_string())),
+        }
+    }
+
     fn provider(&mut self, body: String) {
         self.rounds += 1;
-        match Feed::start(self.settings.clone(), body, if self.foreground { 16384 } else { 1 }, self.rounds == 1) {
+        match Feed::start(self.settings.clone(), body, if self.foreground { 16384 } else { 1 }, self.first_answer) {
             Ok(feed) => self.feed = Some(feed),
             Err(e) => self.saving = Some(Reply::failed(&e.to_string())),
         }
@@ -591,10 +687,8 @@ impl Chat {
             } else if self.rounds >= self.policy.requests {
                 self.saving = Some(Reply::failed("tool request budget exhausted"));
             } else {
-                match transport::request(&self.settings, self.log.context(), None, Some(&self.policy.schema)) {
-                    Ok(body) => self.provider(body),
-                    Err(e) => self.saving = Some(Reply::failed(&e.to_string())),
-                }
+                self.first_answer = false;
+                self.continue_request();
             }
             return Ok(());
         }
@@ -643,7 +737,7 @@ impl Chat {
         Ok(())
     }
 
-    pub fn quiescent(&self) -> bool { self.idle() && self.background.is_none() }
+    pub fn quiescent(&self) -> bool { self.idle() && self.background.is_none() && self.sides.idle() }
 
     fn advance(&mut self) {
         if !self.idle() || self.parked || self.queue.is_empty() { return; }
@@ -696,7 +790,15 @@ impl Chat {
 
     fn consume(&mut self) -> io::Result<()> {
         let Some(feed) = &mut self.feed else { return Ok(()); };
-        match feed.read()? {
+        let update = feed.read()?;
+        if self.summary.is_some() {
+            if let Update::End(reply) = update {
+                self.feed = None;
+                self.next_summary(reply)?;
+            }
+            return Ok(());
+        }
+        match update {
             Update::Wait => {}
             Update::Thinking(piece) => {
                 self.thinking.push_str(&piece);
@@ -713,6 +815,10 @@ impl Chat {
             }
             Update::End(reply) => {
                 self.feed = None;
+                if reply.overflow && self.text.is_empty() && self.thinking.is_empty() && !self.recovered_length {
+                    self.recovered_length = true;
+                    if self.start_summary(Trigger::Overflow)? { return Ok(()); }
+                }
                 if !reply.tools.is_empty() {
                     if !self.tools.is_empty() { self.tools.push('\n'); }
                     self.tools.push_str(&reply.tools);
@@ -779,10 +885,29 @@ impl Chat {
         if readable {
             if let Err(e) = self.consume() {
                 if let Some(feed) = self.feed.take() { feed.cancel(); }
-                self.saving = Some(Reply::failed(&e.to_string()));
+                if self.summary.is_some() { self.end_summary(Some(e.to_string())); }
+                else { self.saving = Some(Reply::failed(&e.to_string())); }
             }
         }
         if self.retry.is_some_and(|time| time > Instant::now()) { return Ok(()); }
+        if self.sides.writing() || (self.sides.dirty() && self.idle()) {
+            if let Err(error) = self.sides.save(&mut self.log, &self.settings) {
+                self.warn(&error.to_string());
+                self.retry = Some(Instant::now() + RETRY);
+                return Ok(());
+            }
+            self.warning = None;
+            self.retry = None;
+        }
+        if self.checkpoint.is_some() {
+            if let Err(error) = self.saved_summary() {
+                self.warn(&error.to_string());
+                self.retry = Some(Instant::now() + RETRY);
+                return Ok(());
+            }
+            self.warning = None;
+            self.retry = None;
+        }
         if self.shell.is_some() {
             if let Err(error) = self.shell_progress() {
                 self.warn(&error.to_string());
