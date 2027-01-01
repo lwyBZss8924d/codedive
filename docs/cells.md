@@ -150,7 +150,7 @@ The handle also gives the inherited model and the path to a private directory fo
 
 The root is depth zero. The default allows a child and a grandchild. Setting `rlmMaxDepth` to zero prevents new children. Sibling names must be unique. Denying either `spawn` or `rlm.run` blocks both entry points. This first interface inherits the parent's route and rejects overrides. A standalone print request cannot start a child.
 
-Use `/context all` to see reported child tokens separately from the parent's main conversation. A missing usage receipt stays visible. The client does not infer cost from tokens. Each child can make its own provider requests and incur charges. A depth limit does not cap cost. Use a separately budgeted provider or an offline fixture.
+Use `/context all` to see reported child tokens separately from the parent's main conversation. A missing usage receipt stays visible. The first result stays fixed when a descendant triggers a later follow-up. Reported tokens from the follow-up, saved side questions and compaction advance the child's own count. Each ancestor receives only the increase. The client does not infer cost from tokens. Each child can make its own provider requests and incur charges. A depth limit does not cap cost. Use a separately budgeted provider or an offline fixture.
 
 ## Test the native runner
 
@@ -166,6 +166,7 @@ bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$libra
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/spawn.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-cli/probe/children.ts "$bin"
+bun crates/codedive-cli/probe/descendants.ts "$bin"
 bun crates/codedive-sys/cpython/probe/background.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/notice-recovery.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$library"
