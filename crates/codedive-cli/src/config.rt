@@ -230,6 +230,12 @@ fn field(object: Value<'_>, key: &str) -> io::Result<Option<String>> {
     single(object, key)?.map(|value| value.text().ok_or_else(bad)).transpose()
 }
 
+// A credential is bound to every address of its profile, so a child session can use another model.
+fn addresses(profile: Value<'_>) -> io::Result<String> {
+    let own = single(profile, "models")?.into_iter().flat_map(|list| list.items()).map(|item| field(item, "baseUrl"));
+    Ok(format!("{:?}", std::iter::once(field(profile, "baseUrl")).chain(own).collect::<io::Result<Vec<_>>>()?))
+}
+
 // Pass one environment-backed profile across an exec under fixed names.
 // A configuration file must never choose a variable that the loader reads.
 const PROFILE: &str = "_CODEDIVE_PROFILE_BINDING";
@@ -284,15 +290,14 @@ pub fn service_profile(root: &Path, args: &[String], vars: &mut Vec<(String, Str
             Err(env::VarError::NotPresent) => return Ok(()),
             Err(_) => return Err(bad()),
         };
-        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
-        (binding(&provider, &url, &name), value)
+        (binding(&provider, &addresses(profile)?, &name), value)
     };
     vars.push((PROFILE.to_string(), pair.0));
     vars.push((BEARER.to_string(), pair.1));
     Ok(())
 }
 
-fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::Result<Settings> {
+fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>, read: impl Fn(&str) -> Option<String>) -> io::Result<Settings> {
     let provider = options.provider.or(field(settings, "defaultProvider")?);
     let model = options.model.or(field(settings, "defaultModel")?)
         .ok_or_else(|| io::Error::other("select --model or set defaultModel"))?;
@@ -312,7 +317,7 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
         let selected = provider.ok_or_else(|| io::Error::other("select --provider or give --base-url"))?;
         let providers = single(models, "providers")?.ok_or_else(bad)?;
         let profile = single(providers, &selected)?.ok_or_else(|| io::Error::other("unknown provider"))?;
-        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
+        let mut url = field(profile, "baseUrl")?;
         if let Some(entries) = single(profile, "models")? {
             if entries.kind() != Kind::Array { return Err(bad()); }
             let mut seen = false;
@@ -320,18 +325,21 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
                 if item.get("id").and_then(Value::text).as_deref() != Some(model.as_str()) { continue; }
                 if seen || field(item, "id")?.as_deref() != Some(model.as_str()) { return Err(bad()); }
                 seen = true;
+                // As in Prime, a model can have its own address.
+                url = field(item, "baseUrl")?.or(url);
                 let number = |key| single(item, key)?.map(|v| v.unsigned()
                     .filter(|n| *n <= u32::MAX as u64).ok_or_else(bad)).transpose();
                 window = number("contextWindow")?.unwrap_or(0);
                 max_tokens = number("maxTokens")?.unwrap_or(0);
             }
         }
+        let url = url.ok_or_else(bad)?;
         if options.key.is_none() {
             // As in Prime, the value names an environment variable or is the key itself.
             if let Some(key) = field(profile, "apiKey")? {
                 if key.starts_with('!') || key.contains('\0') || key == PROFILE || key == BEARER { return Err(bad()); }
                 let value = if let Ok(tag) = env::var(PROFILE) {
-                    if tag != binding(&selected, &url, &key) {
+                    if tag != binding(&selected, &addresses(profile)?, &key) {
                         return Err(io::Error::other("credential profile changed, restart the session manager"));
                     }
                     Ok(env::var(BEARER).map_err(|_| bad())?)
@@ -347,9 +355,13 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
                 });
             }
         }
-        codec = Codec::select(models, &selected, &model, &url, |name| env::var(name).ok()).map_err(io::Error::other)?;
+        codec = Codec::select(models, &selected, &model, &url, read).map_err(io::Error::other)?;
         if let Some(codec) = &codec {
-            options.key = Some(codec.credential(options.key.unwrap_or_default()).map_err(io::Error::other)?);
+            if let Some(key) = codec.credential(options.key.as_deref().unwrap_or("")).map_err(io::Error::other)? {
+                // The profile can name a local placeholder. This key is a real one.
+                options.key = Some(key.to_string());
+                placeholder = false;
+            }
         }
         (url, selected)
     };
@@ -363,17 +375,19 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>) -> io::
 }
 
 pub fn load(options: Options) -> io::Result<Settings> {
+    let read = |name: &str| env::var(name).ok();
     if options.base.is_some() && options.model.is_some() {
         let empty = jsonc("{}")?;
-        return resolve(options, empty.root(), empty.root());
+        return resolve(options, empty.root(), empty.root(), read);
     }
     let dir = config_dir()?;
-    resolve(options, config(&dir, "settings.json")?.root(), config(&dir, "models.json")?.root())
+    resolve(options, config(&dir, "settings.json")?.root(), config(&dir, "models.json")?.root(), read)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport;
 
     #[test]
     fn comments_are_not_string_content_or_token_splices() {
@@ -388,13 +402,62 @@ mod tests {
     fn keys_stay_with_one_named_profile() {
         let d = jsonc(r#"{"defaultProvider":"p","defaultModel":"m"}"#).unwrap();
         let m = jsonc(r#"{"providers":{"p":{"baseUrl":"http://localhost/v1","apiKey":"marker"}}}"#).unwrap();
-        let mut cfg = resolve(Options::default(), d.root(), m.root()).unwrap();
+        let mut cfg = resolve(Options::default(), d.root(), m.root(), |_| None).unwrap();
         assert_eq!((cfg.key.as_str(), cfg.secret()), ("marker", "marker"));
         cfg.key = "a-real-key-0123456789".to_string();
         assert_eq!(cfg.secret(), cfg.key);
         let o = Options { base: Some("http://localhost:321/v1".to_string()), ..Options::default() };
-        assert!(resolve(o, d.root(), m.root()).unwrap().key.is_empty());
+        assert!(resolve(o, d.root(), m.root(), |_| None).unwrap().key.is_empty());
         let duplicate = jsonc(r#"{"providers":{"p":{"baseUrl":"a","base\u0055rl":"b"}}}"#).unwrap();
-        assert!(resolve(Options::default(), d.root(), duplicate.root()).is_err());
+        assert!(resolve(Options::default(), d.root(), duplicate.root(), |_| None).is_err());
+    }
+
+    #[test]
+    fn a_key_of_the_cloud_is_never_a_placeholder() {
+        let d = jsonc(r#"{"defaultProvider":"p","defaultModel":"m"}"#).unwrap();
+        let m = jsonc(r#"{"providers":{"p":{"baseUrl":"http://127.0.0.1:1","apiKey":"test","api":"bedrock-converse-stream",
+            "models":[{"id":"m"},{"id":"local","api":"mistral-conversations"}]}}}"#).unwrap();
+        let aws = |name: &str| match name {
+            "AWS_ACCESS_KEY_ID" => Some("id52".to_string()),
+            "AWS_SECRET_ACCESS_KEY" => Some("real52".to_string()),
+            _ => None,
+        };
+        let cfg = resolve(Options::default(), d.root(), m.root(), aws).unwrap();
+        assert_eq!((cfg.key.as_str(), cfg.secret()), ("real52", "real52"));
+        assert_eq!(transport::redact("bad real52", cfg.secret()), "bad [redacted]");
+        let refused = "request content includes the configured credential";
+        let ask = |rows: &str, prompt: &str| transport::request(&cfg, rows, Some(&codedive_json::quote(prompt)), None);
+        assert_eq!(ask("", "use real52").unwrap_err().to_string(), refused);
+        // The second check sees the text after the conversion. It fails before a connection.
+        let row = "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"r\\u0065al52\",\"timestamp\":1}}\n";
+        let error = transport::stream(&cfg, &ask(row, "go").unwrap(), 1, &mut false, |_| Ok(()), |_, _| Ok(()));
+        assert_eq!(error.err().unwrap().to_string(), refused);
+        // A local placeholder without a cloud stays an ordinary word.
+        let local = resolve(Options { model: Some("local".to_string()), ..Options::default() }, d.root(), m.root(), aws).unwrap();
+        assert_eq!((local.key.as_str(), local.secret()), ("test", ""));
+    }
+
+    #[test]
+    fn a_model_can_have_its_own_address() {
+        let d = jsonc(r#"{"defaultProvider":"p","defaultModel":"m"}"#).unwrap();
+        let (eu, us) = ("https://bedrock-runtime.eu-west-1.amazonaws.com", "https://bedrock-runtime.us-west-2.amazonaws.com");
+        let m = jsonc(&format!(r#"{{"providers":{{"p":{{"baseUrl":"{}","apiKey":"KEY","api":"bedrock-converse-stream",
+            "models":[{{"id":"m","baseUrl":"{}"}},{{"id":"plain"}},{{"id":"chat","api":"openai-completions","baseUrl":"{}"}}]}}}}}}"#, eu, us, us)).unwrap();
+        let aws = |name: &str| name.starts_with("AWS_").then(|| name.to_string()).filter(|name| !name.contains("REGION") && !name.contains("TOKEN"));
+        for (model, base, region) in [("m", us, "us-west-2"), ("plain", eu, "eu-west-1"), ("unlisted", eu, "eu-west-1"), ("chat", us, "")] {
+            let options = Options { model: Some(model.to_string()), ..Options::default() };
+            let cfg = resolve(options, d.root(), m.root(), aws).unwrap();
+            assert_eq!(cfg.base, base);
+            let Some(codec) = &cfg.codec else { continue };
+            let body = transport::request(&cfg, "", Some("\"go\""), None).unwrap();
+            let request = codec.request(&body, &cfg.key, "2027-01-01T02:55:09.203Z").unwrap();
+            assert_eq!(format!("https://{}", request.endpoint.authority), base);
+            assert!(request.head("1").unwrap().contains(&format!("/20270101/{}/bedrock/aws4_request", region)), "{}", model);
+        }
+        // Every address counts for the credential of a running manager.
+        let bound = |source: &str| addresses(jsonc(source).unwrap().root()).unwrap();
+        let profile = r#"{"baseUrl":"a","models":[{"id":"m","baseUrl":"b"},{"id":"n"}]}"#;
+        assert_eq!(bound(profile), bound(&profile.replace("\"n\"", "\"other\"")));
+        assert!(bound(profile) != bound(&profile.replace("\"b\"", "\"c\"")));
     }
 }

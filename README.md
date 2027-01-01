@@ -188,7 +188,7 @@ For repeated use, create a private `~/.codedive` directory and put these two fil
 }
 ```
 
-The `api` value of a provider, or of one of its models, selects the request format. Without it the CLI uses chat completions.
+The `api` value of a provider, or of one of its models, selects the request format. Without it the CLI uses chat completions. A model's own `baseUrl` replaces that of its provider.
 
 | `api` | `baseUrl` | Credential |
 | --- | --- | --- |

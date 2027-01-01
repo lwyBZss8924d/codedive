@@ -30,6 +30,20 @@ const revised = sse(
     content: [{ type: "output_text", text: "final words" }] } } as any,
   { type: "response.completed", response: { status: "completed", output: [] } } as any);
 
+// Here only the summary of the thinking changes.
+const rethought = sse(
+  { type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "r", summary: [] } } as any,
+  { type: "response.reasoning_summary_part.added", output_index: 0, summary_index: 0, part: { type: "summary_text", text: "" } } as any,
+  { type: "response.reasoning_summary_text.delta", output_index: 0, summary_index: 0, delta: "a hasty thought" } as any,
+  { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "r",
+    summary: [{ type: "summary_text", text: "the final thought" }] } } as any,
+  { type: "response.output_item.added", output_index: 1, item: { type: "message", id: "a", role: "assistant", content: [] } } as any,
+  { type: "response.content_part.added", output_index: 1, content_index: 0, part: { type: "output_text", text: "" } } as any,
+  { type: "response.output_text.delta", output_index: 1, content_index: 0, delta: "steady words" } as any,
+  { type: "response.output_item.done", output_index: 1, item: { type: "message", id: "a", role: "assistant",
+    content: [{ type: "output_text", text: "steady words" }] } } as any,
+  { type: "response.completed", response: { status: "completed", output: [] } } as any);
+
 // AWS event stream frames carry a checksum of their first eight bytes and one of the whole frame.
 function frame(name: string, body: object) {
   const text = (s: string) => Buffer.from(s), number = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
@@ -49,12 +63,12 @@ const server = createServer(async (request, response) => {
   for await (const piece of request) body += piece;
   requests.push({ url: request.url!, headers: request.headers, body });
   if (body.includes("refuse this")) {
-    return response.writeHead(400, { "content-type": "application/json" }).end('{"message":"no such model for fixture-key"}');
+    return response.writeHead(400, { "content-type": "application/json" }).end('{"message":"no such model for fixture-key fixture-secret"}');
   }
   const native = request.url!.endsWith("/converse-stream");
   response.writeHead(200, { "content-type": native ? "application/vnd.amazon.eventstream" : "text/event-stream" });
   const answer = native ? converse(`answer ${requests.length}`) :
-    Buffer.from(request.url!.endsWith("/responses") ? revised : messages("hello from a block"));
+    Buffer.from(request.url!.endsWith("/responses") ? body.includes("think again") ? rethought : revised : messages("hello from a block"));
   const draft = answer.indexOf("event: response.output_item.done");
   response.write(answer.subarray(0, draft < 0 ? 100 : draft));
   await Bun.sleep(50);
@@ -66,7 +80,8 @@ const { port } = server.address() as { port: number }, baseUrl = `http://127.0.0
 writeFileSync(join(root, "models.json"), JSON.stringify({ providers: {
   blocks: { baseUrl, api: "anthropic-messages", apiKey: "fixture-key", models: [{ id: "unit", maxTokens: 9000 }] },
   items: { baseUrl, api: "openai-responses", apiKey: "fixture-key", models: [{ id: "unit" }] },
-  cloud: { baseUrl, api: "bedrock-converse-stream", models: [{ id: "unit" }] } } }));
+  // The profile names a local placeholder. The real key comes from the environment.
+  cloud: { baseUrl, api: "bedrock-converse-stream", apiKey: "test", models: [{ id: "unit" }] } } }));
 writeFileSync(join(root, "settings.json"), '{"defaultProvider":"cloud","defaultModel":"unit"}');
 
 async function client(env: Record<string, string>, ...args: string[]) {
@@ -87,9 +102,14 @@ try {
   assert.equal(JSON.parse(requests[0]!.body).max_tokens, 9000);
   const refused = await client(plain, ...blocks, "refuse this");
   assert(refused.code && !refused.out && refused.err.includes("no such model for [redacted]"), refused.err);
+  const hidden = await client(aws, "--no-session", "-p", "refuse this test");
+  assert(hidden.code && hidden.err.includes("no such model for fixture-key [redacted]"), hidden.err);
+  const leak = await client(aws, "--no-session", "-p", "send fixture-secret");
+  assert(leak.code && leak.err.includes("includes the configured credential"), leak.err);
+  assert.equal(requests.length, 3, "a request left with the credential in its text");
   const missing = await client(plain, "--no-session", "-p", "probe");
   assert(missing.code && missing.err.includes("AWS_ACCESS_KEY_ID"), missing.err);
-  assert.equal(requests.length, 2, "a request left without a credential");
+  assert.equal(requests.length, 3, "a request left without a credential");
 
   const items = ["--provider", "items", "--model", "unit"];
   assert.deepEqual(await client(plain, "--no-session", ...items, "-p", "probe"), { code: 0, out: "final words\n", err: "" });
@@ -112,8 +132,9 @@ try {
   assert.deepEqual(JSON.parse(second!.body).messages.map((m: any) => [m.role, m.content[0].text]),
     [["user", "one"], ["assistant", "answer 3"], ["user", "two"]]);
   const folder = join(root, "sessions");
-  const saved = (readdirSync(folder, { recursive: true }) as string[]).filter(name => name.endsWith(".jsonl"))
-    .map(name => readFileSync(join(folder, name), "utf8")).join("");
+  const journals = () => (readdirSync(folder, { recursive: true }) as string[]).filter(name => name.endsWith(".jsonl"))
+    .map(name => readFileSync(join(folder, name), "utf8"));
+  const saved = journals().join("");
   assert.equal(saved.match(/"api":"bedrock-converse-stream"/g)?.length, 2);
   assert(!saved.includes("fixture-secret"));
   cloud.kill();
@@ -128,6 +149,18 @@ try {
   await wait("the replaced answer", () => screen.includes("[replaced by the provider]") && screen.includes("final words"));
   await wait("the end of the turn", () => screen.includes("idle"));
   assert(!screen.includes("incomplete"), screen);
+  // The live screen, the saved session and a second terminal agree on the final thinking.
+  terminal!.write("think again\r");
+  await wait("the replaced thinking", () => screen.includes("the final thought") && screen.includes("steady words"));
+  const final = () => journals().find(text => text.includes("the final thought"));
+  await wait("the saved thinking", () => !!final());
+  assert(!final()!.includes("a hasty thought"));
+  ui!.kill();
+  await ui!.exited;
+  terminal!.close();
+  open("attach", JSON.parse(final()!.split("\n")[0]!).id);
+  await wait("the reconnected screen", () => screen.includes("steady words"));
+  assert(screen.includes("the final thought") && !screen.includes("a hasty thought"), screen);
   console.log(JSON.stringify({ requests: requests.length }));
 } finally {
   ui?.kill();
