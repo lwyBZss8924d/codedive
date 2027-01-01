@@ -165,6 +165,7 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         cli_core core json
         cli_core render_core compact json message session tui
         cli_core session_core compact files http json message session tui
+        cli_core ui_core tui
     fi
     if [[ $unit == cli ]]; then
         bash tools/ci/preferences-dialect.sh "$scratch" "$toolchain"
