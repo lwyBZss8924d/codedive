@@ -1,5 +1,6 @@
 //! Batch child admission and readback on the existing cell callback.
 
+use crate::bridge::{dispatch, unwrap};
 use crate::{children, functions};
 use crate::python::{Method, Py, Raw, Result, keywords, raise};
 use std::collections::BTreeSet;
@@ -8,6 +9,8 @@ use std::ptr::null_mut;
 const SUBAGENT: &[u8] = b"RLMSubagent\0";
 const CHILD_RESULT: &[u8] = b"RLMChildResult\0";
 const ACTIVITY_CLASS: &[u8] = b"RLMSubagentActivity\0";
+const MAX_COLLECT_PAGES: usize = 16;
+const MAX_COLLECT_CURSOR_BYTES: usize = 1024;
 
 fn arguments(args: Raw, kwargs: Raw, names: &[&'static [u8]]) -> Result<Vec<Option<Py>>> {
     let args = Py::borrow(args)?;
@@ -247,16 +250,62 @@ fn record(payload: &Py, class: &'static [u8], schema: Schema) -> Result<Py> {
     Py::import(b"rlm\0")?.invoke(class, &args)
 }
 
-pub fn reply(operation: &str, request: &Py, payload: &Py) -> Result<Py> {
+fn reply_items(payload: &Py, key: &'static [u8]) -> Result<Py> {
+    let Ok(items) = payload.get(key) else { return field_error(key); };
+    if items.object_type()?.0 != Py::builtin(b"list\0")?.0 { return field_error(key); }
+    Ok(items)
+}
+
+fn collect_reply(cell: &str, mut payload: Py) -> Result<Py> {
+    const RESULTS_KEY: &[u8] = b"results\0";
+    const PAGE_KEY: &[u8] = b"page\0";
+    const CURSOR_KEY: &[u8] = b"cursor\0";
+    let dictionary = Py::builtin(b"dict\0")?;
+    let string = Py::builtin(b"str\0")?;
+    let output = Py::list()?;
+    let mut seen = BTreeSet::new();
+
+    for page in 1..=MAX_COLLECT_PAGES {
+        if payload.object_type()?.0 != dictionary.0 { return field_error(RESULTS_KEY); }
+        let cursor = match payload.dict_len()? {
+            1 => None,
+            2 => {
+                let Ok(cursor) = payload.get(CURSOR_KEY) else { return field_error(CURSOR_KEY); };
+                if cursor.object_type()?.0 != string.0 { return field_error(CURSOR_KEY); }
+                let opaque = cursor.unicode()?;
+                if opaque.is_empty() || opaque.len() > MAX_COLLECT_CURSOR_BYTES { return field_error(CURSOR_KEY); }
+                if !seen.insert(opaque.to_string()) {
+                    return raise(b"RuntimeError\0", "repeated child collection cursor");
+                }
+                Some(cursor)
+            }
+            _ => return field_error(RESULTS_KEY),
+        };
+        let key = if cursor.is_some() { PAGE_KEY } else { RESULTS_KEY };
+        let rows = reply_items(&payload, key)?;
+        for index in 0..rows.count()? {
+            output.push(&record(&rows.at(index)?, CHILD_RESULT, RESULTS)?)?;
+        }
+        let Some(cursor) = cursor else { return Ok(output); };
+        if page == MAX_COLLECT_PAGES { break; }
+
+        // Consume this cursor once on the original cell's cancellable bridge.
+        let next = packet("rlm.collect")?;
+        next.insert(CURSOR_KEY, &cursor)?;
+        payload = unwrap("rlm.collect", dispatch(cell, &next)?)?;
+    }
+    raise(b"RuntimeError\0", "child collection exceeds 16 pages")
+}
+
+pub fn reply(cell: &str, operation: &str, request: &Py, payload: Py) -> Result<Py> {
+    if operation == "rlm.collect" { return collect_reply(cell, payload); }
     let key = match operation {
         "rlm.spawn_many" => b"handles\0".as_slice(),
         "rlm.list_subagents" => b"subagents\0".as_slice(),
-        "rlm.collect" => b"results\0".as_slice(),
         _ => return raise(b"RuntimeError\0", "unknown child operation reply"),
     };
     if payload.object_type()?.0 != Py::builtin(b"dict\0")?.0 { return field_error(key); }
-    let Ok(items) = payload.get(key) else { return field_error(key); };
-    if items.object_type()?.0 != Py::builtin(b"list\0")?.0 { return field_error(key); }
+    let items = reply_items(&payload, key)?;
     let count = items.count()?;
     let specs = if operation == "rlm.spawn_many" {
         let specs = request.get(b"specs\0")?;
@@ -272,10 +321,8 @@ pub fn reply(operation: &str, request: &Py, payload: &Py) -> Result<Py> {
             let expected = specs.at(index)?.get(b"name\0")?;
             if name.unicode()? != expected.unicode()? { return field_error(key); }
             handle
-        } else if operation == "rlm.list_subagents" {
-            record(&item, SUBAGENT, ROSTER)?
         } else {
-            record(&item, CHILD_RESULT, RESULTS)?
+            record(&item, SUBAGENT, ROSTER)?
         };
         output.push(&value)?;
     }
