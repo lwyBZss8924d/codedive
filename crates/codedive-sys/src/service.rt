@@ -1,5 +1,6 @@
 //! Same-binary services keep running independently of the process that starts them.
 
+use codedive_sys_policy as policy;
 use crate::{monitor, spawn};
 use std::fs::File;
 use std::io::{self, ErrorKind, PipeReader, Read};
@@ -7,8 +8,6 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-
-const MAX_RECORD: usize = 16 * 1024;
 
 pub struct Starting {
     reader: PipeReader,
@@ -23,8 +22,17 @@ pub struct Service {
     status: Option<i32>,
 }
 
+/// Check service admission before opening descriptors or starting a child.
+pub fn check_environment(env: &[(String, String)]) -> io::Result<()> {
+    if env.iter().any(|(key, _)| !policy::service_key(key)) {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid service environment"));
+    }
+    Ok(())
+}
+
 /// Start the current image in its own group with an explicit environment.
 pub fn start(args: &[String], cwd: &Path, env: &[(String, String)]) -> io::Result<Starting> {
+    check_environment(env)?;
     let name = std::env::args_os().next().ok_or_else(|| io::Error::other("missing service argv[0]"))?;
     let input = File::open("/dev/null")?;
     let (reader, writer) = io::pipe()?;
@@ -53,7 +61,7 @@ impl Starting {
         let mut bytes = [0u8; 4096];
         loop {
             if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-                if end > MAX_RECORD {
+                if !policy::record_size(end, true) {
                     return Err(oversize());
                 }
                 let record = std::str::from_utf8(&self.pending[..end])
@@ -63,7 +71,7 @@ impl Starting {
                 self.received_record = true;
                 return Ok(Some(record));
             }
-            if self.pending.len() > MAX_RECORD {
+            if !policy::record_size(self.pending.len(), true) {
                 return Err(oversize());
             }
             match self.reader.read(&mut bytes) {
@@ -84,7 +92,7 @@ impl Starting {
         if !self.received_record {
             return Err(io::Error::new(ErrorKind::InvalidInput, "missing service startup record"));
         }
-        if self.child.reaped()? {
+        if !policy::ready(self.received_record, self.child.reaped()?) {
             return Err(io::Error::other("service exited during startup"));
         }
         Ok(self.child)
