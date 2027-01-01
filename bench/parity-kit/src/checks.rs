@@ -942,6 +942,16 @@ fn mail_observed(log: &[Request], notice: &str) -> bool {
     observed("deliveryStatus", "TASK31", "tool") && observed(notice, "ask31", "user")
 }
 
+fn check_mail_wake(receipt: &Request, wake: &Request, screen: Instant) -> Result<(), String> {
+    if receipt.ended.is_some_and(|(end, _)| end <= screen) {
+        return Err("child receipt stream ended before the parent wake appeared".into());
+    }
+    if wake.rule.as_deref() == Some("inbox") && wake.tail.contains("PING31") {
+        return Err("pull notification included the unread message".into());
+    }
+    Ok(())
+}
+
 fn mail_parent(data: &str) -> bool {
     let mut asked = false;
     for line in data.lines() {
@@ -966,12 +976,13 @@ fn row31() -> Seen {
         trial.submit(&mut chat, "ask31", ENTER)?;
         chat.see(20.0, "idle31")?;
         let deadline = Instant::now() + Duration::from_secs(60);
-        chat.see(60.0, "woken31")?;
+        let screen = chat.see(60.0, "woken31")?;
         let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
         if !trial.provider.wait(remaining, |log| mail_observed(log, notice)) {
             return Err("missing child delivery receipt or parent wake request".into());
         }
         let (sent, woken) = (trial.after("deliveryStatus", 0)?, trial.after(notice, 0)?);
+        check_mail_wake(&sent, &woken, screen)?;
         let delay = ms(sent.at, woken.at);
         Ok((trial, chat, woken, delay))
     };
@@ -1084,6 +1095,21 @@ mod tests {
         receipt.body["messages"][0]["content"] = json!("TASK31");
         wake.body["messages"][1]["role"] = json!("assistant");
         assert!(!mail_observed(&[receipt, wake], "PING31"));
+    }
+
+    #[test]
+    fn wake_requires_a_live_sender_and_pull_hides_the_message() {
+        let mut receipt = response("deliveryStatus");
+        let screen = receipt.at + Duration::from_secs(1);
+        let mut wake = response("inbox");
+        receipt.ended = Some((receipt.at, true));
+        assert!(check_mail_wake(&receipt, &wake, screen).is_err());
+        receipt.ended = Some((screen + Duration::from_secs(1), true));
+        assert!(check_mail_wake(&receipt, &wake, screen).is_ok());
+        receipt.ended = None;
+        wake.tail = "New mail in your inbox: PING31".into();
+        assert!(check_mail_wake(&receipt, &wake, screen).is_err());
+        assert!(check_mail_wake(&receipt, &response("PING31"), screen).is_ok());
     }
 
     #[test]
