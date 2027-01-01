@@ -4,8 +4,9 @@ use crate::chat::{line, Line};
 use crate::config::Settings;
 use crate::turn::{Feed, Reply, Update};
 use crate::{projection, transport};
+use codedive_cli_session_core::side_core;
 use codedive_compact::{Exchange, SideQuestion};
-use codedive_json::{Document, Kind, Value, quote};
+use codedive_json::{Value, quote};
 use codedive_message::SessionRow;
 use codedive_session::Transcript;
 use std::cell::Cell;
@@ -26,30 +27,10 @@ pub fn assistant(reply: &Reply) -> io::Result<SessionRow> {
     if let (Some(fields), None) = (&reply.row, &reply.error) {
         return SessionRow::parse(projection::row(&format!("{{{}}}", fields)).trim_end()).map_err(|_| invalid());
     }
-    let mut parts = Vec::new();
-    if !reply.text.is_empty() {
-        parts.push(format!("{{\"type\":\"text\",\"text\":{}}}", quote(&reply.text)));
-    }
-    for call in &reply.calls.list {
-        let parsed = Document::parse(&call.arguments).ok();
-        let args = parsed.as_ref().map(|d| d.root()).filter(|v| v.kind() == Kind::Object)
-            .map(|v| v.raw().replace('\n', " ").replace('\r', " ")).unwrap_or_else(|| String::from("{}"));
-        parts.push(format!("{{\"type\":\"toolCall\",\"id\":{},\"name\":{},\"arguments\":{}}}",
-                           quote(&call.id), quote(&call.name), args));
-    }
-    let raw = reply.usage.as_deref().and_then(|s| Document::parse(s).ok());
-    let count = |key| raw.as_ref().and_then(|d| d.root().get(key)).and_then(|v| v.unsigned()).unwrap_or(0);
-    let input = count("prompt_tokens");
-    let output = count("completion_tokens");
-    let total = count("total_tokens").max(input.saturating_add(output));
-    let state = if reply.error.is_some() { "error" } else if !reply.calls.list.is_empty() { "toolUse" }
-        else if reply.truncated { "length" } else { "stop" };
-    let error = reply.error.as_deref().map(quote).unwrap_or_else(|| "null".into());
-    let json = format!(concat!("{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",",
-        "\"content\":[{}],\"stopReason\":\"{}\",\"errorMessage\":{},",
-        "\"usage\":{{\"input\":{},\"output\":{},\"totalTokens\":{}}}}}}}"),
-        parts.join(","), state, error, input, output, total);
-    SessionRow::parse(&json).map_err(|_| invalid())
+    side_core::assistant(&side_core::Reply {
+        text: &reply.text, calls: &reply.calls.list, usage: reply.usage.as_deref(),
+        error: reply.error.as_deref(), truncated: reply.truncated,
+    })
 }
 
 // Only active exchanges hold a reference to this session budget. Dropping
@@ -260,6 +241,40 @@ impl Thread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codedive_message::StopReason;
+
+    #[test]
+    fn provider_rows_survive_unless_the_exchange_failed() {
+        let mut reply = Reply {
+            row: Some(r#""role":"assistant","content":[{"type":"text","text":"original"}],"responseId":"r1""#.into()),
+            text: "partial".into(), usage: Some(r#"{"prompt_tokens":7,"completion_tokens":2}"#.into()),
+            ..Reply::default()
+        };
+        let row = assistant(&reply).unwrap();
+        let message = row.message().unwrap();
+        assert_eq!(message.response_id().as_deref(), Some("r1"));
+        assert_eq!(message.text().as_deref(), Some("original"));
+
+        reply.error = Some("interrupted".into());
+        let row = assistant(&reply).unwrap();
+        let message = row.message().unwrap();
+        assert_eq!(message.stop_reason(), Some(StopReason::Error));
+        assert_eq!(message.error_message().as_deref(), Some("interrupted"));
+        assert_eq!(message.text().as_deref(), Some("partial"));
+        assert_eq!(message.usage().unwrap().total_tokens(), Some(9));
+    }
+
+    #[test]
+    fn tool_calls_take_precedence_over_truncation() {
+        let mut reply = Reply { truncated: true, ..Reply::default() };
+        assert_eq!(assistant(&reply).unwrap().message().unwrap().stop_reason(), Some(StopReason::Length));
+        reply.calls.list.push(codedive_session::ToolCall {
+            id: "c1".into(), name: "echo".into(), arguments: "[]".into(),
+        });
+        let row = assistant(&reply).unwrap();
+        assert_eq!(row.message().unwrap().stop_reason(), Some(StopReason::ToolUse));
+        assert!(row.raw().contains(r#""id":"c1","name":"echo","arguments":{}"#));
+    }
 
     #[test]
     fn a_disconnected_client_frees_its_slot() {

@@ -13,6 +13,8 @@ IPv4 127/8 and IPv6 ::1, and the DNS versus IP choice for SNI.
 
 `SystemConnector::new(address).connect(&origin, limit)` and the `Connector::connect_https`
 trait method accept TLS 1.2 and 1.3. Use `connect_tls13` for a 1.3-only policy.
+`Context::secure(socket, &origin, limit)` does the handshake over a socket that is already
+open, such as a tunnel through a proxy.
 The connector offers HTTP/1.1, accepts peers that omit ALPN and rejects other selections.
 The returned `Stream` implements `Read` and `Write`. See [HTTP streaming](../codedive-http/README.md).
 
