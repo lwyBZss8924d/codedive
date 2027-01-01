@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { knownDefects, seal, sha256, taskPassed, verifyDogfoodPair } from "./verify-receipt";
 
@@ -7,11 +7,18 @@ export { verifyDogfoodPair };
 const json = (path: string) => JSON.parse(readFileSync(path, "utf8"));
 const digest = (path: string) => sha256(readFileSync(path));
 
+export function saveEvidence(directory: string, id: number, data: unknown) {
+  const bytes = JSON.stringify(data) + "\n";
+  writeFileSync(`${directory}/task-${id}.json`, bytes, { flag: "wx", mode: 0o600 });
+  return sha256(bytes);
+}
+
 async function run(args: string[]) {
   const { values: flags } = parseArgs({ args, options: {
     role: { type: "string" }, "candidate-sha": { type: "string" },
     "codedive-bin": { type: "string" }, "python-bin": { type: "string", default: "/usr/bin/python3.11" },
     "cells-lib": { type: "string", default: process.env.HOME + "/.local/lib/codedive/cells-311" },
+    "evidence-dir": { type: "string", default: "/tmp" },
     defects: { type: "string" }, "live-provider": { type: "boolean" },
   } });
   const role = flags.role, candidate = flags["candidate-sha"];
@@ -43,7 +50,10 @@ async function run(args: string[]) {
     harness_sha256: sha256(["dogfood.ts", "runtime.ts", "tasks.ts", "verify-receipt.ts", "../c01-runner/pty.ts"]
       .map(file => digest(import.meta.dir + "/" + file)).join("")),
   };
+  const evidence_dir = mkdtempSync(realpathSync(flags["evidence-dir"]!) + "/dogfood-evidence-");
   const scratch = mkdtempSync("/tmp/dogfood-");
+  let archived = false;
+  console.error(JSON.stringify({ evidence_dir, run_id: identity.run_id }));
   try {
     if (flags["live-provider"]) {
       const url = new URL(process.env.DOGFOOD_LIVE_URL ?? "");
@@ -74,6 +84,9 @@ async function run(args: string[]) {
         }
       }
       const row = await t.finish(id);
+      row.evidence.archive_sha256 = saveEvidence(evidence_dir, id, {
+        run_id: identity.run_id, task: id, ...t.archive(), observations: row,
+      });
       const passed = taskPassed(row);
       if (!passed) {
         const known = knownDefects.find(d => d.task === id);
@@ -87,16 +100,18 @@ async function run(args: string[]) {
         failures: row.failures, leaked: row.leaked_pids.length, max_pipe_ms: row.max_pipe_ms }));
     }
     const passed = results.filter(r => r.passed).length;
-    const receipt = seal({ ...identity, scratch, finished_at: new Date().toISOString(), tasks: results,
+    const receipt = seal({ ...identity, scratch, evidence_dir, finished_at: new Date().toISOString(), tasks: results,
       daemon_panics: results.reduce((sum, r) => sum + r.daemon_panics, 0),
       leaked_pids: results.flatMap(r => r.leaked_pids),
       pipe_holds_over_100ms: results.flatMap(r => r.pipe_ms).filter(ms => ms > 100).length,
       duplicate_posts: results.reduce((sum, r) => sum + r.duplicate_posts, 0),
       passed, defects, open_defects: defects.filter(d => d.status !== "closed").length, dogfood_passed: false });
+    archived = true;
     console.log(JSON.stringify(receipt, null, 2));
     return passed === 6 && !receipt.open_defects;
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    if (archived) rmSync(scratch, { recursive: true, force: true });
+    else console.error(JSON.stringify({ retained_scratch: scratch }));
   }
 }
 

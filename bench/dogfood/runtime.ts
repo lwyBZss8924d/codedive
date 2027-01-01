@@ -48,6 +48,7 @@ export function crashWorker(pid: number, parent: number, cwd: string) {
 
 export class Client {
   frames: Row[] = [];
+  sent: Row[] = [];
   private error = "";
   private socket: ReturnType<typeof createConnection>;
 
@@ -69,7 +70,7 @@ export class Client {
   }
 
   close() { this.socket.destroy(); }
-  send(cmd: Row) { this.socket.write(JSON.stringify(cmd) + "\n"); }
+  send(cmd: Row) { this.sent.push(cmd); this.socket.write(JSON.stringify(cmd) + "\n"); }
 
   async until(type: string, offset = 0) {
     let result: Row | undefined;
@@ -95,6 +96,7 @@ type Step = ReturnType<typeof call> | string | ReadableStream;
 
 export class Provider {
   posts: Row[] = [];
+  requests: { path: string; body: string }[] = [];
   steps: Step[] = [];
   duplicates = 0;
   unexpected = 0;
@@ -107,7 +109,9 @@ export class Provider {
       const path = new URL(req.url).pathname;
       if (path === "/mcp") {
         if (req.method !== "POST") return new Response(null, { status: 405 });
-        const { method, id, params } = await req.json() as Row;
+        const body = await req.text();
+        this.requests.push({ path, body });
+        const { method, id, params } = JSON.parse(body);
         if (method === "notifications/initialized") return new Response(null, { status: 202 });
         if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
           protocolVersion: params.protocolVersion, capabilities: { tools: {} },
@@ -122,6 +126,7 @@ export class Provider {
         return new Response(null, { status: 404 });
       }
       const bytes = await req.text();
+      this.requests.push({ path, body: bytes });
       const hash = sha256(bytes);
       if (this.seen.has(hash)) this.duplicates++;
       this.seen.add(hash);
@@ -160,8 +165,10 @@ class Display {
   text = "";
   error = "";
   child: Bun.Subprocess;
-  constructor(cmd: string[], cwd: string, env: Record<string, string>) {
-    const screen = new TerminalScreen(value => { this.text = value; });
+  frames: string[] = [];
+  input: string[] = [];
+  constructor(readonly cmd: string[], cwd: string, env: Record<string, string>) {
+    const screen = new TerminalScreen(value => { this.text = value; this.frames.push(value); });
     this.child = Bun.spawn(cmd, {
       cwd, env, terminal: {
         cols: 120, rows: 36,
@@ -172,7 +179,7 @@ class Display {
       },
     });
   }
-  send(text: string) { this.child.terminal!.write(text); }
+  send(text: string) { this.input.push(text); this.child.terminal!.write(text); }
   async see(label: string, match: (s: string) => boolean) {
     await wait("PTY " + label, () => {
       check(!this.error && this.child.exitCode === null, this.error || "early PTY exit");
@@ -203,6 +210,8 @@ export class Trial {
   pipeMs: number[] = [];
   panics = 0;
   private before = new Set(pids());
+  private commands: Row[] = [];
+  private journalBytes?: Buffer;
   private children = new Set<Bun.Subprocess>();
 
   constructor(readonly options: Options, root: string) {
@@ -225,6 +234,7 @@ export class Trial {
     });
     this.children.add(child);
     const output = { stdout: "", stderr: "", code: null as number | null, drained: false };
+    this.commands.push({ args, output });
     const read = async (key: "stdout" | "stderr") => {
       for await (const chunk of child[key]) output[key] += Buffer.from(chunk).toString();
     };
@@ -307,7 +317,7 @@ export class Trial {
 
   journal(): Row[] {
     const path = `${this.home}/sessions/${this.room.activeSessionId}.jsonl`;
-    const bytes = readFileSync(path);
+    const bytes = this.journalBytes = readFileSync(path);
     this.evidence.journal_sha256 = sha256(bytes);
     const [header, ...rows] = bytes.toString().trimEnd().split("\n").map(line => JSON.parse(line));
     check(header.type === "session" && header.id === this.room.activeSessionId, "journal identity");
@@ -317,6 +327,21 @@ export class Trial {
       parent = row.id;
     }
     return rows;
+  }
+
+  // Only the two synthetic project files and observed trial data belong in the archive.
+  archive() {
+    const files = Object.fromEntries(["invoice.py", "test_invoice.py"].map(name => {
+      const path = this.repo + "/" + name;
+      return [name, existsSync(path) ? readFileSync(path, "utf8") : null];
+    }));
+    return {
+      files, journal_base64: this.journalBytes?.toString("base64") ?? null,
+      commands: this.commands, requests: this.provider.requests,
+      clients: this.clients.map(({ sent, frames }) => ({ sent, frames })),
+      displays: this.displays.map(({ cmd, input, frames, child }) =>
+        ({ args: cmd.slice(1), input, frames, exit: child.exitCode })),
+    };
   }
 
   async finish(id: number) {

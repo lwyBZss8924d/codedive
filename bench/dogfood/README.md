@@ -28,7 +28,7 @@ commit. Keep receipts outside the checkout.
 bun test bench/dogfood
 bun bench/dogfood/dogfood.ts --role builder \
   --codedive-bin "$bin" --candidate-sha "$candidate" \
-  --python-bin "$python_bin" --cells-lib "$library" \
+  --python-bin "$python_bin" --cells-lib "$library" --evidence-dir "$out" \
   > "$out/builder.json" 2> "$out/builder.log"
 ```
 
@@ -45,6 +45,22 @@ stderr. A failed task or open defect makes the command exit 1. Keep that
 receipt. Every single receipt has `dogfood_passed: false`. The SHA-256 field
 covers the compact JSON serialization of the other fields in emitted key order.
 Preserve the original bytes and record a separate file digest for transfer.
+
+Mount a private writable output directory as `$out` so evidence survives
+container removal. The runner creates a unique directory there (default parent
+`/tmp`). Before deleting scratch it writes owner-only `task-1.json` through
+`task-6.json` for **both successes and failures**. If archiving fails it keeps
+scratch and reports its location on stderr. Each task's `evidence.archive_sha256`
+covers the exact file bytes. Check those digests and the embedded run and task
+IDs when reviewing the bundle. The pair verifier checks the receipt fields
+without following filesystem paths supplied by a receipt.
+
+Each file preserves the available original journal bytes in `journal_base64`,
+the two final fixture files, command arguments and outputs, loopback request
+bodies, subscriber events and terminal frames. Decode the journal and compare
+its digest with `journal_sha256`. The archive excludes environment variables,
+HTTP headers, provider preflight data, settings and Git internals. It contains
+session identifiers and synthetic tool transcripts. Keep it private.
 
 For a separate live API preflight, add `--live-provider` and provide
 `DOGFOOD_LIVE_URL` (an HTTP base URL on `127.0.0.1`, including `/v1`) and

@@ -29,7 +29,7 @@ export function taskPassed(row: RecordData) {
       row.duplicate_posts !== 0 || !Array.isArray(pipes) || pipes.length < 3 ||
       !pipes.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 100) ||
       row.max_pipe_ms !== Math.max(...pipes) || !Number.isSafeInteger(turns) || turns < 2 ||
-      !hex(e?.journal_sha256)) return false;
+      !hex(e?.journal_sha256) || !hex(e.archive_sha256)) return false;
   switch (id) {
     case 1:
       return posts === 4 && turns === 2 && e.failing_test === "test_three" &&
@@ -85,6 +85,7 @@ function validate(r: RecordData, role: string) {
       !hex(r.candidate_sha, 40) || !hex(r.binary_sha256) || !hex(r.cells_sha256) ||
       !hex(r.python_sha256) || !hex(r.harness_sha256) || r.platform !== "linux-x64" ||
       typeof r.run_id !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(r.run_id) ||
+      typeof r.evidence_dir !== "string" || !r.evidence_dir.startsWith("/") ||
       typeof r.scratch !== "string" || !/^\/tmp\/dogfood-[A-Za-z0-9]+$/.test(r.scratch) ||
       typeof r.started_at !== "string" || new Date(r.started_at).toISOString() !== r.started_at ||
       typeof r.finished_at !== "string" || new Date(r.finished_at).toISOString() !== r.finished_at ||
@@ -112,6 +113,8 @@ export function verifyDogfoodPair(builder?: unknown, verifier?: unknown) {
       return no("reused run identity");
     const journals = [...a.tasks, ...b.tasks].map(t => t.evidence.journal_sha256);
     if (new Set(journals).size !== 12) return no("reused journal");
+    if (new Set([...a.tasks, ...b.tasks].map(t => t.evidence.archive_sha256)).size !== 12)
+      return no("reused archive");
     if (JSON.stringify(a.defects) !== JSON.stringify(b.defects)) return no("defect ledgers differ");
     if (!a.defects.every((d: RecordData) => committed(d, a.candidate_sha)))
       return no("open defect or unverified regression");

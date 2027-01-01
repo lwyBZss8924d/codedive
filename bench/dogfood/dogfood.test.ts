@@ -1,7 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveEvidence } from "./dogfood";
 import { knownDefects, seal, sha256 } from "./verify-receipt";
 
 // Exercise the real ancestry and file checks in an isolated repository, including in source archives.
@@ -43,6 +44,7 @@ function receipt(role: "builder" | "verifier") {
   ];
   return seal({
     schema: "dogfood.v1", run_id: crypto.randomUUID(), role, platform: "linux-x64",
+    evidence_dir: "/tmp/dogfood-evidence-" + role,
     scratch: "/tmp/dogfood-" + role, started_at: date + "T00:00:00.000Z", finished_at: date + "T00:01:00.000Z",
     candidate_sha: candidate, binary_sha256: digest, cells_sha256: digest, python_sha256: digest,
     harness_sha256: digest, open_defects: 0, passed: 6, dogfood_passed: false,
@@ -52,11 +54,21 @@ function receipt(role: "builder" | "verifier") {
     leaked_pids: [], daemon_panics: 0, duplicate_posts: 0, pipe_holds_over_100ms: 0,
     tasks: evidence.map((e, i) => ({
       id: i + 1, completed_turns: [2, 2, 2, 101, 2, 4][i], posts: [4, 6, 2, 103, 4, 8][i],
-      evidence: { ...e, journal_sha256: sha256(role + i) }, passed: true, failures: [], daemon_panics: 0,
+      evidence: { ...e, journal_sha256: sha256(role + i), archive_sha256: sha256(role + "archive" + i) }, passed: true, failures: [], daemon_panics: 0,
       leaked_pids: [], duplicate_posts: 0, pipe_ms: [0, 1, 100], max_pipe_ms: 100,
     })),
   });
 }
+
+test("retain private, byte-verifiable failure evidence and refuse overwrites", () => {
+  const example = { journal_base64: Buffer.from("saved\\n").toString("base64"), commands: [{ code: 1 }] };
+  const hash = saveEvidence(repo, 1, example);
+  const file = join(repo, "task-1.json");
+  expect(() => saveEvidence(repo, 1, {})).toThrow();
+  expect(statSync(file).mode & 0o077).toBe(0);
+  expect(sha256(readFileSync(file))).toBe(hash);
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(example);
+});
 
 test("only a matching clean pair can supply the manifest boolean", () => {
   const a = receipt("builder"), b = receipt("verifier");
@@ -71,6 +83,8 @@ type Data = Record<string, any>;
 const mutations: Record<string, (b: Data, a: Data) => void> = {
   role: b => b.role = "builder",
   "same run": (b, a) => b.run_id = a.run_id,
+  "missing archive": b => delete b.tasks[2].evidence.archive_sha256,
+  "reused archive": (b, a) => b.tasks[2].evidence.archive_sha256 = a.tasks[2].evidence.archive_sha256,
   "same journal": (b, a) => b.tasks[0].evidence.journal_sha256 = a.tasks[0].evidence.journal_sha256,
   "same directory": (b, a) => b.scratch = a.scratch,
   "same timestamp": (b, a) => b.started_at = a.started_at,
