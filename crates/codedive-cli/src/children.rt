@@ -1,11 +1,14 @@
 //! Managed recursive calls. Each child is a normal session owned by the
 //! same manager. Admission, release and reporting are separate commits.
+pub mod group;
+
 use crate::{config, registry};
 use codedive_jobs::Process;
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_session::{Transcript, checksum, private_dir};
 use codedive_subagents::{self as agents, Birth, Exit, Pool, Runtime, Spec, State, Usage, Worker};
 use codedive_sys::service;
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -15,6 +18,10 @@ use std::time::{Duration, Instant};
 pub const TOOL: &str = r#"{"type":"function","function":{"name":"spawn","description":"Start a named child in this project. Its task starts after this turn. Its answer arrives as a follow-up.","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"name":{"type":"string"}},"required":["prompt"],"additionalProperties":false}}}"#;
 const TICK: Duration = Duration::from_millis(60);
 const MAX_FILE: u64 = 8 * 1024 * 1024;
+
+fn pool_busy(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::WouldBlock && error.to_string() == "session pool already owned"
+}
 
 fn bad() -> io::Error { io::Error::other("invalid child session or task") }
 fn refused() -> io::Error { io::Error::other("child sessions require tools.allowSubagents and a managed chat") }
@@ -186,8 +193,14 @@ impl Runtime for Local {
         let bound = Document::parse(&binding).map_err(|_| bad())?;
         let row = bound.root();
         if text(row, "boot")? != self.boot { return Err(bad()); }
-        registry::stop_child(&self.state, &text(row, "channel")?, &text(row, "session")?,
-                             worker.process.pid.try_into().map_err(|_| bad())?)
+        let result = registry::stop_child(&self.state, &text(row, "channel")?, &text(row, "session")?,
+                                          worker.process.pid.try_into().map_err(|_| bad())?);
+        // A stopping worker can unlink its control socket before the manager
+        // reaps it. Only poll's birth check may then settle this row.
+        match result {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(()),
+            other => other,
+        }
     }
 
     fn poll(&mut self, root: &Path, worker: Worker, shell: bool) -> io::Result<Option<Exit>> {
@@ -216,12 +229,56 @@ pub struct Entry {
     seen: Option<PathBuf>,
 }
 
+// Walk the selected journal branch backward. A final answer releases all
+// calls of its turn. An error or a user boundary closes that window. Only
+// an explicit wait may also release calls from the currently open turn.
+fn permitted(rows: &[codedive_message::SessionRow], mut open: bool) -> BTreeSet<String> {
+    use codedive_message::{Role, StopReason};
+    let mut ids = BTreeSet::new();
+    for row in rows.iter().rev() {
+        let Some(message) = row.message() else { continue; };
+        match message.role() {
+            Some(Role::Assistant) => match message.stop_reason() {
+                Some(StopReason::ToolUse) => {
+                    if open {
+                        if let Some(id) = row.id() { ids.insert(id); }
+                    }
+                }
+                reason => open = matches!(reason, Some(StopReason::Stop | StopReason::Length)),
+            },
+            Some(Role::User) => open = false,
+            _ => {}
+        }
+    }
+    ids
+}
+
+#[cfg(test)]
+#[test]
+fn wait_covers_all_batches_of_one_turn_but_does_not_reopen_an_aborted_turn() {
+    let mut rows = Vec::new();
+    let mut parent = String::from("null");
+    for (id, stop) in [("a", "toolUse"), ("b", "stop"), ("c", ""), ("d", "toolUse"),
+                       ("e", "aborted"), ("f", ""), ("g", "toolUse"), ("h", "toolUse")] {
+        let message = if stop.is_empty() { String::from(r#"{"role":"user","content":"next"}"#) }
+            else { format!(r#"{{"role":"assistant","content":[],"stopReason":"{stop}"}}"#) };
+        rows.push(codedive_message::SessionRow::parse(&format!(
+            r#"{{"type":"message","id":"{id}","parentId":{parent},"message":{message}}}"#)).unwrap());
+        parent = quote(id);
+    }
+    let normal = permitted(&rows, false);
+    assert!(normal.len() == 1 && normal.contains("a"));
+    let waiting = permitted(&rows, true);
+    assert!(waiting.len() == 3 && waiting.contains("a") && waiting.contains("g") && waiting.contains("h"));
+}
+
 pub struct Tree {
     local: Local,
     node: usize,
     depth: u32,
     model: String,
     anchor: Option<String>,
+    waitable: BTreeSet<String>,
     next: Option<Instant>,
     launch: Option<PathBuf>,
     running: Option<(u64, Worker)>,
@@ -229,6 +286,7 @@ pub struct Tree {
     session: String,
     accounted: Option<(u64, u64)>,
     usage_retry: Option<Instant>,
+    collect_peak: std::cell::Cell<Duration>,
 }
 
 impl Tree {
@@ -251,8 +309,9 @@ impl Tree {
             publish(&path, marker)?;
         }
         let next = local.directory().try_exists()?.then(Instant::now);
-        Ok(Self { local, node, depth, model: model.into(), anchor: None, next,
-                  launch, running: None, result: None, session: session.into(), accounted: None, usage_retry: None })
+        Ok(Self { local, node, depth, model: model.into(), anchor: None, waitable: BTreeSet::new(), next,
+                  launch, running: None, result: None, session: session.into(), accounted: None, usage_retry: None,
+                  collect_peak: std::cell::Cell::new(Duration::ZERO) })
     }
 
     pub fn deadline(&self) -> Option<Instant> { self.next }
@@ -262,7 +321,9 @@ impl Tree {
     /// stays unknown and a running task is not a measured zero.
     pub fn report(&self) -> io::Result<String> {
         if !self.local.directory().try_exists()? { return Ok(String::new()); }
-        let pool = self.pool()?;
+        // Accounting may race a worker committing its final receipt.
+        // Bound lock acquisition just like admission. Never replay work.
+        let pool = self.admission()?;
         let owner = pool.get(self.node)?;
         let tokens = owner.total.tokens.checked_sub(owner.own.tokens).ok_or_else(bad)?;
         let mut selected = std::collections::BTreeSet::new();
@@ -288,12 +349,14 @@ impl Tree {
             }
         }
         if selected.len() == 1 { return Ok(String::new()); }
-        Ok(format!("\nChild tasks  {}\nChild tokens reported  {tokens}\nChild tasks with incomplete usage  {missing}\nChild tasks pending  {running}",
-                   selected.len() - 1))
+        Ok(format!("\nChild collection peak acquisition (us)  {}\nChild tasks  {}\nChild tokens reported  {tokens}\nChild tasks with incomplete usage  {missing}\nChild tasks pending  {running}",
+                   self.collect_peak.get().as_micros(), selected.len() - 1))
     }
 
     pub fn arm(&mut self, log: &Transcript) -> io::Result<()> {
-        self.anchor = Some(log.committed()?.last().and_then(|row| row.id()).ok_or_else(bad)?);
+        let rows = log.committed()?;
+        self.anchor = Some(rows.last().and_then(|row| row.id()).ok_or_else(bad)?);
+        self.waitable = permitted(&rows, true);
         Ok(())
     }
 
@@ -310,66 +373,23 @@ impl Tree {
         let until = Instant::now() + Duration::from_millis(100);
         loop {
             match self.pool() {
-                Err(e) if e.to_string() == "session pool already owned" && Instant::now() < until =>
+                Err(e) if pool_busy(&e) && Instant::now() < until =>
                     std::thread::sleep(Duration::from_millis(2)),
                 other => return other,
             }
         }
     }
 
-    fn add(&mut self, name: String, prompt: String) -> io::Result<String> {
-        let anchor = self.anchor.as_deref().ok_or_else(refused)?;
-        let token = unique()?;
-        let cwd = std::env::current_dir()?;
-        let task = format!(
-            "{{\"prompt\":{},\"token\":{},\"anchor\":{},\"route\":{},\"boot\":{},\"cwd\":{}}}",
-            quote(&prompt), quote(&token), quote(anchor), quote(&self.local.route),
-            quote(&self.local.boot), quote(cwd.to_str().ok_or_else(bad)?));
-        let mut pool = self.admission()?;
-        if pool.get(self.node)?.depth >= pool.max_depth() {
-            return Err(io::Error::other(format!("child depth exceeds rlmMaxDepth limit {}", pool.max_depth())));
-        }
-        if pool.list(self.node)?.iter().any(|row| row.name == name) {
-            return Err(io::Error::other("duplicate child name"));
-        }
-        let dir = self.local.child_dir(&token)?;
-        private_dir(&dir)?;
-        if let Err(e) = pool.spawn(Spec::new(self.node, &name, &task)) {
-            let _ = fs::remove_dir(&dir);
-            return Err(e);
-        }
-        self.next = Some(Instant::now());
-        Ok(format!("{{\"rlm_child_id\":{},\"name\":{},\"session_dir\":{},\"model\":{}}}",
-                   quote(&token), quote(&name), quote(dir.to_str().ok_or_else(bad)?), quote(&self.model)))
-    }
-
-    // Only a committed final answer following this exact tool batch can
-    // release the child. Recovery folds the same rows after a worker exit.
-    fn release(&self, pool: &mut Pool<Local>, slot: usize, task: Value<'_>, log: &Transcript) -> io::Result<()> {
-        use codedive_message::{Role, StopReason};
+    // A previously published permit belongs to the original launch. A
+    // subsequent cancellation must never replace it or issue it again.
+    fn pending_permit(&self, task: Value<'_>) -> io::Result<Option<(PathBuf, String)>> {
         let path = self.local.directory().join(format!("go-{}", text(task, "token")?));
         let anchor = text(task, "anchor")?;
-        if let Some(permit) = read(&path)? {
-            return if permit == anchor { Ok(()) } else { Err(bad()) };
+        match read(&path)? {
+            Some(existing) if existing == anchor => Ok(None),
+            Some(_) => Err(bad()),
+            None => Ok(Some((path, anchor))),
         }
-        let mut after = false;
-        for row in log.committed()? {
-            if !after {
-                after = row.id().as_deref() == Some(&anchor);
-                continue;
-            }
-            let Some(message) = row.message() else { continue; };
-            match message.role() {
-                Some(Role::Assistant) => match message.stop_reason() {
-                    Some(StopReason::Stop | StopReason::Length) => return publish(&path, &anchor),
-                    Some(StopReason::ToolUse) => {}
-                    _ => break,
-                },
-                Some(Role::User) => break,
-                _ => {}
-            }
-        }
-        pool.cancel(slot)
     }
 
     fn start(&mut self, pool: &Pool<Local>) -> io::Result<Option<Entry>> {
@@ -422,7 +442,7 @@ impl Tree {
         if self.accounted == Some(current) { return Ok(()); }
         self.usage_retry = Some(Instant::now() + TICK);
         let mut pool = match self.pool() {
-            Err(e) if e.to_string() == "session pool already owned" => return Ok(()),
+            Err(e) if pool_busy(&e) => return Ok(()),
             result => result?,
         };
         let row = pool.get(self.node)?;
@@ -447,13 +467,17 @@ impl Tree {
 
     pub fn finish(&mut self, turn: u64, log: &Transcript, answer: &str, success: bool) {
         self.anchor = None;
+        self.waitable.clear();
         let Some((id, worker)) = self.running else { return; };
         if id != turn { return; }
         let stats = log.stats();
         let tokens = stats.total_tokens.saturating_add(stats.side_tokens).saturating_add(stats.summary_tokens);
+        let (input, output) = reported(log).map_or_else(
+            || (String::from("null"), String::from("null")),
+            |(i,o)| (i.to_string(), o.to_string()));
         self.result = Some((worker, format!(
-            "{{\"success\":{},\"answer\":{},\"tokens\":{},\"unknown\":{},\"cost\":null}}",
-            success, quote(answer), tokens, stats.unknown)));
+            "{{\"success\":{},\"answer\":{},\"tokens\":{},\"unknown\":{},\"cost\":null,\"tool_uses\":{},\"input\":{input},\"output\":{output}}}",
+            success, quote(answer), tokens, stats.unknown, stats.results)));
         self.running = None;
         self.next = Some(Instant::now());
     }
@@ -469,7 +493,7 @@ impl Tree {
             if !permit.try_exists()? { return Ok(None); }
         }
         let mut pool = match self.pool() {
-            Err(e) if e.to_string() == "session pool already owned" => return Ok(None),
+            Err(e) if pool_busy(&e) => return Ok(None),
             result => result?,
         };
         if self.launch.is_some() {
@@ -478,15 +502,24 @@ impl Tree {
         }
         pool.tick()?;
         let mut pending = false;
+        let mut allowed = None;
         for row in pool.list(self.node)? {
             // A user cancellation closes the task without creating
             // another provider request or waking a parked queue.
             if row.state == State::Cancelled { continue; }
+            if row.state == State::Stopping { pending = true; continue; }
             let seen = root.join(format!("seen-{}", row.id));
             if read(&seen)?.is_some() { continue; }
             let task = self.local.task(row.id)?;
             if !row.state.settled() {
-                self.release(&mut pool, row.id, task.root(), log)?;
+                if let Some((path, anchor)) = self.pending_permit(task.root())? {
+                    if allowed.is_none() { allowed = Some(permitted(&log.committed()?, false)); }
+                    if allowed.as_ref().is_some_and(|ids| ids.contains(&anchor)) {
+                        publish(&path, &anchor)?;
+                    } else {
+                        pool.request_cancel(row.id)?;
+                    }
+                }
                 pending = true;
                 continue;
             }
@@ -508,8 +541,84 @@ impl Tree {
     }
 }
 
+// Report direct model usage. A partial breakdown is unknown even if
+// the provider supplied a total. Never infer a price from token counts.
+fn reported(log: &Transcript) -> Option<(u64,u64)> {
+    if log.stats().unknown > 0 || log.stats().answers == 0 { return None; }
+    breakdown(&log.committed().ok()?)
+}
+
+#[cfg(test)]
+#[test]
+fn child_breakdown_counts_summary_and_side_calls_or_stays_unknown() {
+    use codedive_message::SessionRow;
+    let mut rows = Vec::new();
+    for body in [
+        r#"{"type":"message","message":{"role":"assistant","usage":{"input":9,"output":4,"totalTokens":13}}}"#,
+        r#"{"type":"compaction","usage":{"input":7,"output":3,"totalTokens":10}}"#,
+        r#"{"type":"custom","customType":"model_usage","data":{"source":"compaction_discarded","usage":{"input":6,"output":2,"totalTokens":8}}}"#,
+        r#"{"type":"custom","customType":"model_usage","data":{"source":"side_question","usage":{"input":5,"output":1,"totalTokens":6}}}"#,
+        r#"{"type":"custom","customType":"unrelated","data":{"usage":{"totalTokens":20}}}"#,
+    ] {
+        rows.push(SessionRow::parse(body).unwrap());
+    }
+    assert_eq!(breakdown(&rows), Some((27, 10)));
+    for invalid in [
+        r#"{"type":"compaction"}"#,
+        r#"{"type":"compaction","usage":{"input":3,"totalTokens":7}}"#,
+        r#"{"type":"compaction","usage":{"input":0,"output":0,"totalTokens":7}}"#,
+        r#"{"type":"custom","customType":"model_usage","data":{"source":"side_question","usage":{"totalTokens":12}}}"#,
+        r#"{"type":"compaction","usage":{"input":18446744073709551615,"output":0,"totalTokens":18446744073709551615}}"#,
+    ] {
+        rows.push(SessionRow::parse(invalid).unwrap());
+        assert_eq!(breakdown(&rows), None);
+        rows.pop();
+    }
+}
+
+fn breakdown(rows: &[codedive_message::SessionRow]) -> Option<(u64,u64)> {
+    let mut input = 0u64;
+    let mut output = 0u64;
+    for row in rows {
+        // Match the committed usage sources in the session history.
+        // Compaction and side requests have no assistant message.
+        let body = match row.kind().as_deref() {
+            Some("compaction") => row.value(),
+            Some("custom") if row.value().get("customType").and_then(Value::text).as_deref() == Some("model_usage") => {
+                let data = row.value().get("data")?;
+                if !matches!(data.get("source")?.text()?.as_str(), "compaction_discarded" | "side_question") {
+                    continue;
+                }
+                data
+            }
+            _ => {
+                let Some(message) = row.message() else { continue; };
+                if message.role() != Some(codedive_message::Role::Assistant) { continue; }
+                message.value()
+            }
+        };
+        if body.get("usageKnown").and_then(Value::boolean) == Some(false) { return None; }
+        let usage = body.get("usage")?;
+        let prompt = usage.get("input")?.unsigned()?;
+        let reply = usage.get("output")?.unsigned()?;
+        let mut total = prompt.checked_add(reply)?;
+        for key in ["cacheRead", "cacheWrite"] {
+            if let Some(n) = usage.get(key) { total = total.checked_add(n.unsigned()?)?; }
+        }
+        if total != usage.get("totalTokens")?.unsigned()? { return None; }
+        input = input.checked_add(prompt)?;
+        output = output.checked_add(reply)?;
+    }
+    Some((input, output))
+}
+
 pub fn spawn(tree: &mut Option<Tree>, args: Value<'_>, native: bool, secret: &str) -> io::Result<String> {
     let owner = tree.as_mut().ok_or_else(refused)?;
+    let item = parse(args, native, secret)?;
+    owner.add_group(vec![item])?.pop().ok_or_else(bad)
+}
+
+fn parse(args: Value<'_>, native: bool, secret: &str) -> io::Result<(String, String)> {
     let allowed: &[&str] = if native { &["type","prompt","kwargs"] } else { &["prompt","name"] };
     if args.kind() != Kind::Object || args.members().any(|(k, _)| !allowed.contains(&k.as_str())) { return Err(bad()); }
     let options = if native {
@@ -526,5 +635,5 @@ pub fn spawn(tree: &mut Option<Tree>, args: Value<'_>, native: bool, secret: &st
     if prompt.len() > 120 * 1024 || (!secret.is_empty() && (name.contains(secret) || prompt.contains(secret))) {
         return Err(bad());
     }
-    owner.add(name, prompt)
+    Ok((name, prompt))
 }

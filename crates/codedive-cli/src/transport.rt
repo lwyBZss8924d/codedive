@@ -3,51 +3,64 @@
 
 use crate::answer::{self, Answer, Events};
 use crate::config::{LIMIT, Settings};
-use crate::{http, https};
-use codedive_http::endpoint::Endpoint;
+use crate::{http, https, projection};
 use codedive_json::{Document, quote};
+use codedive_providers::live;
 use std::io::{self, Write};
 use std::net::TcpStream;
 
-fn endpoint(cfg: &Settings) -> io::Result<Endpoint> {
-    Endpoint::parse(&cfg.base)
-        .ok_or_else(|| io::Error::other("invalid provider base URL, use https://HOST/PATH or http://HOST/PATH"))
-}
-
 pub fn request(cfg: &Settings, context: &str, content: Option<&str>, tools: Option<&str>) -> io::Result<String> {
-    let _ = endpoint(cfg)?;
     let effort = match cfg.thinking.as_deref() {
-        Some("off") | None => String::new(),
+        Some("off") if cfg.codec.is_none() => String::new(),
+        None => String::new(),
         Some(value) => format!(",\"reasoning_effort\":{}", quote(value)),
     };
     let limit = if cfg.max_tokens == 0 { String::new() } else { format!(",\"max_tokens\":{}", cfg.max_tokens) };
     let schema = tools.map(|definitions| format!(",\"tools\":{}", definitions)).unwrap_or_default();
-    let user = content.map(|value| format!("{{\"role\":\"user\",\"content\":{}}}", value)).unwrap_or_default();
-    let history = if content.is_none() { context.strip_suffix(',').unwrap_or(context) } else { context };
-    let body = format!(concat!("{{\"model\":{},\"stream\":true{}{}{},\"messages\":[",
-        "{{\"role\":\"system\",\"content\":{}}},{}{}]}}"),
-        quote(&cfg.model), effort, limit, schema, quote(&cfg.system), history, user);
-    checked(cfg, body)
+    let user = content.map(|value| prompt(cfg, value)).transpose()?.unwrap_or_default();
+    envelope(cfg, &[effort, limit, schema].concat(), &cfg.system, context, &user)
 }
 
 pub fn summary(cfg: &Settings, plan: &codedive_compact::Request) -> io::Result<String> {
-    let _ = endpoint(cfg)?;
-    checked(cfg, format!(concat!(
-        "{{\"model\":{},\"stream\":true,\"max_tokens\":{},\"tools\":[],\"messages\":[",
-        "{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}"),
-        quote(&cfg.model), plan.max_output, quote(plan.system), quote(&plan.text)))
+    envelope(cfg, &format!(",\"max_tokens\":{},\"tools\":[]", plan.max_output), plan.system, "", &prompt(cfg, &quote(&plan.text))?)
+}
+
+/// One user message after the context. The content has the form of chat completions.
+pub fn prompt(cfg: &Settings, content: &str) -> io::Result<String> {
+    if cfg.codec.is_none() { return Ok(format!("{{\"role\":\"user\",\"content\":{}}},", content)); }
+    Ok(projection::row(&format!("{{\"role\":\"user\",\"content\":{}}}", codedive_session::stored(content)?)))
+}
+
+// Other formats than chat completions convert the session rows after this envelope on the worker thread.
+fn envelope(cfg: &Settings, fields: &str, system: &str, context: &str, user: &str) -> io::Result<String> {
+    let head = format!("{{\"model\":{},\"stream\":true{},\"messages\":[{{\"role\":\"system\",\"content\":{}}}",
+        quote(&cfg.model), fields, quote(system));
+    if cfg.codec.is_some() { return checked(cfg, [head.as_str(), "]}\n", context, user].concat()); }
+    let _ = live::Request::chat(&cfg.base, &cfg.key, "").map_err(io::Error::other)?;
+    let mut body = [head.as_str(), ",", context, user].concat();
+    body.pop();
+    body.push_str("]}");
+    checked(cfg, body)
 }
 
 fn checked(cfg: &Settings, body: String) -> io::Result<String> {
     if body.len() > LIMIT { return Err(io::Error::other("request exceeds 64 MiB")); }
-    if !cfg.secret().is_empty() && body.contains(cfg.secret()) {
-        return Err(io::Error::other("request content includes the configured credential"));
-    }
+    guard(cfg, &body)?;
     Ok(body)
+}
+
+fn guard(cfg: &Settings, body: &str) -> io::Result<()> {
+    if cfg.secret().is_empty() || !body.contains(cfg.secret()) { return Ok(()); }
+    Err(io::Error::other("request content includes the configured credential"))
 }
 
 pub fn redact(data: &str, key: &str) -> String {
     if key.is_empty() { data.to_string() } else { data.replace(key, "[redacted]") }
+}
+
+/// How many bytes at the end of `text` can be the start of the key. Only they have to wait for the next piece.
+pub fn partial(text: &str, key: &str) -> usize {
+    (1..key.len()).rev().find(|n| text.as_bytes().ends_with(&key.as_bytes()[..*n])).unwrap_or(0)
 }
 
 fn diagnostic(data: &str, key: &str) -> String {
@@ -76,7 +89,8 @@ fn overflow(e: &Rejected) -> bool {
 }
 
 fn failure(status: u16, retry: Option<&str>, data: &[u8], key: &str) -> Rejected {
-    let detail = Document::parse_bytes(data).ok().and_then(|d| answer::error_message(d.root()))
+    let detail = Document::parse_bytes(data).ok().and_then(|d| answer::error_message(d.root())
+        .or_else(|| d.root().get("message").and_then(|v| v.text())))
         .unwrap_or_else(|| String::from_utf8_lossy(data).into_owned());
     let suffix = retry.map(|s| format!(" (Retry-After: {})", diagnostic(s, key))).unwrap_or_default();
     Rejected { status, reason: diagnostic(&detail, key), retry: suffix }
@@ -87,32 +101,35 @@ pub fn stream(
     connected: impl FnOnce(&TcpStream) -> io::Result<()>,
     mut progress: impl FnMut(&str, &str) -> io::Result<()>,
 ) -> io::Result<Answer> {
-    let endpoint = endpoint(cfg)?;
-    let mut socket = https::connect(&endpoint, cfg.offline)?;
+    let request = match &cfg.codec {
+        Some(codec) => codec.request(body, &cfg.key, &codedive_session::stamp()?),
+        None => live::Request::chat(&cfg.base, &cfg.key, body),
+    }.map_err(io::Error::other)?;
+    // A conversion can undo escapes that hid the credential from the first check.
+    if cfg.codec.is_some() { guard(cfg, &request.body)?; }
+    let head = request.head(crate::VERSION).map_err(io::Error::other)?;
+    let mut socket = https::connect(&request.endpoint, cfg.offline)?;
     connected(socket.socket())?;
-    let mut head = format!(concat!("POST {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream, application/json\r\n",
-        "User-Agent: codedive/{}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n"),
-        endpoint.target("chat/completions"), endpoint.authority, crate::VERSION, body.len());
-    if !cfg.key.is_empty() {
-        head.push_str("Authorization: Bearer ");
-        head.push_str(&cfg.key);
-        head.push_str("\r\n");
-    }
-    head.push_str("\r\n");
     socket.write_all(head.as_bytes())?;
-    socket.write_all(body.as_bytes())?;
+    socket.write_all(request.body.as_bytes())?;
+    let mut native = cfg.codec.as_ref().map(|codec| codec.reader(&cfg.key));
+    let mut refused = None;
     let mut events = Events::default();
     let mut observed = 0;
     let mut raw = Vec::new();
     let streaming = |h: &http::Headers| h.content_type.split(';').next()
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
     let read = http::read(&mut socket, |h, bytes| {
-        if h.status == 200 && streaming(h) {
-            let done = events.push(bytes)?;
-            let visible = events.visible();
-            let total = visible.len() + events.thinking().len();
+        if h.status == 200 && (native.is_some() || streaming(h)) {
+            let done = match &mut native {
+                Some(reader) => reader.push(bytes).unwrap_or_else(|reason| { refused = Some(reason); true }),
+                None => events.push(bytes)?,
+            };
+            let (visible, thinking) = native.as_ref().map_or((events.visible(), events.thinking()),
+                |reader| (reader.text.as_str(), reader.thinking.as_str()));
+            let total = visible.len() + thinking.len();
             if !done && total > observed && (observed == 0 || total - observed >= batch) {
-                progress(visible, events.thinking())?;
+                progress(visible, thinking)?;
                 observed = total;
             }
             return Ok(done);
@@ -128,6 +145,12 @@ pub fn stream(
         let rejected = failure(headers.status, headers.retry_after.as_deref(), &raw, cfg.secret());
         *context_rejected = overflow(&rejected);
         return Err(io::Error::other(rejected.to_string()));
+    }
+    if let Some(reader) = native {
+        return refused.map_or_else(|| reader.finish(), Err).map(Answer::from).map_err(|reason| {
+            *context_rejected = codedive_compact::overflow(0, &reason);
+            io::Error::other(format!("provider error: {}", diagnostic(&reason, cfg.secret())))
+        });
     }
     let result = if streaming(&headers) { events.finish()? } else { answer::complete(&raw)? };
     if !result.tools.is_empty() { return Ok(result); }
@@ -156,6 +179,14 @@ mod tests {
         assert!(!overflow(&failure(400, None, b"unknown option", "")));
         assert!(!overflow(&failure(429, None, b"prompt is too long", "")));
         assert!(!overflow(&failure(503, None, b"HTTP 413 context window exceeded", "")));
+    }
+
+    #[test]
+    fn only_a_possible_start_of_the_key_waits() {
+        for (text, key, held) in [("", "aab", 0), ("words", "aab", 0), ("words a", "aab", 1), ("words aaa", "aab", 2),
+                                  ("words aab", "aab", 0), ("caf\u{e9}", "\u{e9}b", 2), ("words", "", 0)] {
+            assert_eq!(partial(text, key), held, "{}", text);
+        }
     }
 
     #[test]

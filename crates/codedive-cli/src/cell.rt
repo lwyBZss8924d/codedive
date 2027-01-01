@@ -163,11 +163,38 @@ pub struct Cells {
 
 struct Request {
     id: String,
+    // Moves with a detached cell and drops on completion, cancellation or exit.
+    snapshot: Option<crate::children::group::Snapshot>,
     payload: Option<String>,
     deadline: Instant,
     interrupted: bool,
     timed: bool,
     admitted: bool,
+}
+
+impl Request {
+    fn accept_callback(&self, native: bool) -> io::Result<bool> {
+        if !self.admitted || (self.interrupted && !native) {
+            return Err(io::Error::other("callback outside active cell"));
+        }
+        // A native callback can already be in the socket when this cell
+        // is interrupted. The interpreter withdraws its own waiter. Drop
+        // the late request without executing it or retiring a sibling.
+        Ok(!self.interrupted)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn late_native_callback_is_ignored_only_for_an_admitted_interrupted_cell() {
+    let mut request = Request { id: "busy".into(), payload: None, snapshot: None,
+        deadline: Instant::now(), timed: true, interrupted: false, admitted: true };
+    assert!(request.accept_callback(true).unwrap());
+    request.interrupted = true;
+    assert!(!request.accept_callback(true).unwrap());
+    assert!(request.accept_callback(false).is_err());
+    request.admitted = false;
+    assert!(request.accept_callback(true).is_err());
 }
 
 struct Runtime {
@@ -178,6 +205,7 @@ struct Runtime {
     overlap: bool,
     retiring: Option<(String, Instant)>,
     shell: Option<(String, String, jobs::Wait)>,
+    collection: Option<(String, String, crate::children::group::Wait)>,
 }
 
 impl Cells {
@@ -242,7 +270,8 @@ impl Cells {
         if state.retiring.is_some() { return Some(Instant::now() + Duration::from_millis(5)); }
         [state.pending.as_ref().map(|job| job.deadline),
          state.detached.as_ref().map(|job| job.deadline),
-         state.shell.as_ref().and_then(|(_, _, w)| w.deadline())].into_iter().flatten().min()
+         state.shell.as_ref().and_then(|(_, _, w)| w.deadline()),
+         state.collection.as_ref().map(|(_, _, w)| w.deadline())].into_iter().flatten().min()
     }
 
     pub fn watch(&self, fds: &mut Vec<(i32, bool, bool)>) {
@@ -285,6 +314,7 @@ impl Cells {
             if state.ready {
                 state.wire.send(format!("{{\"type\":\"interrupt\",\"id\":{}}}", quote(id)))?;
             }
+            job.snapshot = None;
             job.interrupted = true;
             job.deadline = Instant::now() + INTERRUPT;
         }
@@ -361,7 +391,7 @@ impl Cells {
         if timed { wire.pop(); wire.push_str(",\"background\":true}"); }
         if self.runtime.is_none() {
             self.runtime = Some(Runtime {
-                wire: self.launch(options)?, ready: false, pending: None, shell: None,
+                wire: self.launch(options)?, ready: false, pending: None, shell: None, collection: None,
                 detached: None, overlap: false, retiring: None,
             });
         }
@@ -371,7 +401,7 @@ impl Cells {
             state.wire.send(wire)?;
             (None, if timed { STARTUP } else { EXECUTION })
         } else { (Some(wire), STARTUP) };
-        state.pending = Some(Request { id: id.clone(), payload,
+        state.pending = Some(Request { id: id.clone(), payload, snapshot: None,
             deadline: Instant::now() + timeout, interrupted: false, timed, admitted: !timed });
         self.sequence += 1;
         Ok(format!("{{\"type\":\"cellAccepted\",\"id\":{}}}", quote(&id)))
@@ -431,6 +461,30 @@ impl Runtime {
             .or_else(|| self.detached.as_ref().filter(|j| j.id == id))
     }
 
+    fn cell_request(&mut self, id: &str) -> io::Result<&mut Request> {
+        self.pending.as_mut().filter(|j| j.id == id)
+            .or_else(|| self.detached.as_mut().filter(|j| j.id == id))
+            .filter(|j| j.admitted && !j.interrupted).ok_or_else(invalid)
+    }
+
+    fn first_page(&mut self, owner: &str, snapshot: crate::children::group::Snapshot,
+                  secret: &str) -> io::Result<String> {
+        // Authorize the entire snapshot before disclosing any part.
+        if snapshot.contains(secret) { return Err(io::Error::other("credential in host reply")); }
+        let (text, next) = snapshot.next("")?;
+        self.cell_request(owner)?.snapshot = next;
+        Ok(text)
+    }
+
+    fn continue_collection(&mut self, owner: &str, data: Value<'_>) -> io::Result<String> {
+        names(data, &["type", "cursor"])?;
+        let cursor = string(data, "cursor")?;
+        let job = self.cell_request(owner)?;
+        let (text, next) = job.snapshot.take().ok_or_else(bad)?.next(&cursor)?;
+        job.snapshot = next;
+        Ok(text)
+    }
+
     fn callback(&mut self, obj: Value<'_>, owner: &str, options: &Options, jobs: &mut jobs::Jobs,
                 files: &mut crate::files::Files, children: &mut Option<crate::children::Tree>,
                 secret: &str) -> io::Result<()> {
@@ -438,8 +492,25 @@ impl Runtime {
         if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
         let data = obj.get("data").ok_or_else(invalid)?;
         let name = string(data, "type")?;
-        if self.shell.is_some() { return Err(invalid()); }
-        let result = if options.native && name == "rlm.run" {
+        if self.shell.is_some() || self.collection.is_some() { return Err(invalid()); }
+        let result = if options.native && matches!(name.as_str(), "rlm.spawn_many" | "rlm.collect" | "rlm.list_subagents") {
+            use crate::children::group::{self, Reply};
+            if jobs.turn == 0 || options.deny.contains(&name) {
+                Err(io::Error::other("child operation disabled for this request"))
+            } else if name == "rlm.collect" && data.get("cursor").is_some() {
+                self.continue_collection(owner, data)
+            } else {
+                self.cell_request(owner)?.snapshot = None;
+                match group::call(children, &name, data, secret) {
+                    Ok(Reply::Now(reply)) => self.first_page(owner, reply, secret),
+                    Ok(Reply::Later(wait)) => {
+                        self.collection = Some((owner.to_string(), key, wait));
+                        return Ok(());
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        } else if options.native && name == "rlm.run" {
             if jobs.turn == 0 { Err(io::Error::other("child sessions require an active model turn")) }
             else { crate::children::spawn(children, data, true, secret) }
         } else if options.native && name == "codedive.read_open" {
@@ -489,6 +560,20 @@ impl Runtime {
     fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>,
                jobs: &mut jobs::Jobs, files: &mut crate::files::Files,
                children: &mut Option<crate::children::Tree>, secret: &str) -> io::Result<()> {
+        // Interrupting a collector retires only its waiter. It never
+        // cancels selected children or resends a consumed operation.
+        if let Some((owner, id, mut wait)) = self.collection.take() {
+            if self.owner(&owner).is_some_and(|job| !job.interrupted) {
+                match wait.poll(children) {
+                    Ok(None) => self.collection = Some((owner, id, wait)),
+                    Ok(Some(reply)) => {
+                        let result = self.first_page(&owner, reply, secret);
+                        self.respond(&id, result, secret)?;
+                    }
+                    Err(e) => self.respond(&id, Err(e), secret)?,
+                }
+            }
+        }
         if let Some((owner, id, mut wait)) = self.shell.take() {
             if self.owner(&owner).is_none_or(|job| job.interrupted) {
                 jobs.stop(&mut wait)?;
@@ -547,7 +632,7 @@ impl Runtime {
                     self.pending.as_ref().ok_or_else(invalid)?.id.clone()
                 };
                 let job = self.owner(&owner).ok_or_else(invalid)?;
-                if job.interrupted || !job.admitted { return Err(io::Error::other("callback outside active cell")); }
+                if !job.accept_callback(options.native)? { continue; }
                 self.callback(obj, &owner, options, jobs, files, children, secret)?;
                 continue;
             }
@@ -573,7 +658,10 @@ impl Runtime {
                 }
                 "error" => { string(obj, "ename")?; string(obj, "evalue")?; }
                 "done" => {
-                    if self.shell.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) { return Err(invalid()); }
+                    if self.shell.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) ||
+                        self.collection.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) {
+                        return Err(invalid());
+                    }
                     let status = string(obj, "status")?;
                     if !matches!(status.as_str(), "ok" | "error") { return Err(invalid()); }
                     if !job.admitted && status == "ok" { return Err(invalid()); }

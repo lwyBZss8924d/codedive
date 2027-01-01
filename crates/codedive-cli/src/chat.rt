@@ -516,7 +516,8 @@ impl Chat {
 
     fn check_waiting(&self, text: &str) -> io::Result<()> {
         if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
-        transport::request(&self.settings, &compaction::history(&self.log)?, Some(&quote(text)), Some(&self.policy.schema))?;
+        let context = compaction::history(&self.log, &self.settings)?;
+        transport::request(&self.settings, &context, Some(&quote(text)), Some(&self.policy.schema))?;
         Ok(())
     }
 
@@ -547,12 +548,12 @@ impl Chat {
         // Build and validate the exact POST before acknowledging any row.
         // Joining prompts is for display only. The provider sees one user
         // message per ticket, the same sequence it sees after a restart.
-        let context = compaction::history(&self.log)?;
+        let context = compaction::history(&self.log, &self.settings)?;
         let mut history = String::new();
         let previous = if group.len() > 1 {
             history.push_str(&context);
             for item in &group[..group.len() - 1] {
-                history.push_str(&format!("{{\"role\":\"user\",\"content\":{}}},", quote(&item.text)));
+                history.push_str(&transport::prompt(&self.settings, &quote(&item.text))?);
             }
             history.as_str()
         } else { context.as_ref() };
@@ -892,9 +893,9 @@ impl Chat {
             text: &self.text, thinking: &reply.thinking, usage: reply.usage.as_deref(),
             truncated: reply.truncated, error: reply.error.as_deref(),
         };
-        if reply.error.is_none() && !reply.calls.list.is_empty() {
-            self.log.push_calls(&message, &reply.calls.list)
-        } else { self.log.push_answer(&message) }
+        let calls = if reply.error.is_none() { reply.calls.list.as_slice() } else { &[] };
+        let row = reply.row.as_deref().filter(|_| reply.error.is_none());
+        self.log.push_native(&message, self.settings.api(), row, calls)
     }
 
     fn consume(&mut self) -> io::Result<()> {
@@ -933,9 +934,17 @@ impl Chat {
                     self.tools.push_str(&reply.tools);
                     self.emit("tool", self.current, &format!(",\"text\":{}", quote(&reply.tools)));
                 }
-                self.saving = Some(if reply.error.is_none() && reply.text != self.text {
-                    Reply::failed("incomplete provider worker stream")
-                } else { reply });
+                // The final message can replace streamed thinking or text. It is what the journal keeps.
+                let replaced = |last: &str| format!(",\"text\":{}", quote(&format!("\n\n[replaced by the provider]\n{}", last)));
+                if reply.error.is_none() && reply.thinking != self.thinking {
+                    self.emit("thinking", self.current, &replaced(&reply.thinking));
+                    self.thinking.clone_from(&reply.thinking);
+                }
+                if reply.error.is_none() && reply.text != self.text {
+                    self.emit("delta", self.current, &replaced(&reply.text));
+                    self.text.clone_from(&reply.text);
+                }
+                self.saving = Some(reply);
             }
         }
         Ok(())

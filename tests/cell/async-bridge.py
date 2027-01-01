@@ -99,6 +99,68 @@ print('D.done')
 """
 
 
+def collection_pages(peer):
+    # Drive the real extension with a scripted host so malformed continuations
+    # and stale replies cannot turn a partial collection into a success.
+    def item(index):
+        return dict(rlm_child_id=f"child-{index}", status="done", settled=True,
+                    answer_text=f"answer {index} 雪")
+
+    def page(index):
+        return dict(page=[item(index)], cursor=f"next-{index}")
+
+    def request(cell, index):
+        def calls():
+            return peer.frames("host_request", cell_id=cell)
+        peer.wait(lambda: len(calls()) > index or peer.frames("done", id=cell), (cell, index))
+        assert len(calls()) > index, (cell, index, peer.frames("error", id=cell))
+        call = calls()[index]
+        if index:
+            assert call["data"] == {"type": "rlm.collect", "cursor": f"next-{index - 1}"}
+        else:
+            assert call["data"]["type"] == "rlm.collect" and not call["data"]["targets"]
+        return call["id"]
+
+    def reply(key, payload):
+        peer.send(type="host_reply", id=key, data={"status": "ok", "result": payload})
+
+    code = "collected = await rlm.collect()"
+    peer.execute("full", code + "\nassert [r.answer_text for r in collected] == "
+                 "[f'answer {i} 雪' for i in range(16)]")
+    for i in range(16):
+        reply(request("full", i), page(i) if i < 15 else {"results": [item(i)]})
+    peer.expect("done", id="full", status="ok")
+
+    invalid = [
+        ("repeated", [page(0), page(0)]),
+        ("missing", [page(0), {"page": [item(1)]}]),
+        ("extra", [page(0), {"results": [item(1)], "cursor": "another"}]),
+        ("wrong-type", [page(0), {"results": ["bad"]}]),
+        ("empty-key", [dict(page=[], cursor="")]),
+        ("long-key", [dict(page=[], cursor="雪" * 342)]),
+        ("overflow", [page(i) for i in range(16)]),
+    ]
+    for name, sequence in invalid:
+        peer.execute(name, code)
+        for i, frame in enumerate(sequence):
+            reply(request(name, i), frame)
+        peer.expect("error", id=name, ename="RuntimeError")
+        peer.expect("done", id=name, status="error")
+        assert len(peer.frames("host_request", cell_id=name)) == len(sequence)
+
+    peer.execute("interrupted", code)
+    reply(request("interrupted", 0), page(0))
+    late = request("interrupted", 1)
+    peer.send(type="interrupt", id="interrupted")
+    peer.expect("done", id="interrupted", status="error")
+    peer.execute("after", "assert len(collected) == 16\n" + code + "\nassert not collected")
+    fresh = request("after", 0)
+    assert fresh != late
+    reply(late, {"results": [item(1)]})
+    reply(fresh, {"results": []})
+    peer.expect("done", id="after", status="ok")
+
+
 def run(peer):
     peer.expect("ready", protocol=3, background=True)
     peer.execute("a", CELL_A)
@@ -159,6 +221,7 @@ def run(peer):
 
     assert "".join(row["text"] for row in peer.frames("stderr", id="a")) == "A.err\n"
     assert "".join(row["text"] for row in peer.frames("stderr", id="b")) == "B.err\n"
+    collection_pages(peer)
     peer.send(type="shutdown", id="shutdown")
     peer.expect("done", id="shutdown", status="ok")
 
@@ -173,7 +236,7 @@ def main():
     assert (plugin / "sitecustomize.cpython-311-x86_64-linux-gnu.so").is_file()
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONPATH": str(plugin),
            "PYTHONSAFEPATH": "1", "PYTHONNOUSERSITE": "1"}
-    flags = [str(executable), "-P", "-s", "-B", "-X", "codedive-cell=3"]
+    flags = [str(executable), "-P", "-s", "-B", "-X", "codedive-cell=3", "-X", "codedive-children=1"]
     with tempfile.TemporaryDirectory(prefix="codedive-bridge-test-") as scratch:
         cwd = Path.cwd()
         os.chdir(scratch)
@@ -206,6 +269,7 @@ def main():
         finally:
             os.chdir(cwd)
     print(json.dumps({"independent_completion": True, "callback_owners": ["a", "b"],
+                      "collect_pages": 16, "rejected_sequences": 7, "cancelled_collect": True,
                       "withdrawn_offer": True, "completed_finalizer": True, "reaped": True}))
 
 

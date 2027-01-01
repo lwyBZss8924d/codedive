@@ -1,0 +1,451 @@
+#![dialect(Rust)]
+
+//! One live exchange in each provider format other than chat completions. The caller owns the socket.
+//! The request text is a chat envelope on the first line, then one session row per line. Prompts,
+//! summaries and side questions need no format of their own.
+use codedive_anthropic as anthropic;
+use codedive_bedrock as bedrock;
+use codedive_google_mistral as google;
+use codedive_http::endpoint::Endpoint;
+use codedive_json::{Document, Value, quote};
+use codedive_message::{Content, SessionRow, StopReason};
+use codedive_responses as responses;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::mem::take;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const ADDRESS: &str = "invalid provider base URL, use https://HOST/PATH or http://HOST/PATH";
+const CREDENTIAL: &str = "the provider needs a credential, set apiKey in models.json";
+
+enum Wire {
+    Messages(anthropic::Model),
+    Items(responses::Model),
+    Parts(google::Model),
+    Converse(bedrock::Model),
+}
+
+/// A provider format with the settings of one model. It holds credentials, so it has no Debug.
+pub struct Codec {
+    wire: Wire,
+    base: String,
+    levels: Vec<(String, Option<String>)>,
+    vars: Vec<(&'static str, String)>,
+}
+
+/// The environment variables that a format reads.
+fn names(api: &str) -> &'static [&'static str] {
+    match api {
+        "azure-openai-responses" => &["AZURE_OPENAI_API_VERSION", "AZURE_OPENAI_DEPLOYMENT_NAME_MAP"],
+        "google-vertex" => &["GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_CLOUD_API_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN"],
+        "bedrock-converse-stream" => &["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"],
+        _ => &[],
+    }
+}
+
+/// The variables for all formats that one provider of models.json uses.
+pub fn variables(provider: Value<'_>) -> Vec<&'static str> {
+    let models = provider.get("models").into_iter().flat_map(|list| list.items());
+    let mut all: Vec<_> = models.chain([provider]).filter_map(|entry| entry.get("api")?.text())
+        .flat_map(|api| names(&api)).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+fn plain(error: impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    if text.ends_with("Truncated") { "incomplete provider response".to_string() } else { text }
+}
+
+/// The ChatGPT account in an access token. The token is a JWT with unpadded Base64.
+fn account(key: &str) -> Option<String> {
+    let (mut bits, mut count, mut data) = (0u32, 0, Vec::new());
+    for byte in key.split('.').nth(1)?.trim_end_matches('=').bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits & 255) << 6 | u32::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            data.push((bits >> count & 255) as u8);
+        }
+    }
+    let claims = Document::parse_bytes(&data).ok()?;
+    claims.root().get("https://api.openai.com/auth")?.get("chatgpt_account_id")?.text()
+}
+
+impl Codec {
+    /// The format that models.json names for this model. None stands for chat completions.
+    pub fn select(config: Value<'_>, provider: &str, id: &str, base: &str,
+                  read: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let entry = config.get("providers").and_then(|all| all.get(provider)).ok_or("unknown provider")?;
+        let item = entry.get("models").into_iter().flat_map(|list| list.items())
+            .find(|model| model.get("id").and_then(|v| v.text()).as_deref() == Some(id));
+        let api = match item.and_then(|model| model.get("api")).or_else(|| entry.get("api")) {
+            Some(name) => name.text().ok_or("invalid api in models.json")?,
+            None => return Ok(None),
+        };
+        let vars: Vec<_> = names(&api).iter()
+            .filter_map(|name| Some((*name, read(name).filter(|value| !value.is_empty())?))).collect();
+        let var = |name: &str| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+        let listed = item.is_some();
+        let wire = match api.as_str() {
+            "openai-completions" => return Ok(None),
+            "anthropic-messages" if listed =>
+                Wire::Messages(anthropic::Model::select(config, provider, id).map_err(plain)?),
+            "anthropic-messages" => Wire::Messages(anthropic::Model::new(provider, id)),
+            "openai-responses" | "azure-openai-responses" | "openai-codex-responses" => {
+                let mut model = if listed { responses::Model::select(config, provider, id).map_err(plain)? }
+                    else { responses::Model::new(responses::Api::parse(&api).map_err(plain)?, provider, id) };
+                model.base_url = base.to_string();
+                Wire::Items(model)
+            }
+            "google-generative-ai" | "google-vertex" | "mistral-conversations" => {
+                let mut model = if listed { google::Model::select(config, provider, id).map_err(plain)? }
+                    else { google::Model::new(google::Api::parse(&api).map_err(plain)?, provider, id) };
+                // The default of Vertex depends on the location.
+                model.base_url = if base.contains("{location}") { String::new() } else { base.to_string() };
+                Wire::Parts(model)
+            }
+            "bedrock-converse-stream" => {
+                let mut model = if listed { bedrock::Model::select(config, provider, id).map_err(plain)? }
+                    else { bedrock::Model { api, provider: provider.to_string(), ..bedrock::Model::new(id, "") } };
+                let named = || item.and_then(|model| model.get("region")).or_else(|| entry.get("region"))?.text();
+                let region = var("AWS_REGION").or_else(|| var("AWS_DEFAULT_REGION")).or_else(named);
+                model.place(base, region.as_deref());
+                Wire::Converse(model)
+            }
+            _ => return Err(format!("unknown api {} in models.json", quote(&api))),
+        };
+        let levels = item.and_then(|model| model.get("thinkingLevelMap")).into_iter()
+            .flat_map(|map| map.members()).map(|(level, value)| (level, value.text())).collect();
+        Ok(Some(Self { wire, base: base.to_string(), levels, vars }))
+    }
+
+    pub fn api(&self) -> &str {
+        match &self.wire {
+            Wire::Messages(_) => anthropic::API,
+            Wire::Items(model) => model.api.name(),
+            Wire::Parts(model) => model.api.name(),
+            Wire::Converse(model) => &model.api,
+        }
+    }
+
+    fn var(&self, name: &str) -> Option<&str> {
+        self.vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.as_str())
+    }
+
+    /// The credential that takes the place of the configured one. Only these two clouds have one
+    /// outside models.json.
+    pub fn credential(&self, configured: &str) -> Result<Option<&str>> {
+        match &self.wire {
+            Wire::Converse(_) => self.var("AWS_BEARER_TOKEN_BEDROCK").or_else(|| self.var("AWS_SECRET_ACCESS_KEY")).map(Some)
+                .ok_or_else(|| "set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".to_string()),
+            _ if !configured.is_empty() => Ok(None),
+            Wire::Parts(model) if model.api == google::Api::Vertex =>
+                self.var("GOOGLE_CLOUD_API_KEY").or_else(|| self.var("GOOGLE_OAUTH_ACCESS_TOKEN")).map(Some)
+                    .ok_or_else(|| CREDENTIAL.to_string()),
+            _ => Err(CREDENTIAL.to_string()),
+        }
+    }
+
+    fn signer<'a>(&'a self, date: &'a str) -> Result<bedrock::Auth<'a>> {
+        if let Some(token) = self.var("AWS_BEARER_TOKEN_BEDROCK") { return Ok(bedrock::Auth::Bearer(token)); }
+        let (Some(access_key), Some(secret_key)) = (self.var("AWS_ACCESS_KEY_ID"), self.var("AWS_SECRET_ACCESS_KEY"))
+            else { return Err("set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".to_string()) };
+        Ok(bedrock::Auth::SigV4 { access_key, secret_key, session_token: self.var("AWS_SESSION_TOKEN"), amz_date: date })
+    }
+
+    /// The nearest level that the model has, a higher one first.
+    fn level(&self, asked: &str) -> Option<&'static str> {
+        let has = |name: &str| match self.levels.iter().find(|(key, _)| key == name) {
+            Some((_, value)) => value.is_some(),
+            None => !matches!(name, "xhigh" | "max"),
+        };
+        let at = LEVELS.iter().position(|name| *name == asked)?;
+        LEVELS[at..].iter().chain(LEVELS[..at].iter().rev()).find(|name| has(name)).copied()
+    }
+
+    /// The model's own word for a level.
+    fn word<'a>(&'a self, level: &'a str) -> &'a str {
+        self.levels.iter().find(|(key, _)| key == level).and_then(|(_, value)| value.as_deref()).unwrap_or(level)
+    }
+
+    /// "at" is the current time in the form 2027-01-01T02:55:09.203Z.
+    pub fn request(&self, text: &str, key: &str, at: &str) -> Result<Request<'static>> {
+        let (head, rows) = text.split_once('\n').ok_or("invalid request")?;
+        let head = Document::parse(head).map_err(|_| "invalid request")?;
+        let rows = rows.split_terminator('\n').map(SessionRow::parse)
+            .collect::<std::result::Result<Vec<_>, _>>().map_err(|_| "invalid session row")?;
+        let history: Vec<_> = rows.iter().filter_map(|row| row.message()).collect();
+        let head = head.root();
+        let prompt = head.get("messages").and_then(|list| list.at(0)).and_then(|first| first.get("content"));
+        let system = prompt.and_then(|value| value.text());
+        let mut tools: Vec<_> = head.get("tools").into_iter().flat_map(|list| list.items())
+            .filter_map(|tool| tool.get("function")).map(|function| function.raw().to_string()).collect();
+        if tools.is_empty() && matches!(self.wire, Wire::Messages(_) | Wire::Converse(_)) {
+            // These two want each past call declared, also in a side question, which may not call a tool.
+            let used: BTreeSet<_> = history.iter().filter_map(|m| m.tool_result()?.tool_name()).collect();
+            tools.extend(used.iter().map(|name| format!(
+                r#"{{"name":{},"description":"Not available for this answer.","parameters":{{"type":"object"}}}}"#, quote(name))));
+        }
+        let tools = Document::parse(&format!("[{}]", tools.join(","))).map_err(|_| "invalid tools")?;
+        let limit = head.get("max_tokens").and_then(|n| n.unsigned());
+        let asked = head.get("reasoning_effort").and_then(|v| v.text());
+        let level = asked.and_then(|level| self.level(&level));
+        let (base, target, headers, body) = match &self.wire {
+            Wire::Messages(model) => {
+                let mut limit = limit.unwrap_or(model.max_tokens);
+                let mut opts = anthropic::Options { system: prompt, tools: Some(tools.root()), ..Default::default() };
+                if let Some(level) = level {
+                    opts.effort = Some(match self.word(level) {
+                        "minimal" | "low" => anthropic::Effort::Low,
+                        "medium" => anthropic::Effort::Medium,
+                        "xhigh" => anthropic::Effort::Xhigh,
+                        "max" => anthropic::Effort::Max,
+                        _ => anthropic::Effort::High,
+                    });
+                    let budget = match level { "minimal" => 1024, "low" => 2048, "medium" => 8192, _ => 16384 };
+                    let most = limit.saturating_add(budget).min(model.max_tokens);
+                    // The answer keeps at least 1024 tokens.
+                    opts.budget_tokens = budget.min(most.saturating_sub(1024));
+                    opts.thinking = if level == "off" || opts.budget_tokens < 1024 { anthropic::Thinking::Disabled }
+                        else { limit = most; anthropic::Thinking::Enabled };
+                }
+                opts.max_tokens = Some(limit);
+                let mut request = anthropic::request(model, &history, &opts, key).map_err(plain)?;
+                let target = Endpoint::parse(&self.base).ok_or(ADDRESS)?.target("v1/messages");
+                (self.base.clone(), target, take(&mut request.headers), request.body.raw().to_string())
+            }
+            Wire::Items(model) => {
+                let level = level.filter(|_| model.reasoning);
+                let owner = if model.api == responses::Api::Codex {
+                    Some(account(key).ok_or("this provider needs a ChatGPT access token")?)
+                } else { None };
+                let deployments = self.var("AZURE_OPENAI_DEPLOYMENT_NAME_MAP").unwrap_or("").split(',');
+                let opts = responses::Options {
+                    system: system.as_deref(), tools: Some(tools.root()), max_output_tokens: limit,
+                    effort: level.map(|level| match self.word(level) { "off" => "none", word => word }),
+                    summary: level.filter(|level| *level != "off").map(|_| "auto"),
+                    account_id: owner.as_deref(),
+                    deployment: deployments.filter_map(|pair| pair.trim().split_once('='))
+                        .find(|(id, _)| id.trim() == model.id).map(|(_, name)| name.trim()),
+                    api_version: self.var("AZURE_OPENAI_API_VERSION"),
+                    ..Default::default()
+                };
+                let mut request = responses::request(model, &history, &opts, key).map_err(plain)?;
+                (self.base.clone(), take(&mut request.path), take(&mut request.headers), request.body.raw().to_string())
+            }
+            Wire::Parts(model) => {
+                let token = self.var("GOOGLE_OAUTH_ACCESS_TOKEN") == Some(key);
+                let opts = google::Options {
+                    system: system.as_deref(), tools: Some(tools.root()), max_tokens: limit,
+                    thinking: level.map(|level| match level {
+                        "off" => google::Thinking::Off,
+                        "minimal" => google::Thinking::Minimal,
+                        "low" => google::Thinking::Low,
+                        "medium" => google::Thinking::Medium,
+                        "high" => google::Thinking::High,
+                        _ => google::Thinking::Xhigh,
+                    }),
+                    api_key: if token { None } else { Some(key) },
+                    project: self.var("GOOGLE_CLOUD_PROJECT").or_else(|| self.var("GCLOUD_PROJECT")),
+                    location: self.var("GOOGLE_CLOUD_LOCATION").unwrap_or("global"),
+                    ..Default::default()
+                };
+                let mut request = google::request(model, &history, &opts, key).map_err(plain)?;
+                (take(&mut request.origin), take(&mut request.path), take(&mut request.headers), request.body.raw().to_string())
+            }
+            Wire::Converse(model) => {
+                let seconds: String = at.chars().filter(|c| !matches!(c, '-' | ':')).take(15).collect();
+                let date = format!("{}Z", seconds);
+                let effort = level.map(|level| if level == "off" { level } else { self.word(level) });
+                let opts = bedrock::Options {
+                    system: system.as_deref(), tools: Some(tools.root()),
+                    max_tokens: limit.and_then(|n| u32::try_from(n).ok()),
+                    thinking: effort.map(|effort| bedrock::Thinking { effort, budget_tokens: None, display: None }),
+                    ..Default::default()
+                };
+                let mut request = bedrock::request(model, &history, &opts, self.signer(&date)?).map_err(plain)?;
+                let scheme = if model.base_url.starts_with("http://") { "http" } else { "https" };
+                (format!("{}://{}", scheme, request.host), take(&mut request.path), take(&mut request.headers),
+                    request.body.raw().to_string())
+            }
+        };
+        let endpoint = Endpoint::parse(&base).ok_or(ADDRESS)?;
+        Ok(Request { endpoint, target, headers, body: Cow::Owned(body) })
+    }
+
+    pub fn reader<'a>(&'a self, key: &'a str) -> Reader<'a> {
+        let stream = match &self.wire {
+            Wire::Messages(model) => Stream::Messages(anthropic::Decoder::new(model, 0).stream()),
+            Wire::Items(model) => Stream::Items(responses::Decoder::new(model, 0).with_key(key).stream()),
+            Wire::Parts(model) => Stream::Parts(google::Decoder::new(model, 0).with_key(key).stream()),
+            Wire::Converse(model) => {
+                let decoder = bedrock::Decoder::new(model, 0);
+                Stream::Converse(match self.signer("") { Ok(auth) => decoder.with_auth(auth), Err(_) => decoder }.stream())
+            }
+        };
+        Reader { stream, text: String::new(), thinking: String::new() }
+    }
+}
+
+/// One POST. Its headers hold the credential, so it has no Debug.
+pub struct Request<'a> {
+    pub endpoint: Endpoint,
+    target: String,
+    headers: Vec<(String, String)>,
+    pub body: Cow<'a, str>,
+}
+
+impl<'a> Request<'a> {
+    pub fn chat(base: &str, key: &str, body: &'a str) -> Result<Self> {
+        let endpoint = Endpoint::parse(base).ok_or(ADDRESS)?;
+        let target = endpoint.target("chat/completions");
+        let headers = if key.is_empty() { Vec::new() }
+            else { vec![("Authorization".to_string(), format!("Bearer {}", key))] };
+        Ok(Self { endpoint, target, headers, body: Cow::Borrowed(body) })
+    }
+
+    /// The HTTP/1.1 head for a connection that carries one exchange.
+    pub fn head(&self, version: &str) -> Result<String> {
+        let own = [
+            ("Accept", "text/event-stream, application/json".to_string()), ("User-Agent", format!("codedive/{}", version)),
+            ("Content-Type", "application/json".to_string()), ("Connection", "close".to_string()),
+            ("Content-Length", self.body.len().to_string()),
+        ];
+        let mut out = format!("POST {} HTTP/1.1\r\nHost: {}\r\n", self.target, self.endpoint.authority);
+        let missing = own.iter().filter(|(name, _)| !self.headers.iter().any(|(given, _)| given.eq_ignore_ascii_case(name)))
+            .map(|(name, value)| (*name, value.as_str()));
+        let given = self.headers.iter().map(|(name, value)| (name.as_str(), value.as_str()))
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("host"));
+        let mut safe = self.target.starts_with('/') && self.target.bytes().all(|b| b.is_ascii_graphic());
+        for (name, value) in missing.chain(given) {
+            safe &= name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && value.bytes().all(|b| (32..=126).contains(&b));
+            out.push_str(&format!("{}: {}\r\n", name, value));
+        }
+        if !safe { return Err("invalid provider request header".to_string()); }
+        out.push_str("\r\n");
+        Ok(out)
+    }
+}
+
+enum Stream<'a> {
+    Messages(anthropic::Stream<'a>),
+    Items(responses::Stream<'a>),
+    Parts(google::Stream<'a>),
+    Converse(bedrock::Stream<'a>),
+}
+
+/// The answer so far, for display while it arrives.
+pub struct Reader<'a> {
+    stream: Stream<'a>,
+    pub text: String,
+    pub thinking: String,
+}
+
+/// A complete answer in the words of chat completions.
+pub struct Turn {
+    pub text: String,
+    pub thinking: String,
+    pub stop: &'static str,
+    /// Id, name and arguments of each call.
+    pub calls: Vec<[String; 3]>,
+    pub usage: Option<String>,
+    /// The members of the session message. They keep the signatures that the provider wants back.
+    pub row: String,
+}
+
+impl Reader<'_> {
+    /// Returns true after the last event of the answer.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<bool> {
+        let mut done = false;
+        match &mut self.stream {
+            Stream::Messages(stream) => for delta in stream.push(bytes).map_err(plain)? {
+                match delta {
+                    anthropic::Delta::Text(_, piece) => self.text.push_str(&piece),
+                    anthropic::Delta::Thinking(_, piece) => self.thinking.push_str(&piece),
+                    anthropic::Delta::Done => done = true,
+                    _ => {}
+                }
+            },
+            Stream::Items(stream) => for delta in stream.push(bytes).map_err(plain)? {
+                match delta {
+                    responses::Delta::Text(_, piece) => self.text.push_str(&piece),
+                    responses::Delta::Thinking(_, piece) => self.thinking.push_str(&piece),
+                    responses::Delta::Done | responses::Delta::Error => done = true,
+                    _ => {}
+                }
+            },
+            Stream::Parts(stream) => for delta in stream.push(bytes).map_err(plain)? {
+                match delta {
+                    google::Delta::Text(_, piece) => self.text.push_str(&piece),
+                    google::Delta::Thought(_, piece) => self.thinking.push_str(&piece),
+                    google::Delta::Done => done = true,
+                    _ => {}
+                }
+            },
+            Stream::Converse(stream) => for delta in stream.push(bytes).map_err(plain)? {
+                match delta {
+                    bedrock::Delta::Text(_, piece) => self.text.push_str(&piece),
+                    bedrock::Delta::Thinking(_, piece) => self.thinking.push_str(&piece),
+                    bedrock::Delta::Error => done = true,
+                    _ => {}
+                }
+            },
+        }
+        Ok(done)
+    }
+
+    pub fn finish(self) -> Result<Turn> {
+        let row = match self.stream {
+            Stream::Messages(stream) => stream.finish().map_err(plain)?,
+            Stream::Items(stream) => stream.finish().map_err(plain)?.row,
+            Stream::Parts(stream) => stream.finish().map_err(plain)?,
+            Stream::Converse(stream) => stream.finish().map_err(plain)?.into_row(),
+        };
+        let message = row.message().ok_or("invalid provider answer")?;
+        let stop = match message.stop_reason() {
+            Some(StopReason::Stop) => "stop",
+            Some(StopReason::Length) => "length",
+            Some(StopReason::ToolUse) => "tool_calls",
+            _ => return Err(message.error_message().unwrap_or_else(||
+                format!("the provider ended the answer: {}", message.stop_reason_raw().unwrap_or_default()))),
+        };
+        // A provider may replace streamed text in its final message, so the preview is not the answer.
+        let (mut calls, mut thinking) = (Vec::new(), String::new());
+        if let Some(Content::Blocks(blocks)) = message.content() {
+            for block in blocks.iter() {
+                thinking.push_str(&block.thinking().unwrap_or_default());
+                let Some(call) = block.tool_call() else { continue };
+                let arguments = call.arguments().ok_or("invalid tool call")?;
+                let broken = arguments.get(anthropic::INVALID_JSON).and_then(|v| v.text());
+                calls.push([call.id().unwrap_or_default(), call.name().unwrap_or_default(),
+                    broken.unwrap_or_else(|| arguments.raw().to_string())]);
+            }
+        }
+        let known = message.value().get("usageKnown").and_then(|v| v.boolean()) == Some(true);
+        let usage = message.usage().filter(|_| known).map(|usage| {
+            let input = [usage.input(), usage.cache_read(), usage.cache_write()].into_iter().flatten()
+                .fold(0u64, u64::saturating_add);
+            format!(r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}"#, input,
+                usage.output().unwrap_or(0), usage.total_tokens().unwrap_or(0))
+        });
+        let members: Vec<_> = message.value().members().filter(|(name, _)| name != "timestamp")
+            .map(|(name, value)| format!("{}:{}", quote(&name), value.raw())).collect();
+        Ok(Turn { text: message.text().unwrap_or_default(), thinking, stop, calls, usage,
+            row: members.join(",").replace(['\n', '\r'], " ") })
+    }
+}

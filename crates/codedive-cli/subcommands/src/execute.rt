@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+use super::{Factory, Subcommand, parse, transcript};
+use codedive_factory_runner::{Dispatcher, Session};
+use codedive_logs::{DEFAULT_CAP, Logs};
+use codedive_message::SessionRow;
+use std::io::{self, Error, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Connections are opened lazily, after admission. The host owns the live
+/// session, child dispatcher and cancellation signal across invocations.
+pub trait Host: codedive_rpc::Session + Dispatcher + codedive_logs::LivenessProbe {
+    type Agent: codedive_a2a::Agent;
+    type Events: Read;
+    type Commands: Write;
+    fn agent(&mut self) -> io::Result<Self::Agent>;
+    fn bridge(&mut self) -> io::Result<(Self::Events, Self::Commands, bool)>;
+    /// Query the selected live socket when the logs owner has no pid file.
+    fn peer_pid(&self, socket: &Path) -> io::Result<u32>;
+    fn header(&self) -> io::Result<SessionRow>;
+    /// A consistent, read-only snapshot of the named or current journal.
+    fn snapshot(&self, source: Option<&str>) -> io::Result<(PathBuf, Vec<u8>)>;
+}
+
+pub struct Context<'a> {
+    pub home: &'a Path,
+    pub project: &'a Path,
+    pub install: &'a Path,
+    pub runtime: &'a Path,
+    pub now_ms: u64,
+    pub stop: &'a AtomicBool,
+    pub token: Option<&'a str>,
+    pub package_run: codedive_packages::Run,
+    pub owner: &'a str,
+    pub machines: &'a [&'a str],
+    pub viewport: (u16, u16),
+    pub runs: &'a Path,
+    pub run_id: &'a str,
+    pub factory: &'a mut Machines,
+}
+
+#[derive(Default)]
+pub struct Machines {
+    runner: Session,
+    enabled: bool,
+}
+
+fn machine(op: Factory<'_>, ctx: &mut Context<'_>, host: &mut impl Dispatcher) -> io::Result<String> {
+    match op {
+        Factory::Toggle(on) => {
+            let command = if on { "/factory on" } else { "/factory off" };
+            ctx.factory.runner.command(command)?;
+            ctx.factory.enabled = on;
+            Ok(command.into())
+        }
+        Factory::Page => {
+            let page = codedive_factory_page::Page::open("/factory", ctx.owner, ctx.factory.enabled, ctx.machines)?;
+            Ok(page.lines(ctx.viewport.0, ctx.viewport.1).join("\n"))
+        }
+        Factory::Run(args) => {
+            if !ctx.factory.enabled {
+                return Err(Error::new(ErrorKind::PermissionDenied, "factory is disabled. Run /factory on to enable it."));
+            }
+            let mut compile = vec![String::from("compile")];
+            compile.extend_from_slice(args);
+            let spec = codedive_factory::run(&compile, ctx.home, Some(ctx.project)).map_err(|reason| {
+                let path = &args[0];
+                if !path.starts_with('~') && matches!(Path::new(path).try_exists(), Ok(false)) {
+                    Error::new(ErrorKind::NotFound, format!("machine {path} not found"))
+                } else { Error::other(reason) }
+            })?;
+            let report = ctx.factory.runner.run(ctx.runs, ctx.run_id, &spec, host)?;
+            Ok(format!("{}: {} entries, {} children, {} transitions", ctx.run_id,
+                report.entries, report.children, report.transitions))
+        }
+        Factory::Tool(args) => codedive_factory::run(args, ctx.home, Some(ctx.project)).map_err(Error::other),
+    }
+}
+
+fn diagnostic(args: &[String], words: &[&str], ctx: &Context<'_>, probe: &impl Host) -> io::Result<String> {
+    if let [flag, path, ..] = args {
+        if matches!(flag.as_str(), "--socket" | "--daemon-socket")
+            && Path::new(path) != ctx.runtime.join("door.sock") && Path::new(path) != ctx.runtime.join("daemon.sock") {
+            return Err(Error::new(ErrorKind::InvalidInput, "socket is outside the selected runtime"));
+        }
+    }
+    let result = Logs::new(ctx.runtime, DEFAULT_CAP)?.run(words, ctx.now_ms, probe)?;
+    if words.contains(&"--json") || !matches!(words.first(), Some(&"status" | &"doctor")) {
+        return Ok(result);
+    }
+    let mut lines = Vec::new();
+    for line in result.lines() {
+        if matches!(line, "door.sock running" | "daemon.sock running") {
+            let name = line.trim_end_matches(" running");
+            let pid = probe.peer_pid(&ctx.runtime.join(name))?;
+            lines.push(format!("{name} current pid={pid}"));
+            continue;
+        }
+        let label = match line.split_whitespace().nth(1) {
+            Some("running") => "current",
+            Some("stale_socket" | "missing_socket") => "unreachable",
+            Some("socket_reclaimed" | "lease_reclaimed") => "reaped",
+            _ => "",
+        };
+        if label.is_empty() { lines.push(line.to_string()); }
+        else { lines.push(format!("{line} ({label})")); }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn update(root: &Path, source: codedive_update::Source<'_>, check: bool) -> io::Result<String> {
+    let archive = matches!(source, codedive_update::Source::Archive(_));
+    codedive_update::update(root, source, check).map_err(|e| {
+        match (archive, e.kind()) {
+            (true, ErrorKind::InvalidData) => Error::new(e.kind(), format!("invalid archive: {e}")),
+            (true, ErrorKind::NotFound) => Error::new(e.kind(), format!("missing input for archive extraction: {e}")),
+            _ => e,
+        }
+    })
+}
+
+/// None leaves all streams and session state to the caller. The caller supplies
+/// nonblocking protocol input and maps operational errors to its usual exit.
+pub fn dispatch(
+    args: &[String], ctx: &mut Context<'_>, host: &mut impl Host, input: impl Read,
+    mut output: impl Write, mut errors: impl Write,
+) -> io::Result<Option<i32>> {
+    let text = match parse(args) {
+        Subcommand::None => return Ok(None),
+        Subcommand::Usage(message) => {
+            writeln!(errors, "{message}")?;
+            return Ok(Some(2));
+        }
+        Subcommand::Rpc => {
+            codedive_rpc::rpc(input, output, host)?;
+            return Ok(Some(0));
+        }
+        Subcommand::Json(prompt) => {
+            let header = host.header()?;
+            return codedive_rpc::json(output, host, &header, &prompt.join(" "),
+                || ctx.stop.load(Ordering::Acquire)).map(Some);
+        }
+        Subcommand::Acp => {
+            let (events, commands, multi) = host.bridge()?;
+            codedive_acp::acp(input, output, events, commands, multi)?;
+            return Ok(Some(0));
+        }
+        Subcommand::A2a(address) => {
+            codedive_a2a::Server::bind(address, ctx.token, host.agent()?)?.serve(ctx.stop)?;
+            return Ok(Some(0));
+        }
+        Subcommand::Export { source, output } => {
+            let (path, bytes) = host.snapshot(source)?;
+            let dest = transcript::export(&path, &bytes, output)?;
+            dest.display().to_string()
+        }
+        Subcommand::Packages(words) => {
+            let store = codedive_packages::Store::new(ctx.home, ctx.project)?;
+            let reply = store.command(&words, ctx.package_run)?;
+            for warning in reply.warnings { writeln!(errors, "{warning}")?; }
+            output.write_all(reply.output.as_bytes())?;
+            return Ok(Some(0));
+        }
+        Subcommand::Logs(words) => diagnostic(args, &words, ctx, host)?,
+        Subcommand::Doctor { fix, json } => {
+            let mut words = vec!["doctor"];
+            if fix { words.push("--fix"); }
+            if json { words.push("--json"); }
+            diagnostic(args, &words, ctx, host)?
+        }
+        Subcommand::Update { source, check } => update(ctx.install, source, check)?,
+        Subcommand::Factory(op) => machine(op, ctx, host)?,
+    };
+    writeln!(output, "{text}")?;
+    Ok(Some(0))
+}

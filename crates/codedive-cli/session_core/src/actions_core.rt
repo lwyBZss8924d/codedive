@@ -1,0 +1,406 @@
+//! Validate a whole provider batch before dispatch. The caller owns the
+//! catalog, trusted settings snapshot and any configured cell program.
+use crate::{compaction_core, single};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_session::ToolCall;
+use std::collections::BTreeSet;
+use std::io;
+use std::time::Duration;
+
+const CELL: &str = r#"{"type":"function","function":{"name":"python_repl","description":"Run code in the configured persistent cell program.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}}}"#;
+const OUTPUT: usize = 2 * 1024 * 1024;
+
+const INTERACTIVE_CELL: &str = r#"{"type":"function","function":{"name":"python_repl","description":"Run code in a shared interpreter. After timeout seconds the cell can keep running in the background. Supply its ID in stop_cell to stop it before executing new code.","parameters":{"type":"object","properties":{"code":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":180,"default":60},"stop_cell":{"type":"string"}},"required":["code"],"additionalProperties":false}}}"#;
+
+#[total]
+fn valid_stop_length(bytes: usize) -> bool
+    ensures target { (result ≡ true) ↔ specs.StopLength bytes }
+{
+    (bytes > 1) & (bytes <= 40)
+}
+
+#[total]
+fn interactive_cell(persistent: bool, enabled: bool, native: bool) -> bool
+    ensures background { (result ≡ true) ↔ specs.Interactive persistent enabled native }
+{
+    persistent & enabled & native
+}
+
+pub struct CellInput {
+    pub code: String,
+    pub wait: Option<Duration>,
+    pub stop: Option<String>,
+}
+
+impl CellInput {
+    pub fn request(&self) -> String {
+        format!("{{\"type\":\"cell\",\"action\":\"execute\",\"code\":{}}}", quote(&self.code))
+    }
+}
+
+fn cell_input(params: Value<'_>, interactive: bool) -> io::Result<CellInput> {
+    let bad = || io::Error::other("invalid python_repl arguments");
+    let code = single(params, "code")?.and_then(Value::text).ok_or_else(bad)?;
+    if code.contains('\0') { return Err(bad()); }
+    if !interactive {
+        if params.len() != 1 { return Err(bad()); }
+        return Ok(CellInput { code, wait: None, stop: None });
+    }
+    let timeout = single(params, "timeout")?;
+    let target = single(params, "stop_cell")?;
+    if params.len() != 1 + usize::from(timeout.is_some()) + usize::from(target.is_some()) { return Err(bad()); }
+    let seconds = match timeout {
+        Some(v) => v.unsigned().filter(|n| *n != 0).ok_or_else(bad)?.min(180),
+        None => 60,
+    };
+    let stop = target.map(|v| v.text().filter(|s| valid_stop_length(s.len()) && s.starts_with('c')
+        && s[1..].bytes().all(|byte| byte.is_ascii_digit())).ok_or_else(bad)).transpose()?;
+    Ok(CellInput { code, wait: Some(Duration::from_secs(seconds)), stop })
+}
+
+pub struct Settings {
+    pub profile: String,
+    pub requests: usize,
+    pub compaction: codedive_compact::Settings,
+    pub children: Option<u32>,
+    pub deny: Vec<String>,
+    pub shell: bool,
+    pub edit: bool,
+    pub configure_cell: bool,
+}
+
+pub struct Policy {
+    pub settings: Settings,
+    pub schema: String,
+    pub cell: bool,
+    pub background: bool,
+}
+
+fn settings_error() -> io::Error { io::Error::other("invalid private tool settings") }
+
+// Both sections can restrict direct host functions. Only the top-level
+// tool list can also disable the cell entry point itself.
+fn exclusions(section: Value<'_>, allow_cell_name: bool, deny: &mut Vec<String>, known: fn(&str) -> bool) -> io::Result<()> {
+    let Some(names) = single(section, "deny")? else { return Ok(()); };
+    if names.kind() != Kind::Array { return Err(settings_error()); }
+    for value in names.items() {
+        let name = value.text().ok_or_else(settings_error)?;
+        if !known(&name) && !(allow_cell_name && name == "python_repl") {
+            return Err(settings_error());
+        }
+        if !deny.contains(&name) { deny.push(name); }
+    }
+    Ok(())
+}
+
+impl Settings {
+    /// Privileged switches require the exact same document from the
+    /// caller's private-settings check, even when a later deny wins.
+    pub fn read(root: Value<'_>, trusted: Option<Value<'_>>, default_depth: u32,
+                known: fn(&str) -> bool) -> io::Result<Self> {
+        let mut deny = Vec::new();
+        let mut requests = usize::MAX;
+        let mut children = None;
+        let mut shell = false;
+        let mut edit = false;
+        if let Some(tools) = single(root, "tools")? {
+            if tools.kind() != Kind::Object { return Err(settings_error()); }
+            exclusions(tools, true, &mut deny, known)?;
+            if let Some(allow) = single(tools, "allowShell")? {
+                shell = allow.boolean().ok_or_else(settings_error)?;
+            }
+            if let Some(allow) = single(tools, "allowEdit")? {
+                edit = allow.boolean().ok_or_else(settings_error)?;
+            }
+            if let Some(allow) = single(tools, "allowSubagents")? {
+                if allow.boolean().ok_or_else(settings_error)? {
+                    children = Some(match single(root, "rlmMaxDepth")? {
+                        None => default_depth,
+                        Some(n) => n.unsigned().and_then(|n| n.try_into().ok())
+                            .ok_or_else(|| io::Error::other("invalid child session or task"))?,
+                    });
+                }
+            }
+            if (shell || edit || children.is_some()) && trusted.map(|v| v.raw()) != Some(root.raw()) {
+                return Err(settings_error());
+            }
+            if let Some(limit) = single(tools, "maxRequests")? {
+                requests = limit.unsigned().filter(|n| *n > 0)
+                    .and_then(|n| usize::try_from(n).ok()).ok_or_else(settings_error)?;
+            }
+        }
+        let configured = single(root, "cell")?;
+        if let Some(spec) = configured { exclusions(spec, false, &mut deny, known)?; }
+        let configure_cell = configured.is_some() && !deny.iter().any(|s| s == "python_repl");
+        let config = |name| root.get(name).map_or("", |v| v.raw());
+        let mut profile = codedive_session::checksum(&format!("{:?}", (config("tools"), config("cell"))));
+        let compaction = compaction_core::read(single(root, "compaction")?)?;
+        if !config("compaction").is_empty() {
+            profile = codedive_session::checksum(&format!("{}:{}", profile, config("compaction")));
+        }
+        Ok(Self { profile, requests, compaction, children, deny, shell, edit, configure_cell })
+    }
+
+    /// Cell configuration may add exclusions. Build the advertised list
+    /// from the final rules used by dispatch.
+    pub fn finish(mut self, persistent: bool, configured: bool, native: bool,
+                  tools: fn(&[String], bool, bool) -> String) -> Policy {
+        if self.deny.iter().any(|s| matches!(s.as_str(), "spawn" | "rlm.run")) { self.children = None; }
+        let cell = self.configure_cell && configured;
+        let background = interactive_cell(persistent, cell, native);
+        let mut schema = tools(&self.deny, self.shell, self.edit);
+        if cell {
+            let spec = if background { INTERACTIVE_CELL } else { CELL };
+            schema = match schema.strip_prefix('[') {
+                Some(rest) if rest != "]" => format!("[{},{}", spec, rest),
+                _ => format!("[{}]", spec),
+            };
+        }
+        Policy { settings: self, schema, cell, background }
+    }
+}
+
+fn redact(data: &str, key: &str) -> String {
+    if key.is_empty() { data.to_string() } else { data.replace(key, "[redacted]") }
+}
+
+#[derive(Clone, Default)]
+pub struct Calls {
+    pub list: Vec<ToolCall>,
+    pub fault: Option<String>,
+}
+
+impl Calls {
+    pub fn read(tools: &[ToolCall], stop: &str, failed: bool, invalid_tools: bool,
+                key: &str, request: &str) -> io::Result<Self> {
+        if tools.is_empty() { return Ok(Self::default()); }
+        let mut fault = if failed || !matches!(stop, "tool_calls" | "function_call" | "stop") {
+            Some(String::from("incomplete or truncated tool call: invalid finish reason"))
+        } else if invalid_tools { Some(String::from("invalid tool call envelope")) }
+        else { None };
+        let mut list = Vec::new();
+        let mut ids = BTreeSet::new();
+        let reserved: BTreeSet<_> = tools.iter().map(|t| t.id.as_str()).collect();
+        let mut prefix = None;
+        let mut sequence = 0;
+        let mut reference = || {
+            let hash = prefix.get_or_insert_with(|| codedive_session::checksum(request));
+            loop {
+                sequence += 1;
+                let value = format!("call_{}_{}", &hash[..32], sequence);
+                if !reserved.contains(value.as_str()) { return value; }
+            }
+        };
+        for part in tools {
+            // A missing reference is normal for some gateways. Duplicate
+            // or malformed references invalidate the whole group. Still give
+            // every error a distinct reference for model-side recovery.
+            let mut id = if part.id.is_empty() { reference() } else { part.id.clone() };
+            if id.trim().is_empty() || id.chars().any(char::is_control) ||
+                (!key.is_empty() && id.contains(key)) || !ids.insert(id.clone()) {
+                fault = Some(String::from("invalid or duplicate tool call identity"));
+                id = reference();
+                if !ids.insert(id.clone()) { return Err(io::Error::other("duplicate generated id")); }
+            }
+            let mut name = part.name.clone();
+            if name.trim().is_empty() || name.chars().any(char::is_control) ||
+                (!key.is_empty() && name.contains(key)) {
+                if name.is_empty() && stop == "stop" && !invalid_tools &&
+                    part.arguments.is_empty() { continue; }
+                name = String::from("unknown_tool");
+                fault = Some(String::from("invalid tool name"));
+            }
+            let arguments = redact(&part.arguments, key);
+            if arguments != part.arguments { fault = Some(String::from("credential rejected in tool arguments")); }
+            list.push(ToolCall { id, name, arguments });
+        }
+        Ok(Self { list, fault })
+    }
+}
+
+pub enum Dispatch {
+    Cell(CellInput),
+    Tool(Document),
+}
+
+impl Policy {
+    pub fn validate(&self, call: &ToolCall, cancelled: bool, fault: Option<&str>,
+                    known: fn(&str) -> bool) -> io::Result<Dispatch> {
+        if cancelled { return Err(io::Error::other("cancelled")); }
+        if !known(&call.name) && call.name != "python_repl" {
+            return Err(io::Error::other(format!("Tool {} not found", call.name)));
+        }
+        if let Some(message) = fault { return Err(io::Error::other(message.to_string())); }
+        let invalid = || io::Error::other("invalid tool arguments: expected a complete JSON object");
+        let args = Document::parse(&call.arguments).map_err(|_| invalid())?;
+        let params = args.root();
+        if params.kind() != Kind::Object || params.get("INVALID_JSON").is_some() ||
+            params.get("type").is_some() { return Err(invalid()); }
+        if self.settings.deny.contains(&call.name) {
+            return Err(io::Error::other(format!("tool denied by policy deny:{}", call.name)));
+        }
+        if call.name == "python_repl" {
+            if !self.cell { return Err(io::Error::other("cell tool not enabled")); }
+            return cell_input(params, self.background).map(Dispatch::Cell).map_err(|_| invalid());
+        }
+        Ok(Dispatch::Tool(args))
+    }
+}
+
+pub struct Outcome {
+    pub text: String,
+    pub error: bool,
+}
+
+fn loss_prefix(lost: bool) -> &'static str {
+    if lost { "Previous interpreter stopped. Its in-memory variables were lost.\n" } else { "" }
+}
+
+impl Outcome {
+    pub fn rejected(why: &str, call: &ToolCall, lost: bool, key: &str) -> Self {
+        let why = format!("{}{}", loss_prefix(lost), redact(why, key));
+        Self { text: format!("{{\"error\":{},\"raw\":{}}}", quote(&why), quote(&call.arguments)), error: true }
+    }
+
+    pub fn detached(id: &str, lost: bool) -> Self {
+        let text = format!("{}(cell {}) keeps running. Completion will be reported separately.", loss_prefix(lost), id);
+        Self { text, error: false }
+    }
+
+    pub fn notice(&self, id: &str) -> String {
+        let state = if self.error { "failed" } else { "completed" };
+        format!("Background Python (cell {}) {}.\n{}", id, state, self.text)
+    }
+}
+
+/// Native output keeps its own chronological, bounded renderer.
+pub trait Output {
+    fn push(&mut self, kind: &'static str, piece: &str);
+    fn text(self) -> String;
+}
+
+pub struct CellResult<T> {
+    pub native: Option<T>,
+    pub failure: Option<String>,
+    pub recovery: Option<String>,
+    pub state_lost: bool,
+    text: String,
+}
+
+impl<T: Output> CellResult<T> {
+    pub fn new(native: Option<T>) -> Self {
+        Self { native, failure: None, recovery: None, state_lost: false, text: String::new() }
+    }
+
+    /// The owner matches the running ID and handles the accepted timer.
+    pub fn event(&mut self, msg: Value<'_>, key: &str, lost: bool) -> Option<Outcome> {
+        let field = |name| msg.get(name).and_then(Value::text).unwrap_or_default();
+        match field("event").as_str() {
+            "started" if self.native.is_some() => {
+                if let Some(reason) = msg.get("variables").and_then(Value::text).filter(|v| !v.is_empty()) {
+                    self.recovery = Some(redact(&reason, key));
+                }
+            }
+            "stdout" | "stderr" | "result" => {
+                let piece = field("text");
+                if let Some(output) = &mut self.native {
+                    let kind = match field("event").as_str() {
+                        "stdout" => "stdout", "stderr" => "stderr", _ => "result",
+                    };
+                    output.push(kind, &piece);
+                } else if piece.len() > OUTPUT.saturating_sub(self.text.len()) {
+                    self.failure = Some(String::from("cell output exceeds 2 MiB"));
+                } else { self.text.push_str(&piece); }
+            }
+            "error" => {
+                let mut reason = String::new();
+                if self.native.is_some() {
+                    if let Some(trace) = msg.get("traceback") {
+                        for line in trace.items().filter_map(Value::text) { reason.push_str(&line); }
+                    }
+                }
+                if reason.is_empty() { reason = format!("{}: {}", field("ename"), field("evalue")); }
+                self.failure = Some(reason);
+            }
+            "done" => {
+                self.state_lost = msg.get("stateLost").and_then(Value::boolean) == Some(true);
+                if field("status") != "ok" {
+                    if let Some(reason) = msg.get("reason").and_then(Value::text) {
+                        if let Some(trace) = &mut self.failure {
+                            if self.native.is_some() && !trace.contains(&reason) {
+                                trace.push('\n');
+                                trace.push_str(&reason);
+                            }
+                        } else { self.failure = Some(reason); }
+                    } else if self.failure.is_none() { self.failure = Some("cell failed".into()); }
+                }
+                let text = if let Some(mut output) = self.native.take() {
+                    if let Some(reason) = &self.failure { output.push("error", reason); }
+                    output.text()
+                } else { self.failure.as_ref().unwrap_or(&self.text).clone() };
+                let text = format!("{}{}", loss_prefix(lost), text);
+                return Some(Outcome { text: redact(&text, key), error: self.failure.is_some() });
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    fn parse(text: &str, enabled: bool) -> io::Result<CellInput> {
+        cell_input(Document::parse(text).unwrap().root(), enabled)
+    }
+
+    #[test]
+    fn private_native_sessions_alone_advertise_a_bounded_wait() {
+        let normal = parse(r#"{"code":"x"}"#, true).unwrap();
+        assert_eq!(normal.wait, Some(Duration::from_secs(60)));
+        let clamped = parse(r#"{"timeout":190,"stop_cell":"c77","code":"x"}"#, true).unwrap();
+        assert_eq!(clamped.wait, Some(Duration::from_secs(180)));
+        assert_eq!(clamped.stop.as_deref(), Some("c77"));
+        assert!(parse(r#"{"code":"x","timeout":1}"#, false).is_err());
+        assert!(parse(r#"{"code":"x"}"#, false).unwrap().wait.is_none());
+    }
+
+    #[test]
+    fn malformed_stop_and_timeout_are_rejected_before_touching_the_cell() {
+        for source in [
+            r#"{"code":"x","timeout":0}"#, r#"{"code":"x","timeout":-1}"#,
+            r#"{"code":"x","timeout":"1"}"#, r#"{"code":"x","timeout":1.1}"#,
+            r#"{"code":"x","timeout":1,"timeout":2}"#, r#"{"code":"x","code":"y"}"#,
+            r#"{"code":"x","stop_cell":"c"}"#, r#"{"code":"x","stop_cell":"c12 "}"#,
+            r#"{"code":"x","stop_cell":13}"#, r#"{"code":"x","stop_cell":"c1","stop_cell":"c2"}"#,
+            r#"{"code":"x","stop_cell":"c7","unknown":1}"#, r#"{"stop_cell":"c7"}"#,
+        ] {
+            assert!(parse(source, true).is_err(), "{}", source);
+        }
+    }
+
+    #[test]
+    fn privileges_require_matching_settings_and_denials_win() {
+        let doc = Document::parse(r#"{"tools":{"allowShell":true,"allowSubagents":true},"cell":{"deny":["spawn"]}}"#).unwrap();
+        let known = |name: &str| name == "spawn";
+        assert!(Settings::read(doc.root(), None, 3, known).is_err());
+        let settings = Settings::read(doc.root(), Some(doc.root()), 3, known).unwrap();
+        let policy = settings.finish(true, true, true, |_, _, _| "[]".into());
+        assert!(policy.background && policy.settings.children.is_none());
+        assert!(policy.schema.contains("stop_cell"));
+        let call = ToolCall { name: "spawn".into(), arguments: "{}".into(), id: "a".into() };
+        assert_eq!(policy.validate(&call, false, None, known).err().unwrap().to_string(), "tool denied by policy deny:spawn");
+    }
+
+    #[test]
+    fn generated_references_skip_reserved_ids_and_errors_hide_credentials() {
+        let reserved = format!("call_{}_1", &codedive_session::checksum("body")[..32]);
+        let call = |id: &str| ToolCall { id: id.into(), name: "echo".into(), arguments: "key".into() };
+        let calls = Calls::read(&[call(""), call(&reserved), call(&reserved)], "stop", false, false, "key", "body").unwrap();
+        assert!(calls.fault.is_some());
+        assert!(calls.list[0].id.ends_with("_2") && calls.list[2].id.ends_with("_3"));
+        let error = Outcome::rejected("bad key", &calls.list[0], false, "key");
+        assert_eq!(error.text, r#"{"error":"bad [redacted]","raw":"[redacted]"}"#);
+    }
+}
