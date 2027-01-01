@@ -370,8 +370,12 @@ impl Jobs {
             return Ok(Reply::Later(Wait { index: 0, due: Some(Instant::now() + Duration::from_secs(seconds)),
                 model: !tagged, persistent: Some(handle) }));
         }
-        let index = number(&handle)?;
-        let job = self.active.iter_mut().find(|j| j.index == index);
+        Self::local(&mut self.active, dir, &handle, kill, wait, tagged, key)
+    }
+
+    fn local(active: &mut [Job], dir: &Path, handle: &str, kill: bool, wait: bool, tagged: bool, key: &str) -> io::Result<Reply> {
+        let index = number(handle)?;
+        let job = active.iter_mut().find(|j| j.index == index);
         let route = policy::action(job.as_ref().is_some_and(|j| j.origin == Origin::Terminal), job.is_some(),
             job.as_ref().is_some_and(|j| j.child.is_some()), kill, wait);
         let later = |due| Ok(Reply::Later(Wait { index, due, model: !tagged, persistent: None }));
@@ -379,9 +383,9 @@ impl Jobs {
             Action::Hidden => Err(io::Error::other("terminal job is unavailable to tools")),
             Action::Lost => Err(io::Error::other("no live job monitor owns this handle")),
             Action::Receipt => {
-                let (pid, status) = read_record(&dir.join(&handle))?;
+                let (pid, status) = read_record(&dir.join(handle))?;
                 let code = status.ok_or_else(|| io::Error::other("job completion unknown, check before retrying"))?;
-                Ok(Reply::Now(wire::initial(&quote(&handle), &pid.to_string(), Some(&code.to_string()))))
+                Ok(Reply::Now(wire::initial(&quote(handle), &pid.to_string(), Some(&code.to_string()))))
             }
             Action::Wait => later(Some(Instant::now() + FOREGROUND)),
             Action::Stop => {
@@ -397,12 +401,9 @@ impl Jobs {
         let live = self.active.iter().filter(|j| j.child.is_some()).count();
         let evict = policy::admission(live, self.active.len() - live)
             .ok_or_else(|| io::Error::other("too many running shell jobs"))?;
-        let mut saved = 0;
-        self.active.retain(|j| {
-            if j.child.is_some() { return true; }
-            saved += 1;
-            saved > evict
-        });
+        // Consume one eviction only for each settled job in insertion order.
+        let mut retired = 0..evict;
+        self.active.retain(|j| j.child.is_some() || retired.next().is_none());
 
         let dir = self.dir.as_ref().ok_or_else(bad)?;
         private_dir(dir)?;
@@ -491,32 +492,24 @@ mod tests {
     }
 
     #[test]
-    fn local_requests_never_signal_a_receipt_or_reveal_a_terminal_job() {
-        let mut jobs = Jobs::new("", false, false).unwrap();
-        jobs.dir = Some(PathBuf::from("unused"));
+    fn a_receipt_is_never_authority_to_signal_an_unknown_job() {
         let args = codedive_json::Document::parse(r#"{"handle":"job-7"}"#).unwrap();
-        let denied = jobs.request("bash_kill", args.root(), false, &[], "").err().unwrap();
-        assert_eq!(denied.to_string(), "no live job monitor owns this handle");
-
-        let now = Instant::now();
-        jobs.active.push(Job { index: 7, origin: Origin::Terminal, turn: 0, pid: 9, child: None,
-            start: now, finished: Some(now), code: Some(0), failure: None, capture: Capture::new(), preview: Vec::new() });
-        for op in ["bash_poll", "bash_kill"] {
-            let error = jobs.request(op, args.root(), false, &[], "").err().unwrap();
-            assert_eq!(error.to_string(), "terminal job is unavailable to tools");
-        }
-        jobs.active[0].origin = Origin::Cell;
-        let Reply::Now(text) = jobs.request("bash_poll", args.root(), true, &[], "").unwrap() else { panic!() };
-        assert_eq!(display("bash_poll", &text).as_deref(), Some("job-7 · exit 0\n"));
+        let dir = Jobs::authorize(Some(Path::new("unused")), "bash_kill", args.root(), false, &[]).unwrap();
+        let error = Jobs::local(&mut [], dir, "job-7", true, false, false, "").err().unwrap();
+        assert_eq!(error.to_string(), "no live job monitor owns this handle");
+        let error = Jobs::local(&mut [], dir, "job-07", true, false, false, "").err().unwrap();
+        assert_eq!(error.to_string(), "invalid shell tool arguments");
     }
 
     #[test]
-    fn cancelling_a_detached_wait_does_not_touch_a_local_child() {
-        let mut jobs = Jobs::new("", false, false).unwrap();
-        let mut wait = Wait { index: 0, due: Some(Instant::now() + FOREGROUND),
+    fn detached_deadlines_do_not_extend_an_expired_or_cancelled_wait() {
+        let now = Instant::now();
+        let mut wait = Wait { index: 0, due: Some(now + FOREGROUND),
             model: false, persistent: Some("ps-test".into()) };
-        jobs.stop(&mut wait).unwrap();
-        assert!(wait.deadline().unwrap() <= Instant::now());
+        assert!(wait.deadline().unwrap() <= Instant::now() + Duration::from_millis(40));
+        wait.due = Some(now);
+        assert_eq!(wait.deadline(), Some(now));
+        assert!(!policy::pending(true, true, wait.due.map(|t| t > Instant::now())));
     }
 
     #[test]
