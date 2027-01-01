@@ -1,0 +1,151 @@
+//! Presentation of a session inventory supplied by the caller.
+
+use crate::ui_format::{can_draw, draft_rows, notice_rows};
+use codedive_json::quote;
+use codedive_session::Listing;
+use codedive_tui::{editor::Editor, keys::Action};
+use std::path::Path;
+use std::sync::Arc;
+
+pub fn clean(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+#[derive(Clone)]
+pub struct Row {
+    pub item: Arc<Listing>,
+    pub pid: Option<i32>,
+    state: &'static str,
+}
+
+impl Row {
+    pub fn new(item: Arc<Listing>, live: Option<(i32, Option<bool>)>) -> Self {
+        let state = match live {
+            None => "saved",
+            Some((_, Some(true))) => "idle",
+            Some((_, Some(false))) => "running",
+            Some((_, None)) => "live",
+        };
+        Self { state, pid: live.map(|(pid, _)| pid), item }
+    }
+
+    fn rank(&self, key: &str) -> Option<usize> {
+        let saved = &self.item.saved;
+        rank(&self.item.title, saved.project(), &saved.id, key)
+    }
+
+    pub fn json(&self) -> String {
+        let saved = &self.item.saved;
+        let pid = self.pid.map_or_else(|| "null".into(), |v| v.to_string());
+        format!(concat!("{{\"id\":{},\"name\":{},\"state\":\"{}\",\"pid\":{},",
+            "\"cwd\":{},\"path\":{}}}"), quote(&saved.id), quote(&self.item.title), self.state, pid,
+            quote(saved.project()), quote(&saved.path.to_string_lossy()))
+    }
+
+    pub fn label(&self) -> String {
+        let saved = &self.item.saved;
+        format!("{:7} {}  {}  {}", self.state, self.item.title, saved.id, clean(saved.project()))
+    }
+
+    fn terminal(&self, width: usize) -> String {
+        let saved = &self.item.saved;
+        let short = saved.id.char_indices().rev().nth(7).map_or(0, |(at, _)| at);
+        let id = if width >= 72 && saved.id.len() <= width / 2 { &saved.id } else { &saved.id[short..] };
+        let budget = width.saturating_sub(12 + id.len()).max(5);
+        let title = notice_rows(&self.item.title, budget, 1).pop().unwrap_or_default();
+        let dir = Path::new(saved.project()).file_name().and_then(|s| s.to_str()).unwrap_or(saved.project());
+        format!("{:7} {}  {}  {}", self.state, title, id, clean(dir))
+    }
+}
+
+fn rank(title: &str, project: &str, id: &str, key: &str) -> Option<usize> {
+    if key.is_empty() || title.to_lowercase().contains(key) { return Some(0); }
+    let label = if key.contains('/') { project }
+        else { Path::new(project).file_name().and_then(|s| s.to_str()).unwrap_or("") };
+    if label.to_lowercase().contains(key) { Some(1) }
+    else if id.to_lowercase().contains(key) { Some(2) }
+    else { None }
+}
+
+/// Keep the supplied order within each group of matches.
+pub fn filter(rows: &[Row], query: &str) -> Vec<usize> {
+    let key = query.trim().to_lowercase();
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(rank) = row.rank(&key) { groups[rank].push(i); }
+    }
+    groups.into_iter().flatten().collect()
+}
+
+/// The caller filters pending edits before moving and handles other keys in the editor.
+pub fn move_focus(action: &Action, focus: usize, count: usize) -> Option<usize> {
+    let last = count.saturating_sub(1);
+    match action {
+        Action::Up => Some(focus.saturating_sub(1)),
+        Action::Down => Some((focus + 1).min(last)),
+        Action::PageUp => Some(focus.saturating_sub(10)),
+        Action::PageDown => Some((focus + 10).min(last)),
+        _ => None,
+    }
+}
+
+/// Use hits from the same inventory snapshot. The caller owns painting and refresh.
+pub fn frame_lines(
+    rows: &[Row], hits: &[usize], focus: usize, waiting: bool, query: &Editor,
+    warning: &str, size: (u16, u16),
+) -> (Vec<String>, (u16, u16)) {
+    let (height, width) = (size.0 as usize, size.1 as usize);
+    if !can_draw(height, width) { return (vec![String::from("window too small")], (0, 0)); }
+    let (input, (at, col)) = draft_rows("search> ", query.text(), query.cursor_byte(), width);
+    let mut lines = vec![format!("Sessions  {}   Enter open   Esc return", hits.len()), input[at].clone()];
+    let count = height - 3;
+    let start = (focus + 1).saturating_sub(count);
+    if waiting { lines.push(String::from("Reading sessions…")); }
+    else if hits.is_empty() { lines.push(String::from("No matching sessions")); }
+    else {
+        for (position, &i) in hits.iter().enumerate().skip(start).take(count) {
+            let mark = if position == focus { "> " } else { "  " };
+            lines.extend(notice_rows(&format!("{}{}", mark, rows[i].terminal(width)), width, 1));
+        }
+    }
+    lines.resize(height - 1, String::new());
+    lines.push(warning.to_string());
+    (lines, (1, col as u16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranking_uses_the_basename_unless_the_query_contains_a_slash() {
+        for (key, want) in [
+            ("", Some(0)), ("alpha", Some(0)), ("文", Some(1)), ("team", None),
+            ("team/", Some(1)), ("id", Some(2)), ("missing", None),
+        ] {
+            assert_eq!(rank("Alpha", "Team/Alpha文", "ID-文", key), want);
+        }
+        assert_eq!(clean("a\n\x1bb"), "a  b");
+    }
+
+    #[test]
+    fn page_steps_clamp_and_text_is_left_to_the_editor() {
+        assert_eq!(move_focus(&Action::Down, 0, 0), Some(0));
+        assert_eq!(move_focus(&Action::Up, 0, 1), Some(0));
+        assert_eq!(move_focus(&Action::PageUp, 11, 12), Some(1));
+        assert_eq!(move_focus(&Action::PageDown, 5, 12), Some(11));
+        assert_eq!(move_focus(&Action::Char('x'), 1, 2), None);
+    }
+
+    #[test]
+    fn empty_frames_distinguish_pending_from_no_matches() {
+        let query = Editor::with_text("abc".into());
+        let frame = |waiting, size| frame_lines(&[], &[], 0, waiting, &query, "warning", size);
+        assert_eq!(frame(false, (5, 15)), (vec!["window too small".into()], (0, 0)));
+        assert_eq!(frame(true, (5, 24)).0[2], "Reading sessions…");
+        let (lines, cursor) = frame(false, (5, 24));
+        assert_eq!(lines, ["Sessions  0   Enter open   Esc return", "search> abc",
+            "No matching sessions", "", "warning"]);
+        assert_eq!(cursor, (1, 11));
+    }
+}

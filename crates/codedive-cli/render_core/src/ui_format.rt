@@ -1,0 +1,254 @@
+//! Pure queue decoding and terminal layout. Widths are terminal cells.
+
+use codedive_json::{Kind, Value};
+use codedive_tui::text;
+use std::io;
+
+pub use codedive_session::Lane;
+
+pub struct Queued { pub turn: u64, pub text: String }
+
+#[derive(Default)]
+pub struct Queue {
+    pub steering: Vec<Queued>,
+    pub follow_up: Vec<Queued>,
+    pub parked: bool,
+}
+
+impl Queue {
+    pub fn len(&self) -> usize { self.steering.len() + self.follow_up.len() }
+
+    pub fn at(&self, index: usize) -> Option<(Lane, usize, &Queued)> {
+        if index < self.steering.len() {
+            Some((Lane::Steering, index, &self.steering[index]))
+        } else {
+            let index = index - self.steering.len();
+            Some((Lane::FollowUp, index, self.follow_up.get(index)?))
+        }
+    }
+
+    pub fn position(&self, turn: u64) -> Option<usize> {
+        self.steering.iter().chain(self.follow_up.iter()).position(|row| row.turn == turn)
+    }
+}
+
+fn bad() -> io::Error { io::Error::other("invalid terminal session or options") }
+
+fn queue_field(value: Value<'_>, lane: Lane) -> io::Result<Vec<Queued>> {
+    let rows = value.get(lane.name()).filter(|row| row.kind() == Kind::Array).ok_or_else(bad)?;
+    rows.items().map(|row| {
+        let turn = row.get("turn").and_then(Value::unsigned).filter(|id| *id != 0).ok_or_else(bad)?;
+        Ok(Queued { turn, text: row.get("text").and_then(Value::text).ok_or_else(bad)? })
+    }).collect()
+}
+
+pub fn decode_queue(value: Value<'_>) -> io::Result<Queue> {
+    Ok(Queue {
+        steering: queue_field(value, Lane::Steering)?,
+        follow_up: queue_field(value, Lane::FollowUp)?,
+        parked: value.get("parked").and_then(Value::boolean).ok_or_else(bad)?,
+    })
+}
+
+/// Return the next flat position only if browsing changes the selection.
+pub fn browse(queue: &Queue, editing: Option<u64>, up: bool) -> Option<usize> {
+    let last = queue.len().checked_sub(1)?;
+    let old = editing.and_then(|turn| queue.position(turn));
+    let index = match (old, up) {
+        (Some(at), true) => at.saturating_sub(1),
+        (Some(at), false) => (at + 1).min(last),
+        (None, true) => last,
+        (None, false) => 0,
+    };
+    if old == Some(index) { None } else { Some(index) }
+}
+
+pub fn queue_rows(queue: &Queue, editing: Option<u64>, width: usize, limit: usize) -> Vec<String> {
+    let shown = limit.min(queue.len());
+    let top = editing.and_then(|turn| queue.position(turn))
+        .map_or(0, |index| (index + 1).saturating_sub(shown));
+    let mut rows = Vec::new();
+    for flat in top..top + shown {
+        let Some((lane, index, entry)) = queue.at(flat) else { break; };
+        let selected = if editing == Some(entry.turn) { "> " } else { "" };
+        let label = match lane { Lane::Steering => "Steering", Lane::FollowUp => "Follow-up" };
+        let line = format!("{}{} {}: {}", selected, label, index + 1, entry.text);
+        rows.extend(notice_rows(&line, width, 1));
+    }
+    rows
+}
+
+#[total]
+pub fn can_draw(height: usize, width: usize) -> bool
+    ensures fits { (result ≡ true) ↔ specs.Fits height width }
+{
+    height >= 5 && width >= 16
+}
+
+/// Reserve the last cell for an ellipsis only if another glyph follows.
+#[total]
+fn fits_notice(end: usize, width: usize, last: bool, more: bool) -> bool
+    ensures space { result ≡ specs.notice end width last more }
+{
+    end < width || (end == width && !(last && more))
+}
+
+pub fn draft_rows(prefix: &str, draft: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
+    let mut lines = vec![prefix.to_string()];
+    let mut at = 0;
+    let mut col = prefix.len();
+    let mut point = (0, col);
+    while at < draft.len() {
+        let n = text::first_len(&draft[at..]);
+        let ch = &draft[at..at + n];
+        let newline = matches!(ch, "\n" | "\r\n");
+        let cells = if newline { 0 } else { text::width(ch) };
+        if col + cells > width || (col == width && !newline) {
+            lines.push(String::new());
+            col = 0;
+        }
+        if at == cursor {
+            point = if col == width { (lines.len(), 0) } else { (lines.len() - 1, col) };
+        }
+        if newline {
+            lines.push(String::new());
+            col = 0;
+        } else {
+            lines.last_mut().unwrap().push_str(ch);
+            col += cells;
+        }
+        at += n;
+    }
+    if cursor == at {
+        if col == width { lines.push(String::new()); col = 0; }
+        point = (lines.len() - 1, col);
+    }
+    (lines, point)
+}
+
+// Retain the cause of an error even when the provider appends a long
+// diagnostic. Never split a cluster to fit the truncation mark.
+pub fn notice_rows(mut input: &str, width: usize, limit: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    while !input.is_empty() && rows.len() < limit {
+        let mut used = 0;
+        let mut at = 0;
+        let mut next = 0;
+        while at < input.len() {
+            let end = at + text::first_len(&input[at..]);
+            let glyph = &input[at..end];
+            if matches!(glyph, "\n" | "\r\n") { next = end; break; }
+            let cells = text::width(glyph);
+            if !fits_notice(used + cells, width, rows.len() + 1 == limit, end < input.len()) { break; }
+            at = end;
+            next = at;
+            used += cells;
+        }
+        let mut line = input[..at].to_string();
+        if next < input.len() && rows.len() + 1 == limit { line.push('…'); }
+        rows.push(line);
+        input = &input[next..];
+    }
+    rows
+}
+
+pub fn status(model: &str, tokens: Option<u64>, window: Option<u64>) -> String {
+    if let Some(count) = tokens {
+        return match window {
+            Some(window) => format!("{} / {} tokens  {}", count, window, model),
+            None => format!("{} tokens  {}", count, model),
+        };
+    }
+    let mut status = String::from("Codedive");
+    if !model.is_empty() { status.push_str(&format!("  {}", model)); }
+    if let Some(window) = window { status.push_str(&format!("  context {}", window)); }
+    status
+}
+
+pub fn status_bar(label: &str, queued: u64, parked: bool, above: usize, below: usize, width: usize) -> String {
+    let mut bar = label.to_string();
+    if queued != 0 || parked {
+        bar.push_str(&format!("  queued {}{}", queued, if parked { " parked" } else { "" }));
+    }
+    if above > 0 || below > 0 {
+        let detail = format!("  {} above  {} below", above, below);
+        if bar.len() + detail.len() <= width { bar.push_str(&detail); }
+        else { bar.push_str(&format!("  ↑{} ↓{}", above, below)); }
+    }
+    bar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provider_details_cannot_displace_the_notice() {
+        let label = "incomplete: HTTP 400 context window full.";
+        let value = format!("{} {}", label, "界❤️".repeat(500));
+        let rows = notice_rows(&value, 24, 4);
+        assert!(rows.concat().starts_with(label));
+        assert!(rows.concat().ends_with('…'));
+        assert!(rows.iter().all(|line| text::width(line) <= 24));
+        assert_eq!(notice_rows("cut at token limit", 18, 1), ["cut at token limit"]);
+        assert_eq!(notice_rows("first\nsecond\nthird", 20, 2), ["first", "second…"]);
+    }
+    #[test]
+    fn cursor_wraps_before_wide_glyphs_and_after_full_rows() {
+        for newline in ["\n", "\r\n"] {
+            let text = format!("123456789{}X", newline);
+            let (lines, at) = draft_rows("ready> ", &text, 9, 16);
+            assert_eq!(at, (1, 0));
+            assert_eq!(lines, ["ready> 123456789", "X"]);
+            assert_eq!(draft_rows("ready> ", &text, 9 + newline.len(), 16).1, (1, 0));
+        }
+        assert_eq!(draft_rows("> ", "12中", 2, 5), (vec!["> 12".into(), "中".into()], (1, 0)));
+        assert_eq!(draft_rows("> ", "abc", 3, 5).1, (1, 0));
+        assert_eq!(draft_rows("> ", "a\nb", 2, 5).1, (1, 0));
+    }
+
+    #[test]
+    fn browse_and_render_keep_lane_offsets_and_show_the_selected_ticket() {
+        let doc = codedive_json::Document::parse(concat!(
+            r#"{"steering":[{"turn":3,"text":"first"}],"#,
+            r#""followUp":[{"turn":4,"text":"next"}],"parked":true}"#)).unwrap();
+        let queue = decode_queue(doc.root()).unwrap();
+        assert!(queue.parked && queue.len() == 2);
+        assert!(matches!(queue.at(1), Some((Lane::FollowUp, 0, _))));
+        assert!(queue.at(2).is_none());
+        assert_eq!(queue_rows(&queue, Some(4), 40, 1), ["> Follow-up 1: next"]);
+        assert_eq!(queue_rows(&queue, None, 40, 2), ["Steering 1: first", "Follow-up 1: next"]);
+        assert!(queue_rows(&queue, Some(3), 40, 0).is_empty());
+        assert_eq!(browse(&queue, None, true), Some(1));
+        assert_eq!(browse(&queue, Some(3), false), Some(1));
+        assert_eq!(browse(&queue, Some(4), false), None);
+        assert_eq!(browse(&queue, Some(4), true), Some(0));
+        assert_eq!(browse(&queue, Some(99), false), Some(0));
+        assert_eq!(browse(&Queue::default(), None, false), None);
+    }
+
+    #[test]
+    fn malformed_snapshots_do_not_become_empty_queues() {
+        for raw in [
+            r#"{"steering":[],"followUp":[]}"#,
+            r#"{"steering":null,"followUp":[],"parked":false}"#,
+            r#"{"steering":[],"followUp":[{"turn":0,"text":"x"}],"parked":false}"#,
+            r#"{"steering":[{"turn":1}],"followUp":[],"parked":false}"#,
+        ] {
+            let doc = codedive_json::Document::parse(raw).unwrap();
+            assert!(matches!(decode_queue(doc.root()), Err(e) if e.kind() == io::ErrorKind::Other));
+        }
+    }
+
+    #[test]
+    fn status_keeps_the_model_and_compacts_only_when_needed() {
+        assert_eq!(status("", None, None), "Codedive");
+        assert_eq!(status("local", None, Some(128)), "Codedive  local  context 128");
+        assert_eq!(status("local", Some(5), None), "5 tokens  local");
+        assert_eq!(status("local", Some(5), Some(128)), "5 / 128 tokens  local");
+        assert_eq!(status_bar("idle", 0, true, 0, 0, 24), "idle  queued 0 parked");
+        let wide = "idle  1 above  2 below";
+        assert_eq!(status_bar("idle", 0, false, 1, 2, wide.len()), wide);
+        assert_eq!(status_bar("idle", 0, false, 1, 2, wide.len() - 1), "idle  ↑1 ↓2");
+        assert!(can_draw(5, 16) && !can_draw(4, 16) && !can_draw(5, 15));
+    }
+}
