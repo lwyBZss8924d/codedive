@@ -320,7 +320,8 @@ fn root_row(row: &SessionRow) -> bool {
 /// Most histories are linear. Only allocate the parent index when a row
 /// does not continue the preceding row. A branch may return to an older
 /// leaf. Unknown record kinds count as links just like messages.
-fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -> Vec<(usize, usize)> {
+fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>, lost: &mut u64) -> Vec<(usize, usize)> {
+    let mut skip = |offset| { damaged(path, offset); *lost += 1; };
     let mut ids = std::collections::BTreeMap::new();
     let mut spans = Vec::new();
     let mut parents = Vec::new();
@@ -335,8 +336,8 @@ fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -
             continue;
         }
         if at == data.len() { continue; }
-        let Some(row) = SessionRow::parse_bytes(bytes).ok() else { damaged(path, offset); continue; };
-        let Some(id) = row.id() else { damaged(path, offset); continue; };
+        let Some(row) = SessionRow::parse_bytes(bytes).ok() else { skip(offset); continue; };
+        let Some(id) = row.id() else { skip(offset); continue; };
         if row.message().is_some_and(|m| m.role() == Some(Role::User)) {
             // A ticket already delivered on another branch is still spent.
             users.insert(id.clone());
@@ -354,7 +355,7 @@ fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -
         let Some(parent) = session_policy::link(index, parent, repeated) else {
             // Reserve disconnected IDs, but never let a duplicate poison
             // the first binding. A recovered writer can still extend it.
-            damaged(path, offset);
+            skip(offset);
             ids.entry(id).or_insert(usize::MAX);
             continue;
         };
@@ -368,9 +369,27 @@ fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -
 }
 
 pub(super) fn committed(path: &Path, data: &[u8]) -> io::Result<Vec<SessionRow>> {
-    ancestry(path, 0, data, &mut BTreeSet::new()).into_iter().map(|(start, end)| {
+    selected(path, data, &mut 0)
+}
+
+fn selected(path: &Path, data: &[u8], lost: &mut u64) -> io::Result<Vec<SessionRow>> {
+    ancestry(path, 0, data, &mut BTreeSet::new(), lost).into_iter().map(|(start, end)| {
         SessionRow::parse_bytes(&data[start..end]).map_err(|_| broken())
     }).collect()
+}
+
+/// The answer that ends the selected branch. A screen can skip a record and go on. This check
+/// needs every record, and a last turn that the model ended itself.
+pub(super) fn finished(path: &Path, data: &[u8]) -> io::Result<String> {
+    let mut lost = 0;
+    let rows = selected(path, data, &mut lost)?;
+    if !session_policy::whole(data.ends_with(b"\n"), lost) { return Err(broken()); }
+    let last = rows.iter().rev().filter_map(SessionRow::message).find(|last| last.role() != Some(Role::BashExecution));
+    let text = last.and_then(|last| last.text()).unwrap_or_default();
+    if !session_policy::ended(last.and_then(|last| last.stop_reason()) == Some(StopReason::Stop), text.len()) {
+        return Err(io::Error::other("the last turn has no finished answer"));
+    }
+    Ok(text)
 }
 
 pub(super) fn history(path: &Path, offset: u64, data: &[u8]) -> History {
@@ -397,7 +416,7 @@ fn project(path: &Path, offset: u64, data: &[u8], display: bool) -> History {
     let mut state = empty();
     if !state.scan(path, offset, data, true) {
         state = empty();
-        for (at, end) in ancestry(path, offset, data, &mut state.users) {
+        for (at, end) in ancestry(path, offset, data, &mut state.users, &mut 0) {
             state.append(path, offset + at as u64, &data[at..end]);
         }
     }
