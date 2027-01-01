@@ -13,6 +13,26 @@ const env = { HOME: home, CODEDIVE_HOME: home, TMPDIR: home, PATH: "/usr/bin:/bi
 writeFileSync(join(home, "settings.json"), JSON.stringify({
   retry: { maxRetries: 2, baseDelayMs: 10 }, tools: { maxRequests: 2 }, compaction: { enabled: false },
 }));
+// Each Chat failure below follows one billed rejection. The last request
+// cannot be retried. Its final bill belongs to the assistant error row.
+type Bill = { name: string; usage: object; final: number | null; split: boolean;
+  http?: boolean; json?: boolean; trailer?: boolean; labelled?: boolean; provisional?: boolean };
+const full = { prompt_tokens: 12, completion_tokens: 2, total_tokens: 14 };
+const failures: Bill[] = [
+  { name: "chat-error", usage: full, final: 14, split: true },
+  { name: "chat-labelled", labelled: true, usage: full, final: 14, split: true },
+  { name: "chat-revised", provisional: true, usage: full, final: 14, split: true },
+  { name: "chat-labelled-revised", labelled: true, provisional: true, usage: full, final: 14, split: true },
+  { name: "chat-trailer", trailer: true, usage: full, final: 14, split: true },
+  { name: "chat-labelled-trailer", trailer: true, labelled: true, usage: full, final: 14, split: true },
+  { name: "chat-json", json: true, usage: full, final: 14, split: true },
+  { name: "capped-full", http: true, usage: full, final: 14, split: true },
+  { name: "capped-total", http: true, usage: { total_tokens: 14 }, final: 14, split: false },
+  { name: "capped-split", http: true, usage: { prompt_tokens: 12, completion_tokens: 2 }, final: 14, split: true },
+  { name: "capped-zero", http: true, usage: { total_tokens: 0 }, final: 0, split: false },
+  { name: "capped-partial", http: true, usage: { total_tokens: 14, prompt_tokens: 14 }, final: 14, split: false },
+  { name: "capped-bad", http: true, usage: { total_tokens: -1 }, final: null, split: false },
+];
 const plans = [
   { name: "cut", first: 11, total: "18" },
   { name: "framing", first: 13, total: "20" },
@@ -22,6 +42,8 @@ const plans = [
   { name: "responses", first: 6, total: "20" },
   { name: "responses-joined", first: 6, total: "20" },
   { name: "responses-split", first: 6, total: "20" },
+  ...failures.map(item => ({ name: item.name, first: 6,
+    total: item.final === null ? "6 reported, 1 missing" : String(6 + item.final) })),
 ];
 let plan = plans[0], problem: unknown;
 const requests: Buffer[] = [];
@@ -52,7 +74,8 @@ const server = createServer(socket => {
       requests.push(raw);
       const first = requests.length === 1;
       assert(requests.length <= 2);
-      const limited = first && (native || plan.name === "throttle");
+      const bill = failures.find(item => item.name === plan.name);
+      const limited = bill ? first || bill.http : first && (native || plan.name === "throttle");
       const cut = first || plan.name === "exhausted";
       const n = first ? plan.first : 7;
       const stream = event({ choices: [{ index: 0, delta: { content: cut ? "discard-me" : "complete" },
@@ -65,6 +88,23 @@ const server = createServer(socket => {
           : "event: response.failed\n" + event({ type: "response.failed", response: { id: "resp", status: "failed",
               error: { code: "server_error" }, usage: { input_tokens: 12, output_tokens: 2, total_tokens: 14 } } });
       }
+      if (bill) {
+        const error = { message: "busy" };
+        const usage = first ? { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } : bill.usage;
+        const earlier = event({ choices: [], usage: { prompt_tokens: 0, completion_tokens: 2, total_tokens: 2 } });
+        if (bill.trailer && !first) {
+          const failure = (bill.labelled ? "event: error\n" : "") + event({ error });
+          const end = event({ choices: [], usage }) + "data: [DONE]\n\n";
+          const chunk = (data: string) => Buffer.byteLength(data).toString(16) + "\r\n" + data + "\r\n";
+          // Hold the connection open past the end marker. The event, not
+          // an eventual HTTP EOF, must settle the error and its final bill.
+          socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n" +
+            chunk(earlier + failure) + chunk(end));
+          return;
+        }
+        result = limited || bill.json ? JSON.stringify({ error, usage }) :
+          (bill.provisional ? earlier : "") + (bill.labelled ? "event: error\n" : "") + event({ error, usage });
+      }
       if (!first && plan.name.startsWith("responses-")) {
         const failure = "event: error\n" + event({ type: "error", code: "server_error", message: "transient" });
         const frame = (payload: string) => Buffer.byteLength(payload).toString(16) + "\r\n" + payload + "\r\n";
@@ -75,7 +115,7 @@ const server = createServer(socket => {
       }
       const size = Buffer.byteLength(result) + (first && plan.name === "framing" ? 64 : 0);
       socket.end("HTTP/1.1 " + (limited ? "429 Busy" : "200 OK") + "\r\nConnection: close\r\nContent-Type: " +
-        (limited ? "application/json" : "text/event-stream") + "\r\nContent-Length: " + size + "\r\n\r\n" + result);
+        (limited || bill?.json ? "application/json" : "text/event-stream") + "\r\nContent-Length: " + size + "\r\n\r\n" + result);
     } catch (err) { problem ??= err; socket.destroy(); }
   });
 });
@@ -112,11 +152,13 @@ async function check(base: string, id?: string, imported?: 0 | null) {
       }
     };
     await receive("snapshot");
+    const bill = failures.find(item => item.name === plan.name);
     if (!id) {
       send({ type: "prompt", text: plan.name });
       const done = await receive("done");
       assert(done.saved);
-      assert.equal(Boolean(done.error), native || plan.name === "exhausted");
+      assert.equal(Boolean(done.error), !!bill || native || plan.name === "exhausted");
+      if (bill) assert.equal(done.tokens, bill.final, bill.name + " live tokens");
     }
     send({ type: "info", command: "context", argument: "" });
     const info = await receive("info");
@@ -135,7 +177,14 @@ async function check(base: string, id?: string, imported?: 0 | null) {
     assert.equal(charges[0].data.usage.totalTokens, imported === undefined ? plan.first : imported);
     const answers = rows.filter(row => row.message?.role === "assistant");
     assert.equal(answers.length, 1);
-    assert.equal(answers[0].message.usage.totalTokens, native ? 14 : 7);
+    if (bill) {
+      const answer = answers[0].message;
+      assert.equal(answer.stopReason, "error");
+      assert.equal(answer.usageKnown, bill.final !== null);
+      assert.equal(answer.usage.totalTokens, bill.final ?? 0);
+      if (bill.split) assert.deepEqual([answer.usage.input, answer.usage.output], [12, 2]);
+      else if (bill.final !== null) assert.equal(answer.usageSplitKnown, false);
+    } else assert.equal(answers[0].message.usage.totalTokens, native ? 14 : 7);
     if (native) {
       const receipt = charges[0].data, answer = answers[0].message;
       assert.deepEqual([receipt.provider, receipt.modelId, receipt.usage.input, receipt.usage.output], ["local", "usage", 4, 2]);
@@ -159,7 +208,10 @@ try {
   for (plan of plans) {
     requests.length = 0;
     const id = await check(base);
+    const savedPath = join(home, "sessions", id + ".jsonl");
+    const original = readFileSync(savedPath);
     await check(base, id);
+    assert(readFileSync(savedPath).equals(original), plan.name + " reopen changed the journal");
     if (plan.name === "cut") {
       // Simulate a migrated receipt that kept the flag but lost its value.
       // Rewrite only this fixture's closed journal, then reopen without a POST.

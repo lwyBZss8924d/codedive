@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+
+//! A failed native decoder cannot always build a session row. Retain only
+//! validated counts across that boundary, never a second copy of the reply.
+
+use super::live::{Codec, rejection_usage};
+use super::metering::cumulative;
+use codedive_bedrock::eventstream::Frames;
+use codedive_json::{Document, Kind, Value};
+
+fn unique<'a>(v: Value<'a>, key: &str) -> Option<Value<'a>> {
+    let mut entries = v.members().filter(|(name, _)| name == key);
+    let (_, value) = entries.next()?;
+    entries.next().is_none().then_some(value)
+}
+
+// Missing optional fields are different from malformed or ambiguous fields.
+fn number(value: Value<'_>, key: &str) -> Option<Option<u64>> {
+    if value.get(key).is_none() { return Some(None); }
+    let field = unique(value, key)?;
+    if field.kind() == Kind::Null { return Some(None); }
+    Some(Some(field.unsigned()?))
+}
+
+fn normalized(input: Option<u64>, output: Option<u64>, total: Option<u64>) -> Option<String> {
+    match (input, output) {
+        (Some(i), Some(o)) => {
+            let n = total.or_else(|| i.checked_add(o))?;
+            Some(format!(r#"{{"prompt_tokens":{i},"completion_tokens":{o},"total_tokens":{n}}}"#))
+        }
+        _ => Some(format!(r#"{{"total_tokens":{}}}"#, total?)),
+    }
+}
+
+// For Messages the input includes separately billed read/write cache
+// tokens. Later message_delta events often report output alone.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Counts {
+    input: Option<u64>,
+    output: Option<u64>,
+    read: u64,
+    written: u64,
+}
+
+impl Counts {
+    pub(super) fn update(&mut self, api: &str, value: Value<'_>) -> Option<String> {
+        let google = matches!(api, "google-generative-ai" | "google-vertex");
+        let u = unique(value, if google { "usageMetadata" } else { "usage" })?;
+        if u.kind() != Kind::Object { return None; }
+        let get = |name: &str| number(u, name);
+        if api == "anthropic-messages" {
+            let next = Counts {
+                input: cumulative(self.input, get("input_tokens")?),
+                output: cumulative(self.output, get("output_tokens")?),
+                read: get("cache_read_input_tokens")?.unwrap_or(self.read),
+                written: get("cache_creation_input_tokens")?.unwrap_or(self.written),
+            };
+            let total = get("total_tokens")?;
+            let input = next.input.and_then(|n| n.checked_add(next.read)?.checked_add(next.written));
+            if next.input.is_some() && input.is_none() { return None; }
+            let report = normalized(input, next.output, total);
+            if report.is_some() || input.is_none() || next.output.is_none() { *self = next; }
+            return report;
+        }
+        if google {
+            let prompt = get("promptTokenCount")?;
+            if get("cachedContentTokenCount")?.unwrap_or(0) > prompt.unwrap_or(0) { return None; }
+            let tools = get("toolUsePromptTokenCount")?.unwrap_or(0);
+            let thoughts = get("thoughtsTokenCount")?.unwrap_or(0);
+            return normalized(prompt.and_then(|n| n.checked_add(tools)),
+                get("candidatesTokenCount")?.and_then(|n| n.checked_add(thoughts)), get("totalTokenCount")?);
+        }
+        if api == "bedrock-converse-stream" {
+            let read = get("cacheReadInputTokens")?.unwrap_or(0);
+            let written = get("cacheWriteInputTokens")?.unwrap_or(0);
+            let input = get("inputTokens")?.and_then(|n| n.checked_add(read)?.checked_add(written));
+            return normalized(input, get("outputTokens")?, get("totalTokens")?);
+        }
+        normalized(get("prompt_tokens")?, get("completion_tokens")?, get("total_tokens")?)
+    }
+}
+
+#[derive(Default)]
+struct Events {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    label: Vec<u8>,
+    cr: bool,
+}
+
+pub(super) struct Meter<'a> {
+    codec: &'a Codec,
+    frames: Frames,
+    events: Events,
+    counts: Counts,
+    pub(super) reported: Option<String>,
+    pub(super) failed: bool,
+    pub(super) ended: bool,
+}
+
+impl<'a> Meter<'a> {
+    pub(super) fn new(codec: &'a Codec) -> Self {
+        Self { codec, frames: Frames::new(), events: Events::default(), counts: Counts::default(),
+            reported: None, failed: false, ended: false }
+    }
+
+    // Use the native envelope only. Never descend into user content,
+    // model text, arbitrary tool arguments or unrecognized SSE event types.
+    fn observe(&mut self, event: Value<'_>) {
+        let kind = unique(event, "type").and_then(|v| v.text());
+        let api = self.codec.api();
+        let error = event.get("error").is_some_and(|v| v.kind() != Kind::Null);
+        let name = kind.as_deref().unwrap_or("");
+        let label = self.events.label.as_slice();
+        if !label.is_empty() && label != b"message" && label != b"error" && label != name.as_bytes() { return; }
+        self.failed |= error || name == "error" || name == "response.failed" || label == b"error";
+        let source = match api {
+            "anthropic-messages" => match name {
+                "message_start" => unique(event, "message"),
+                "message_delta" | "error" => Some(event),
+                "message_stop" => { self.ended = true; Some(event) }
+                _ if error => Some(event),
+                _ => None,
+            },
+            "openai-responses" | "azure-openai-responses" | "openai-codex-responses" => match name {
+                "response.created" | "response.queued" | "response.in_progress" => unique(event, "response"),
+                "response.completed" | "response.done" | "response.incomplete" | "response.failed" | "response.cancelled" => {
+                    self.ended = true;
+                    unique(event, "response")
+                }
+                "error" => Some(event),
+                _ if error => Some(event),
+                _ => None,
+            },
+            _ => Some(event),
+        };
+        let Some(source) = source else { return; };
+        let result = if api == "anthropic-messages" {
+            self.counts.update(api, source)
+        } else { rejection_usage(Some(self.codec), source) };
+        if result.is_some() { self.reported = result; }
+    }
+
+    fn dispatch(&mut self) {
+        let raw = self.events.data.trim_ascii();
+        if raw == b"[DONE]" { self.ended = true; }
+        else if !raw.is_empty() && !matches!(self.events.label.as_slice(), b"ping" | b"keepalive") {
+            // Skip the second JSON parse on ordinary token deltas. Escapes
+            // can encode a field name, so they always take the parsing path.
+            if let Ok(text) = std::str::from_utf8(raw) {
+                if text.contains("usage") || text.contains("error") || text.contains("\\u") ||
+                    text.contains("message_stop") || text.contains("response.failed") || self.events.label == b"error" {
+                    if let Ok(doc) = Document::parse(text) { self.observe(doc.root()); }
+                }
+            }
+        }
+        self.events.data.clear();
+        self.events.label.clear();
+    }
+
+    fn line(&mut self) {
+        let line = self.events.line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&self.events.line);
+        if line.is_empty() { self.dispatch(); }
+        else if let Some(data) = line.strip_prefix(b"data:") {
+            self.events.data.extend_from_slice(data);
+            self.events.data.push(b'\n');
+        } else if let Some(tag) = line.strip_prefix(b"event:") {
+            self.events.label.clear();
+            self.events.label.extend_from_slice(tag.trim_ascii());
+        } else if line.trim_ascii().starts_with(b"{") && self.events.data.is_empty() {
+            if let Ok(doc) = Document::parse_bytes(line) { self.observe(doc.root()); }
+        }
+        self.events.line.clear();
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) {
+        if self.codec.api() == "bedrock-converse-stream" {
+            let counts = &mut self.counts;
+            let reported = &mut self.reported;
+            let failed = &mut self.failed;
+            // Reuse the CRC and shape checks even if the output decoder
+            // has already stopped on an exception.
+            let _ = self.frames.feed(bytes, |frame| {
+                let fields = frame.fields()?;
+                let field = |name: &str| fields.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+                let event = field(":event-type");
+                let exception = field(":exception-type").is_some() || field(":error-code").is_some() ||
+                    matches!(field(":message-type"), Some("exception" | "error")) ||
+                    event.is_some_and(|s| s.ends_with("Exception"));
+                *failed |= exception;
+                if exception || event == Some("metadata") || event.is_none() {
+                    if let Ok(doc) = Document::parse_bytes(&frame.payload) {
+                        let root = doc.root();
+                        let data = unique(root, "metadata").unwrap_or(root);
+                        if let Some(cost) = counts.update("bedrock-converse-stream", data) { *reported = Some(cost); }
+                    }
+                }
+                Ok(())
+            });
+            return;
+        }
+        let mut start = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if self.ended { return; }
+            let cr = self.events.cr;
+            self.events.cr = b == b'\r';
+            if !matches!(b, b'\n' | b'\r') { continue; }
+            if !(cr && b == b'\n') {
+                self.events.line.extend_from_slice(&bytes[start..i]);
+                self.line();
+            }
+            start = i + 1;
+        }
+        if !self.ended { self.events.line.extend_from_slice(&bytes[start..]); }
+    }
+
+    pub(super) fn finish(&mut self) {
+        if !self.ended && !self.events.line.is_empty() { self.line(); }
+        if !self.ended { self.dispatch(); }
+    }
+}

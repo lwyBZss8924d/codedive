@@ -259,6 +259,8 @@ Print and interactive turns share the same retry policy. By default Codedive can
 
 An interrupted stream that has shown tool data in any choice cannot trigger an automatic resend. Context overflow is separate from transient throttling. With compaction enabled, a qualifying length rejection can still lead to a shorter request. The session total includes reported tokens from discarded attempts and shows how many reports are missing. Retry receipts omit the draft and tool arguments. The latest response count covers only that response.
 
+A failed request can still report usage. Codedive keeps the last valid cumulative report through the end of the response, including a usage trailer. An explicit total takes precedence over a checked sum of input and output. A known total can have an unknown breakdown. The journal marks missing components with `usageSplitKnown: false` so numeric placeholders stay distinct from measured zero.
+
 Cancelling during a retry delay discards the failed attempt's preview. The usage receipt stays in the session. Cancelling an active stream keeps the partial answer you saw.
 
 If the worker stops while waiting to retry, recovery keeps the previous charge without adding another missing report. Immediately before starting a saved retry, the worker records its intent to send. After that point a crash can leave the actual send uncertain, so recovery counts a missing report unless the answer was saved. Older receipts without a wait marker use the same conservative rule. Reopening the session never resends the interrupted request automatically.

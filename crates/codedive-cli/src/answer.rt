@@ -101,15 +101,25 @@ pub fn error_message(raw: Value<'_>) -> Option<String> {
 }
 
 impl Answer {
+    // A terminal error can carry the final cumulative bill. Never let an
+    // empty or ambiguous envelope erase the last usable measurement.
+    fn observe_usage(&mut self, root: Value<'_>) -> bool {
+        let Some(usage) = root.get("usage").filter(|v| v.kind() == Kind::Object) else { return false; };
+        if duplicates(root, &["usage"]) || codedive_session::token_counts(usage).2.is_none() {
+            return false;
+        }
+        self.usage = Some(usage.raw().to_string());
+        true
+    }
+
     fn accept(&mut self, root: Value<'_>) -> io::Result<()> {
         if root.kind() != Kind::Object { return Err(invalid()); }
+        let root_usage = self.observe_usage(root);
         if root.get("error").is_some_and(|v| v.kind() != Kind::Null) {
             self.error = Some(error_message(root).unwrap_or_else(|| String::from("model request failed")));
             return Ok(());
         }
         if duplicates(root, &["choices", "error"]) { self.invalid_tools = true; }
-        let root_usage = root.get("usage").filter(|v| v.kind() == Kind::Object);
-        if let Some(usage) = root_usage { self.usage = Some(usage.raw().to_string()); }
         let Some(choices) = root.get("choices") else { return Ok(()); };
         if choices.kind() == Kind::Null { return Ok(()); }
         if choices.kind() != Kind::Array { return Err(invalid()); }
@@ -139,11 +149,7 @@ impl Answer {
             if dual || duplicates(choice, &["index", "finish_reason", "error"]) {
                 self.invalid_tools = true;
             }
-            if root_usage.is_none() {
-                if let Some(usage) = choice.get("usage").filter(|v| v.kind() == Kind::Object) {
-                    self.usage = Some(usage.raw().to_string());
-                }
-            }
+            if !root_usage { self.observe_usage(choice); }
             let reason = match choice.get("finish_reason") {
                 Some(v) if v.kind() != Kind::Null => v.text().ok_or_else(invalid)?,
                 _ => String::new(),
@@ -252,12 +258,20 @@ impl Events {
     pub fn reported_usage(&self) -> Option<&str> { self.answer.usage.as_deref() }
 
     fn deliver(&mut self) -> io::Result<()> {
-        if self.failed {
+        if self.answer.error.is_some() {
+            // The provider may send a usage trailer. The turn stays failed
+            // and cannot acquire new text, calls, a stop reason or a retry.
+            if !self.ping {
+                if let Ok(doc) = Document::parse_bytes(&self.data) {
+                    self.answer.observe_usage(doc.root());
+                }
+            }
+        } else if self.failed {
             let detail = Document::parse_bytes(&self.data).ok().and_then(|d| {
+                self.answer.observe_usage(d.root());
                 error_message(d.root()).or_else(|| d.root().get("message").and_then(|v| v.text()))
             });
             self.answer.error = Some(detail.unwrap_or_else(|| String::from("error event from provider")));
-            self.done = true;
         } else if !self.data.is_empty() {
             match Document::parse_bytes(&self.data) {
                 Ok(doc) => {
@@ -265,7 +279,6 @@ impl Events {
                     self.retry_blocked = self.retry_blocked || !retryable_event(root);
                     if !self.ping {
                         self.answer.accept(root)?;
-                        if self.answer.error.is_some() { self.done = true; }
                     }
                 }
                 Err(_) if !self.ping => return Err(invalid()),
@@ -411,13 +424,62 @@ mod tests {
     }
 
     #[test]
+    fn failed_stream_accepts_only_accounting_until_the_end_marker() {
+        for label in ["", "event: error\r\n"] {
+            for terminal in [
+                r#"{"usage":{"total_tokens":14},"error":"failed"}"#,
+                r#"{"error":"failed"}"#,
+            ] {
+                let wire = format!(concat!(
+                    "data: {{\"usage\":{{\"total_tokens\":2}}}}\r\n\r\n",
+                    "{}data: {}\r\n\r\n",
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"inert\"}},\"finish_reason\":\"stop\"}}]}}\r\n\r\n",
+                    "data: {{\"choices\":[],\"usage\":{{\"total_tokens\":14}}}}\r\n\r\n",
+                    "data: [DONE]\r\n\r\ndata: {{\"usage\":{{\"total_tokens\":99}}}}\n\n"), label, terminal);
+                for cut in 0..=wire.len() {
+                    let mut parser = Events::default();
+                    parser.push(&wire.as_bytes()[..cut]).unwrap();
+                    assert!(parser.push(&wire.as_bytes()[cut..]).unwrap());
+                    let mut bill = None;
+                    let answer = parser.finish_with_usage(&mut bill).unwrap();
+                    assert_eq!(answer.error.as_deref(), Some("failed"));
+                    assert!(answer.text.is_empty() && answer.tools.is_empty());
+                    assert_eq!(bill.as_deref(), Some(r#"{"total_tokens":14}"#));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_terminal_report_does_not_erase_a_bill() {
+        for raw in [
+            r#"{"error":"failed","usage":null}"#,
+            r#"{"error":"failed","usage":{"total_tokens":-1}}"#,
+            r#"{"error":"failed","usage":{"total_tokens":2,"total\u005ftokens":9}}"#,
+            r#"{"error":"failed","usage":{},"usage":{"total_tokens":9}}"#,
+        ] {
+            for initial in [None, Some(r#"{"total_tokens":7}"#)] {
+                let mut events = Events::default();
+                if let Some(usage) = initial {
+                    events.push(format!("data: {{\"usage\":{usage}}}\n\n").as_bytes()).unwrap();
+                }
+                events.push(format!("data: {raw}\n\n").as_bytes()).unwrap();
+                assert!(!events.unfinished_text());
+                let mut bill = None;
+                assert!(events.finish_with_usage(&mut bill).unwrap().error.is_some());
+                assert_eq!(bill.as_deref(), initial);
+            }
+        }
+    }
+    #[test]
     fn failed_completions_cannot_be_reclassified_by_trailing_events() {
         for reason in ["content_filter", "error"] {
             let choice = format!(r#"{{"choices":[{{"message":{{"content":"partial"}},"finish_reason":"{}"}}]}}"#, reason);
             assert!(complete(choice.as_bytes()).unwrap().error.is_some());
             let mut events = Events::default();
-            assert!(events.push(format!("data: {}\n\n", choice).as_bytes()).unwrap());
-            events.push(b"data: [DONE]\n\n").unwrap();
+            assert!(!events.push(format!("data: {}\n\n", choice).as_bytes()).unwrap());
+            assert!(!events.unfinished_text());
+            assert!(events.push(b"data: [DONE]\n\n").unwrap());
             assert!(events.finish().unwrap().error.is_some());
         }
         let event = b"event: error\r\ndata: {\"message\":\"declined\"}\r\n\r\ndata: [DONE]\n\n";
