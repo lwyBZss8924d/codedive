@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub const LIMIT: usize = 64 * 1024 * 1024;
 
 pub use codedive_cli_subcommands::print_options as parse;
-use codedive_cli_state_core::config_core::{Options, route, usage};
+use codedive_cli_state_core::config_core::{Options, usage};
 
 fn bad() -> io::Error { io::Error::other("invalid provider configuration") }
 
@@ -23,30 +23,33 @@ pub struct Settings {
     pub base: String,
     pub key: String,
     placeholder: bool,
-    pub thinking: Option<String>,
+    pub thinking: codedive_cli_preferences::Inference,
     pub system: String,
     pub offline: bool,
     /// None for chat completions.
     pub codec: Option<Codec>,
 }
 
-pub fn require_route(request: Value<'_>, current: Value<'_>, final_check: bool) -> io::Result<()> {
-    if request.kind() != Kind::Object { return Err(bad()); }
-    for (key, expected) in request.members() {
-        let value = current.get(&key);
-        if value.is_none() && !final_check && key != "offline" { continue; }
-        if value.is_none_or(|v| v.raw() != expected.raw()) {
-            return Err(io::Error::other("session settings conflict with this terminal, use a separate state directory"));
-        }
-    }
-    Ok(())
+pub fn requested_route(options: &Options) -> String {
+    codedive_cli_preferences::pins([options.provider.as_deref(), options.model.as_deref(), options.base.as_deref(),
+        options.thinking.as_deref(), options.system.as_deref()], options.offline, codedive_session::checksum)
 }
 
 impl Settings {
+    pub fn active(&self) -> codedive_cli_preferences::Active<'_> {
+        codedive_cli_preferences::Active { provider: &self.provider, model: &self.model, base: &self.base,
+            inference: &self.thinking, offline: self.offline, keyless: self.key.is_empty() }
+    }
+
+    pub fn apply(&mut self, next: codedive_cli_preferences::Update) {
+        self.model = next.model;
+        self.thinking = next.inference;
+        self.window = next.window;
+        self.max_tokens = next.max_tokens;
+    }
+
     pub fn worker_route(&self) -> String {
-        route([("provider", Some(&self.provider)), ("model", Some(&self.model)),
-               ("base", Some(&self.base)), ("thinking", self.thinking.as_deref()),
-               ("system", Some(&self.system))], self.offline)
+        self.active().worker_route(&self.system, codedive_session::checksum)
     }
 
     pub fn api(&self) -> &str { self.codec.as_ref().map_or("openai-completions", Codec::api) }
@@ -58,41 +61,7 @@ impl Settings {
 // Comments occupy whitespace, including between adjacent JSON tokens.
 // Leave quotes, slashes and escapes inside strings untouched.
 pub(super) fn jsonc(source: &str) -> io::Result<Document> {
-    let mut bytes = source.as_bytes().to_vec();
-    let mut i = 0;
-    let mut quoted = false;
-    let mut comma = None;
-    let mut previous = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if quoted {
-            if c == b'\\' { i += 2; continue; }
-            if c == b'"' { quoted = false; }
-        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
-            continue;
-        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
-            if i + 1 >= bytes.len() { return Err(bad()); }
-            i += 2;
-            bytes[start..i].fill(b' ');
-            continue;
-        } else if !c.is_ascii_whitespace() {
-            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err(bad()); }
-            if let Some(index) = comma {
-                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
-            }
-            comma = if c == b',' { Some(i) } else { None };
-            previous = c;
-            if c == b'"' { quoted = true; }
-        }
-        i += 1;
-    }
-    let doc = Document::parse_bytes(&bytes).map_err(|_| bad())?;
-    if doc.root().kind() != Kind::Object { return Err(bad()); }
-    Ok(doc)
+    codedive_cli_preferences::parse_settings(Path::new(""), source.as_bytes()).map_err(|_| bad())
 }
 
 pub(super) fn config(dir: &Path, filename: &str) -> io::Result<Document> {
@@ -106,6 +75,13 @@ pub(super) fn config(dir: &Path, filename: &str) -> io::Result<Document> {
     File::open(&path)?.take(LIMIT as u64 + 1).read_to_string(&mut data).map_err(|_| bad())?;
     if data.len() > LIMIT { return Err(bad()); }
     jsonc(&data)
+}
+
+pub(super) fn preference_source() -> io::Result<(PathBuf, codedive_settings::Catalog, Document)> {
+    let dir = config_dir()?;
+    let catalog = codedive_settings::Catalog::new(Vec::new())?.with_custom(&config(&dir, "models.json")?)?;
+    let user = config(&dir, "settings.json")?;
+    Ok((dir, catalog, user))
 }
 
 pub fn preferred_provider(root: &Path) -> io::Result<Option<String>> {
@@ -137,15 +113,7 @@ fn config_dir() -> io::Result<PathBuf> {
     Ok(own.parent().ok_or_else(bad)?.join(".prime/agent"))
 }
 
-// Preserve duplicate members in files, but do not make security decisions
-// about a key, provider or endpoint with two different interpretations.
-pub(super) fn single<'a>(object: Value<'a>, key: &str) -> io::Result<Option<Value<'a>>> {
-    if object.kind() != Kind::Object { return Err(bad()); }
-    let mut matches = object.members().filter(|(k, _)| k == key);
-    let found = matches.next().map(|(_, v)| v);
-    if matches.next().is_some() { return Err(bad()); }
-    Ok(found)
-}
+pub(super) use codedive_cli_preferences::{require_route, single};
 
 fn field(object: Value<'_>, key: &str) -> io::Result<Option<String>> {
     single(object, key)?.map(|value| value.text().ok_or_else(bad)).transpose()
@@ -166,19 +134,23 @@ fn binding(provider: &str, url: &str, name: &str) -> String {
     format!("{:?}", (provider, url, name))
 }
 
-pub fn service_profile(root: &Path, args: &[String], vars: &mut Vec<(String, String)>) -> io::Result<()> {
-    let options = parse(args)?;
+pub(super) fn profile_dir(root: &Path, options: &Options) -> io::Result<(&'static str, PathBuf)> {
     // With implicit state, HOME already locates the session store. Resolve
     // the provider once before starting a service and pin that directory
     // across both execs. Forcing CODEDIVE_HOME here would mask a compatible
     // profile and could select a different credential in the worker.
     let implicit = env::var_os("CODEDIVE_HOME").is_none() && env::var_os("CODEDIVE_STATE_DIR").is_none()
         && session_dir().is_ok_and(|path| path == root);
-    let (name, selected) = if implicit && (options.base.is_none() || options.model.is_none()) {
-        ("PRIME_AGENT_CODING_AGENT_DIR", config_dir()?)
+    if implicit && (options.base.is_none() || options.model.is_none()) {
+        Ok(("PRIME_AGENT_CODING_AGENT_DIR", config_dir()?))
     } else {
-        ("CODEDIVE_HOME", root.to_path_buf())
-    };
+        Ok(("CODEDIVE_HOME", root.to_path_buf()))
+    }
+}
+
+pub fn service_profile(root: &Path, args: &[String], vars: &mut Vec<(String, String)>) -> io::Result<()> {
+    let options = parse(args)?;
+    let (name, selected) = profile_dir(root, &options)?;
     let dir = selected.as_path();
     vars.push((name.into(), dir.to_str().ok_or_else(bad)?.to_string()));
     if options.base.is_some() { return Ok(()); }
@@ -228,6 +200,7 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>, read: i
             return Err(usage());
         }
     }
+    let thinking = codedive_cli_preferences::Inference::new(thinking, provider.as_deref(), settings, options.base.is_some());
     let mut placeholder = false;
     let (mut window, mut max_tokens) = (0, 0);
     let mut codec = None;

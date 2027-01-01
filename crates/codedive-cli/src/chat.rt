@@ -4,7 +4,8 @@
 
 use crate::actions::{Batch, Detached, Policy};
 use crate::cell::Cells;
-use crate::config::Settings;
+use crate::config::{self, Settings};
+use codedive_cli_preferences as prefs;
 use crate::compaction::{self, Trigger};
 use crate::steering::{self, Change, Command, Stop};
 use crate::transport;
@@ -96,19 +97,21 @@ pub struct Chat {
 
 impl Chat {
     pub fn new(settings: Settings, log: Session, recovering: bool) -> io::Result<Self> {
-        let mut chat = Self::create(settings, Some(log), true)?;
+        let mut chat = Self::create(settings, Some(log), true, recovering)?;
         if recovering {
             chat.interrupted = chat.log.interrupt(&chat.settings.provider, &chat.settings.model)?;
             chat.before_turn = chat.log.position();
+        } else {
+            chat.log.reset_preferences()?;
         }
         Ok(chat)
     }
 
     pub fn open(settings: Settings, log: Option<Session>) -> io::Result<Self> {
-        Self::create(settings, log, false)
+        Self::create(settings, log, false, false)
     }
 
-    fn create(settings: Settings, log: Option<Session>, persistent: bool) -> io::Result<Self> {
+    fn create(mut settings: Settings, log: Option<Session>, persistent: bool, recovering: bool) -> io::Result<Self> {
         let (id, mut cells) = match &log {
             Some(saved) => {
                 (saved.id().to_string(), Cells::new(saved.path()))
@@ -118,11 +121,22 @@ impl Chat {
         let policy = Policy::load(&mut cells, persistent)?;
         let job_key = log.as_ref().and_then(|s| s.path().file_stem()).and_then(|s| s.to_str()).unwrap_or(&id);
         let mut jobs = crate::jobs::Jobs::new(job_key, policy.shell, settings.offline)?;
-        let route = codedive_session::checksum(&format!("{:?}", (
-            &settings.provider, &settings.base, &settings.model, &settings.system,
-            settings.offline, &settings.thinking, &policy.profile,
-        )));
         let log = codedive_session::Transcript::new(log);
+        // Queue tickets and notices must see the same route as the live worker.
+        let saved = if recovering { log.recover_preferences()? } else { None };
+        if let Some(saved) = saved {
+            let (_, catalog, _) = config::preference_source()?;
+            let next = settings.active().recover(&catalog, saved.root(), |next|
+                Self::route(&settings, &policy, &next.model, &next.inference))?;
+            settings.apply(next);
+        } else if persistent && log.stats().answers > 0 {
+            if let Ok((_, catalog, user)) = config::preference_source() {
+                let last = || log.committed().ok().into_iter().flatten().rev().find_map(|r| r.message()
+                    .filter(|m| m.role() == Some(codedive_message::Role::Assistant)).and_then(|m| m.model()));
+                if let Some(next) = settings.active().restore(&catalog, &user, last) { settings.apply(next); }
+            }
+        }
+        let route = Self::route(&settings, &policy, &settings.model, &settings.thinking);
         if persistent && policy.shell {
             jobs.notifications(&log, &route, policy.inbox)?;
         }
@@ -259,6 +273,7 @@ impl Chat {
                 Ok(line(String::from("{\"type\":\"compactStarted\"}")))
             }
             Command::Shell(command, exclude) => self.shell(command, exclude),
+            Command::Info(name, arg) if name == "preference" => self.preference(&arg),
             Command::Info(name, arg) => self.info(&name, &arg),
             Command::Retry(id) => {
                 let text = self.interrupted.as_ref().filter(|(row, _)| row == &id)
@@ -342,6 +357,36 @@ impl Chat {
         self.emit("shell_result", self.current, &format!(",\"text\":{}", quote(&self.text)));
         self.finish(None);
         Ok(())
+    }
+
+    fn route(settings: &Settings, policy: &Policy, model: &str, inference: &prefs::Inference) -> String {
+        codedive_session::checksum(&settings.active().route_key(&settings.system, &policy.profile, model, inference))
+    }
+
+    fn preference(&mut self, arg: &str) -> io::Result<Line> {
+        if !prefs::can_switch(self.quiescent() && self.summary.is_none(), self.queue.is_empty(), self.closing,
+            self.cells.children.is_some(), self.jobs.notices.as_ref().is_some_and(|store| store.pending())) {
+            return Err(io::Error::other("session is busy or owns route-bound jobs"));
+        }
+        let settings = Arc::get_mut(&mut self.settings).ok_or_else(|| io::Error::other("session is busy"))?;
+        let (dir, catalog, user) = config::preference_source()?;
+        let store = codedive_settings::Store::new(&dir, &std::env::current_dir()?);
+        let (write, next) = settings.active().plan(&catalog, &user, arg)?;
+        let route = Self::route(settings, &self.policy, &next.model, &next.inference);
+        let notices = self.jobs.notices.as_ref().map(|store| store.rebind(&route)).transpose()?;
+        if notices.as_ref().is_some_and(|store| store.pending()) { return Err(io::Error::other("pending job notices")); }
+        self.log.save_preferences(&next.checkpoint(&route), || match write {
+            prefs::Write::Select(id) => store.select(&catalog, &id),
+            prefs::Write::Set(key, raw) => store.set(key, &raw),
+        })?;
+        settings.apply(next);
+        self.jobs.notices = notices;
+        self.route = route;
+        let model = quote(&settings.model);
+        let window = settings.window;
+        let reply = line(format!("{{\"type\":\"info\",\"command\":\"preference\",\"body\":{},\"route\":{}}}", model, settings.worker_route()));
+        self.emit("preferences", 0, &format!(",\"model\":{},\"window\":{}", model, window));
+        Ok(reply)
     }
 
     fn info(&mut self, name: &str, arg: &str) -> io::Result<Line> {
