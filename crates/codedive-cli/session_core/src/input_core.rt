@@ -46,8 +46,11 @@ fn affordable(remaining: usize, bytes: usize) -> bool
 
 /// Only explicit argument words name attachments. Supply their resolved
 /// paths and bytes on demand, within the current encoded size budget.
+/// Expand the joined argument text once. Preserve its original spelling
+/// with the same stdin and file prefix when the expansion differs.
 pub fn content(words: &[String], piped: &str,
-               mut read: impl FnMut(&str, usize) -> io::Result<(PathBuf, Vec<u8>)>) -> io::Result<String> {
+               mut read: impl FnMut(&str, usize) -> io::Result<(PathBuf, Vec<u8>)>,
+               mut expand: impl FnMut(&str) -> io::Result<String>) -> io::Result<(String, Option<String>)> {
     let mut remaining = LIMIT - 2; // Quotes around the text.
     let mut text = String::new();
     let mut images = String::new();
@@ -72,18 +75,15 @@ pub fn content(words: &[String], piped: &str,
             push_text(&mut text, "\n</file>\n", &mut remaining)?;
         }
     }
-    let mut prompt_started = false;
-    for word in words {
-        let word = word.as_str();
-        if attachment(word).is_some() { continue; }
-        if prompt_started {
-            push_text(&mut text, " ", &mut remaining)?;
-        } else if !text.is_empty() {
-            push_text(&mut text, "\n\n", &mut remaining)?;
-        }
-        prompt_started = true;
-        let literal = if word.starts_with("@@") { &word[1..] } else { word };
-        push_text(&mut text, literal, &mut remaining)?;
+    let typed: Vec<&str> = words.iter().filter(|word| attachment(word).is_none())
+        .map(|word| if word.starts_with("@@") { &word[1..] } else { word.as_str() }).collect();
+    let mut shown = None;
+    if !typed.is_empty() {
+        if !text.is_empty() { push_text(&mut text, "\n\n", &mut remaining)?; }
+        let typed = typed.join(" ");
+        let prompt = expand(&typed)?;
+        if prompt != typed { shown = Some(format!("{}{}", text, typed)); }
+        push_text(&mut text, &prompt, &mut remaining)?;
     }
     let mut json = String::with_capacity(LIMIT - remaining);
     if !images.is_empty() { json.push_str(TEXT_BLOCK); }
@@ -93,7 +93,7 @@ pub fn content(words: &[String], piped: &str,
         json.push_str(images.as_str());
         json.push(']');
     }
-    Ok(json)
+    Ok((json, shown))
 }
 
 fn attachment(word: &str) -> Option<&str> {
@@ -211,9 +211,31 @@ mod tests {
     #[test]
     fn stdin_and_escaped_words_are_literal() -> io::Result<()> {
         let words = [String::from("@@missing-file"), String::from("@"), String::from("name@example")];
-        let json = content(&words, " @missing-from-stdin\n雪 ", |_, _| unreachable!())?;
+        let (json, shown) = content(&words, " @missing-from-stdin\n雪 ", |_, _| unreachable!(),
+            |arg| Ok(arg.to_string()))?;
+        assert!(shown.is_none());
         let document = Document::parse(json.as_str()).unwrap();
         assert_eq!(document.root().text().unwrap(), " @missing-from-stdin\n雪 \n\n@missing-file @ name@example");
+        Ok(())
+    }
+
+    #[test]
+    fn expansion_preserves_the_prefix_and_never_opens_generated_paths() -> io::Result<()> {
+        let words = ["/summarize", "@file", "@@arg"].map(String::from);
+        let (json, shown) = content(&words, "/stdin", |name, _| {
+            assert_eq!(name, "file");
+            Ok((PathBuf::from("file"), b"/inside".to_vec()))
+        }, |typed| {
+            assert_eq!(typed, "/summarize @arg");
+            Ok("@generated\n\"result\"".to_string())
+        })?;
+        let prefix = "/stdin\n\n<file name=\"file\">\n/inside\n</file>\n\n\n";
+        assert_eq!(shown.unwrap(), format!("{prefix}/summarize @arg"));
+        let doc = Document::parse(&json).unwrap();
+        assert_eq!(doc.root().text().unwrap(), format!("{prefix}@generated\n\"result\""));
+        let (empty, label) = content(&[], "/stdin", |_, _| unreachable!(), |_| unreachable!())?;
+        assert_eq!(empty, "\"/stdin\"");
+        assert!(label.is_none());
         Ok(())
     }
 
@@ -241,10 +263,11 @@ mod tests {
     #[test]
     fn prompt_follows_files_and_images_follow_text() -> io::Result<()> {
         let words = ["one", "@empty", "@a&b", "@image", "two"].map(String::from);
-        let json = content(&words, "pipe", |name, _| {
+        let (json, shown) = content(&words, "pipe", |name, _| {
             let data = match name { "empty" => vec![], "image" => b"GIF89a".to_vec(), _ => vec![0xff] };
             Ok((full_path(name, Path::new("/work"), None), data))
-        })?;
+        }, |arg| Ok(arg.to_string()))?;
+        assert!(shown.is_none());
         let doc = Document::parse(&json).unwrap();
         let root = doc.root();
         assert_eq!(root.kind(), Kind::Array);
