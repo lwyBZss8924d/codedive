@@ -77,21 +77,50 @@ pub(super) fn user(parent: Option<&str>, input: &str) -> io::Result<Pending> {
     user_ticket(parent, input, None)
 }
 
-pub(super) fn user_ticket(parent: Option<&str>, input: &str, ticket: Option<&str>) -> io::Result<Pending> {
-    let doc = Document::parse(input).map_err(|_| broken())?;
-    let id = match ticket { Some(id) => id.to_string(), None => nonce()? };
-    identified(parent, &format!("\"role\":\"user\",\"content\":{}", content(doc.root(), true)?), id)
+/// A prompt in the form that the journal keeps, with each image as its own block.
+pub fn stored(input: &str) -> io::Result<String> {
+    content(Document::parse(input).map_err(|_| broken())?.root(), true)
 }
 
+pub(super) fn user_ticket(parent: Option<&str>, input: &str, ticket: Option<&str>) -> io::Result<Pending> {
+    let id = match ticket { Some(id) => id.to_string(), None => nonce()? };
+    identified(parent, &format!("\"role\":\"user\",\"content\":{}", stored(input)?), id)
+}
+
+const CHAT: &str = "openai-completions";
+
 pub(super) fn assistant(parent: Option<&str>, turn: &Assistant<'_>) -> io::Result<Pending> {
-    assistant_row(parent, turn, &[])
+    assistant_row(parent, turn, CHAT, &[])
 }
 
 pub(super) fn calls(parent: Option<&str>, turn: &Assistant<'_>, calls: &[ToolCall]) -> io::Result<Pending> {
+    if calls.is_empty() { return Err(broken()); }
+    native(parent, turn, CHAT, None, calls)
+}
+
+/// An answer in another provider format. "message" holds the members of that provider's own message. It is saved
+/// as it is if it names exactly these calls, because a follow-up needs its signatures. Otherwise the common form is.
+pub(super) fn native(parent: Option<&str>, turn: &Assistant<'_>, api: &str, message: Option<&str>,
+                     calls: &[ToolCall]) -> io::Result<Pending> {
     let mut ids = BTreeSet::new();
-    if calls.is_empty() || calls.iter().any(|call| !identity(&call.id) || !identity(&call.name)
-        || !ids.insert(call.id.as_str())) { return Err(broken()); }
-    assistant_row(parent, turn, calls)
+    if calls.iter().any(|call| !identity(&call.id) || !identity(&call.name) || !ids.insert(call.id.as_str())) {
+        return Err(broken());
+    }
+    match message.filter(|fields| names(fields, calls).unwrap_or(false)) {
+        Some(fields) => entry(parent, fields),
+        None => assistant_row(parent, turn, api, calls),
+    }
+}
+
+fn names(fields: &str, calls: &[ToolCall]) -> Option<bool> {
+    let row = SessionRow::parse(&format!("{{\"type\":\"message\",\"message\":{{{}}}}}", fields)).ok()?;
+    let message = row.message().filter(|m| m.role() == Some(Role::Assistant) && m.timestamp().is_none())?;
+    if row.value().members().count() != 2 { return None; }
+    let Some(Content::Blocks(blocks)) = message.content() else { return None };
+    let found: Vec<_> = blocks.iter().filter_map(|block| block.tool_call())
+        .map(|call| (call.id().unwrap_or_default(), call.name().unwrap_or_default())).collect();
+    Some(!fields.contains(['\n', '\r']) && found.len() == calls.len()
+        && found.iter().zip(calls).all(|((id, name), call)| *id == call.id && *name == call.name))
 }
 
 fn identity(value: &str) -> bool { !value.trim().is_empty() && !value.chars().any(|c| c.is_control()) }
@@ -114,7 +143,7 @@ fn call_block(call: &ToolCall) -> String {
             quote(&call.id), quote(&call.name), object, extra)
 }
 
-fn assistant_row(parent: Option<&str>, turn: &Assistant<'_>, calls: &[ToolCall]) -> io::Result<Pending> {
+fn assistant_row(parent: Option<&str>, turn: &Assistant<'_>, api: &str, calls: &[ToolCall]) -> io::Result<Pending> {
     let mut blocks = Vec::new();
     if !turn.thinking.is_empty() {
         blocks.push(format!("{{\"type\":\"thinking\",\"thinking\":{}}}", quote(turn.thinking)));
@@ -136,13 +165,13 @@ fn assistant_row(parent: Option<&str>, turn: &Assistant<'_>, calls: &[ToolCall])
     // Prime requires numeric placeholders. Explicit flags distinguish
     // unknown usage and cost from measured zero.
     entry(parent, &format!(concat!(
-        "\"role\":\"assistant\",\"content\":[{}],\"api\":\"openai-completions\",",
+        "\"role\":\"assistant\",\"content\":[{}],\"api\":{},",
         "\"provider\":{},\"model\":{},\"stopReason\":\"{}\"{},",
         "\"usageKnown\":{},\"costKnown\":false,",
         "\"usage\":{{\"input\":{},\"output\":{},\"cacheRead\":0,\"cacheWrite\":0,",
         "\"totalTokens\":{},\"cost\":{{\"input\":0,\"output\":0,",
         "\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}}"),
-        blocks.join(","), quote(turn.provider), quote(turn.model), reason, error, known,
+        blocks.join(","), quote(api), quote(turn.provider), quote(turn.model), reason, error, known,
         input.unwrap_or(0), output.unwrap_or(0), total.unwrap_or(0)))
 }
 

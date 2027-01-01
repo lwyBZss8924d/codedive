@@ -9,7 +9,8 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json subagents jobs message session compact edit tui files http tls cli; do
+for unit in json subagents jobs message session compact edit tui files http tls \
+            anthropic responses google-mistral bedrock providers cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -42,14 +43,16 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         sed -i '' -e 's/NONBLOCK: i32 = 0o4000;/NONBLOCK: i32 = 0x04;/' "$scratch/cli/input.rs"
         sed -i '' -e 's/0o404000/0x104/g' "$scratch/cli/host.rs"
     fi
-    name=codedive_$unit
+    name=codedive_${unit//-/_}
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
-    if [[ $unit == session || $unit == tui ]]; then
+    if [[ $unit == session || $unit == tui || $unit == providers ]]; then
         policy=${unit}_policy
+        policy_src=crates/codedive-$unit/policy/src/lib.rt
+        if [[ $unit == providers ]]; then policy_src=crates/codedive-providers/src/policy.rt; fi
         # Typecheck the executable subset here. Stage-5 consumes the original
         # contracts and proves the policy and its tests separately.
-        sed -e '/^#\[total\]$/d' -e '/^    ensures [a-z][a-z]* { .* }$/d' \
-            "crates/codedive-$unit/policy/src/lib.rt" > "$scratch/$policy.rs"
+        sed -e '/^#!*\[dialect(Rust)\]$/d' -e '/^#!*\[total\]$/d' -e '/^    ensures [a-z][a-z]* { .* }$/d' \
+            -e '/^    spec { .* }$/d' "$policy_src" > "$scratch/$policy.rs"
         policy_args=(--edition 2024 --crate-name "$policy" -D warnings "$scratch/$policy.rs")
         rustc "+$toolchain" "${policy_args[@]}" --crate-type lib -o "$scratch/lib$policy.rlib"
         rustc "+$toolchain" "${policy_args[@]}" --test -o "$scratch/test-$policy"
@@ -65,8 +68,14 @@ for unit in json subagents jobs message session compact edit tui files http tls 
             --crate-type lib "$scratch/subagents/policy.rs" -o "$scratch/libsubagents_policy.rlib"
         args+=(--extern "subagents_policy=$scratch/libsubagents_policy.rlib")
     fi
-    if [[ $unit == session || $unit == compact || $unit == cli ]]; then
-        args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
+    case $unit in
+        session|compact|anthropic|responses|google-mistral|bedrock|providers|cli)
+            args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib") ;;
+    esac
+    if [[ $unit == providers ]]; then
+        for dep in anthropic bedrock google_mistral http responses; do
+            args+=(--extern "codedive_$dep=$scratch/libcodedive_$dep.rlib")
+        done
     fi
     if [[ $unit == cli ]]; then
         args+=(--extern "codedive_compact=$scratch/libcodedive_compact.rlib"
@@ -75,6 +84,7 @@ for unit in json subagents jobs message session compact edit tui files http tls 
                --extern "codedive_http=$scratch/libcodedive_http.rlib"
                --extern "codedive_subagents=$scratch/libcodedive_subagents.rlib"
                --extern "codedive_jobs=$scratch/libcodedive_jobs.rlib"
+               --extern "codedive_providers=$scratch/libcodedive_providers.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib"
@@ -123,6 +133,7 @@ if [[ $(uname -s) == Linux ]]; then
     done
     bun crates/codedive-cli/probe/early.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/https.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/formats.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/terminal-options.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/typing.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"

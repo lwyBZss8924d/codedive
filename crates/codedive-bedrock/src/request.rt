@@ -4,6 +4,20 @@ use super::{API, Auth, Decoder, Error, auth, document, hash, history, object, op
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_message::Message;
 
+fn is_region(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The region that a standard endpoint address names, and whether it is a FIPS address. Host names ignore case.
+fn standard(base: &str) -> Option<(String, bool)> {
+    let base = base.to_ascii_lowercase();
+    let host = base.split_once("://")?.1.split(['/', ':']).next()?;
+    let fips = host.strip_prefix("bedrock-runtime-fips.");
+    let rest = fips.or_else(|| host.strip_prefix("bedrock-runtime."))?;
+    let region = rest.strip_suffix(".amazonaws.com").or_else(|| rest.strip_suffix(".amazonaws.com.cn"))?;
+    is_region(region).then(|| (region.to_string(), fips.is_some()))
+}
+
 pub struct Model {
     pub id: String,
     pub name: String,
@@ -30,14 +44,11 @@ impl Model {
         let api = optional(item, "api")?.or(optional(entry, "api")?).ok_or(Error::Invalid("api"))?;
         if !supports(&api) { return Err(Error::Invalid("api")); }
         let base = optional(item, "baseUrl")?.or(optional(entry, "baseUrl")?).unwrap_or_default();
-        let host = base.strip_prefix("https://").unwrap_or("").split('/').next().unwrap_or("");
-        let inferred = host.strip_prefix("bedrock-runtime.").or_else(|| host.strip_prefix("bedrock-runtime-fips."))
-            .and_then(|v| v.split_once(".amazonaws.com")).map(|(r,_)| r).unwrap_or("us-east-1");
-        let region = optional(item, "region")?.or(optional(entry, "region")?).unwrap_or_else(|| inferred.to_string());
-        let mut model = Self::new(id, &region);
+        let region = optional(item, "region")?.or(optional(entry, "region")?);
+        let mut model = Self::new(id, "");
+        model.place(&base, region.as_deref());
         model.api = api;
         model.provider = provider.to_string();
-        model.base_url = base;
         model.name = optional(item, "name")?.unwrap_or_default();
         if let Some(v) = item.get("reasoning") { model.reasoning = v.boolean().ok_or(Error::Invalid("reasoning"))?; }
         if let Some(v) = super::present(item, "maxTokens") {
@@ -46,6 +57,15 @@ impl Model {
         }
         if let Some(v) = item.get("input") { model.images = v.items().any(|x| x.text().as_deref() == Some("image")); }
         Ok(model)
+    }
+
+    /// Sets the address and the region of the signature together, so that they always agree.
+    /// As in Prime, a chosen region replaces that of a standard address. A FIPS address keeps its own.
+    pub fn place(&mut self, base: &str, chosen: Option<&str>) {
+        let (own, fips) = standard(base).map_or((None, false), |(region, fips)| (Some(region), fips));
+        let chosen = chosen.filter(|_| !fips);
+        self.base_url = if own.is_some() && chosen.is_some() { String::new() } else { base.to_string() };
+        self.region = chosen.map(str::to_string).or(own).unwrap_or_else(|| "us-east-1".to_string());
     }
 
     pub(super) fn claude(&self) -> bool {
@@ -60,14 +80,13 @@ impl Model {
     fn target(&self, stream: bool, query: &[(&str,&str)]) -> Result<(String,String), Error> {
         if !supports(&self.api) || self.provider.trim().is_empty() || self.id.trim().is_empty() ||
             matches!(self.id.as_str(), "." | "..") { return Err(Error::Invalid("model")); }
-        if self.region.is_empty() || !self.region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-            return Err(Error::Invalid("region"));
-        }
+        if !is_region(&self.region) { return Err(Error::Invalid("region")); }
         let (host, prefix) = if self.base_url.is_empty() {
             let suffix = if self.region.starts_with("cn-") { ".cn" } else { "" };
             (format!("bedrock-runtime.{}.amazonaws.com{}", self.region, suffix), "")
         } else {
-            let rest = self.base_url.strip_prefix("https://").ok_or(Error::Invalid("baseUrl"))?.trim_end_matches('/');
+            let rest = self.base_url.strip_prefix("https://").or_else(|| self.base_url.strip_prefix("http://"))
+                .ok_or(Error::Invalid("baseUrl"))?.trim_end_matches('/');
             let n = rest.find('/').unwrap_or(rest.len());
             let (authority, path) = rest.split_at(n);
             let mut addr = authority.split(':');

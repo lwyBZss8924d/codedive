@@ -34,6 +34,16 @@ locally. Replay leaves the saved rows unchanged.
   of a stream. Replace this adapter with the corresponding full codecs for
   deployment credentials, service endpoints, event streams and signing.
 
+## Live exchanges
+
+The program uses `live` for every format except chat completions. `Codec::select`
+reads the provider and the model from models.json. `Codec::request` converts a
+chat envelope and the session rows after it into one POST with its headers.
+`Codec::reader` decodes the bytes of the answer and ends with a `Turn`, in the
+words of chat completions, plus the members of the session message. The caller
+owns the connection and its limits. `variables` names the environment variables
+that the formats of a provider read, so a service gets no others.
+
 ## Reproduction
 
 Run the following targets through the repository Bazel helper.
