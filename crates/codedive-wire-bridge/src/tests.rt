@@ -1,0 +1,375 @@
+use super::*;
+use fixtures::{FAILURES, RECORDS, REQUESTS};
+
+fn endpoint() -> Endpoint<'static> {
+    Endpoint { cwd: "/work", worker: None, provider: Some("local"), handlers: &[] }
+}
+
+fn envelope(id: &str, command: &str) -> String {
+    format!(concat!("{{\"type\":\"command\",\"protocol\":{{\"name\":\"prime-agent.daemon\",",
+        "\"version\":7}},\"clientId\":\"reader\",\"id\":{},\"command\":{}}}\n"), quote(id), command)
+}
+
+fn execute(d: Decision) -> Request {
+    match d {
+        Decision::Execute(r) => r,
+        Decision::Reply(_) => panic!("expected action"),
+    }
+}
+
+fn reply(d: Decision) -> String {
+    match d {
+        Decision::Execute(_) => panic!("expected immediate reply"),
+        Decision::Reply(s) => s,
+    }
+}
+
+fn refused(line: &str) -> Document {
+    let (kind, doc) = read_event(line.as_bytes()).unwrap();
+    assert!(kind == Event::Response && doc.root().get("success").unwrap().boolean() == Some(false));
+    doc
+}
+
+#[test]
+fn every_command_has_an_exact_typed_route_and_a_bounded_default() {
+    let mut installed = endpoint();
+    installed.handlers = &ACTIONS;
+    for (i, fixture) in REQUESTS.iter().enumerate() {
+        let mut bridge = Bridge::new("reader");
+        let line = envelope("req\"\nπ", fixture);
+        assert!(lookup(&COMMANDS, COMMANDS[i]) == i);
+        assert!(spelling(&COMMANDS, i) == Some(COMMANDS[i]));
+        let d = bridge.receive(line.as_bytes(), &installed);
+        if ACTIONS[i] == Command::AckResult {
+            assert!(read_event(reply(d).as_bytes()).unwrap().1.root().get("success").unwrap().boolean() == Some(true));
+        } else {
+            let r = execute(d);
+            assert!(r.command() == ACTIONS[i] && r.name() == COMMANDS[i]);
+            assert!(matches!(r.action(), Action::Handler(_)));
+            assert!(r.wire() == line && r.payload().raw() == *fixture);
+            assert!(r.id() == Some("req\"\nπ") && r.client() == "reader");
+            let result = bridge.finish(r, Ok(None)).unwrap();
+            let (_, parsed) = read_event(result.as_bytes()).unwrap();
+            assert!(text(parsed.root(), "id").as_deref() == Some("req\"\nπ"));
+            assert!(text(parsed.root(), "command").as_deref() == Some(COMMANDS[i]));
+        }
+        let mut limited = Bridge::new("reader");
+        match limited.receive(line.as_bytes(), &endpoint()) {
+            Decision::Execute(r) => {
+                assert!(r.command() == ACTIONS[i]);
+                match r.action() {
+                    Action::Door(s) => assert!(record(s.as_bytes()).unwrap().root().get("op").is_some()),
+                    Action::Session { session, line } => {
+                        assert!(session == "example");
+                        assert!(record(line.as_bytes()).unwrap().root().get("type").is_some());
+                    }
+                    Action::Detach(_) | Action::Snapshot(_) => {}
+                    Action::Handler(_) => panic!("handler was disabled"),
+                }
+            }
+            Decision::Reply(s) => {
+                let (kind, doc) = read_event(s.as_bytes()).unwrap();
+                assert!(kind == Event::Response);
+                assert!(text(doc.root(), "command").as_deref() == Some(COMMANDS[i]));
+                assert!(doc.root().get("success").unwrap().boolean() == Some(ACTIONS[i] == Command::AckResult));
+            }
+        }
+    }
+    assert!(spelling(&COMMANDS, 128).is_none() && lookup(&COMMANDS, "promptX") == 128);
+    assert!(dispatch(&ACTIONS, 128, true, true, false).is_none());
+    assert!(dispatch(&ACTIONS, 23, false, true, false).is_none());
+    assert!(dispatch(&ACTIONS, 77, true, true, true) == Some(Command::Attach));
+    assert!(dispatch(&ACTIONS, 78, true, true, true).is_none());
+}
+
+#[test]
+fn roundtrip_all_twenty_event_records_and_construct_each_from_payload() {
+    for (i, fixture) in RECORDS.iter().enumerate() {
+        let line = format!("{}\n", fixture);
+        let (kind, doc) = read_event(line.as_bytes()).unwrap();
+        assert!(event_slot(kind) == i && lookup(&EVENTS, EVENTS[i]) == i);
+        assert!(event(kind, doc.root()).unwrap() == line);
+        let mut fields = Vec::new();
+        for (name, value) in doc.root().members() {
+            if name != "type" { fields.push(format!("{}:{}", quote(&name), value.raw())); }
+        }
+        let payload = Document::parse(&format!("{{{}}}", fields.join(","))).unwrap();
+        assert!(event(kind, payload.root()).unwrap() == line);
+        assert!(event(outbound_kind((i + 1) % 20, true).unwrap(), doc.root()).is_none());
+    }
+    assert!(outbound_kind(20, true).is_none());
+    assert!(outbound_kind(0, false).is_none());
+    for bad in [
+        "{\"type\":\"response\",\"command\":\"list\",\"success\":true,\"error\":\"contradiction\"}\n",
+        "{\"type\":\"response\",\"command\":\"list\",\"success\":false}\n",
+        "{\"type\":\"session_snapshot_chunk\",\"activeSessionId\":\"s\"}\n",
+        "{\"type\":\"session_closed\",\"activeSessionId\":\"s\",\"reason\":\"lost\"}\n",
+        "{\"type\":\"unknown\"}\n",
+        "{\"type\":\"session_event\",\"activeSessionId\":\"s\",\"event\":{},\"meta\":{}}\n",
+    ] {
+        assert!(read_event(bad.as_bytes()).is_none());
+    }
+}
+
+#[test]
+fn eleven_refusals_preserve_codes_fields_and_retry_policy() {
+    let issue = Document::parse("{}").unwrap();
+    let faults = [
+        Failure::MissingCwd(issue.root()), Failure::ImportNotFound("sample"),
+        Failure::AlreadyActive { path: "sample", session: Some("example") },
+        Failure::Recovering("example"), Failure::Restarting, Failure::Stopping,
+        Failure::Uncertain { client: "reader", command: "request" },
+        Failure::PrepareRefused("sample"), Failure::Unauthenticated("local"),
+        Failure::Overloaded, Failure::Other("other"),
+    ];
+    for (i, fault) in faults.into_iter().enumerate() {
+        let s = outbound::reject(Some("request"), "list", "refused", Some(fault));
+        let doc = refused(&s);
+        let info = doc.root().get("errorInfo").unwrap();
+        assert!(text(info, "code").as_deref() == Some(ERRORS[i]));
+        assert!(lookup(&ERRORS, ERRORS[i]) == i && error_slot(reason(i)) == i && canonical_error(i) == i);
+        let expected = Document::parse(FAILURES[i]).unwrap();
+        for (key, value) in expected.root().members() {
+            assert!(info.get(&key).unwrap().raw() == value.raw());
+        }
+        assert!(info.get("retryable").unwrap().boolean() == Some(matches!(i, 3 | 4 | 5 | 9)));
+    }
+    assert!(canonical_error(usize::MAX) == 10 && !retryable(11));
+    let bad = "{\"type\":\"response\",\"command\":\"list\",\"success\":false,\"error\":\"x\",\"errorInfo\":{\"code\":\"command_result_uncertain\"}}\n";
+    assert!(read_event(bad.as_bytes()).is_none());
+}
+
+#[test]
+fn framing_negotiation_and_rejection_are_closed() {
+    let line = envelope("hello", "{\"type\":\"list\"}");
+    for n in 0..line.len() { assert!(frame(&line.as_bytes()[..n]) == 0); }
+    assert!(frame(format!("{}{}", line, line).as_bytes()) == line.len());
+    let mut bytes = vec![b' '; LIMIT];
+    assert!(frame(&bytes) == LIMIT + 1);
+    bytes[LIMIT - 1] = 10;
+    assert!(frame(&bytes) == LIMIT);
+    assert!(negotiate(7, 31) == Some((7, 31)));
+    assert!(negotiate(7, 30).is_none() && negotiate(8, 31).is_none());
+    let greeting = hello("a\"\nb", "reader", &["event_sequence"]);
+    let (kind, doc) = read_event(greeting.as_bytes()).unwrap();
+    assert!(kind == Event::DaemonHello && text(doc.root(), "schemaId").as_deref() == Some(SCHEMA_ID));
+    assert!(text(doc.root(), "socketPath").as_deref() == Some("a\"\nb"));
+    let mut bridge = Bridge::new("reader");
+    for wrong in [line.replace(":7", ":8"), line.replace(":7", ":6"),
+        line.replace("daemon", "other"), line.replace("\"command\":", "\"schemaRevision\":30,\"command\":")] {
+        let doc = refused(&reply(bridge.receive(wrong.as_bytes(), &endpoint())));
+        assert!(text(doc.root(), "error").as_deref() == Some("UnsupportedProtocolVersion"));
+        assert!(text(doc.root(), "id").as_deref() == Some("hello"));
+        assert!(text(doc.root(), "command").as_deref() == Some("list"));
+    }
+    for bad in ["", "[]\n", "{}\n", "{\"type\":\"list\"}", "{\"type\":\"list\"}\n{}\n", "{\"type\":42}\n",
+        "{\"type\":\"future\",\"id\":\"r\"}\n", "{\"type\":\"prompt\",\"activeSessionId\":\"s\"}\n",
+        "{\"type\":\"command\",\"id\":\"r\",\"command\":{\"type\":\"list\"}}\n",
+        "{\"type\":\"list\",\"t\\u0079pe\":\"kill\"}\n", "{\"type\":\"list\",\"all\":1}\n",
+        "{\"type\":\"attach\",\"activeSessionId\":\"s\",\"resumeCursor\":{\"sequence\":-1}}\n",
+        "{\"type\":\"create\",\"env\":{\"k\":1}}\n", "{\"type\":\"get_messages\",\"activeSessionId\":\"a\",\"page\":{}}\n",
+        "{\"type\":\"restore_next_turn\",\"activeSessionId\":\"s\",\"messages\":[{\"role\":\"unknown\"}]}\n",
+        "{\"type\":\"prompt\",\"message\":\"x\",\"activeSessionId\":\"s\",\"streamingBehavior\":\"later\"}\n",
+        "{\"type\":\"tail_persistent_shell\",\"shellId\":\"s\",\"lines\":4294967296}\n"] {
+        refused(&reply(bridge.receive(bad.as_bytes(), &endpoint())));
+    }
+    refused(&reply(bridge.receive(&[255, 10], &endpoint())));
+    refused(&reply(bridge.receive(&vec![32; LIMIT + 1], &endpoint())));
+}
+
+#[test]
+fn native_routes_escaping_and_exact_reference_responses() {
+    let mut b = Bridge::new("reader");
+    for (i, native) in [
+        (8, r#"{"type":"compact","instructions":""}"#),
+        (13, r#"{"type":"shell","command":"list","excludeFromContext":false}"#),
+        (23, r#"{"type":"prompt","message":"hello π","streamingBehavior":"followUp","queueIfBusy":false}"#),
+        (36, r#"{"type":"model","model":"model"}"#),
+        (47, r#"{"type":"abort"}"#), (61, r#"{"type":"get_queue"}"#),
+        (66, r#"{"type":"info","command":"context","argument":""}"#),
+        (77, r#"{"op":"join","id":"example"}"#),
+        (100, r#"{"op":"open","cwd":"/work"}"#),
+        (108, r#"{"op":"stop","id":"example"}"#),
+        (114, r#"{"type":"info","command":"name","argument":"sample"}"#),
+    ] {
+        let line = format!("{}\n", REQUESTS[i]);
+        let r = execute(b.receive(line.as_bytes(), &endpoint()));
+        match r.action() {
+            Action::Door(s) | Action::Session { line: s, .. } => assert!(s == &format!("{}\n", native)),
+            _ => panic!("missing native request"),
+        }
+    }
+    let r = execute(b.receive(envelope("a", REQUESTS[86]).as_bytes(), &endpoint()));
+    let list = b.finish_native(r, b"{\"sessions\":[]}").unwrap();
+    assert!(list == "{\"type\":\"response\",\"id\":\"a\",\"command\":\"list\",\"success\":true,\"data\":{\"sessions\":[]}}\n");
+    let r = execute(b.receive(b"{\"type\":\"list\"}\n", &endpoint()));
+    refused(&b.finish_native(r, b"{\"type\":\"error\",\"message\":\"busy\"}").unwrap());
+    for (i, msg) in [(126, "the factory is disabled; run /factory on to enable it"), (127, "Worker authentication failed")] {
+        let s = reply(b.receive(envelope("b", REQUESTS[i]).as_bytes(), &endpoint()));
+        let expected = format!("{{\"type\":\"response\",\"id\":\"b\",\"command\":{},\"success\":false,\"error\":{}}}\n",
+            quote(COMMANDS[i]), quote(msg));
+        assert!(s == expected);
+    }
+}
+
+#[test]
+fn replay_or_uncertainty_instead_of_a_second_prompt() {
+    let mut b = Bridge::new("reader");
+    let line = envelope("x", REQUESTS[23]);
+    let req = execute(b.receive(line.as_bytes(), &endpoint()));
+    let pending = refused(&reply(b.receive(line.as_bytes(), &endpoint())));
+    assert!(text(pending.root().get("errorInfo").unwrap(), "code").as_deref() == Some("command_result_uncertain"));
+    let other = line.replace("hello", "other");
+    refused(&reply(b.receive(other.as_bytes(), &endpoint())));
+    let s = b.finish_native(req, b"{\"type\":\"accepted\",\"turn\":4,\"queued\":false}\n").unwrap();
+    assert!(reply(b.receive(line.as_bytes(), &endpoint())) == s);
+    refused(&reply(b.receive(other.as_bytes(), &endpoint())));
+    refused(&reply(b.receive(line.replace("reader", "foreign").as_bytes(), &endpoint())));
+    let mut worker = endpoint();
+    worker.worker = Some("other");
+    refused(&reply(b.receive(line.as_bytes(), &worker)));
+    worker.worker = Some("example");
+    refused(&reply(b.receive(envelope("z", REQUESTS[86]).as_bytes(), &worker)));
+    let ack = envelope("ack", r#"{"type":"ack_result","commandId":"x"}"#);
+    assert!(read_event(reply(b.receive(ack.as_bytes(), &endpoint())).as_bytes()).is_some());
+    assert!(matches!(b.receive(other.as_bytes(), &endpoint()), Decision::Execute(_)));
+}
+
+#[test]
+fn sequence_and_session_binding_survive_stream_and_attach() {
+    let mut stream = Stream::new("example", "a", 0);
+    for (i, name) in ["start", "delta", "thinking", "tool", "toolOutput", "toolResult", "cell",
+        "child", "group", "collect", "mailbox", "error", "done"].iter().enumerate() {
+        let seq = i as u64 + 1;
+        let json = format!("{{\"type\":{},\"seq\":{},\"turn\":4,\"text\":\"π\\n\\\"\",\"n\":18446744073709551615}}", quote(name), seq);
+        let doc = Document::parse(&json).unwrap();
+        assert!(stream.emit("example", "old", "e", "now", doc.root()).is_none());
+        assert!(stream.emit("other", "a", "e", "now", doc.root()).is_none());
+        let s = stream.emit("example", "a", "e", "now", doc.root()).unwrap();
+        let (kind, out) = read_event(s.as_bytes()).unwrap();
+        assert!(kind == Event::SessionEvent && out.root().get("event").unwrap().raw() == json);
+        assert!(out.root().get("meta").unwrap().get("sequence").unwrap().unsigned() == Some(seq));
+        assert!(stream.emit("example", "a", "e", "now", doc.root()).is_none());
+        assert!(stream.sequence() == seq);
+    }
+    assert!(advance(1, 3, true).is_none() && advance(u64::MAX, 0, true).is_none());
+    let stream = Stream::new("example", "a", 0);
+    let snapshot = Document::parse(r#"{"type":"snapshot","id":"example","seq":0,"state":"idle"}"#).unwrap();
+    let messages = Document::parse("[]").unwrap();
+    for (cmd, status) in [
+        (REQUESTS[77].to_string(), "complete"),
+        (REQUESTS[77].replace("\"sequence\":0", "\"sequence\":1"), "resume_cursor_ahead_of_session"),
+        (REQUESTS[77].replace("\"a\"", "\"old\""), "event_generation_changed"),
+    ] {
+        let mut b = Bridge::new("reader");
+        let r = execute(b.receive(envelope("att", &cmd).as_bytes(), &endpoint()));
+        let s = stream.attach(snapshot.root(), messages.root(), &r).unwrap();
+        let s = b.finish_event(r, s).unwrap();
+        let (_, doc) = read_event(s.as_bytes()).unwrap();
+        let replay = doc.root().get("replay").unwrap();
+        assert!(text(replay, "reason").or_else(|| text(replay, "status")).as_deref() == Some(status));
+    }
+}
+
+#[test]
+fn only_paired_unicode_and_one_complete_record_are_admitted() {
+    let mut b = Bridge::new("reader");
+    for bad in [r#"\udc00"#, r#"\ud800"#, r#"\ud800\ud800"#, r#"\udfff\udbff"#] {
+        let line = format!("{{\"type\":\"list\",\"id\":\"{}\"}}\n", bad);
+        refused(&reply(b.receive(line.as_bytes(), &endpoint())));
+    }
+    let line = "{\"type\":\"l\\u0069st\",\"id\":\"\\ud83d\\ude42\"}\n";
+    let req = execute(b.receive(line.as_bytes(), &endpoint()));
+    assert!(req.id() == Some("🙂"));
+    let s = b.finish_native(req, b"not JSON").unwrap();
+    refused(&s);
+    assert!(reply(b.receive(line.as_bytes(), &endpoint())) == s);
+    let line = "{\"type\":\"list\",\"id\":\"\\\\ud800\"}\n";
+    let req = execute(b.receive(line.as_bytes(), &endpoint()));
+    assert!(req.id() == Some("\\ud800"));
+    assert!(!correlated("a", "b", "same", "same"));
+    assert!(decode(&COMMANDS, "absent") == (128, None));
+}
+
+#[test]
+fn a_full_ledger_does_not_evict_or_ack_an_unsettled_command() {
+    let mut b = Bridge::new("reader");
+    let mut first = None;
+    for i in 0..128 {
+        let line = envelope(&i.to_string(), REQUESTS[86]);
+        let r = execute(b.receive(line.as_bytes(), &endpoint()));
+        if i == 0 { first = Some(r); }
+    }
+    let extra = envelope("full", REQUESTS[86]);
+    let s = reply(b.receive(extra.as_bytes(), &endpoint()));
+    let d = refused(&s);
+    assert!(text(d.root().get("errorInfo").unwrap(), "code").as_deref() == Some("worker_overloaded"));
+    let ack = envelope("ack", r#"{"type":"ack_result","commandId":"0"}"#);
+    reply(b.receive(ack.as_bytes(), &endpoint()));
+    assert!(reply(b.receive(extra.as_bytes(), &endpoint())) == s);
+    b.finish(first.unwrap(), Ok(None)).unwrap();
+    reply(b.receive(ack.as_bytes(), &endpoint()));
+    execute(b.receive(extra.as_bytes(), &endpoint()));
+}
+
+#[test]
+fn installed_handlers_receive_decoded_arguments() {
+    let mut b = Bridge::new("reader");
+    let mut ep = endpoint();
+    ep.handlers = &[Command::Fork, Command::CronAdd, Command::SendMessage, Command::GetSessionMessages];
+    for i in [18, 101, 118, 83] {
+        let line = envelope(&i.to_string(), REQUESTS[i]);
+        refused(&reply(b.receive(line.as_bytes(), &endpoint())));
+        let r = execute(b.receive(line.as_bytes(), &ep));
+        let Action::Handler(args) = r.action() else { panic!("handler missing"); };
+        match args {
+            Arguments::Fork { active_session_id, entry_id, position } => {
+                assert!(active_session_id == "example" && entry_id == "sample" && position.is_none());
+            }
+            Arguments::CronAdd { active_session_id, schedule, prompt, .. } => {
+                assert!(active_session_id == "example" && schedule == "sample" && prompt == "sample");
+            }
+            Arguments::SendMessage { target_active_session_id, message, .. } => {
+                assert!(target_active_session_id == "sample" && message == "hello π");
+            }
+            Arguments::GetSessionMessages { start, limit, roles, .. } => {
+                assert!(*start == -1 && *limit == 1 && roles.len() == 1 && roles[0] == "user");
+            }
+            _ => panic!("wrong typed arguments"),
+        }
+    }
+    let mut s = Stream::new("s", "g", 42);
+    let item = Document::parse(r#"{"type":"sideResult","text":"hi","error":null}"#).unwrap();
+    let line = s.emit("s", "g", "e", "now", item.root()).unwrap();
+    let (kind, d) = read_event(line.as_bytes()).unwrap();
+    assert!(kind == Event::SideQuestionEvent && d.root().get("event").unwrap().raw() == item.raw());
+    assert!(s.sequence() == 42);
+}
+
+#[test]
+fn opaque_queue_fields_cannot_authorize_an_invalid_native_edit() {
+    let mut b = Bridge::new("reader");
+    let malformed = format!("{}\n", REQUESTS[20]);
+    let d = refused(&reply(b.receive(malformed.as_bytes(), &endpoint())));
+    assert!(text(d.root(), "error").unwrap().contains("requires lane"));
+    for (op, valid) in [
+        (r#"{"type":"delete"}"#, true),
+        (r#"{"type":"move","direction":-1}"#, true),
+        (r#"{"type":"replace","text":"π","lane":"steering"}"#, true),
+        (r#"{"type":"move","direction":2}"#, false),
+        (r#"{"type":"replace","text":"x","images":[]}"#, false),
+        (r#"{"type":"delete","unexpected":1}"#, false),
+    ] {
+        let line = format!(concat!("{{\"type\":\"mutate_queued_message\",\"activeSessionId\":\"s\",",
+            "\"lane\":\"followUp\",\"index\":0,\"expectedText\":\"old\",\"mutation\":{}}}\n"), op);
+        let decision = b.receive(line.as_bytes(), &endpoint());
+        if valid {
+            let req = execute(decision);
+            let Action::Session { line, .. } = req.action() else { panic!("wrong queue destination"); };
+            let native = record(line.as_bytes()).unwrap();
+            assert!(native.root().get("mutation").unwrap().raw() == op);
+        } else {
+            refused(&reply(decision));
+        }
+    }
+}
