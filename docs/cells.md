@@ -128,7 +128,7 @@ The typed asynchronous `rlm.host_request` returns the result value when awaited.
 
 ## Start a child session
 
-A managed terminal session can give a named task to a second session. The child runs in the same project with the same model and tool settings. It has its own worker, stream, transcript and Python interpreter if needed. It can edit the same files as its parent when those permissions are enabled. Give parallel tasks distinct files.
+A managed terminal session can give a named task to a second session. The child runs in the same project with the same tool settings. It starts with the model, effort and service tier its parent uses at that moment, and a later change by the parent or another chat does not reach it. It has its own worker, stream, transcript and Python interpreter if needed. It can edit the same files as its parent when those permissions are enabled. Give parallel tasks distinct files.
 
 Child sessions are off by default. Merge the following settings into the private `settings.json` and open a fresh managed chat. Keep the state directory at mode 0700 and settings at 0600. Preserve any existing tool restrictions.
 
