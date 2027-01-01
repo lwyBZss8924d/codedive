@@ -135,6 +135,8 @@ A side question goes to the selected provider with a snapshot of the saved conve
 
 Each connection can have one side question running, up to two across the session. A side thread holds up to 32 answered questions, 64 KiB per question or answer, and 512 KiB of text overall. When the model asks for tools, the client replies with a refusal and allows at most three requests for the question, subject to the configured request limit. `/context` shows reported side tokens and requests without usage separately for the current worker. Once the main turn settles, the journal stores aggregate side usage without question or answer text. Saved summary and side tokens are separate from the main token count. Usage still pending when a worker crashes can be lost.
 
+When [shell access](docs/shell.md) is enabled, an unread ordinary background job can [start a follow-up turn](docs/shell.md#background-completion-messages) even with the display disconnected. Set `agentInbox.enabled` to `false` to disable these requests. Use a [persistent script](docs/shell.md#persistent-scripts) for a job that should survive shutdown without follow-ups.
+
 With [shell access](docs/shell.md) explicitly enabled, enter `!pwd` to run a command. Its output is saved in the conversation and becomes part of later model input. Use `!!pwd` to exclude that command and its output from model context. Both forms are visible to other displays and saved locally. Keep secrets out of commands. Esc stops the running process group. Detaching leaves it running.
 
 ### Summarize a long session
@@ -360,10 +362,15 @@ bun crates/codedive-cli/probe/attach.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 bun crates/codedive-cli/probe/attach-many.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 # In an isolated Linux PID namespace with strace available
 bun crates/codedive-cli/probe/finish.ts "$bin"
+bun crates/codedive-cli/probe/notices.ts "$bin"
+# Requires Linux pidfd support to interrupt only the fixture supervisor.
+bun crates/codedive-cli/probe/loss.ts "$bin"
 bun crates/codedive-cli/probe/stop-shell.ts "$bin"
 bun crates/codedive-cli/probe/shell.ts "$bin" --extended
 bun crates/codedive-cli/probe/shell-owner.ts "$bin"
 ```
+
+To check the shell launch gate separately in the Linux build workspace, run `bazel run //crates/codedive-cli:gated_job_probe`. It checks that an aborted or oversized input cannot execute a command and that a complete input reaches the command once.
 
 Test the optional native extension with the [Python and CLI probes](docs/cells.md#test-the-native-runner). The cell test in the standard suite uses a deterministic peer under `tests/cell` and requires `/usr/bin/python3` version 3.10 or newer. It exercises protocol handling and recovery. It never installs the peer or evaluates arbitrary code.
 

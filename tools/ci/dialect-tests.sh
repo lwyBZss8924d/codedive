@@ -9,7 +9,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json message session compact edit tui files cli; do
+for unit in json jobs message session compact edit tui files cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -19,6 +19,11 @@ for unit in json message session compact edit tui files cli; do
         module=${path#"$src"/}
         mkdir -p "$scratch/$unit/$(dirname "$module")"
         filter=('1{/^#!\[dialect(Rust)\]$/d;}')
+        if [[ $unit/$module == jobs/lib.rt ]]; then
+            # The external control runs the same code without AnTT annotations.
+            filter+=(-e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#\[total\]$/d'
+                     -e '/^ *ensures [a-z]* { .* }$/d')
+        fi
         if [[ $unit/$module == edit/disk.rt ]]; then
             # The external Rust control cannot check Rattle postconditions.
             # Bazel still verifies the original proved library.
@@ -45,6 +50,7 @@ for unit in json message session compact edit tui files cli; do
         args+=(--extern "codedive_compact=$scratch/libcodedive_compact.rlib"
                --extern "codedive_edit=$scratch/libcodedive_edit.rlib"
                --extern "codedive_files=$scratch/libcodedive_files.rlib"
+               --extern "codedive_jobs=$scratch/libcodedive_jobs.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib" -L "dependency=$scratch")
@@ -62,7 +68,8 @@ for unit in json message session compact edit tui files cli; do
     if [[ $unit == session && $(uname -s) == Darwin ]]; then
         echo 'Linux only: live tool-journal recovery requires the writer birth time from /proc/self/stat'
         "$scratch/test-$unit" --nocapture --skip tests::tool_appends_retry_and_reopen_preserve_confirmed_results \
-            --skip metadata::tests::marker_retry_keeps_one_identity_and_never_enters_main_context
+            --skip metadata::tests::marker_retry_keeps_one_identity_and_never_enters_main_context \
+            --skip queue::tests::a_prepared_notice_cannot_be_promoted_twice
     else
         "$scratch/test-$unit" --nocapture
     fi

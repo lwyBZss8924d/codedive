@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+//! Run under a reaping init in a disposable, offline Linux process namespace.
+use codedive_sys::{Child, Program, State, Stream, monitor_entry, terminal};
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+fn check() -> io::Result<()> {
+    if monitor_entry()? { return Ok(()); }
+    let root = std::env::temp_dir().join(format!("codedive-stdin-{}", std::process::id()));
+    DirBuilder::new().mode(0o700).create(&root)?;
+    let result = (|| {
+        let spec = Program {
+            path: "/bin/bash".into(), cwd: root.clone(), env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            args: vec!["--noprofile".into(), "--norc".into(), "-s".into()],
+            timeout: Duration::from_secs(15),
+        };
+        let record = |name| -> io::Result<File> {
+            let file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(root.join(name))?;
+            file.sync_all()?;
+            File::open(&root)?.sync_all()?;
+            Ok(file)
+        };
+        let marker = root.join("marker");
+        let failed = Child::start_job_with_input(&spec, record("failed")?, true, |pid| {
+            let entry = fs::read_to_string(root.join("failed"))?;
+            assert!(entry.starts_with(&format!("group {} ", pid)));
+            assert!(!marker.exists());
+            Err(io::Error::other("denied registration"))
+        });
+        assert!(failed.is_err());
+        let mut partial = b"printf bad >> marker\n".to_vec();
+        partial.resize(65537, b' ');
+        assert!(Child::start_job_with_input(&spec, record("long")?, true, |_| Ok(partial)).is_err());
+        assert!(!marker.exists());
+        let mut job = Child::start_job_with_input(&spec, record("ready")?, true, |pid| {
+            assert!(fs::read_to_string(root.join("ready"))?.starts_with(&format!("group {} ", pid)));
+            let mut registration = record("registered")?;
+            use std::io::Write;
+            registration.write_all(b"confirmed")?;
+            registration.sync_all()?;
+            let mut script = b"test -s registered || exit 99\nprintf only_once >> marker\nprintf out\nprintf err >&2\n#".to_vec();
+            script.resize(65527, b'x');
+            script.extend_from_slice(b"\nexit 37\n");
+            assert_eq!(script.len(), 65536);
+            Ok(script)
+        })?;
+        let mut bytes = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = job.poll(|stream, part| {
+                assert_eq!(stream, Stream::Out);
+                bytes.extend_from_slice(part);
+                Ok(())
+            })?;
+            if let State::Complete(exit) = state {
+                assert_eq!(exit.code, Some(37));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            terminal::wait(&job.readers(), Duration::from_millis(50))?;
+        }
+        assert_eq!(bytes, b"outerr");
+        assert_eq!(fs::read_to_string(&marker)?, "only_once");
+        let receipt = fs::read_to_string(root.join("ready"))?;
+        assert!(receipt.ends_with("reaped 9472 false\n") && !receipt.contains("only_once"));
+        println!("PASS refused and oversized input never ran, 65536 bytes released once, merged output, exit 37 reaped");
+        Ok(())
+    })();
+    result.and(fs::remove_dir_all(root))
+}
+
+fn main() -> ExitCode {
+    match check() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => { eprintln!("staged job: {}", error); ExitCode::FAILURE }
+    }
+}

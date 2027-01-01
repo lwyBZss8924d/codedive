@@ -40,9 +40,27 @@ A trailing expression produces its `repr` unless the value is `None`. The name `
 
 If you also enable [shell commands](shell.md) and allow all three shell functions, `bash` and `rlm.bash` start supervised commands. Codedive enables this binding with the additional child flag `-X codedive-bash=1`. A cell can use `result = await bash("printf ok")` and inspect `result.output`, `result.exit_code`, `result.duration` and `result.running`. Keep the handle from `job = bash("...")` for `job.pid`, `job.running`, `job.output()`, `job.poll()` or `job.kill()`. A poll returns `None` while the job runs. Waiting can block the interpreter for the host's 30-second foreground window. Keep the handle for long jobs. A running snapshot contains the output so far. There is no persistent shell environment across calls.
 
-A model result keeps 65,536 Unicode characters across the streams, result and error. For long output the first 49,152 and last 16,384 surround a marker with the omitted UTF-8 byte count. The interpreter caps the representation and error fields separately before transport at 1,048,576 characters. Large representations can consume memory before truncation. Traceback source lines come from a bounded cache. A failed cell can have changed variables and files. An interpreter crash ends the outstanding request and the session asks its supervisor to stop shell jobs started by that interpreter. Direct shell jobs remain separate. The next operation after a forced reset gets a fresh namespace. Ordinary session restarts can [recover variables](#recover-python-variables).
+A model result keeps 65,536 Unicode characters across the streams, result and error. For long output the first 49,152 and last 16,384 surround a marker with the omitted UTF-8 byte count. The interpreter caps the representation and error fields separately before transport at 1,048,576 characters. Large representations can consume memory before truncation. Traceback source lines come from a bounded cache. A failed cell can have changed variables and files. An interpreter crash ends the outstanding request and the session asks its supervisor to stop ordinary shell jobs started by that interpreter. Direct shell jobs remain separate. The next operation after a forced reset gets a fresh namespace. Ordinary session restarts can [recover variables](#recover-python-variables).
 
 To disable Python, remove the `cell` entry and start a fresh session. After any existing sessions have stopped, remove both generated links and their empty directories. Keep user-installed Python intact.
+
+## Recover a running shell
+
+In a saved live chat with all shell tools enabled, start a [persistent Bash script](shell.md#persistent-scripts) with the keyword `persistent=True`.
+
+```python
+job = bash("sleep 60; echo complete", persistent=True)
+print(job.handle, job.pid)
+```
+
+After reopening the same chat, discover its live scripts. Select the handle you recorded before using `job.kill()`. This does not rely on restoring Python objects. Completed jobs leave the discovery list. A retained handle can still retrieve the terminal result.
+
+```python
+for job in rlm.persistent_shells():
+    print(job.handle, job.pid, job.output())
+```
+
+The call returns live `BashHandle` objects. Use `job.poll()` for an immediate result or `await job` for a bounded wait. A command can continue after the wait ends.
 
 ## Recover Python variables
 
@@ -117,6 +135,8 @@ bin="$PWD/bazel-bin/crates/codedive-cli/codedive"
 bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" --extended
 bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" --shell
 bun crates/codedive-sys/cpython/probe/cell-print.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library" --boundary
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/background.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/notice-recovery.ts "$bin" "$python_bin" "$library"

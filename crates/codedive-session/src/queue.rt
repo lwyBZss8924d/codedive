@@ -177,6 +177,31 @@ impl Transcript {
         self.durable()?.save_ticket(route, Waiting { turn, text, lane, slot: turn, ticket: nonce()? }, false)
     }
 
+    /// A prepared notification already has its own durable record. It
+    /// bypasses the editable queue and uses its stable ticket as the
+    /// eventual user-row ID. The caller must hold back delivery while the
+    /// queue is parked and keep the record until promotion succeeds.
+    pub fn prepared_notice(&self, turn: u64, ticket: &str, text: &str) -> io::Result<Option<Waiting>> {
+        if turn == 0 || turn == u64::MAX || text.trim().is_empty() || text.len() > 128 * 1024 ||
+           ticket.len() != 32 || !ticket.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err(invalid());
+        }
+        let session = self.durable()?;
+        session.lease.check()?;
+        if session.history.users.contains(ticket) {
+            let delivered = self.committed()?.iter().any(|row| {
+                row.id().as_deref() == Some(ticket) && row.message().is_some_and(|m|
+                    m.role() == Some(codedive_message::Role::User) &&
+                    m.value().get("content").and_then(|v| v.text()).as_deref() == Some(text))
+            });
+            if !delivered { return Err(invalid()); }
+            return Ok(None);
+        }
+        if session.folder()?.join(ticket).try_exists()? { return Err(invalid()); }
+        Ok(Some(Waiting { turn, text: text.to_string(), lane: Lane::FollowUp,
+                          slot: turn, ticket: ticket.to_string() }))
+    }
+
     pub fn revise(&self, route: &str, item: &Waiting, text: String, lane: Lane, next: u64) -> io::Result<Waiting> {
         let slot = if lane == item.lane { item.slot } else { next };
         if slot < item.slot || slot == u64::MAX || text.trim().is_empty() { return Err(invalid()); }
@@ -212,5 +237,35 @@ impl Transcript {
 
     pub fn promote(&mut self, item: &Waiting) -> io::Result<()> {
         self.promote_group(std::slice::from_ref(item))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prepared_notice_cannot_be_promoted_twice() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("codedive-notice-{}", nonce()?));
+        let result = (|| {
+            let mut owner = Transcript::new(Some(Session::open(&root, None, false)?));
+            let path = owner.path().unwrap().to_path_buf();
+            let id = "f31d2046fb1728631187df0e4f82d2ae";
+            assert!(owner.prepared_notice(1, "../escape", "done").is_err());
+            let ticket = owner.prepared_notice(1, id, "done")?.unwrap();
+            let retry = owner.prepared_notice(1, id, "done")?.unwrap();
+            assert!(owner.waiting("route")?.is_empty());
+            owner.promote(&ticket)?;
+            assert!(owner.promote(&retry).is_err());
+            drop(owner);
+            // The durable producer still has its prepared batch here.
+            let reopened = Transcript::new(Some(Session::open(&root, path.to_str(), false)?));
+            assert!(reopened.prepared_notice(2, id, "done")?.is_none());
+            assert!(reopened.prepared_notice(2, id, "different").is_err());
+            assert_eq!(reopened.stats().prompts, 1);
+            assert_eq!(fs::read_to_string(&path)?.matches(id).count(), 1);
+            Ok(())
+        })();
+        result.and(fs::remove_dir_all(root))
     }
 }

@@ -61,6 +61,7 @@ pub struct Chat {
     batch: Option<Batch>,
     background: Option<Detached>,
     notice_retry: Option<Instant>,
+    job_retry: Option<Instant>,
     shell: Option<Shell>,
     rounds: usize,
     summary: Option<compaction::Job>,
@@ -116,12 +117,15 @@ impl Chat {
         };
         let policy = Policy::load(&mut cells, persistent)?;
         let job_key = log.as_ref().and_then(|s| s.path().file_stem()).and_then(|s| s.to_str()).unwrap_or(&id);
-        let jobs = crate::jobs::Jobs::new(job_key, policy.shell, settings.offline)?;
+        let mut jobs = crate::jobs::Jobs::new(job_key, policy.shell, settings.offline)?;
         let route = codedive_session::checksum(&format!("{:?}", (
             &settings.provider, &settings.base, &settings.model, &settings.system,
             settings.offline, &settings.thinking, &policy.profile,
         )));
         let log = codedive_session::Transcript::new(log);
+        if persistent && policy.shell {
+            jobs.notifications(&log, &route, policy.inbox)?;
+        }
         let (queue, parked) = if log.storage_fd().is_some() { log.restore_queue(&route)? } else { (VecDeque::new(), false) };
         let next = queue.iter().map(Waiting::serial).max().unwrap_or(0) + 1;
         let key = settings.secret();
@@ -131,7 +135,7 @@ impl Chat {
         Ok(Self {
             id, cells, jobs, policy, batch: None, shell: None, rounds: 0,
             summary: None, checkpoint: None, recovered_length: false, first_answer: true,
-            background: None, notice_retry: None, sides: crate::side::Budget::default(),
+            background: None, notice_retry: None, job_retry: None, sides: crate::side::Budget::default(),
             settings: Arc::new(settings), before_turn: log.position(), log, foreground: false,
             route, queue, next, parked, queue_dirty: false, send: None, group: Vec::new(),
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
@@ -155,7 +159,8 @@ impl Chat {
         let wake = self.retry.or_else(|| self.batch.as_ref().and_then(Batch::deadline))
             .or_else(|| (self.saving.is_some() || self.checkpoint.is_some() || (self.idle() && (self.sides.dirty() || (!self.parked && !self.queue.is_empty()))) ||
             self.batch.as_ref().is_some_and(|batch| !batch.waiting())).then(Instant::now));
-        wake.into_iter().chain(self.notice_retry).min()
+        let jobs = if self.notice_ready() { self.job_retry.or_else(|| self.jobs.notice_deadline()) } else { None };
+        wake.into_iter().chain(self.notice_retry).chain(jobs).min()
     }
 
     pub fn idle(&self) -> bool { !self.sides.writing() && self.feed.is_none() && self.checkpoint.is_none() && self.saving.is_none() && self.batch.is_none() && self.shell.is_none() && !self.cells.busy() }
@@ -705,6 +710,7 @@ impl Chat {
         }
         // Retain the completed effect until the exact pending row is synced.
         // A retry above can therefore never execute the call twice.
+        self.jobs.observed(&call.name, &outcome.text);
         let note = crate::jobs::display(&call.name, &outcome.text)
             .unwrap_or_else(|| format!("{} {}", call.name, outcome.text));
         let fields = format!(",\"id\":{},\"name\":{},\"text\":{},\"isError\":{}",
@@ -715,6 +721,24 @@ impl Chat {
         self.tools.push_str(&note);
         self.emit("toolResult", self.current, &fields);
         Ok(())
+    }
+
+    fn notice_ready(&self) -> bool {
+        self.idle() && !self.parked && !self.closing && self.queue.is_empty() && self.background.is_none()
+    }
+
+    fn job_notice(&mut self) -> io::Result<()> {
+        self.jobs.reconcile()?;
+        if !self.notice_ready() { return Ok(()); }
+        let Some(batch) = self.jobs.notice()? else { return Ok(()) };
+        let text = transport::redact(&batch.text, self.settings.secret());
+        // The prepared batch is already on disk. Do not create a second
+        // waiting ticket. A restart checks the exact original user row.
+        if let Some(ticket) = self.log.prepared_notice(self.next, &batch.ticket, &text)? {
+            self.begin(self.next, &text, &quote(&text), &[ticket])?;
+            self.next += 1;
+        }
+        self.jobs.delivered(&batch.ticket)
     }
 
     /// The original tool call receives one result at timeout. Completion
@@ -947,6 +971,21 @@ impl Chat {
             self.tokens = tokens(reply.usage.as_deref());
             self.truncated = reply.truncated;
             self.finish(reply.error);
+        }
+        if self.job_retry.is_none_or(|deadline| deadline <= Instant::now()) {
+            match self.job_notice() {
+                Ok(()) => {
+                    if self.job_retry.take().is_some() && self.warning.as_deref()
+                        .is_some_and(|s| s.starts_with("cannot save shell completion: ")) {
+                        self.warning = None;
+                    }
+                }
+                Err(e) => {
+                    self.job_retry = Some(Instant::now() + RETRY);
+                    let message = format!("cannot save shell completion: {}", e);
+                    if self.warning.as_ref() != Some(&message) { self.warn(&message); }
+                }
+            }
         }
         Ok(())
     }
