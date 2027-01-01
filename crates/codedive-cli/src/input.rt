@@ -1,25 +1,22 @@
 //! Assemble the first print-mode user message in stdin, attachment, prompt order.
 
-use codedive_json::write_string;
+use codedive_cli_session_core::input_core::{self, Piped, too_large};
+pub use codedive_cli_session_core::input_core::push_base64;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-const LIMIT: usize = 64 * 1024 * 1024;
-const TEXT_BLOCK: &str = "[{\"type\":\"text\",\"text\":";
-const IMAGE_BLOCK: &str = ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:";
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 // Linux x86-64 open(2) flag for the Rattle target.
 const NONBLOCK: i32 = 0o4000;
 
 /// Read piped stdin. As in Prime, a pipe that stays silent cannot hold the turn,
 /// because CI jobs and other agents often leave one open.
 pub fn piped() -> io::Result<String> {
-    let wait = env::var("PI_STDIN_TIMEOUT_MS").ok().and_then(|ms| ms.parse::<u64>().ok()).unwrap_or(250).min(30_000);
+    let wait = input_core::timeout(env::var("PI_STDIN_TIMEOUT_MS").ok().as_deref());
     if wait == 0 || io::stdin().is_terminal() { return Ok(String::new()); }
     let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(1);
     std::thread::Builder::new().spawn(move || {
@@ -34,87 +31,32 @@ pub fn piped() -> io::Result<String> {
             }
         }
     })?;
-    let mut bytes = Vec::new();
+    let mut bytes = Piped::default();
     loop {
         match receiver.recv_timeout(Duration::from_millis(wait)) {
-            Ok(part) => {
-                let part = part?;
-                if part.len() > LIMIT - bytes.len() { return Err(io::Error::other("stdin exceeds 64 MiB")); }
-                bytes.extend_from_slice(&part);
-            }
+            Ok(part) => bytes.append(&part?)?,
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {
-                let _ = writeln!(io::stderr(), "stdin did not close within {}ms; continuing without waiting for more piped input (PI_STDIN_TIMEOUT_MS sets the wait)", wait);
+                let _ = writeln!(io::stderr(), "{}", input_core::timeout_notice(wait));
                 break;
             }
         }
     }
-    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+    Ok(bytes.finish())
 }
 
 /// Return a quoted text value or an OpenAI array with text followed by images.
 /// The caller supplies stdin text. Only explicit argument words can name files.
 pub fn content(words: &[String], piped: &str) -> io::Result<String> {
-    let mut remaining = LIMIT - 2; // Quotes around the text.
-    let mut text = String::new();
-    let mut images = String::new();
-    push_text(&mut text, piped, &mut remaining)?;
-    let mut has_file = false;
-    for word in words {
-        let Some(name) = attachment(word.as_str()) else { continue; };
+    input_core::content(words, piped, |name, limit| {
         let path = full_path(name)?;
-        let name = path.to_string_lossy();
-        let bytes = read_attachment(&path, remaining)?;
-        if bytes.is_empty() { continue; }
-        if !has_file && !piped.is_empty() { push_text(&mut text, "\n\n", &mut remaining)?; }
-        has_file = true;
-        push_text(&mut text, "<file name=\"", &mut remaining)?;
-        push_filename(&mut text, &name, &mut remaining)?;
-        if let Some(mime) = image_mime(bytes.as_slice()) {
-            push_text(&mut text, "\"></file>\n", &mut remaining)?;
-            push_image(&mut images, mime, bytes.as_slice(), &mut remaining)?;
-        } else {
-            push_text(&mut text, "\">\n", &mut remaining)?;
-            push_utf8(&mut text, bytes.as_slice(), &mut remaining)?;
-            push_text(&mut text, "\n</file>\n", &mut remaining)?;
-        }
-    }
-    let mut prompt_started = false;
-    for word in words {
-        let word = word.as_str();
-        if attachment(word).is_some() { continue; }
-        if prompt_started {
-            push_text(&mut text, " ", &mut remaining)?;
-        } else if !text.is_empty() {
-            push_text(&mut text, "\n\n", &mut remaining)?;
-        }
-        prompt_started = true;
-        let literal = if word.starts_with("@@") { &word[1..] } else { word };
-        push_text(&mut text, literal, &mut remaining)?;
-    }
-    let mut json = String::with_capacity(LIMIT - remaining);
-    if !images.is_empty() { json.push_str(TEXT_BLOCK); }
-    write_string(&mut json, text.as_str());
-    if !images.is_empty() {
-        json.push('}');
-        json.push_str(images.as_str());
-        json.push(']');
-    }
-    Ok(json)
+        let bytes = read_attachment(&path, limit)?;
+        Ok((path, bytes))
+    })
 }
 
-fn attachment(word: &str) -> Option<&str> {
-    word.strip_prefix('@').filter(|name| !name.is_empty() && !name.starts_with('@'))
-}
-
-/// The name the model sees, as in Prime: absolute, with ~, . and .. resolved.
 fn full_path(name: &str) -> io::Result<PathBuf> {
-    let home = name.strip_prefix("~/").and_then(|rest| Some(PathBuf::from(env::var_os("HOME")?).join(rest)));
-    let mut full = PathBuf::new();
-    for part in env::current_dir()?.join(home.as_deref().unwrap_or(Path::new(name))).components() {
-        if part == Component::ParentDir { full.pop(); } else { full.push(part); }
-    }
-    Ok(full)
+    Ok(input_core::full_path(name, &env::current_dir()?, env::var_os("HOME").as_deref().map(Path::new)))
 }
 
 fn read_attachment(name: &Path, limit: usize) -> io::Result<Vec<u8>> {
@@ -131,131 +73,10 @@ fn read_attachment(name: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn push_text(out: &mut String, text: &str, remaining: &mut usize) -> io::Result<()> {
-    if text.len() > *remaining { return Err(too_large()); }
-    // Match codedive_json::write_string, which emits UTF-8 for non-ASCII scalars.
-    let extra: usize = text.bytes().map(|byte| match byte {
-        b'\n' | b'\r' | b'\t' | b'"' | b'\\' | 8 | 12 => 1,
-        0..=31 => 5,
-        _ => 0,
-    }).sum();
-    charge(remaining, text.len() + extra)?;
-    out.push_str(text);
-    Ok(())
-}
-
-fn push_filename(out: &mut String, name: &str, remaining: &mut usize) -> io::Result<()> {
-    let mut start = 0;
-    for (index, byte) in name.bytes().enumerate() {
-        let escaped = match byte {
-            b'&' => "&amp;",
-            b'"' => "&quot;",
-            b'<' => "&lt;",
-            b'>' => "&gt;",
-            _ => continue,
-        };
-        push_text(out, &name[start..index], remaining)?;
-        push_text(out, escaped, remaining)?;
-        start = index + 1;
-    }
-    push_text(out, &name[start..], remaining)
-}
-
-fn push_utf8(out: &mut String, mut bytes: &[u8], remaining: &mut usize) -> io::Result<()> {
-    loop {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => return push_text(out, text, remaining),
-            Err(error) => {
-                let end = error.valid_up_to();
-                let prefix = std::str::from_utf8(&bytes[..end]).map_err(|_| io::Error::other("invalid attachment text"))?;
-                push_text(out, prefix, remaining)?;
-                push_text(out, "\u{fffd}", remaining)?;
-                let Some(width) = error.error_len() else { return Ok(()); };
-                bytes = &bytes[end + width..];
-            }
-        }
-    }
-}
-
-fn image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some("image/png"); }
-    if bytes.starts_with(b"\xff\xd8\xff") { return Some("image/jpeg"); }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { return Some("image/gif"); }
-    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    None
-}
-
-fn push_image(out: &mut String, mime: &str, bytes: &[u8], remaining: &mut usize) -> io::Result<()> {
-    if out.is_empty() { charge(remaining, TEXT_BLOCK.len() + 2)?; } // End of text block and array.
-    let suffix = "\"}}";
-    let scheme = ";base64,";
-    let encoded = (bytes.len() + 2) / 3 * 4;
-    charge(remaining, IMAGE_BLOCK.len() + mime.len() + scheme.len() + encoded + suffix.len())?;
-    out.push_str(IMAGE_BLOCK);
-    out.push_str(mime);
-    out.push_str(scheme);
-    push_base64(out, bytes);
-    out.push_str(suffix);
-    Ok(())
-}
-
-pub fn push_base64(out: &mut String, bytes: &[u8]) {
-    for group in bytes.chunks(3) {
-        let a = group[0] as usize;
-        let b = group.get(1).copied().unwrap_or(0) as usize;
-        let c = group.get(2).copied().unwrap_or(0) as usize;
-        out.push(BASE64[a >> 2] as char);
-        out.push(BASE64[((a & 3) << 4) | (b >> 4)] as char);
-        out.push(if group.len() < 2 { '=' } else { BASE64[((b & 15) << 2) | (c >> 6)] as char });
-        out.push(if group.len() < 3 { '=' } else { BASE64[c & 63] as char });
-    }
-}
-
-fn charge(remaining: &mut usize, bytes: usize) -> io::Result<()> {
-    *remaining = remaining.checked_sub(bytes).ok_or_else(too_large)?;
-    Ok(())
-}
-
-fn too_large() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "prompt content exceeds 64 MiB")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use codedive_json::{Document, Kind};
-
-    #[test]
-    fn stdin_and_escaped_words_are_literal() -> io::Result<()> {
-        let words = [String::from("@@missing-file"), String::from("@"), String::from("name@example")];
-        let json = content(&words, " @missing-from-stdin\n雪 ")?;
-        let document = Document::parse(json.as_str()).unwrap();
-        assert_eq!(document.root().text().unwrap(), " @missing-from-stdin\n雪 \n\n@missing-file @ name@example");
-        Ok(())
-    }
-
-    #[test]
-    fn images_use_signatures_and_padded_base64() -> io::Result<()> {
-        for (bytes, mime, expected) in [
-            (b"\x89PNG\r\n\x1a\n".as_slice(), "image/png", "iVBORw0KGgo="),
-            (b"\xff\xd8\xff\x01".as_slice(), "image/jpeg", "/9j/AQ=="),
-            (b"GIF87a".as_slice(), "image/gif", "R0lGODdh"),
-            (b"RIFF\x04\0\0\0WEBP".as_slice(), "image/webp", "UklGRgQAAABXRUJQ"),
-        ] {
-            assert_eq!(image_mime(bytes), Some(mime));
-            let mut images = String::new();
-            let mut remaining = LIMIT;
-            push_image(&mut images, mime, bytes, &mut remaining)?;
-            let json = format!("[{{}}{}]", images);
-            let document = Document::parse(json.as_str()).unwrap();
-            let block = document.root().at(1).unwrap().get("image_url").unwrap();
-            assert_eq!(block.get("url").unwrap().text().unwrap(), format!("data:{};base64,{}", mime, expected));
-        }
-        assert_eq!(image_mime(b"RIFF\0\0\0\0WAVE"), None);
-        Ok(())
-    }
 
     #[test]
     fn admits_large_text_and_uses_prime_section_order() -> io::Result<()> {
@@ -292,17 +113,5 @@ mod tests {
             Ok(())
         })();
         result.and(fs::remove_dir_all(&temp))
-    }
-
-    #[test]
-    fn lossy_text_and_escaping_are_bounded_before_append() -> io::Result<()> {
-        let mut text = String::new();
-        let mut remaining = 10;
-        push_utf8(&mut text, b"a\xff\0", &mut remaining)?;
-        assert_eq!(text, "a\u{fffd}\0");
-        assert_eq!(remaining, 0);
-        assert!(push_text(&mut text, "x", &mut remaining).is_err());
-        assert_eq!(text, "a\u{fffd}\0");
-        Ok(())
     }
 }
