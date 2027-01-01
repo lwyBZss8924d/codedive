@@ -46,7 +46,8 @@ match step(&mut ui, ch, hits.len()) {
 let action = resolve(byte, keys.keys("app.exit"), keys.keys("app.clear"), repeated);
 let choice = catalog.choice(&store.load().settings).ok_or_else(invalid)?;
 let m = &choice.model;
-let fields = project(&m.provider, &m.id, m.reasoning, &choice.effort, &choice.tier, responses);
+let capable = m.reasoning || m.thinking_level_map.values().any(Option::is_some);
+let fields = project(&m.provider, &m.id, capable, &choice.effort, &choice.tier, responses);
 ```
 
 Use the settings row count (zero or one) in place of the model count on
@@ -62,6 +63,11 @@ edit and resume. Omit absent options, encoding effort under `reasoning` for
 Responses and as `reasoning_effort` for completions. Use the transport's JSON
 encoder for strings. Service tier defaults to `default` on OpenAI, Codex and
 OpenRouter. Other providers omit it.
+
+Pass effective thinking support to `project`. A model with `reasoning: false`
+can still support effort through a non-null entry in `thinkingLevelMap`.
+For example, if only `xhigh` is mapped and the saved level is `high`, use the
+catalog's resolved `xhigh` on both APIs. An all-null map alone enables nothing.
 
 ## Verification
 
