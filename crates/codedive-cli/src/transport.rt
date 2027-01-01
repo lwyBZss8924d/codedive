@@ -3,78 +3,19 @@
 
 use crate::answer::{self, Answer, Events};
 use crate::config::{LIMIT, Settings};
-use crate::http;
+use crate::{http, https};
+use codedive_http::endpoint::Endpoint;
 use codedive_json::{Document, quote};
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::TcpStream;
 
-fn address_error() -> io::Error { io::Error::other("invalid HTTP base URL") }
-
-struct Endpoint {
-    authority: String,
-    host: String,
-    port: u16,
-    path: String,
-}
-
-impl Endpoint {
-    fn parse(base: &str) -> io::Result<Self> {
-        if !base.bytes().all(|b| b.is_ascii_graphic()) || base.contains(['?', '#', '\\', '@']) {
-            return Err(address_error());
-        }
-        let rest = base.strip_prefix("http://").ok_or_else(||
-            io::Error::other("this build supports HTTP only, use a trusted local provider"))?;
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-            let (host, suffix) = v6.split_once(']').ok_or_else(address_error)?;
-            host.parse::<Ipv6Addr>().map_err(|_| address_error())?;
-            (host, if suffix.is_empty() { "80" } else { suffix.strip_prefix(':').ok_or_else(address_error)? })
-        } else {
-            let (host, port) = authority.split_once(':').unwrap_or((authority, "80"));
-            if host.is_empty() || !host.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')) {
-                return Err(address_error());
-            }
-            (host, port)
-        };
-        if !port.bytes().all(|b| b.is_ascii_digit()) { return Err(address_error()); }
-        let port = port.parse::<u16>().map_err(|_| address_error())?;
-        if port == 0 { return Err(address_error()); }
-        let prefix = path.trim_end_matches('/');
-        let path = if prefix.is_empty() { String::from("/chat/completions") }
-            else if prefix == "chat/completions" || prefix.ends_with("/chat/completions") { format!("/{}", prefix) }
-            else { format!("/{}/chat/completions", prefix) };
-        Ok(Self { authority: authority.to_string(), host: host.to_string(), port, path })
-    }
-
-    fn routes(&self, offline: bool) -> io::Result<Vec<SocketAddr>> {
-        if self.host.eq_ignore_ascii_case("localhost") {
-            return Ok(vec![SocketAddr::from(([127, 0, 0, 1], self.port)),
-                           SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], self.port))]);
-        }
-        if let Ok(ip) = self.host.parse::<IpAddr>() {
-            if !offline || ip.is_loopback() { return Ok(vec![SocketAddr::new(ip, self.port)]); }
-        }
-        if offline { return Err(io::Error::other("offline mode permits only a loopback endpoint")); }
-        Ok((self.host.as_str(), self.port).to_socket_addrs()?.collect())
-    }
-
-    fn connect(&self, offline: bool) -> io::Result<TcpStream> {
-        for address in self.routes(offline)? {
-            if let Ok(socket) = TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
-                let idle = Some(Duration::from_secs(300));
-                socket.set_read_timeout(idle)?;
-                socket.set_write_timeout(idle)?;
-                socket.set_nodelay(true)?;
-                return Ok(socket);
-            }
-        }
-        Err(io::Error::other("could not connect to the selected provider"))
-    }
+fn endpoint(cfg: &Settings) -> io::Result<Endpoint> {
+    Endpoint::parse(&cfg.base)
+        .ok_or_else(|| io::Error::other("invalid provider base URL, use https://HOST/PATH or http://HOST/PATH"))
 }
 
 pub fn request(cfg: &Settings, context: &str, content: Option<&str>, tools: Option<&str>) -> io::Result<String> {
-    let _ = Endpoint::parse(&cfg.base)?;
+    let _ = endpoint(cfg)?;
     let effort = match cfg.thinking.as_deref() {
         Some("off") | None => String::new(),
         Some(value) => format!(",\"reasoning_effort\":{}", quote(value)),
@@ -90,7 +31,7 @@ pub fn request(cfg: &Settings, context: &str, content: Option<&str>, tools: Opti
 }
 
 pub fn summary(cfg: &Settings, plan: &codedive_compact::Request) -> io::Result<String> {
-    let _ = Endpoint::parse(&cfg.base)?;
+    let _ = endpoint(cfg)?;
     checked(cfg, format!(concat!(
         "{{\"model\":{},\"stream\":true,\"max_tokens\":{},\"tools\":[],\"messages\":[",
         "{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}"),
@@ -146,12 +87,12 @@ pub fn stream(
     connected: impl FnOnce(&TcpStream) -> io::Result<()>,
     mut progress: impl FnMut(&str, &str) -> io::Result<()>,
 ) -> io::Result<Answer> {
-    let endpoint = Endpoint::parse(&cfg.base)?;
-    let mut socket = endpoint.connect(cfg.offline)?;
-    connected(&socket)?;
+    let endpoint = endpoint(cfg)?;
+    let mut socket = https::connect(&endpoint, cfg.offline)?;
+    connected(socket.socket())?;
     let mut head = format!(concat!("POST {} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream, application/json\r\n",
         "User-Agent: codedive/{}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n"),
-        endpoint.path, endpoint.authority, crate::VERSION, body.len());
+        endpoint.target("chat/completions"), endpoint.authority, crate::VERSION, body.len());
     if !cfg.key.is_empty() {
         head.push_str("Authorization: Bearer ");
         head.push_str(&cfg.key);
@@ -215,20 +156,6 @@ mod tests {
         assert!(!overflow(&failure(400, None, b"unknown option", "")));
         assert!(!overflow(&failure(429, None, b"prompt is too long", "")));
         assert!(!overflow(&failure(503, None, b"HTTP 413 context window exceeded", "")));
-    }
-
-    #[test]
-    fn offline_rejects_before_dns_and_never_parses_userinfo() {
-        for url in ["http://example.invalid/v1", "http://192.0.2.1:8000/"] {
-            assert!(Endpoint::parse(url).unwrap().routes(true).is_err());
-        }
-        for url in ["http://a@b/", "http://a:0/", "http://a\r\nX:y/", "http://a/path?token",
-                    "http://::1/", "http://a:+80", "https://localhost"] {
-            assert!(Endpoint::parse(url).is_err());
-        }
-        let local = Endpoint::parse("http://[::1]:82/v1/").unwrap();
-        assert_eq!(local.path, "/v1/chat/completions");
-        assert!(local.routes(true).unwrap()[0].ip().is_loopback());
     }
 
     #[test]

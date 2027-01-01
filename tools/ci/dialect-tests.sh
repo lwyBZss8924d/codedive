@@ -9,7 +9,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json jobs message session compact edit tui files cli; do
+for unit in json jobs message session compact edit tui files http tls cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
     root=lib
@@ -52,9 +52,10 @@ for unit in json jobs message session compact edit tui files cli; do
         "$scratch/test-$policy" --nocapture
         args+=(--extern "$policy=$scratch/lib$policy.rlib")
     fi
-    if [[ $unit != json && $unit != tui && $unit != files ]]; then
-        args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib")
-    fi
+    case $unit in
+        json|tui|files|http|tls) ;;
+        *) args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib") ;;
+    esac
     if [[ $unit == session || $unit == compact || $unit == cli ]]; then
         args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib")
     fi
@@ -62,10 +63,12 @@ for unit in json jobs message session compact edit tui files cli; do
         args+=(--extern "codedive_compact=$scratch/libcodedive_compact.rlib"
                --extern "codedive_edit=$scratch/libcodedive_edit.rlib"
                --extern "codedive_files=$scratch/libcodedive_files.rlib"
+               --extern "codedive_http=$scratch/libcodedive_http.rlib"
                --extern "codedive_jobs=$scratch/libcodedive_jobs.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
-               --extern "codedive_sys=$scratch/libcodedive_sys.rlib" -L "dependency=$scratch")
+               --extern "codedive_sys=$scratch/libcodedive_sys.rlib"
+               --extern "codedive_tls=$scratch/libcodedive_tls.rlib" -L "dependency=$scratch")
     fi
     if [[ $unit == cli ]]; then
         if [[ $(uname -sm) == "Linux x86_64" ]]; then
@@ -75,6 +78,8 @@ for unit in json jobs message session compact edit tui files cli; do
         fi
     else
         rustc "+$toolchain" "${args[@]}" --crate-type lib -o "$scratch/lib$name.rlib"
+        # Bazel runs the TLS handshake tests with codedive_http and OpenSSL.
+        if [[ $unit == tls ]]; then continue; fi
     fi
     rustc "+$toolchain" "${args[@]}" --test -o "$scratch/test-$unit"
     if [[ $unit == session && $(uname -s) == Darwin ]]; then
@@ -107,6 +112,7 @@ if [[ $(uname -s) == Linux ]]; then
         bun crates/codedive-cli/probe/profile.ts "$scratch/print-control" "$source"
     done
     bun crates/codedive-cli/probe/early.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/https.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/terminal-options.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/typing.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"

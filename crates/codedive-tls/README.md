@@ -30,7 +30,8 @@ system roots and certificates already added in place. Restart to reload trust.
 `Context::with_extra_ca(path)` builds an isolated context for a different file.
 
 The same elapsed-time budget covers context acquisition, TCP connect, handshake and all
-stream I/O. Root loading is synchronous. The connector checks the remaining budget before
+stream I/O. `with_idle_limit` replaces it by a limit for each wait, for answers of unknown
+length. Shut `socket()` down from another thread to cancel a wait. Root loading is synchronous. The connector checks the remaining budget before
 dialing. TCP_NODELAY keeps a small request from waiting for a handshake acknowledgement.
 Nonblocking operations retain the original slice across retries. A signal interrupting
 `poll` restarts the wait with the remaining time. Discard the stream after a timeout
@@ -38,7 +39,9 @@ or fatal I/O failure.
 
 ## Hosted boundary and tests
 
-The hosted target links OpenSSL 3 with `-lssl -lcrypto` and uses POSIX `poll`.
+The hosted target loads OpenSSL 3 (`libssl.so.3`) with `dlopen` at the first connection, so a
+program without HTTPS neither needs it nor spends start time on it. A missing library reports
+`Unsupported`. Only the test server links `-lssl -lcrypto`. The crate also uses POSIX `poll`.
 These calls and the test server are confined to this crate. The target is unproved.
 OpenSSL owns the cryptographic operations, trust store and certificate checks.
 The BIO reader releases each PEM certificate after the store takes its reference.
