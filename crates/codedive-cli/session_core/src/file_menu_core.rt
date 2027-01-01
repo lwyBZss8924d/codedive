@@ -1,0 +1,175 @@
+//! The CLI owns the worker and channels. A menu keeps the pending query
+//! until the worker accepts it and ignores pages for superseded tokens.
+
+use codedive_files::{Token, active_token, accept_completion};
+use codedive_tui::{editor::Editor, keys::Action};
+use std::path::{Path, PathBuf};
+
+#[total]
+fn bounded_query(bytes: usize) -> bool
+    ensures query { (result ≡ true) ↔ specs.Query bytes }
+{
+    bytes <= 4096
+}
+
+pub struct Page {
+    pub query: String,
+    pub names: Vec<String>,
+    pub done: bool,
+    pub incomplete: bool,
+}
+
+#[derive(Default)]
+pub struct Menu {
+    project: Option<PathBuf>,
+    pending: Option<String>,
+    token: Option<Token>,
+    names: Vec<String>,
+    selected: usize,
+    moved: bool,
+    dismissed: bool,
+    done: bool,
+    incomplete: bool,
+}
+
+impl Menu {
+    pub fn clear(&mut self) { *self = Self::default(); }
+
+    pub fn visible(&self) -> bool { self.token.is_some() && !self.dismissed }
+
+    pub fn loading(&self) -> bool { self.visible() && !self.done }
+
+    /// The caller starts a fresh walk when the project changes and drops
+    /// the old receiver. Pages from different projects must never mix.
+    pub fn project(&self) -> Option<&Path> { self.project.as_deref() }
+
+    pub fn pending(&self) -> Option<&str> { self.pending.as_deref() }
+
+    pub fn sent(&mut self) { self.pending = None; }
+
+    pub fn update(&mut self, draft: &Editor, project: &Path) -> bool {
+        let token = active_token(draft.text(), draft.cursor_byte());
+        let Some(token) = token.filter(|t| bounded_query(t.query.len())) else {
+            let repaint = self.visible();
+            self.clear();
+            return repaint;
+        };
+        if self.token.as_ref() == Some(&token) && (self.dismissed || self.project() == Some(project)) {
+            return false;
+        }
+        self.clear();
+        self.project = Some(project.to_path_buf());
+        self.pending = Some(token.query.clone());
+        self.token = Some(token);
+        true
+    }
+
+    pub fn page(&mut self, page: Page) -> bool {
+        if !self.visible() || self.token.as_ref().is_none_or(|t| t.query != page.query) { return false; }
+        self.selected = self.names.get(self.selected).filter(|_| self.moved)
+            .and_then(|name| page.names.iter().position(|v| v == name)).unwrap_or(0);
+        self.names = page.names;
+        self.done = page.done;
+        self.incomplete = page.incomplete;
+        true
+    }
+
+    pub fn dismiss(&mut self) {
+        self.project = None;
+        self.pending = None;
+        self.names.clear();
+        self.dismissed = true;
+    }
+
+    pub fn handle(&mut self, key: &Action, draft: &mut Editor) -> bool {
+        if !self.visible() { return false; }
+        if !matches!(key, Action::Stop | Action::Up | Action::Down | Action::Enter | Action::Tab) {
+            return false;
+        }
+        if self.token != active_token(draft.text(), draft.cursor_byte()) { return false; }
+        match key {
+            Action::Stop => self.dismiss(),
+            Action::Up | Action::Down if !self.names.is_empty() => {
+                let n = self.names.len();
+                self.selected = (self.selected + if *key == Action::Up { n - 1 } else { 1 }) % n;
+                self.moved = true;
+            }
+            Action::Enter | Action::Tab => {
+                let Some(name) = self.names.get(self.selected) else { return *key == Action::Tab; };
+                if let Some((text, cursor)) = accept_completion(draft.text(), draft.cursor_byte(), name) {
+                    draft.complete(text, cursor);
+                    self.token = None;
+                    self.names.clear();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn lines(&self, limit: usize) -> Vec<String> {
+        if limit == 0 { return Vec::new(); }
+        let mut rows = Vec::new();
+        if limit > 1 {
+            let suffix = if !self.done { " · searching" } else if self.incomplete { " · partial" }
+                else if self.names.is_empty() { " · no matches" } else { "" };
+            rows.push(format!("Files{}", suffix));
+        }
+        let count = limit - rows.len();
+        let top = (self.selected + 1).saturating_sub(count);
+        for (i, name) in self.names.iter().enumerate().skip(top).take(count) {
+            rows.push(if i == self.selected { format!("> {}", name) } else { name.clone() });
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_pages_keep_the_moved_selection_and_ignore_stale_queries() {
+        let mut draft = Editor::with_text("see @a".to_string());
+        let mut menu = Menu::default();
+        assert!(menu.update(&draft, Path::new("/")));
+        assert_eq!(menu.pending(), Some("a"));
+        menu.sent();
+        let page = |q: &str, names: &[&str], done| Page { query: q.into(),
+            names: names.iter().map(|s| s.to_string()).collect(), done, incomplete: done };
+        assert!(!menu.page(page("b", &["wrong"], true)));
+        assert!(menu.page(page("a", &["ab", "ac"], false)));
+        assert!(menu.loading() && menu.handle(&Action::Up, &mut draft));
+        assert!(menu.page(page("a", &["ab", "ad", "ac"], true)));
+        assert_eq!(menu.lines(2), ["Files · partial", "> ac"]);
+        assert!(menu.handle(&Action::Down, &mut draft));
+        assert_eq!(menu.lines(1), ["> ab"]);
+        assert!(menu.lines(0).is_empty());
+    }
+
+    #[test]
+    fn escape_dismisses_only_the_current_reference() {
+        let mut draft = Editor::with_text(String::from("read @src"));
+        let mut menu = Menu { token: active_token(draft.text(), draft.cursor_byte()),
+            names: vec![String::from("src/")], ..Menu::default() };
+        assert!(menu.handle(&Action::Stop, &mut draft));
+        assert!(!menu.update(&draft, Path::new("/")));
+        assert!(!menu.visible());
+        assert!(!menu.handle(&Action::Enter, &mut draft));
+        assert_eq!(draft.text(), "read @src");
+    }
+
+    #[test]
+    fn a_completion_is_undoable_and_does_not_use_an_old_query() {
+        let mut draft = Editor::with_text(String::from("read @src"));
+        let mut menu = Menu { token: active_token(draft.text(), draft.cursor_byte()),
+            names: vec![String::from("src/a b.rt")], ..Menu::default() };
+        draft.apply(Action::Char('x'));
+        assert!(!menu.handle(&Action::Enter, &mut draft));
+        draft.apply(Action::Backspace);
+        assert!(menu.handle(&Action::Tab, &mut draft));
+        assert_eq!(draft.text(), "read @\"src/a b.rt\" ");
+        draft.apply(Action::Undo);
+        assert_eq!(draft.text(), "read @src");
+    }
+}
