@@ -333,7 +333,34 @@ try {
       [], undefined, false, 60_000), "Many reasoning events complete.");
   }
 
+  // Exercise a real ACP answer after loading a session, including the
+  // distinction between replayed messages and the new text update.
+  Object.assign(env, { PI_OFFLINE: "1" });
+  active = { prompt: "first question", response: () => answer("previous answer") };
+  const start = await invoke(["--mode", "json", active.prompt]);
+  assert.equal(start.code, 0, start.stderr);
+  const sessionId = JSON.parse(start.stdout.split("\n")[0]).id;
+  assert(sessionId);
+  active = { prompt: "next question", response: () => answer("new answer") };
+  const frames = [
+    { id: 1, method: "initialize", params: { protocolVersion: 1 } },
+    { id: 2, method: "session/load", params: { sessionId, cwd: project } },
+    { id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: active.prompt }] } },
+  ].map(frame => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n").join("");
+  const acp = await invoke(["--mode", "acp"], frames);
+  assert.equal(acp.code, 0, acp.stderr);
+  const lines = acp.stdout.trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(lines.filter(v => v.params?.update?.sessionUpdate === "agent_message_chunk")
+    .map(v => v.params.update.content.text), ["previous answer", "new answer"]);
+  assert.equal(lines.at(-1).result.stopReason, "end_turn");
+  active = undefined;
+
   const beforeExternal = contacts;
+  models("http://0.0.0.0:" + server.port + "/v1");
+  const offline = await invoke(["--mode", "json", "blocked"]);
+  assert.notEqual(offline.code, 0);
+  assert.match(offline.stderr, /offline mode permits only a loopback endpoint/);
+  assert.equal(contacts, beforeExternal);
   models("http://provider-do-not-contact.invalid/v1");
   failed(await invoke(["--offline", "-p", "EXTERNAL_NEGATIVE"]), /\boffline\b|\bloopback\b/i);
   assert.equal(contacts, beforeExternal);
