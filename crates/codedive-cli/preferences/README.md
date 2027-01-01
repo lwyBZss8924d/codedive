@@ -88,8 +88,9 @@ name or reference, move with the arrows, and press Enter to select. Use
 `/effort high` or `/thinking high`, or use `/effort next` and `/effort prev`
 to cycle supported levels. Set a service tier with `/tier flex`.
 
-A live change requires an idle session with an empty queue and no child store or
-pending shell notices on either route. Selections keep the current
+A live change requires an idle session with an empty queue and no pending shell
+notices on either route. Child sessions that start later use the new choice.
+Earlier ones keep theirs, and a child can change its own as soon as it has its first task. Selections keep the current
 provider, endpoint and chat completions format. An offline keyless local
 manager can use the configured provider's matching catalog entries. A
 replacement worker checks the chat's private preference checkpoint against
