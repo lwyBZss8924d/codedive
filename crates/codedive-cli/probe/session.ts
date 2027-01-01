@@ -221,8 +221,12 @@ try {
   assert.match((await verify("00000000-0000-4000-8000-000000000000"))!, /no saved session with this ID/);
   const damaged = join(sessions, "damaged.jsonl");
   const [top, ...others] = readFileSync(largePath, "utf8").split("\n");
-  writeFileSync(damaged, [top, others[0].slice(0, -9), ...others.slice(1)].join("\n"), { mode: 0o600 });
-  await verify("damaged.jsonl");
+  // A cut record, and a message after the answer that a resume would skip.
+  const unread = JSON.stringify({ type: "message", id: "unread", parentId: JSON.parse(others.at(-2)!).id, message: null });
+  for (const rows of [[others[0].slice(0, -9), ...others.slice(1)], [...others.slice(0, -1), unread, ""]]) {
+    writeFileSync(damaged, [top, ...rows].join("\n"), { mode: 0o600 });
+    await verify("damaged.jsonl");
+  }
   rmSync(damaged);
   const beforeEphemeral = snapshot();
   await turn(ephemeralProject, [], "Temporary print prompt.", "Temporary answer.", ["--no-session"]);
