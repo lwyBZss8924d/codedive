@@ -32,6 +32,16 @@ struct Target {
 }
 
 impl Target {
+    fn run(self, flags: Vec<String>) -> io::Result<Option<i32>> {
+        let options = config::Options::parse(&self.defaults)?;
+        let (_, profile) = config::profile_dir(&self.root, &options)?;
+        let mut screen = vec![String::from("__screen"), self.root.to_str().ok_or_else(bad)?.to_string(),
+                              profile.to_str().ok_or_else(bad)?.to_string()];
+        screen.extend(flags);
+        if self.live.is_none() { screen.extend([String::from("--route"), options.requested_route()]); }
+        guard::run(&screen, move |channel| { let _ = self.attach(channel); }).map(Some)
+    }
+
     fn switch(&self, mut from: &UnixStream) -> io::Result<(String, BufReader<UnixStream>)> {
         let mut operation = [0u8; 1];
         from.read_exact(&mut operation)?;
@@ -196,11 +206,10 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
             let socket = socket.unwrap_or_else(|| root.join("door.sock"));
             if !socket.is_absolute() { return Err(bad()); }
             let room = registry::live(&root, id)?;
-            let mut screen = vec![String::from("__screen"), root.to_str().ok_or_else(bad)?.to_string(),
-                                  String::from("--linked"), id.clone(), room.channel()?.to_string()];
+            let mut screen = vec![String::from("--linked"), id.clone(), room.channel()?.to_string()];
             screen.extend_from_slice(flags);
             let target = Target { root, socket, id: Some(id.clone()), defaults: Vec::new(), live: Some(room), browse: false };
-            return guard::run(&screen, move |channel| { let _ = target.attach(channel); }).map(Some);
+            return target.run(screen);
         }
     }
     if !explicit {
@@ -223,7 +232,7 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     } else { config::session_dir()? };
     let socket = socket.unwrap_or_else(|| root.join("door.sock"));
     if !socket.is_absolute() || !root.is_absolute() { return Err(bad()); }
-    let mut screen = vec![String::from("__screen"), root.to_str().ok_or_else(bad)?.to_string()];
+    let mut screen = Vec::new();
     let mut id = None;
     let mut continuing = false;
     let mut options = Vec::new();
@@ -259,10 +268,8 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
         }
     }
     let defaults = door::options(&options)?;
-    screen.push(String::from("--route"));
-    screen.push(config::Options::parse(&defaults)?.requested_route());
     let target = Target { root, socket, id, defaults, live: None, browse };
-    guard::run(&screen, move |channel| { let _ = target.attach(channel); }).map(Some)
+    target.run(screen)
 }
 
 struct Link {
@@ -436,6 +443,7 @@ impl Opening {
 
 struct Ui {
     root: PathBuf,
+    profile: PathBuf,
     report: bool,
     route: Option<Document>,
     view: View,
@@ -470,10 +478,10 @@ struct Ui {
 }
 
 impl Ui {
-    fn new(root: PathBuf, report: bool) -> Self {
+    fn new(root: PathBuf, profile: PathBuf, report: bool) -> Self {
         let mut preferences = prefs::Controls::default();
-        let _ = preferences.keys.reload(&root);
-        Self { preferences,
+        let _ = preferences.keys.reload(&profile);
+        Self { preferences, profile,
             root, report, route: None, view: View::default(), saved: None, opening: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
             switching: None, switch_sent: false, clipboard: None,
             picker: roster::Picker::default(), reading: None, selecting: None,
@@ -603,21 +611,15 @@ impl Ui {
         self.dirty = true;
         match kind.as_deref() {
             Some("snapshot") => {
-                if let Some(required) = &self.route {
-                    if required.root().len() != 0 {
-                        let observed = event.get("route").ok_or_else(||
-                            io::Error::other("worker cannot confirm terminal settings, restart the session"))?;
-                        config::require_route(required.root(), observed, true)?;
-                    }
-                }
+                prefs::check_snapshot(self.route.as_ref(), event)?;
                 self.view.preview.clear();
                 if !self.view.ready {
                     let model = string(event, "model").unwrap_or_default();
                     let mut provider = string(event, "provider").unwrap_or_default();
                     if provider == "custom" || provider.is_empty() {
-                        provider = config::preferred_provider(&self.root).ok().flatten().unwrap_or(provider);
+                        provider = config::preferred_provider(&self.profile).ok().flatten().unwrap_or(provider);
                     }
-                    match catalog::load(&self.root, &provider, &model, self.report) {
+                    match catalog::load(&self.profile, &provider, &model, self.report) {
                         Ok(window) => self.view.window = window,
                         Err(e) => self.view.notice = format!("catalog: {}", e),
                     }
@@ -906,7 +908,11 @@ impl Ui {
         }
         if !matches!(reply, Some(Reply::Info(key)) if key == name) { return Err(bad()); }
         self.clear_pending();
-        if name == "preference" { self.view.notice = format!("Saved preferences for {}", body); return Ok(()); }
+        if name == "preference" {
+            if let Some(pins) = &mut self.route { prefs::refresh_route(pins, event.get("route").ok_or_else(bad)?)?; }
+            self.view.notice = format!("Saved preferences for {}", body);
+            return Ok(());
+        }
         self.acknowledge_draft();
         self.view.menu.clear();
         match name.as_str() {
@@ -1128,7 +1134,7 @@ impl Ui {
         let choice = self.selecting.take().unwrap();
         self.close_preview();
         let draft = self.select_draft(&choice.key, choice.lane.is_some())?;
-        let mut next = Ui::new(self.root.clone(), self.report);
+        let mut next = Ui::new(self.root.clone(), self.profile.clone(), self.report);
         next.route = self.route.take();
         next.current = Some((id, pid));
         next.saved = Some(confirmed);
@@ -1157,7 +1163,7 @@ impl Ui {
         let saved = self.attached(doc)?;
         let route = self.route.take();
         let parked = std::mem::take(&mut self.parked);
-        *self = Ui::new(self.root.clone(), self.report);
+        *self = Ui::new(self.root.clone(), self.profile.clone(), self.report);
         self.saved = Some(saved);
         self.route = route;
         self.parked = parked;
@@ -1180,7 +1186,7 @@ impl Ui {
 
     fn preference(&mut self, effect: Effect) {
         let project = self.saved.as_ref().map_or(Path::new("."), |s| Path::new(s.project()));
-        let store = codedive_settings::Store::new(&self.root, project);
+        let store = codedive_settings::Store::new(&self.profile, project);
         self.view.panel = None;
         match effect {
             Effect::Open(action) => {
@@ -1196,7 +1202,7 @@ impl Ui {
                 self.inspect("preference", &line, Reply::Info("preference"));
             }
             Effect::Invalid => self.view.notice = "Invalid preference or argument".into(),
-            Effect::Reload => self.view.notice = prefs::reload_status(self.preferences.keys.reload(&self.root).is_ok()).into(),
+            Effect::Reload => self.view.notice = prefs::reload_status(self.preferences.keys.reload(&self.profile).is_ok()).into(),
             Effect::Close => self.preferences.panel = None,
             Effect::Draw => {}
         }
@@ -1464,14 +1470,14 @@ impl Tty {
 }
 
 pub fn screen(args: &[String]) -> io::Result<()> {
-    let root = PathBuf::from(args.first().ok_or_else(bad)?);
+    let [root, profile, args @ ..] = args else { return Err(bad()); };
     // The linked ID is opaque. Remove the entire positional tuple
     // before scanning for flags so an ID such as "--route" stays data.
     let (linked, args) = match args {
-        [_, marker, id, channel, flags @ ..] if marker == "--linked" => (Some((id, channel)), flags),
+        [marker, id, channel, flags @ ..] if marker == "--linked" => (Some((id, channel)), flags),
         _ => (None, args),
     };
-    let mut ui = Ui::new(root, args.iter().any(|s| s == "--catalog"));
+    let mut ui = Ui::new(root.into(), profile.into(), args.iter().any(|s| s == "--catalog"));
     if let Some(i) = args.iter().position(|s| s == "--route") {
         ui.route = Some(Document::parse(args.get(i + 1).ok_or_else(bad)?).map_err(|_| bad())?);
     }
@@ -1612,7 +1618,7 @@ mod tests {
     }
 
     fn running() -> Ui {
-        let mut ui = Ui::new(PathBuf::new(), false);
+        let mut ui = Ui::new(PathBuf::new(), PathBuf::new(), false);
         ui.view.ready = true;
         event(&mut ui, concat!(
             r#"{"type":"snapshot","seq":5,"turn":9,"state":"running","queued":3,"prompt":"held","queue":{"#,

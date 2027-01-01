@@ -194,6 +194,7 @@ async function scenario(withhold: boolean) {
           const body = await request.json(), user = body.messages.at(-1);
           assert(body.model === model && body.stream === true && user.role === "user" && user.content === expected[index] &&
             !JSON.stringify(body).includes(draft), `wrong prompt or leaked draft at POST ${index + 1}`);
+          if (!withhold) assert.equal(body.reasoning_effort, "high", "worker lost the accepted effort");
           if (index === 1) {
             assert(cut && !hiddenAt, "queue ran before crash recovery");
             const old = proc(cut.pid);
@@ -211,12 +212,18 @@ async function scenario(withhold: boolean) {
         } catch (error) { faults.push(error); return new Response(null, { status: 400 }); }
       },
     });
-    writeFileSync(join(state, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: model }), { mode: 0o600 });
+    const settings = join(state, "settings.json");
+    const defaults = withhold ? { defaultModel: model } : { defaultModel: "before", defaultThinkingLevel: "low" };
+    writeFileSync(settings, JSON.stringify({ defaultProvider: "fixture", ...defaults }), { mode: 0o600 });
     writeFileSync(join(state, "models.json"), JSON.stringify({ providers: { fixture: {
       baseUrl: `http://127.0.0.1:${server.port}/v1`, api: "openai-completions",
-      models: [{ id: model, name: model, contextWindow: 20000, maxTokens: 1000 }],
+      models: ["before", model].map(id => ({ id, reasoning: true, contextWindow: 20000, maxTokens: 1000 })),
     } } }), { mode: 0o600 });
-    const local = ["--local", String(server.port), "--model", model];
+    // Leave the manager unpinned in the first case, so a replacement loads
+    // saved settings while the original display retains its explicit pins.
+    const local = ["--local", String(server.port)];
+    if (withhold) local.push("--model", model);
+    const pins = withhold ? [] : ["--model", "before", "--thinking", "low"];
     door = Bun.spawn(cmd("serve", state, ...local), { cwd, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     await wait("private manager socket", () => {
       assert(door && alive(door), "foreground manager exited before binding");
@@ -231,8 +238,17 @@ async function scenario(withhold: boolean) {
       try { screen.write(bytes, (reply: string) => { term.write(reply); }); }
       catch (error) { faults.push(error); }
     } });
-    ui = Bun.spawn(cmd("ui", state, ...local, "--sync"), { cwd, env, terminal });
+    ui = Bun.spawn(cmd("ui", state, ...local, ...pins, "--sync"), { cwd, env, terminal });
     await draw("ready editor", value => line(value, emptyEditor));
+    if (!withhold) {
+      send("/effort high\r");
+      await draw("accepted effort", value => value.includes("Saved preferences for before"));
+      send("/model next\r");
+      await draw("accepted model", value => value.includes("Saved preferences for " + model));
+      const saved = JSON.parse(readFileSync(settings, "utf8"));
+      assert.deepEqual([saved.defaultModel, saved.defaultThinkingLevel], [model, "high"]);
+      assert.equal(attempts, 0);
+    }
     send(ask + "\r");
     await draw("streaming prefix", value => active(value) && once(value, partial));
     send(queued + "\x1b\r");
@@ -334,8 +350,11 @@ async function scenario(withhold: boolean) {
 try {
   copyFileSync(realpathSync(candidate), binary, constants.COPYFILE_EXCL);
   chmodSync(binary, 0o700);
+  const digest = (file: string) => new Bun.CryptoHasher("sha256").update(readFileSync(file)).digest("hex");
+  const binarySha256 = digest(binary);
+  assert.equal(binarySha256, digest(candidate));
   const retry = await scenario(false), missing = await scenario(true);
   assert(retry.posts === 4 && missing.posts === 3);
   rmSync(root, { recursive: true, force: true });
-  console.log(JSON.stringify({ providerPosts: 7, explicitRetries: 2, racingClients: 2, staleRefusals: 2, automaticQueuedRuns: 2, missingProjectMs: missing.missingMs }));
+  console.log(JSON.stringify({ binarySha256, providerPosts: 7, updatedPinsRecovered: true, explicitRetries: 2, racingClients: 2, staleRefusals: 2, automaticQueuedRuns: 2, missingProjectMs: missing.missingMs }));
 } finally { libc.close(); }
