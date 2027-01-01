@@ -1,0 +1,325 @@
+//! Bytes at the host boundary. Only already-encoded fragments (route, queue,
+//! shell paths and event fields) bypass quoting. Socket records have one LF.
+//! Files are compared byte for byte during publication and have no trailing LF.
+
+#[total]
+fn hex(n: u8) -> u8
+    requires nibble { n < 16 }
+    ensures digit { result ≡ specs.hex n }
+{
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+// Match codedive_json::write_string, including its short control escapes.
+#[total]
+fn escape(out: &mut Vec<u8>, b: u8)
+    ensures encoded { out.new ≡ out.old ++ specs.escape b }
+{
+    match b {
+        8 => out.extend_from_slice(b"\\b"),
+        9 => out.extend_from_slice(b"\\t"),
+        10 => out.extend_from_slice(b"\\n"),
+        12 => out.extend_from_slice(b"\\f"),
+        13 => out.extend_from_slice(b"\\r"),
+        34 | 92 => {
+            out.push(92);
+            out.push(b);
+        }
+        _ => {
+            if b < 32 {
+                out.extend_from_slice(b"\\u00");
+                out.push(hex(b / 16));
+                out.push(hex(b % 16));
+            } else { out.push(b); }
+        }
+    }
+}
+
+#[total]
+fn quote(out: &mut Vec<u8>, text: &str)
+    ensures quoted { out.new ≡ out.old ++ specs.quoted text.now }
+{
+    out.push(34);
+    for &b in text.as_bytes() { escape(out, b); }
+    out.push(34);
+}
+
+#[total]
+fn field(out: &mut Vec<u8>, key: &[u8], text: &str)
+    ensures field { out.new ≡ out.old ++ key.now ++ specs.quoted text.now }
+{
+    out.extend_from_slice(key);
+    quote(out, text);
+}
+
+#[total]
+fn number(out: &mut Vec<u8>, key: &[u8], value: u64)
+    ensures decimal { out.new ≡ out.old ++ key.now ++ specs.decimal value }
+{
+    out.extend_from_slice(key);
+    out.extend_from_slice(value.to_string().as_bytes());
+}
+
+#[total]
+fn boolean(out: &mut Vec<u8>, key: &[u8], flag: bool)
+    ensures flag { out.new ≡ out.old ++ key.now ++ specs.boolean flag }
+{
+    out.extend_from_slice(key);
+    if flag { out.extend_from_slice(b"true"); }
+    else { out.extend_from_slice(b"false"); }
+}
+
+#[total]
+fn nullable(out: &mut Vec<u8>, key: &[u8], text: Option<&str>)
+    ensures text { out.new ≡ out.old ++ key.now ++ specs.nullable text }
+{
+    out.extend_from_slice(key);
+    match text {
+        Some(value) => quote(out, value),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[total]
+fn tokens(out: &mut Vec<u8>, count: Option<u64>)
+    ensures tokens { out.new ≡ out.old ++ specs.tokens count }
+{
+    match count {
+        Some(n) => number(out, b",\"tokens\":", n),
+        None => out.extend_from_slice(b",\"tokens\":null"),
+    }
+}
+
+#[total]
+pub fn failure(message: &str) -> Vec<u8>
+    ensures error { result ≡ specs.failure message.now }
+{
+    let mut out = Vec::new();
+    field(&mut out, b"{\"type\":\"error\",\"message\":", message);
+    out.extend_from_slice(b"}\n");
+    out
+}
+
+#[total]
+pub fn binding(id: usize, session: &str, channel: &str, boot: &str) -> Vec<u8>
+    ensures receipt { result ≡ specs.binding id session.now channel.now boot.now }
+{
+    let mut out = Vec::new();
+    number(&mut out, b"{\"id\":", id as u64);
+    field(&mut out, b",\"session\":", session);
+    field(&mut out, b",\"channel\":", channel);
+    field(&mut out, b",\"boot\":", boot);
+    out.push(125);
+    out
+}
+
+/// A missing breakdown leaves both components null even with a known total.
+#[total]
+pub fn outcome(success: bool, answer: &str, total: u64, unknown: u64, tools: u64,
+               usage: Option<(u64, u64)>) -> Vec<u8>
+    ensures receipt { result ≡ specs.outcome success answer.now total unknown tools usage }
+{
+    let mut out = Vec::new();
+    boolean(&mut out, b"{\"success\":", success);
+    field(&mut out, b",\"answer\":", answer);
+    number(&mut out, b",\"tokens\":", total);
+    number(&mut out, b",\"unknown\":", unknown);
+    number(&mut out, b",\"cost\":null,\"tool_uses\":", tools);
+    match usage {
+        Some((input, output)) => {
+            number(&mut out, b",\"input\":", input);
+            number(&mut out, b",\"output\":", output);
+        }
+        None => out.extend_from_slice(b",\"input\":null,\"output\":null"),
+    }
+    out.push(125);
+    out
+}
+
+/// The child receives an opaque family address, never the prompt on this socket.
+#[total]
+pub fn open_child(family: &str, slot: usize, cwd: &str) -> Vec<u8>
+    ensures request { result ≡ specs.openChild family.now slot cwd.now }
+{
+    let mut key = String::new();
+    key.push_str(family);
+    key.push_str(":");
+    key.push_str(slot.to_string().as_str());
+    let mut out = Vec::new();
+    field(&mut out, b"{\"op\":\"open\",\"family\":", key.as_str());
+    field(&mut out, b",\"cwd\":", cwd);
+    out.extend_from_slice(b"}\n");
+    out
+}
+
+/// route is the requested route encoded by the options parser. It is used
+/// only on attach. Selection is independent of whether shell paths are known.
+#[total]
+pub fn exchange(op: &str, cwd: &str, id: Option<&str>, route: &str,
+                selection: Option<&str>, paths: Option<&str>) -> Vec<u8>
+    ensures request { result ≡ specs.exchange op.now cwd.now id route.now selection paths }
+{
+    let mut out = Vec::new();
+    field(&mut out, b"{\"op\":", op);
+    field(&mut out, b",\"cwd\":", cwd);
+    if let Some(value) = id { field(&mut out, b",\"id\":", value); }
+    if op == "attach" {
+        out.extend_from_slice(b",\"route\":");
+        out.extend_from_slice(route.as_bytes());
+    }
+    if let Some(key) = selection { field(&mut out, b",\"selection\":", key); }
+    if (op == "open") | (op == "attach") {
+        if let Some(raw) = paths {
+            out.extend_from_slice(b",\"shellPaths\":");
+            out.extend_from_slice(raw.as_bytes());
+        }
+    }
+    out.extend_from_slice(b"}\n");
+    out
+}
+
+/// The manager has already serialized the individual rooms.
+#[total]
+pub fn roster(pid: u32, rooms: &[String]) -> Vec<u8>
+    ensures reply { result ≡ specs.roster pid rooms.now }
+{
+    let mut out = Vec::new();
+    number(&mut out, b"{\"pid\":", pid as u64);
+    out.extend_from_slice(b",\"sessions\":[");
+    let mut comma = false;
+    for room in rooms {
+        if comma { out.push(44); }
+        out.extend_from_slice(room.as_bytes());
+        comma = true;
+    }
+    out.extend_from_slice(b"]}\n");
+    out
+}
+
+#[derive(Clone, Copy)]
+pub struct Snapshot<'a> {
+    pub seq: u64,
+    pub id: &'a str,
+    pub pid: u32,
+    pub before: u64,
+    pub completed: u64,
+    pub error: Option<&'a str>,
+    pub cell: Option<&'a str>,
+    pub route: &'a str,
+    pub state: &'a str,
+    pub turn: u64,
+    pub queued: usize,
+    pub queue: &'a str,
+    pub model: &'a str,
+    pub provider: &'a str,
+    pub thinking: &'a str,
+    pub tools: &'a str,
+    pub tokens: Option<u64>,
+    pub truncated: bool,
+    pub prompt: &'a str,
+    pub text: &'a str,
+    pub warning: Option<&'a str>,
+    pub interrupted: Option<&'a str>,
+}
+
+#[total]
+pub fn snapshot(s: Snapshot<'_>) -> Vec<u8>
+    ensures snapshot { result ≡ specs.snapshot s }
+{
+    let mut out = Vec::new();
+    number(&mut out, b"{\"type\":\"snapshot\",\"seq\":", s.seq);
+    field(&mut out, b",\"id\":", s.id);
+    number(&mut out, b",\"pid\":", s.pid as u64);
+    number(&mut out, b",\"beforeTurn\":", s.before);
+    number(&mut out, b",\"completedSeq\":", s.completed);
+    nullable(&mut out, b",\"lastError\":", s.error);
+    nullable(&mut out, b",\"activeCell\":", s.cell);
+    out.extend_from_slice(b",\"route\":");
+    out.extend_from_slice(s.route.as_bytes());
+    field(&mut out, b",\"state\":", s.state);
+    number(&mut out, b",\"turn\":", s.turn);
+    number(&mut out, b",\"queued\":", s.queued as u64);
+    out.extend_from_slice(b",\"queue\":");
+    out.extend_from_slice(s.queue.as_bytes());
+    field(&mut out, b",\"model\":", s.model);
+    field(&mut out, b",\"provider\":", s.provider);
+    field(&mut out, b",\"thinking\":", s.thinking);
+    field(&mut out, b",\"tools\":", s.tools);
+    tokens(&mut out, s.tokens);
+    boolean(&mut out, b",\"truncated\":", s.truncated);
+    field(&mut out, b",\"prompt\":", s.prompt);
+    field(&mut out, b",\"text\":", s.text);
+    nullable(&mut out, b",\"warning\":", s.warning);
+    nullable(&mut out, b",\"interrupted\":", s.interrupted);
+    out.extend_from_slice(b"}\n");
+    out
+}
+
+/// Caller increments the sequence before emitting. The channel flag steers
+/// cell updates to subscribers without leaking them into ordinary chat.
+#[total]
+pub fn event(kind: &str, seq: u64, turn: u64, fields: &[u8]) -> (Vec<u8>, bool)
+    ensures frame { result.0 ≡ specs.event kind.now seq turn fields.now }
+    ensures channel { result.1 ≡ specs.isCell kind.now }
+{
+    let mut out = Vec::new();
+    field(&mut out, b"{\"type\":", kind);
+    number(&mut out, b",\"seq\":", seq);
+    number(&mut out, b",\"turn\":", turn);
+    out.extend_from_slice(fields);
+    out.extend_from_slice(b"}\n");
+    (out, kind == "cell")
+}
+
+/// Use the primary turn for batch only on a secondary completion.
+#[total]
+pub fn done(error: Option<&str>, truncated: bool, count: Option<u64>, batch: Option<u64>) -> Vec<u8>
+    ensures fields { result ≡ specs.done error truncated count batch }
+{
+    let mut out = Vec::new();
+    nullable(&mut out, b",\"saved\":true,\"error\":", error);
+    boolean(&mut out, b",\"truncated\":", truncated);
+    tokens(&mut out, count);
+    if let Some(turn) = batch { number(&mut out, b",\"batchTurn\":", turn); }
+    out
+}
+
+#[total]
+pub fn tool_result(id: &str, name: &str, text: &str, failed: bool) -> Vec<u8>
+    ensures fields { result ≡ specs.toolResult id.now name.now text.now failed }
+{
+    let mut out = Vec::new();
+    field(&mut out, b",\"id\":", id);
+    field(&mut out, b",\"name\":", name);
+    field(&mut out, b",\"text\":", text);
+    boolean(&mut out, b",\"isError\":", failed);
+    out
+}
+
+#[total]
+pub fn admitted(id: u64, queued: bool) -> Vec<u8>
+    ensures reply { result ≡ specs.admitted id queued }
+{
+    let mut out = Vec::new();
+    if queued { out.extend_from_slice(b"{\"type\":\"queued\""); }
+    else { out.extend_from_slice(b"{\"type\":\"accepted\""); }
+    number(&mut out, b",\"turn\":", id);
+    boolean(&mut out, b",\"queued\":", queued);
+    out.extend_from_slice(b"}\n");
+    out
+}
+
+/// The cap is applied to the escaped object before the framing LF. Check
+/// the configured secret against the unescaped body before calling.
+#[total]
+pub fn info(command: &str, body: &str) -> Option<Vec<u8>>
+    ensures bounded { result ≡ specs.info command.now body.now }
+{
+    let mut out = Vec::new();
+    field(&mut out, b"{\"type\":\"info\",\"command\":", command);
+    field(&mut out, b",\"body\":", body);
+    out.push(125);
+    if out.len() > 4 * 1024 * 1024 { return None; }
+    out.push(10);
+    Some(out)
+}

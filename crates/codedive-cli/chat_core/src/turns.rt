@@ -1,0 +1,565 @@
+//! Commands and durable turn transitions. Inspect effects in order, then
+//! resample after each call that can change an owner or start a new turn.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptPlan {
+    SessionClosing, ContainsCredential, CurrentWarning, ContentAccepted,
+    NoTicketSpace, NoTurnNumber, StartPrompt, QueuePrompt,
+}
+
+#[derive(Clone, Copy)]
+pub struct PromptState {
+    pub closing: bool,
+    pub warning: bool,
+    pub parked: bool,
+    pub idle: bool,
+    pub queued: usize,
+    pub detached: bool,
+    pub next: u64,
+}
+
+/// Replacement text, shell commands and compact instructions use the
+/// same validation as admission, without allocating a waiting ticket.
+#[total]
+pub fn prompt(state: PromptState, text: &str, key: &str, admit: bool) -> PromptPlan
+    ensures validation { specs.turnPrompt state text.now key.now admit result }
+    ensures closed { state.closing ≡ true → result ≡ types.SessionClosing }
+    ensures ready { result ≡ types.StartPrompt → (state.idle ≡ true) × (state.queued ≡ 0) × (state.next < 18446744073709551615) }
+{
+    if state.closing { return PromptPlan::SessionClosing; }
+    if !key.is_empty() && text.contains(key) { return PromptPlan::ContainsCredential; }
+    if !state.parked & state.warning { return PromptPlan::CurrentWarning; }
+    if !admit { return PromptPlan::ContentAccepted; }
+    let capacity = if state.detached { 31 } else { 32 };
+    if state.queued >= capacity { PromptPlan::NoTicketSpace }
+    else if state.next == u64::MAX { PromptPlan::NoTurnNumber }
+    else if state.idle & (state.queued == 0) { PromptPlan::StartPrompt }
+    else { PromptPlan::QueuePrompt }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopMode { CancelTurn, AbortTurn, SendWaiting }
+
+#[derive(Clone, Copy)]
+pub struct StopState {
+    pub current: u64,
+    pub grouped: bool,
+    pub waiting: bool,
+    pub shell: bool,
+    pub exited: bool,
+    pub feed: bool,
+    pub summary: bool,
+    pub batch: bool,
+    pub cell: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopEffect {
+    NoSuchTurn, ForgetWaiting, ShellExited, SignalShell, CancelSummary,
+    CancelProvider, CancelBatch, InterruptCell,
+}
+
+/// Resolve the identity used for both the effect and acknowledgement.
+/// Only a targeted cancellation can forget a waiting ticket.
+#[total]
+pub fn stop(mode: StopMode, target: Option<u64>, state: StopState) -> (u64, StopEffect)
+    ensures identity { (id : ℕ) → target ≡ Some id → result.0 ≡ id }
+    ensures fallback { target ≡ None → result.0 ≡ state.current }
+    ensures owner { result.1 ≡ specs.turnStop mode result.0 state }
+    ensures removed { result.1 ≡ types.ForgetWaiting → (mode ≡ types.CancelTurn) × (state.waiting ≡ true) }
+{
+    let id = match target { Some(turn) => turn, None => state.current };
+    let effect = if matches!(mode, StopMode::CancelTurn) & state.waiting {
+        StopEffect::ForgetWaiting
+    } else if (id != state.current) & !state.grouped {
+        StopEffect::NoSuchTurn
+    } else if state.shell {
+        if state.exited { StopEffect::ShellExited } else { StopEffect::SignalShell }
+    } else if state.feed {
+        if state.summary { StopEffect::CancelSummary } else { StopEffect::CancelProvider }
+    } else if state.batch {
+        StopEffect::CancelBatch
+    } else if state.cell {
+        StopEffect::InterruptCell
+    } else {
+        StopEffect::NoSuchTurn
+    };
+    (id, effect)
+}
+
+/// Only apply after a successful active interruption. The optional send
+/// cutoff is set before writing layout, even if that write will fail.
+/// A missing layout means leave the parked bit and warning untouched.
+#[total]
+pub fn stopped(mode: StopMode, next: u64, parked: bool, queued: usize, idle: bool) -> (Option<u64>, Option<bool>, bool)
+    ensures cutoff { mode ≡ types.SendWaiting → result.0 ≡ Some next }
+    ensures preserve { mode ≢ types.SendWaiting → result.0 ≡ None }
+    ensures layout { (result.1 ≡ Some true) ↔ ((mode ≡ types.AbortTurn) × (0 < queued) × (parked ≡ false)) }
+    ensures resume { (result.1 ≡ Some false) ↔ ((parked ≡ true) × ((mode ≡ types.SendWaiting) ⊎ ((mode ≡ types.AbortTurn) × (queued ≡ 0)))) }
+    ensures clear { (result.2 ≡ true) ↔ ((result.1 ≡ Some false) × (idle ≡ true)) }
+{
+    match mode {
+        StopMode::CancelTurn => (None, None, false),
+        StopMode::AbortTurn => {
+            let pause = queued != 0;
+            if pause == parked { (None, None, false) }
+            else { (None, Some(pause), !pause & idle) }
+        }
+        StopMode::SendWaiting => {
+            if parked { (Some(next), Some(false), idle) }
+            else { (Some(next), None, false) }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revision { DeleteTicket, Earlier, Later, SetSteering, SetFollowUp }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditPlan {
+    RejectEdit, ForgetTicket, ForgetAndUnpark, ReviseHere,
+    ReviseAt(usize), SwapWith(usize),
+}
+
+/// Input index comes from the guarded expected-text and turn lookup.
+/// ReviseAt uses a post-removal index and spends one serial only after
+/// the revised ticket is durable. SwapWith is its own layout rollback.
+#[total]
+pub fn edit(action: Revision, at: usize, steering: usize, queued: usize, parked: bool) -> EditPlan
+    ensures revision { result ≡ specs.turnEdit action at steering queued parked }
+    ensures stale { queued ≤ at → result ≡ types.RejectEdit }
+    ensures bounded { (i : ℕ) → result ≡ types.SwapWith i → i < queued }
+    ensures insert { (i : ℕ) → result ≡ types.ReviseAt i → i < queued }
+{
+    if (at >= queued) | (steering > queued) { return EditPlan::RejectEdit; }
+    match action {
+        Revision::DeleteTicket => {
+            if parked & (queued == 1) { EditPlan::ForgetAndUnpark }
+            else { EditPlan::ForgetTicket }
+        }
+        Revision::Earlier => {
+            if (at == 0) | (at == steering) { EditPlan::RejectEdit }
+            else { EditPlan::SwapWith(at - 1) }
+        }
+        Revision::Later => {
+            let other = at + 1;
+            if (other == queued) | (other == steering) { EditPlan::RejectEdit }
+            else { EditPlan::SwapWith(other) }
+        }
+        Revision::SetSteering => {
+            if at < steering { EditPlan::ReviseHere }
+            else { EditPlan::ReviseAt(steering) }
+        }
+        Revision::SetFollowUp => {
+            if at < steering { EditPlan::ReviseAt(queued - 1) }
+            else { EditPlan::ReviseHere }
+        }
+    }
+}
+
+/// Resolve the immutable history prefix and display source before
+/// preflighting the provider body. A singleton notice keeps its raw content.
+#[total]
+pub fn begin_group(count: usize) -> (usize, bool, bool)
+    ensures prior { count ≡ 0 → result.0 ≡ 0 }
+    ensures prefix { 0 < count → result.0 + 1 ≡ count }
+    ensures promote { (result.1 ≡ true) ↔ (0 < count) }
+    ensures joined { (result.2 ≡ true) ↔ (1 < count) }
+{
+    if count == 0 { (0, false, false) }
+    else { (count - 1, true, count > 1) }
+}
+
+/// Proposed current and next identities and number of requests left for
+/// the job. Install the identities only once its first feed starts.
+#[total]
+pub fn summary_start(manual: bool, current: u64, next: u64, rounds: usize, limit: usize) -> Option<(u64, u64, usize)>
+    ensures exhausted { (result ≡ None) ↔ ((manual ≡ true) × (next ≡ 18446744073709551615)) }
+    ensures automatic { manual ≡ false → result ≡ Some (current, next, limit - rounds) }
+    ensures manual { manual ≡ true → next < 18446744073709551615 → result ≡ Some (next, next + 1, limit - rounds) }
+{
+    let remaining = if rounds < limit { limit - rounds } else { 0 };
+    if !manual { Some((current, next, remaining)) }
+    else if next == u64::MAX { None }
+    else { Some((next, next + 1, remaining)) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SummaryStep {
+    CompleteManual, ReportManualError, SaveSummaryError, ProviderExhausted, ResumeProvider,
+}
+
+/// Flush the checkpoint before consuming it. A failed automatic job
+/// supplies its own error even when the last request was just spent.
+#[total]
+pub fn summary_saved(manual: bool, success: bool, rounds: usize, limit: usize) -> SummaryStep
+    ensures manual { manual ≡ true → success ≡ true → result ≡ types.CompleteManual }
+    ensures failed { manual ≡ true → success ≡ false → result ≡ types.ReportManualError }
+    ensures error { manual ≡ false → success ≡ false → result ≡ types.SaveSummaryError }
+    ensures spent { manual ≡ false → success ≡ true → limit ≤ rounds → result ≡ types.ProviderExhausted }
+    ensures resume { manual ≡ false → success ≡ true → rounds < limit → result ≡ types.ResumeProvider }
+{
+    if manual {
+        if success { SummaryStep::CompleteManual } else { SummaryStep::ReportManualError }
+    } else if !success { SummaryStep::SaveSummaryError }
+    else if rounds >= limit { SummaryStep::ProviderExhausted }
+    else { SummaryStep::ResumeProvider }
+}
+
+/// Summary calls share the large foreground buffer, even in a daemon.
+/// Only an ordinary continuation suppresses first-answer checks.
+#[total]
+pub fn feed_options(summary: bool, foreground: bool, first: bool) -> (usize, bool)
+    ensures buffered { ((summary ≡ true) ⊎ (foreground ≡ true)) → result.0 ≡ 16384 }
+    ensures streamed { summary ≡ false → foreground ≡ false → result.0 ≡ 1 }
+    ensures answer { (result.1 ≡ true) ↔ ((summary ≡ true) ⊎ (first ≡ true)) }
+{
+    let capacity = if summary | foreground { 16384 } else { 1 };
+    (capacity, summary | first)
+}
+
+#[derive(Clone, Copy)]
+pub struct ToolBatch {
+    pub waiting: bool,
+    pub pending: usize,
+    pub outcome: bool,
+    pub flush: bool,
+    pub recovery: bool,
+    pub cancelled: bool,
+    pub parked: bool,
+    pub steering: bool,
+    pub rounds: usize,
+    pub limit: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolAction {
+    WaitForTool, StartTool, FlushResult, AppendResult, SaveCancelled,
+    StartSteering, ToolExhausted, ContinueAnswer,
+}
+
+/// Inspect again after StartTool since execution may complete immediately.
+/// The first flag asks for a restore report before retiring an empty batch.
+/// Keep both call and outcome until FlushResult or AppendResult succeeds.
+#[total]
+pub fn tool(batch: ToolBatch) -> (bool, ToolAction)
+    ensures recovery { (result.0 ≡ true) ↔ ((batch.waiting ≡ false) × (batch.pending ≡ 0) × (batch.recovery ≡ true)) }
+    ensures action { result.1 ≡ specs.turnTool batch }
+    ensures retry { batch.waiting ≡ false → 0 < batch.pending → batch.outcome ≡ true → batch.flush ≡ true → result.1 ≡ types.FlushResult }
+    ensures once { batch.outcome ≡ true → result.1 ≢ types.StartTool }
+{
+    if batch.waiting { return (false, ToolAction::WaitForTool); }
+    if batch.pending != 0 {
+        let work = if !batch.outcome { ToolAction::StartTool }
+            else if batch.flush { ToolAction::FlushResult }
+            else { ToolAction::AppendResult };
+        return (false, work);
+    }
+    let next = if batch.cancelled { ToolAction::SaveCancelled }
+        else if !batch.parked & batch.steering { ToolAction::StartSteering }
+        else if batch.rounds >= batch.limit { ToolAction::ToolExhausted }
+        else { ToolAction::ContinueAnswer };
+    (batch.recovery, next)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellRoute { CaptureDetached, PassToBatch, EmitCell }
+
+/// A detached collector keeps all events for its own identifier, even
+/// while a later foreground batch owns the same worker.
+#[total]
+pub fn cell_route(detached: bool, same_id: bool, batch: bool) -> CellRoute
+    ensures detached { detached ≡ true → same_id ≡ true → result ≡ types.CaptureDetached }
+    ensures foreground { ((detached ≡ false) ⊎ (same_id ≡ false)) → batch ≡ true → result ≡ types.PassToBatch }
+    ensures direct { ((detached ≡ false) ⊎ (same_id ≡ false)) → batch ≡ false → result ≡ types.EmitCell }
+{
+    if detached & same_id { CellRoute::CaptureDetached }
+    else if batch { CellRoute::PassToBatch }
+    else { CellRoute::EmitCell }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundStep { HoldNotice, RejectNotice, SaveNotice, AllowDetach, DenyDetach }
+
+/// Inspect after collecting cell frames. The caller writes at most one
+/// waiting ticket, then rechecks availability with the updated length.
+#[total]
+pub fn background(detached: bool, ready: bool, due: bool, queued: usize, next: u64) -> BackgroundStep
+    ensures room { detached ≡ false → queued < 32 → result ≡ types.AllowDetach }
+    ensures full { detached ≡ false → 32 ≤ queued → result ≡ types.DenyDetach }
+    ensures held { detached ≡ true → ((ready ≡ false) ⊎ (due ≡ false)) → result ≡ types.HoldNotice }
+    ensures save { detached ≡ true → ready ≡ true → due ≡ true → queued < 32 → next < 18446744073709551615 → result ≡ types.SaveNotice }
+    ensures refuse { detached ≡ true → ready ≡ true → due ≡ true → ((32 ≤ queued) ⊎ (next ≡ 18446744073709551615)) → result ≡ types.RejectNotice }
+{
+    if !detached {
+        if queued < 32 { BackgroundStep::AllowDetach } else { BackgroundStep::DenyDetach }
+    } else if !ready | !due { BackgroundStep::HoldNotice }
+    else if (queued >= 32) | (next == u64::MAX) { BackgroundStep::RejectNotice }
+    else { BackgroundStep::SaveNotice }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryStep { SkipNotice, TickChild, ReconcileJobs, CollectJobs }
+
+/// The job channel must reconcile even while delivery is blocked. Sample
+/// again after any child promotion, which may have started a new turn.
+#[total]
+pub fn delivery(child: bool, due: bool, idle: bool, parked: bool, closing: bool, queued: usize, detached: bool) -> DeliveryStep
+    ensures delay { due ≡ false → result ≡ types.SkipNotice }
+    ensures child { due ≡ true → child ≡ true → ((result ≡ types.TickChild) ↔ ((idle ≡ true) × (parked ≡ false) × (closing ≡ false) × (queued ≡ 0) × (detached ≡ false))) }
+    ensures busy { due ≡ true → child ≡ true → ((idle ≡ false) ⊎ (parked ≡ true) ⊎ (closing ≡ true) ⊎ (0 < queued) ⊎ (detached ≡ true)) → result ≡ types.SkipNotice }
+    ensures jobs { due ≡ true → child ≡ false → idle ≡ true → parked ≡ false → closing ≡ false → queued ≡ 0 → detached ≡ false → result ≡ types.CollectJobs }
+    ensures blocked { due ≡ true → child ≡ false → ((idle ≡ false) ⊎ (parked ≡ true) ⊎ (closing ≡ true) ⊎ (0 < queued) ⊎ (detached ≡ true)) → result ≡ types.ReconcileJobs }
+{
+    if !due { return DeliveryStep::SkipNotice; }
+    let ready = idle & !parked & !closing & (queued == 0) & !detached;
+    if child {
+        if ready { DeliveryStep::TickChild } else { DeliveryStep::SkipNotice }
+    } else if ready { DeliveryStep::CollectJobs }
+    else { DeliveryStep::ReconcileJobs }
+}
+
+/// After a successful child tick or job reconciliation, clear only that
+/// channel's warning. A successful job requires an outstanding retry.
+/// The remaining outputs request a timed job retry and a fresh warning.
+#[total]
+pub fn delivery_result(child: bool, success: bool, retry: bool, own_warning: bool, duplicate: bool) -> (bool, bool, bool)
+    ensures clear { (result.0 ≡ true) ↔ ((success ≡ true) × (own_warning ≡ true) × ((child ≡ true) ⊎ (retry ≡ true))) }
+    ensures retry { (result.1 ≡ true) ↔ ((success ≡ false) × (child ≡ false)) }
+    ensures warning { (result.2 ≡ true) ↔ ((success ≡ false) × (duplicate ≡ false)) }
+{
+    (success & own_warning & (child | retry), !success & !child, !success & !duplicate)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Promotion {
+    CommitGroup, RestoreAndRetry, RestoreAndPark,
+}
+
+/// Feed back the result of begin, using None for errors without an errno.
+/// Both failure variants retain the send cutoff and restore the entire
+/// drained prefix. Only CommitGroup clears the send cutoff.
+#[total]
+pub fn promotion(success: bool, error: Option<i32>) -> Promotion
+    ensures settled { (result ≡ types.CommitGroup) ↔ (success ≡ true) }
+    ensures retry { (result ≡ types.RestoreAndRetry) ↔ ((success ≡ false) × ((error ≡ Some (pos 28)) ⊎ (error ≡ Some (pos 30)) ⊎ (error ≡ Some (pos 122)))) }
+    ensures park { success ≡ false → (error ≢ Some (pos 28)) → (error ≢ Some (pos 30)) → (error ≢ Some (pos 122)) → result ≡ types.RestoreAndPark }
+{
+    if success { return Promotion::CommitGroup; }
+    match error {
+        Some(28 | 30 | 122) => Promotion::RestoreAndRetry,
+        _ => Promotion::RestoreAndPark,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistStep { NoAnswer, FlushAnswer, RecordError, RecordAnswer, RecordNative }
+
+/// A pending flush always has priority. A provider error discards both
+/// the raw native row and every tool call, including a partial batch.
+#[total]
+pub fn persist(flush: bool, saving: bool, error: bool, native: bool) -> PersistStep
+    ensures retry { flush ≡ true → result ≡ types.FlushAnswer }
+    ensures idle { flush ≡ false → saving ≡ false → result ≡ types.NoAnswer }
+    ensures failed { flush ≡ false → saving ≡ true → error ≡ true → result ≡ types.RecordError }
+    ensures ordinary { flush ≡ false → saving ≡ true → error ≡ false → native ≡ false → result ≡ types.RecordAnswer }
+    ensures original { flush ≡ false → saving ≡ true → error ≡ false → native ≡ true → result ≡ types.RecordNative }
+{
+    if flush { PersistStep::FlushAnswer }
+    else if !saving { PersistStep::NoAnswer }
+    else if error { PersistStep::RecordError }
+    else if native { PersistStep::RecordNative }
+    else { PersistStep::RecordAnswer }
+}
+
+/// Once persisted, a successful batch may still need an exhaustion
+/// diagnostic. Arming recursive calls is independent of that diagnostic.
+/// A missing batch instead commits the supplied truncation bit.
+#[total]
+pub fn persisted(error: bool, calls: usize, recursive: bool, rounds: usize, limit: usize, truncated: bool) -> (bool, bool, Option<bool>)
+    ensures budget { (result.0 ≡ true) ↔ ((error ≡ false) × (0 < calls) × (limit ≤ rounds)) }
+    ensures arm { (result.1 ≡ true) ↔ ((error ≡ false) × (0 < calls) × (recursive ≡ true)) }
+    ensures terminal { ((error ≡ true) ⊎ (calls ≡ 0)) → result.2 ≡ Some truncated }
+    ensures batch { error ≡ false → 0 < calls → result.2 ≡ None }
+{
+    if error | (calls == 0) { (false, false, Some(truncated)) }
+    else { (rounds >= limit, recursive, None) }
+}
+
+#[derive(Clone, Copy)]
+pub struct Ticket<'a> {
+    pub turn: u64,
+    pub text: &'a str,
+}
+
+/// Display joins the selected lane. The provider still receives each
+/// ticket separately. The leading id owns the turn and is omitted from
+/// the list of additional completions, even when the text repeats.
+#[total]
+pub fn group_display(tickets: &[Ticket<'_>]) -> (String, Vec<u64>)
+    ensures displayed { result.0 ≡ specs.turnDisplay true tickets.now }
+    ensures completions { result.1 ≡ specs.turnFollowers true tickets.now }
+{
+    let mut text = String::new();
+    let mut followers = Vec::new();
+    let mut first = true;
+    for &ticket in tickets {
+        if !first {
+            text.push_str("\n");
+            followers.push(ticket.turn);
+        }
+        text.push_str(ticket.text);
+        first = false;
+    }
+    (text, followers)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedFrame { PendingFrame, ThinkingFrame, TextFrame, EndingFrame }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsumeStep {
+    SkipFrame, AppendThinking, AppendDelta, AppendAndDraft, NextSummary,
+    TryOverflowSummary, SaveReply,
+}
+
+/// The overflow attempt latches even when no compaction is possible.
+/// If it declines, continue with SaveReply on this same final frame.
+#[total]
+pub fn consume(frame: FeedFrame, summary: bool, empty: bool, warning: bool, overflow: bool,
+               text: &str, thinking: &str, recovered: bool) -> ConsumeStep
+    ensures stream { result ≡ specs.turnFrame frame summary empty warning overflow text.now thinking.now recovered }
+    ensures summary { summary ≡ true → frame ≡ types.EndingFrame → result ≡ types.NextSummary }
+    ensures hidden { summary ≡ true → frame ≢ types.EndingFrame → result ≡ types.SkipFrame }
+    ensures latch { recovered ≡ true → result ≢ types.TryOverflowSummary }
+    ensures visible { result ≡ types.AppendAndDraft → (warning ≡ false) × (empty ≡ false) }
+{
+    if summary {
+        return match frame {
+            FeedFrame::EndingFrame => ConsumeStep::NextSummary,
+            _ => ConsumeStep::SkipFrame,
+        };
+    }
+    match frame {
+        FeedFrame::PendingFrame => ConsumeStep::SkipFrame,
+        FeedFrame::ThinkingFrame => ConsumeStep::AppendThinking,
+        FeedFrame::TextFrame => {
+            if empty { ConsumeStep::SkipFrame }
+            else if warning { ConsumeStep::AppendDelta }
+            else { ConsumeStep::AppendAndDraft }
+        }
+        FeedFrame::EndingFrame => {
+            if overflow & text.is_empty() & thinking.is_empty() & !recovered {
+                ConsumeStep::TryOverflowSummary
+            } else { ConsumeStep::SaveReply }
+        }
+    }
+}
+
+/// Apply to thinking first and then answer text. The marker belongs
+/// only to the outgoing event. The journal keeps the unmarked answer.
+#[total]
+pub fn correction(error: bool, streamed: &str, answer: &str) -> Option<String>
+    ensures failed { error ≡ true → result ≡ None }
+    ensures same { streamed.now ≡ answer.now → result ≡ None }
+    ensures replacement { error ≡ false → streamed.now ≢ answer.now → result ≡ Some (specs.turnMarker ++ answer.now) }
+{
+    if error || streamed.cmp(answer).is_eq() { return None; }
+    let mut piece = String::from("\n\n[replaced by the provider]\n");
+    piece.push_str(answer);
+    Some(piece)
+}
+
+/// A provider's first tool block starts at column zero. Local tool
+/// results and file previews always begin with their own line break.
+#[total]
+pub fn tool_text(provider: bool, previous: &str, piece: &str) -> String
+    ensures absent { provider ≡ true → length piece.now ≡ 0 → result ≡ [] }
+    ensures first { provider ≡ true → length previous.now ≡ 0 → result ≡ piece.now }
+    ensures later { provider ≡ true → 0 < length previous.now → 0 < length piece.now → result ≡ [ 10 ] ++ piece.now }
+    ensures local { provider ≡ false → result ≡ [ 10 ] ++ piece.now }
+{
+    let mut suffix = String::new();
+    if provider & piece.is_empty() { return suffix; }
+    if !provider | !previous.is_empty() { suffix.push_str("\n"); }
+    suffix.push_str(piece);
+    suffix
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollStep {
+    AfterInput, SaveSide, SaveCheckpoint, PollShell, AdvanceQueue,
+    StepBatch, PersistReply, CheckChildren, CheckJobs, EndPoll,
+}
+
+#[derive(Clone, Copy)]
+pub struct PollState {
+    pub delayed: bool,
+    pub writing: bool,
+    pub dirty: bool,
+    pub idle: bool,
+    pub checkpoint: bool,
+    pub shell: bool,
+    pub parked: bool,
+    pub queued: usize,
+    pub retry: bool,
+    pub batch: bool,
+    pub saving: bool,
+    pub job_due: bool,
+}
+
+/// Start with AfterInput after collecting frames and consuming the feed.
+/// On success pass the completed step and a fresh snapshot. Side writes,
+/// checkpoints and batches each run once per poll. PersistReply alone
+/// can repeat, since finishing an answer may start another turn. A new
+/// batch must wait for the next poll. Child usage runs even on EndPoll.
+#[total]
+pub fn poll_after(completed: PollStep, s: PollState) -> PollStep
+    ensures order { result ≡ specs.turnPoll completed s }
+    ensures delay { completed ≡ types.AfterInput → s.delayed ≡ true → result ≡ types.EndPoll }
+    ensures terminal { completed ≡ types.PollShell → result ≡ types.EndPoll }
+    ensures armed { completed ≡ types.PersistReply → s.batch ≡ true → result ≡ types.EndPoll }
+    ensures once { completed ≡ types.StepBatch → result ≢ types.StepBatch }
+{
+    match completed {
+        PollStep::EndPoll | PollStep::PollShell | PollStep::CheckJobs => return PollStep::EndPoll,
+        PollStep::CheckChildren => {
+            return if s.job_due { PollStep::CheckJobs } else { PollStep::EndPoll };
+        }
+        PollStep::AfterInput => {
+            if s.delayed { return PollStep::EndPoll; }
+            if s.writing | (s.dirty & s.idle) { return PollStep::SaveSide; }
+        }
+        PollStep::PersistReply => {
+            if s.batch { return PollStep::EndPoll; }
+        }
+        _ => {}
+    }
+    if matches!(completed, PollStep::AfterInput | PollStep::SaveSide) & s.checkpoint {
+        return PollStep::SaveCheckpoint;
+    }
+    if matches!(completed, PollStep::AfterInput | PollStep::SaveSide | PollStep::SaveCheckpoint) {
+        if s.shell { return PollStep::PollShell; }
+        if s.idle & (s.retry | (!s.parked & (s.queued != 0))) { return PollStep::AdvanceQueue; }
+    }
+    if !matches!(completed, PollStep::StepBatch | PollStep::PersistReply) & s.batch {
+        return PollStep::StepBatch;
+    }
+    if s.saving { PollStep::PersistReply } else { PollStep::CheckChildren }
+}
+
+/// A failed durable operation retains its pending value and schedules
+/// a retry. Shell success leaves the warning intact. A successful side,
+/// checkpoint, batch or answer write clears both warning and deadline.
+#[total]
+pub fn write_result(step: PollStep, success: bool) -> (bool, bool)
+    ensures retry { (result.0 ≡ true) ↔ ((success ≡ false) × ((step ≡ types.SaveSide) ⊎ (step ≡ types.SaveCheckpoint) ⊎ (step ≡ types.PollShell) ⊎ (step ≡ types.StepBatch) ⊎ (step ≡ types.PersistReply))) }
+    ensures reset { (result.1 ≡ true) ↔ ((success ≡ true) × ((step ≡ types.SaveSide) ⊎ (step ≡ types.SaveCheckpoint) ⊎ (step ≡ types.StepBatch) ⊎ (step ≡ types.PersistReply))) }
+{
+    match step {
+        PollStep::SaveSide | PollStep::SaveCheckpoint | PollStep::StepBatch |
+        PollStep::PersistReply => (!success, success),
+        PollStep::PollShell => (!success, false),
+        _ => (false, false),
+    }
+}

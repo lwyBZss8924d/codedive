@@ -1,0 +1,349 @@
+//! Decisions before invoking a session service. The caller decodes the JSON
+//! object and checks duplicate keys first. An accepted action still needs its
+//! effect to succeed before it can be acknowledged.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening { LoadCheckpoint, RestoreLast, StartFresh }
+
+/// A recovered checkpoint takes precedence over the model of the last answer.
+#[total]
+pub fn opening(recovering: bool, checkpoint: bool, persistent: bool, answers: u64) -> Opening
+    ensures checkpoint { (result ≡ types.LoadCheckpoint) ↔ ((recovering ≡ true) × (checkpoint ≡ true)) }
+    ensures previous { (result ≡ types.RestoreLast) ↔ (((recovering ≡ false) ⊎ (checkpoint ≡ false)) × (persistent ≡ true) × (0 < answers)) }
+    ensures fresh { (result ≡ types.StartFresh) ↔ (((recovering ≡ false) ⊎ (checkpoint ≡ false)) × ((persistent ≡ false) ⊎ (answers ≡ 0))) }
+{
+    if recovering & checkpoint { Opening::LoadCheckpoint }
+    else if persistent & (answers > 0) { Opening::RestoreLast }
+    else { Opening::StartFresh }
+}
+
+/// No child origin can be resumed under a policy that disables children.
+/// Some(false) leaves the tools list untouched. A present depth of zero is
+/// still a configured tree, with admission limits enforced by the pool.
+#[total]
+pub fn manage(depth: Option<u32>, origin: &str) -> Option<bool>
+    ensures enabled { (n : ℕ) → depth ≡ Some n → result ≡ Some true }
+    ensures disabled { depth ≡ None → origin.now ≡ [] → result ≡ Some false }
+    ensures refused { depth ≡ None → (origin.now ≢ []) → result ≡ None }
+{
+    if depth.is_some() { Some(true) }
+    else if origin.is_empty() { Some(false) }
+    else { None }
+}
+
+/// Input is the serialized tools array after removing its closing bracket.
+#[total]
+pub fn append_child(prefix: &str, tool: &str) -> String
+    ensures single { prefix.now ≡ [ 91 ] → result ≡ [ 91 ] ++ tool.now ++ [ 93 ] }
+    ensures extended { (prefix.now ≢ [ 91 ]) → result ≡ prefix.now ++ [ 44 ] ++ tool.now ++ [ 93 ] }
+{
+    let mut list = String::new();
+    list.push_str(prefix);
+    if prefix != "[" { list.push_str(","); }
+    list.push_str(tool);
+    list.push_str("]");
+    list
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    ParseCommand, SideControl, SideClosing, SessionBusy, CellDenied, RunCell,
+}
+
+/// Cell requests can query an existing cell. The busy observation excludes
+/// that cell, but includes a side write and every other foreground owner.
+#[total]
+pub fn dispatch(kind: &str, closing: bool, busy: bool, enabled: bool) -> Dispatch
+    ensures route { result ≡ specs.dispatch kind.now closing busy enabled }
+{
+    if (kind == "btw") | (kind == "btw_cancel") | (kind == "btw_close") {
+        if closing { Dispatch::SideClosing } else { Dispatch::SideControl }
+    } else if kind == "cell" {
+        if closing | busy { Dispatch::SessionBusy }
+        else if !enabled { Dispatch::CellDenied }
+        else { Dispatch::RunCell }
+    } else { Dispatch::ParseCommand }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    NewPrompt(bool, bool), CompactNow, RunShell, RetryRow(bool), SwitchModel(bool),
+    ResumeQueue, ShutDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    DeclinePrompt, RequireIdle, SubmitPrompt, StartCompact, StartShell,
+    NoInterruptedRow, ResumeFirst, SubmitRetry, UnknownModel, ReportModel,
+    ClearWarning, ResumeOnly, PendingWork, StartClosing,
+}
+
+/// Inputs are the validated command payload and a single view of chat
+/// activity. The argument pairs are (require_busy, queue_if_busy), exact
+/// interrupted id match and exact model match, respectively.
+#[total]
+pub fn permission(command: Command, idle: bool, parked: bool, queued: usize,
+                  background: bool, sides_idle: bool) -> Permission
+    ensures decision { result ≡ specs.permission command idle parked queued background sides_idle }
+{
+    let free = idle & (queued == 0);
+    match command {
+        Command::NewPrompt(require_busy, queue) => {
+            if require_busy & (idle | parked) { Permission::DeclinePrompt }
+            else if !queue & !free { Permission::RequireIdle }
+            else { Permission::SubmitPrompt }
+        }
+        Command::CompactNow => {
+            if free { Permission::StartCompact } else { Permission::RequireIdle }
+        }
+        Command::RunShell => {
+            if free { Permission::StartShell } else { Permission::RequireIdle }
+        }
+        Command::RetryRow(found) => {
+            if !found { Permission::NoInterruptedRow }
+            else if parked { Permission::ResumeFirst }
+            else { Permission::SubmitRetry }
+        }
+        Command::SwitchModel(same) => {
+            if same { Permission::ReportModel } else { Permission::UnknownModel }
+        }
+        Command::ResumeQueue => {
+            if parked { Permission::ClearWarning } else { Permission::ResumeOnly }
+        }
+        Command::ShutDown => {
+            if free & !background & sides_idle { Permission::StartClosing }
+            else { Permission::PendingWork }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellStep { NoShell, AwaitExit, FlushRow, SaveRow }
+
+/// A pending row survives a failed sync. Replaying that row must never
+/// start the command a second time.
+#[total]
+pub fn shell_progress(active: bool, finished: bool, ready: bool, flush: bool) -> ShellStep
+    ensures absent { active ≡ false → result ≡ types.NoShell }
+    ensures pending { active ≡ true → finished ≡ false → ready ≡ false → result ≡ types.AwaitExit }
+    ensures retry { active ≡ true → ((finished ≡ true) ⊎ (ready ≡ true)) → flush ≡ true → result ≡ types.FlushRow }
+    ensures commit { active ≡ true → ((finished ≡ true) ⊎ (ready ≡ true)) → flush ≡ false → result ≡ types.SaveRow }
+{
+    if !active { ShellStep::NoShell }
+    else if !finished & !ready { ShellStep::AwaitExit }
+    else if flush { ShellStep::FlushRow }
+    else { ShellStep::SaveRow }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Information {
+    SessionDetails, ContextOnly, IncludeChildren, SystemText, CopyAnswer,
+    RenameSession, RefuseRename, InvalidInfo, PlanPreference,
+}
+
+#[total]
+pub fn information(name: &str, arg: &str, idle: bool, closing: bool, children: bool) -> Information
+    ensures route { result ≡ specs.information name.now arg.now idle closing children }
+{
+    if name == "preference" { Information::PlanPreference }
+    else if (name == "session") & arg.is_empty() { Information::SessionDetails }
+    else if (name == "context") & (arg.is_empty() | (arg == "all")) {
+        if children & (arg == "all") { Information::IncludeChildren }
+        else { Information::ContextOnly }
+    } else if (name == "system-prompt") & arg.is_empty() { Information::SystemText }
+    else if (name == "copy") & arg.is_empty() { Information::CopyAnswer }
+    else if name == "name" {
+        if idle & !closing { Information::RenameSession } else { Information::RefuseRename }
+    } else { Information::InvalidInfo }
+}
+
+/// Used before saving a new name, and again before encoding the response.
+#[total]
+pub fn disclosable(body: &str, key: &str) -> bool
+    ensures empty { key.now ≡ [] → result ≡ true }
+    ensures content { (key.now ≢ []) → specs.excludes body.now key.now result }
+{
+    key.is_empty() || !body.contains(key)
+}
+
+#[total]
+pub fn session(id: &str, name: Option<&str>, file: Option<&str>,
+               prompts: u64, answers: u64, results: u64) -> String
+    ensures contents { result ≡ specs.session id.now name file prompts answers results }
+{
+    let mut out = String::new();
+    out.push_str("ID  ");
+    out.push_str(id);
+    out.push_str("\nName  ");
+    out.push_str(match name { Some(value) => value, None => "untitled" });
+    out.push_str("\nFile  ");
+    out.push_str(match file { Some(value) => value, None => "in memory" });
+    out.push_str("\nUser messages  ");
+    out.push_str(prompts.to_string().as_str());
+    out.push_str("\nAssistant messages  ");
+    out.push_str(answers.to_string().as_str());
+    out.push_str("\nTool results  ");
+    out.push_str(results.to_string().as_str());
+    out
+}
+
+#[derive(Clone, Copy)]
+pub struct Context<'a> {
+    pub id: &'a str,
+    pub model: &'a str,
+    pub latest: Option<u64>,
+    pub answers: u64,
+    pub unknown: u64,
+    pub total: u64,
+    pub sides: &'a str,
+    pub side_tokens: u64,
+    pub summary_tokens: u64,
+    pub children: &'a str,
+}
+
+/// An empty session has no known total. For partially reported sessions
+/// preserve the known subtotal and say how many measurements are missing.
+#[total]
+pub fn context(c: Context<'_>) -> String
+    ensures report { result ≡ specs.context c }
+{
+    let mut out = String::new();
+    out.push_str("Current session  ");
+    out.push_str(c.id);
+    out.push_str("\nModel  ");
+    out.push_str(c.model);
+    out.push_str("\nLast response  ");
+    match c.latest {
+        Some(n) => out.push_str(n.to_string().as_str()),
+        None => out.push_str("unknown"),
+    }
+    out.push_str(" tokens\nTotal tokens  ");
+    if c.answers == c.unknown { out.push_str("unknown"); }
+    else {
+        out.push_str(c.total.to_string().as_str());
+        if c.unknown != 0 {
+            out.push_str(" reported, ");
+            out.push_str(c.unknown.to_string().as_str());
+            out.push_str(" missing");
+        }
+    }
+    out.push_str(c.sides);
+    out.push_str("\nSaved side tokens  ");
+    out.push_str(c.side_tokens.to_string().as_str());
+    out.push_str("\nSaved summary tokens  ");
+    out.push_str(c.summary_tokens.to_string().as_str());
+    out.push_str(c.children);
+    out.push_str("\nCost  unavailable");
+    out
+}
+
+/// Supplied timestamps use one monotonic origin. Sample the owning objects
+/// once. A missing timestamp means that source has no scheduled wakeup.
+#[derive(Clone, Copy)]
+pub struct Timers {
+    pub now: u64,
+    pub retry: Option<u64>,
+    pub batch: Option<u64>,
+    pub notice: Option<u64>,
+    pub job_retry: Option<u64>,
+    pub job: Option<u64>,
+    pub child: Option<u64>,
+    pub usage: Option<u64>,
+}
+
+#[total]
+fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64>
+    ensures earliest { result ≡ specs.earlier a b }
+    ensures none { (result ≡ None) ↔ ((a ≡ None) × (b ≡ None)) }
+{
+    match (a, b) {
+        (Some(x), Some(y)) => if x < y { a } else { b },
+        (None, _) => b,
+        _ => a,
+    }
+}
+
+/// Retry supersedes the batch clock, which supersedes immediate work.
+/// Usage reconciliation remains eligible during a busy or parked turn.
+/// Feed in batch_ready only for a present batch that is no longer waiting.
+#[total]
+pub fn deadline(t: Timers, saving: bool, checkpoint: bool, batch_ready: bool,
+                idle: bool, dirty: bool, parked: bool, queued: usize, closing: bool,
+                detached: bool) -> Option<u64>
+    ensures wake { result ≡ specs.deadline t saving checkpoint batch_ready idle dirty parked queued closing detached }
+{
+    let immediate = saving | checkpoint | batch_ready | (idle & (dirty | (!parked & (queued != 0))));
+    let mut wake = match t.retry {
+        Some(_) => t.retry,
+        None => match t.batch {
+            Some(_) => t.batch,
+            None => if immediate { Some(t.now) } else { None },
+        },
+    };
+    wake = earlier(wake, t.notice);
+    if idle & !parked & !closing & (queued == 0) & !detached {
+        let job = match t.job_retry { Some(_) => t.job_retry, None => t.job };
+        wake = earlier(earlier(wake, job), t.child);
+    }
+    earlier(wake, t.usage)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueAction { QueueChange, PublishQueue, SetParked(bool) }
+
+/// Return (parked, dirty, write layout, clear warning, emit update). When
+/// write layout is set, apply none of the proposed changes until it succeeds.
+/// Several successful changes coalesce into one publication at the poll edge.
+#[total]
+pub fn queue(action: QueueAction, parked: bool, dirty: bool, empty: bool, idle: bool)
+             -> (bool, bool, bool, bool, bool)
+    ensures transition { result ≡ specs.queue action parked dirty empty idle }
+    ensures single { result.4 ≡ true → (dirty ≡ true) × (result.1 ≡ false) }
+{
+    match action {
+        QueueAction::QueueChange => (parked & !empty, true, false, false, false),
+        QueueAction::PublishQueue => (parked, false, false, false, dirty),
+        QueueAction::SetParked(value) => {
+            let next = value & !empty;
+            if parked == next { (parked, dirty, false, false, false) }
+            else { (next, true, true, !next & idle, false) }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintStep { ResumeLive, StartPrint, PollPrint, UnsavedReply, FailedReply, LengthStop, NormalStop }
+
+/// Check the queue only before begin. On subsequent iterations the previous
+/// tick's retry takes priority even when the last foreground owner is gone.
+#[total]
+pub fn print_step(begin: bool, queued: usize, retry: bool, idle: bool, error: bool, truncated: bool) -> PrintStep
+    ensures start { begin ≡ true → queued ≡ 0 → result ≡ types.StartPrint }
+    ensures blocked { begin ≡ true → 0 < queued → result ≡ types.ResumeLive }
+    ensures pending { begin ≡ false → retry ≡ true → result ≡ types.UnsavedReply }
+    ensures poll { begin ≡ false → retry ≡ false → idle ≡ false → result ≡ types.PollPrint }
+    ensures failed { begin ≡ false → retry ≡ false → idle ≡ true → error ≡ true → result ≡ types.FailedReply }
+    ensures lengthstop { begin ≡ false → retry ≡ false → idle ≡ true → error ≡ false → truncated ≡ true → result ≡ types.LengthStop }
+    ensures normal { begin ≡ false → retry ≡ false → idle ≡ true → error ≡ false → truncated ≡ false → result ≡ types.NormalStop }
+{
+    if begin {
+        if queued == 0 { PrintStep::StartPrint } else { PrintStep::ResumeLive }
+    } else if retry { PrintStep::UnsavedReply }
+    else if !idle { PrintStep::PollPrint }
+    else if error { PrintStep::FailedReply }
+    else if truncated { PrintStep::LengthStop }
+    else { PrintStep::NormalStop }
+}
+
+/// Remaining time in nanoseconds. The caller computes each remaining duration
+/// using a saturating subtraction from the sampled clock.
+#[total]
+pub fn print_delay(chat: Option<u64>, cell: Option<u64>) -> u64
+    ensures shortest { Some result ≡ specs.earlier (Some 60000000000) (specs.earlier chat cell) }
+    ensures cap { result ≤ 60000000000 }
+{
+    match earlier(chat, cell) {
+        Some(n) if n < 60_000_000_000 => n,
+        _ => 60_000_000_000,
+    }
+}

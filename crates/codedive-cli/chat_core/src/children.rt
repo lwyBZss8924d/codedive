@@ -1,0 +1,482 @@
+//! Pure parts of managed child sessions. The caller decodes each field once,
+//! observes process births and performs any requested publication under lease.
+
+/// Absence selects the pool default. A present but nonnumeric value is an
+/// error, as is a repeated key, even if both values happen to agree.
+#[total]
+pub fn depth(occurrences: usize, value: Option<u64>) -> Option<u32>
+    ensures omitted { occurrences ≡ 0 → result ≡ Some 2 }
+    ensures duplicate { 1 < occurrences → result ≡ None }
+    ensures malformed { occurrences ≡ 1 → value ≡ None → result ≡ None }
+    ensures valid { (n : ℕ) → occurrences ≡ 1 → value ≡ Some n → n ≤ 4294967295 → result ≡ Some n }
+    ensures excess { (n : ℕ) → occurrences ≡ 1 → value ≡ Some n → 4294967295 < n → result ≡ None }
+{
+    if occurrences == 0 { return Some(2); }
+    if occurrences != 1 { return None; }
+    match value {
+        Some(n) if n <= u32::MAX as u64 => Some(n as u32),
+        _ => None,
+    }
+}
+
+/// The root may reconfigure a pool. Other nodes must use its recorded limit.
+/// Some(true) requests a write, which the caller must confirm before admission.
+#[total]
+pub fn pool_depth(node: usize, recorded: u32, requested: u32) -> Option<bool>
+    ensures unchanged { recorded ≡ requested → result ≡ Some false }
+    ensures update { node ≡ 0 → recorded ≢ requested → result ≡ Some true }
+    ensures mismatch { 0 < node → recorded ≢ requested → result ≡ None }
+{
+    if recorded == requested { Some(false) }
+    else if node == 0 { Some(true) }
+    else { None }
+}
+
+#[total]
+fn hex_key(text: &str, width: usize) -> bool
+    ensures format { result ≡ specs.childKey text.now width }
+{
+    if text.len() != width { return false; }
+    for &b in text.as_bytes() {
+        let digit = (48 <= b) & (b <= 57);
+        let upper = (65 <= b) & (b <= 70);
+        let lower = (97 <= b) & (b <= 102);
+        if !(digit | upper | lower) { return false; }
+    }
+    true
+}
+
+/// Split at the first colon. The slot has one canonical positive decimal
+/// spelling, so aliases such as "+1" and "01" never select the same task.
+#[total]
+pub fn binding(family: &str, slot: &str) -> Option<usize>
+    ensures slotid { result ≡ specs.childBinding family.now slot.now }
+{
+    if !hex_key(family, 64) | slot.is_empty() { return None; }
+    let mut id = 0_usize;
+    for &b in slot.as_bytes() {
+        if (b < 48) | (b > 57) | ((id == 0) & (b == 48)) { return None; }
+        let next = id as u128 * 10 + (b - 48) as u128;
+        if next > usize::MAX as u128 { return None; }
+        id = next as usize;
+    }
+    Some(id)
+}
+
+#[total]
+pub fn task_identity(route: &str, boot: &str, expected_route: &str, expected_boot: &str, token: &str) -> bool
+    ensures bound { (result ≡ true) ↔ ((route.now ≡ expected_route.now) × (boot.now ≡ expected_boot.now) × (specs.childKey token.now 32 ≡ true)) }
+{
+    route.cmp(expected_route).is_eq() & boot.cmp(expected_boot).is_eq() & hex_key(token, 32)
+}
+
+/// Resolve the persisted marker only when no explicit origin was supplied.
+/// A saved child reopens without waiting for a second launch permit.
+#[total]
+pub fn origin<'a>(given: &'a str, saved: Option<&'a str>) -> (&'a str, bool)
+    ensures selected { 0 < length given.now → result.0.now ≡ given.now }
+    ensures fallback { length given.now ≡ 0 → result.0.now ≡ (elim saved [ None ↦ [] | Some s ↦ s.now ]) }
+    ensures launch { (result.1 ≡ true) ↔ ((0 < length given.now) × (saved ≡ None)) }
+{
+    if !given.is_empty() { return (given, saved.is_none()); }
+    match saved { Some(s) => (s, false), None => ("", false) }
+}
+
+/// Field allowlist for the direct and native spawn envelopes. Only native
+/// calls have a nested options object. The decoder rejects duplicate keys.
+#[total]
+pub fn spawn_key(native: bool, nested: bool, key: &str) -> bool
+    ensures allowed { result ≡ specs.childField native nested key.now }
+{
+    if nested { return native & key.cmp("name").is_eq(); }
+    if key.cmp("prompt").is_eq() { return true; }
+    if native { key.cmp("type").is_eq() | key.cmp("kwargs").is_eq() }
+    else { key.cmp("name").is_eq() }
+}
+
+#[total]
+pub fn spawn_shape(object: bool, native: bool, kind: &str, options_object: bool) -> bool
+    ensures shape { result ≡ specs.childShape object native kind.now options_object }
+{
+    object & (!native | (kind.cmp("rlm.run").is_eq() & options_object))
+}
+
+/// Validate a required string without trimming bytes from its payload.
+#[total]
+pub fn required_text(value: &str) -> bool
+    ensures content { specs.childTextValid value.now result }
+{
+    !value.trim().is_empty() & !value.contains("\0")
+}
+
+/// The adapter supplies the twelve random hex digits only when the name is
+/// omitted. An explicitly blank name reaches the usual pool validation.
+#[total]
+pub fn spawn_name(name: Option<&str>, suffix: &str) -> String
+    ensures supplied { (n : _) → name ≡ Some n → specs.childTrim n.now result }
+    ensures generated { name ≡ None → result ≡ [ 99, 104, 105, 108, 100, 45 ] ++ suffix.now }
+{
+    if let Some(s) = name { return String::from(s.trim()); }
+    let mut text = String::from("child-");
+    text.push_str(suffix);
+    text
+}
+
+#[total]
+pub fn spawn_allowed(name: &str, prompt: &str, secret: &str) -> bool
+    ensures accept { specs.childAdmission name.now prompt.now secret.now result }
+    ensures oversized { 122880 < length prompt.now → result ≡ false }
+{
+    let exposed = !secret.is_empty() & (name.contains(secret) | prompt.contains(secret));
+    required_text(prompt) & (prompt.len() <= 120 * 1024) & !exposed
+}
+
+/// Metadata sampled before opening a receipt. File type and identity must
+/// be checked again on the opened descriptor before any bytes are consumed.
+#[total]
+pub fn readable(regular: bool, links: u64, mode: u32, bytes: u64) -> bool
+    ensures access { (result ≡ true) ↔ ((regular ≡ true) × (links ≡ 1) × (mode % 64 ≡ 0) × (bytes ≤ 8388608)) }
+{
+    regular & (links == 1) & (mode % 64 == 0) & (bytes <= 8 * 1024 * 1024)
+}
+
+#[total]
+pub fn same_file(named: (u64, u64, u64), opened: (u64, u64, u64), regular: bool) -> bool
+    ensures stable { (result ≡ true) ↔ ((regular ≡ true) × (named.0 ≡ opened.0) × (named.1 ≡ opened.1) × (named.2 ≡ opened.2)) }
+{
+    regular & (named.0 == opened.0) & (named.1 == opened.1) & (named.2 == opened.2)
+}
+
+/// An identical replay still needs a directory sync. Conflicting bytes must
+/// never replace the first publication, even after a failed directory sync.
+#[total]
+pub fn publish(current: Option<&str>, data: &str) -> Option<bool>
+    ensures large { 8388608 < length data.now → result ≡ None }
+    ensures fresh { length data.now ≤ 8388608 → current ≡ None → result ≡ Some true }
+    ensures retry { (s : _) → length data.now ≤ 8388608 → current ≡ Some s → s.now ≡ data.now → result ≡ Some false }
+    ensures conflict { (s : _) → current ≡ Some s → s.now ≢ data.now → result ≡ None }
+{
+    if data.len() > 8 * 1024 * 1024 { return None; }
+    match current {
+        None => Some(true),
+        Some(s) if s.cmp(data).is_eq() => Some(false),
+        Some(_) => None,
+    }
+}
+
+/// The ephemeral worker matcher excludes reserved PIDs and unknown births.
+/// The owner's equality check is separate and compares both fields exactly.
+#[total]
+pub fn same_worker(pid: u32, born: u64, observed: Option<(u32, u64)>) -> bool
+    ensures live { (result ≡ true) ↔ ((1 < pid) × (0 < born) × (observed ≡ Some (pid, born))) }
+{
+    match observed {
+        Some((id, start)) => (pid > 1) & (born > 0) & (id == pid) & (start == born),
+        None => false,
+    }
+}
+
+/// A receipt takes precedence over a process exit. None denotes a malformed
+/// poll and Some(None) means the worker is still live with no receipt.
+#[total]
+pub fn poll(shell: bool, receipt: bool, answer: bool, success: Option<bool>,
+            tokens: Option<u64>, live: bool) -> Option<Option<u8>>
+    ensures status { result ≡ specs.childPoll shell receipt answer success tokens live }
+    ensures wrong { shell ≡ true → result ≡ None }
+    ensures gone { shell ≡ false → receipt ≡ false → live ≡ false → result ≡ Some (Some 255) }
+{
+    if shell { return None; }
+    if !receipt { return if live { Some(None) } else { Some(Some(255)) }; }
+    if !answer | tokens.is_none() { return None; }
+    match success {
+        Some(true) => Some(Some(0)),
+        Some(false) => Some(Some(1)),
+        None => None,
+    }
+}
+
+/// Replay from newest to oldest, starting open for an explicit wait only.
+/// The first result feeds the next older row. The second selects the current
+/// ID for release. Missing messages and non-assistant metadata pass through.
+#[total]
+pub fn permit_step(opened: bool, role: &str, reason: &str, has_id: bool) -> (bool, bool)
+    ensures release { result ≡ specs.childPermitStep opened role.now reason.now has_id }
+    ensures window { result.1 ≡ true → (opened ≡ true) × (has_id ≡ true) × (result.0 ≡ true) }
+{
+    if role.cmp("user").is_eq() { return (false, false); }
+    if !role.cmp("assistant").is_eq() { return (opened, false); }
+    if reason.cmp("toolUse").is_eq() | reason.cmp("tool_calls").is_eq() {
+        return (opened, opened & has_id);
+    }
+    (reason.cmp("stop").is_eq() | reason.cmp("length").is_eq(), false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchGate { RetireLaunch, AwaitPermit, RefuseLaunch, StartChild }
+
+/// A replacement process must retire a stale launch before reading its task.
+/// Only inspect the owner birth and publication after obtaining the permit.
+#[total]
+pub fn launch(running: bool, own_process: bool, permit: bool, owner_matches: bool,
+              anchor_matches: bool, published: bool) -> LaunchGate
+    ensures retire { ((running ≡ false) ⊎ (own_process ≡ false)) → result ≡ types.RetireLaunch }
+    ensures wait { running ≡ true → own_process ≡ true → permit ≡ false → result ≡ types.AwaitPermit }
+    ensures reject { running ≡ true → own_process ≡ true → permit ≡ true → ((owner_matches ≡ false) ⊎ (anchor_matches ≡ false) ⊎ (published ≡ false)) → result ≡ types.RefuseLaunch }
+    ensures start { (result ≡ types.StartChild) ↔ ((running ≡ true) × (own_process ≡ true) × (permit ≡ true) × (owner_matches ≡ true) × (anchor_matches ≡ true) × (published ≡ true)) }
+{
+    if !running | !own_process { LaunchGate::RetireLaunch }
+    else if !permit { LaunchGate::AwaitPermit }
+    else if !owner_matches | !anchor_matches | !published { LaunchGate::RefuseLaunch }
+    else { LaunchGate::StartChild }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildScan { IgnoreChild, KeepPolling, InspectPermit, DeliverNotice }
+
+/// Cancellation and shutdown take priority over a seen marker. A stopping
+/// row keeps the timer alive even when the last notice has already been read.
+#[total]
+pub fn scan(cancelled: bool, stopping: bool, seen: bool, settled: bool) -> ChildScan
+    ensures cancelledrow { cancelled ≡ true → result ≡ types.IgnoreChild }
+    ensures stoppingrow { cancelled ≡ false → stopping ≡ true → result ≡ types.KeepPolling }
+    ensures delivered { cancelled ≡ false → stopping ≡ false → seen ≡ true → result ≡ types.IgnoreChild }
+    ensures unsettled { cancelled ≡ false → stopping ≡ false → seen ≡ false → settled ≡ false → result ≡ types.InspectPermit }
+    ensures notify { cancelled ≡ false → stopping ≡ false → seen ≡ false → settled ≡ true → result ≡ types.DeliverNotice }
+{
+    if cancelled { ChildScan::IgnoreChild }
+    else if stopping { ChildScan::KeepPolling }
+    else if seen { ChildScan::IgnoreChild }
+    else if settled { ChildScan::DeliverNotice }
+    else { ChildScan::InspectPermit }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermitAction { AlreadyReleased, InvalidPermit, PublishPermit, CancelChild }
+
+/// Never cancel an existing permit when later journal history closes the
+/// window. Only an absent permit needs the committed allowlist.
+#[total]
+pub fn permit(existing: Option<&str>, anchor: &str, allowed: bool) -> PermitAction
+    ensures released { (s : _) → existing ≡ Some s → s.now ≡ anchor.now → result ≡ types.AlreadyReleased }
+    ensures changed { (s : _) → existing ≡ Some s → s.now ≢ anchor.now → result ≡ types.InvalidPermit }
+    ensures release { existing ≡ None → allowed ≡ true → result ≡ types.PublishPermit }
+    ensures cancel { existing ≡ None → allowed ≡ false → result ≡ types.CancelChild }
+{
+    match existing {
+        Some(s) if s.cmp(anchor).is_eq() => PermitAction::AlreadyReleased,
+        Some(_) => PermitAction::InvalidPermit,
+        None if allowed => PermitAction::PublishPermit,
+        None => PermitAction::CancelChild,
+    }
+}
+
+#[total]
+fn continuation(byte: u8) -> bool
+    ensures shape { (result ≡ true) ↔ ((128 ≤ byte) × (byte < 192)) }
+{
+    (128 <= byte) & (byte < 192)
+}
+
+/// The answer in the receipt remains complete. A UTF-8 scalar has at most
+/// three continuation bytes, so clipping the display requires at most
+/// three backward steps even for a multi-megabyte answer.
+#[total]
+pub fn notice_cut(text: &str) -> Option<usize>
+    ensures boundary { result ≡ specs.childCut text.now }
+    ensures bounded { (n : ℕ) → result ≡ Some n → (130973 ≤ n) × (n ≤ 130976) × (n < length text.now) }
+{
+    let bytes = text.as_bytes();
+    if bytes.len() <= 128 * 1024 { return None; }
+    let cut = 128 * 1024 - 96;
+    if !continuation(bytes[cut]) { return Some(cut); }
+    if !continuation(bytes[cut - 1]) { return Some(cut - 1); }
+    if !continuation(bytes[cut - 2]) { return Some(cut - 2); }
+    Some(cut - 3)
+}
+
+/// Pass the pool state's original debug spelling. The byte budget includes
+/// the heading, separating newline and body together.
+#[total]
+pub fn notice(name: &str, state: &str, body: &str) -> Vec<u8>
+    ensures encoded { result ≡ specs.childNotice name.now state.now body.now }
+{
+    let mut text = String::from("Child ");
+    text.push_str(name);
+    text.push_str(" (");
+    text.push_str(state);
+    text.push_str(")\n");
+    text.push_str(body);
+    let mut out = Vec::new();
+    match notice_cut(&text) {
+        None => out.extend_from_slice(text.as_bytes()),
+        Some(cut) => {
+            out.extend_from_slice(&text.as_bytes()[..cut]);
+            out.extend_from_slice(b"\n[child answer truncated in notice]");
+        }
+    }
+    out
+}
+
+/// Only acquisition errors are retryable. The early return for a busy pool
+/// on a scheduled tick is separate from sleeping inside bounded admission.
+#[total]
+pub fn contention(would_block: bool, message: &str, before_deadline: bool) -> (bool, bool)
+    ensures busy { result.0 ≡ specs.childBusy would_block message.now }
+    ensures retry { (result.1 ≡ true) ↔ ((result.0 ≡ true) × (before_deadline ≡ true)) }
+{
+    let busy = would_block & message.cmp("session pool already owned").is_eq();
+    (busy, busy & before_deadline)
+}
+
+/// Initial receipt and follow-up accounting use the same inclusive local
+/// sum. Never add a descendant's subtotal to this value.
+#[total]
+pub fn local_tokens(model: u64, side: u64, summary: u64) -> u64
+    ensures exact { model + side + summary ≤ 18446744073709551615 → result ≡ model + side + summary }
+    ensures saturated { 18446744073709551615 < model + side + summary → result ≡ 18446744073709551615 }
+{
+    let n = model as u128 + side as u128 + summary as u128;
+    if n > u64::MAX as u128 { u64::MAX } else { n as u64 }
+}
+
+#[total]
+pub fn descendants(total: u64, own: u64) -> Option<u64>
+    ensures included { own ≤ total → result ≡ Some (total - own) }
+    ensures corrupt { total < own → result ≡ None }
+{
+    if own > total { None } else { Some(total - own) }
+}
+
+/// Return selection, incomplete and pending flags for one row, in ID order.
+/// A pending row has no outcome yet and must not inflate the missing count.
+#[total]
+pub fn report_row(parent_selected: bool, settled: bool, unknown: Option<u64>,
+                  incomplete: bool) -> (bool, bool, bool)
+    ensures selected { result.0 ≡ parent_selected }
+    ensures missing { (result.1 ≡ true) ↔ ((parent_selected ≡ true) × (settled ≡ true) × ((unknown ≢ Some 0) ⊎ (incomplete ≡ true))) }
+    ensures pending { (result.2 ≡ true) ↔ ((parent_selected ≡ true) × (settled ≡ false)) }
+{
+    let complete = matches!(unknown, Some(0)) & !incomplete;
+    (parent_selected, parent_selected & settled & !complete, parent_selected & !settled)
+}
+
+/// The first flag controls publication of a queued outcome. The second
+/// controls reconciliation, and applies only after successful publication.
+#[total]
+pub fn sync_usage(node: usize, launching: bool, running: bool, deferred: bool,
+                  outcome: bool, accounted: Option<(u64, u64)>, current: (u64, u64)) -> (bool, bool)
+    ensures publishoutcome { (result.0 ≡ true) ↔ ((0 < node) × (launching ≡ false) × (running ≡ false) × (deferred ≡ false) × (outcome ≡ true)) }
+    ensures reconcile { (result.1 ≡ true) ↔ ((0 < node) × (launching ≡ false) × (running ≡ false) × (deferred ≡ false) × (accounted ≢ Some current)) }
+{
+    if (node == 0) | launching | running | deferred { return (false, false); }
+    let changed = match accounted {
+        Some((tokens, unknown)) => (tokens != current.0) | (unknown != current.1),
+        None => true,
+    };
+    (outcome, changed)
+}
+
+/// A valid binding is required even for zero usage. The boolean requests
+/// the permanent incomplete marker before the pool takes the new counters.
+#[total]
+pub fn followup(session: &str, bound: &str, node: usize, id: Option<u64>, unknown: u64) -> Option<bool>
+    ensures reject { ((session.now ≢ bound.now) ⊎ (id ≢ Some node)) → result ≡ None }
+    ensures accept { session.now ≡ bound.now → id ≡ Some node → result ≡ Some (ltb 0 unknown) }
+{
+    if !session.cmp(bound).is_eq() { return None; }
+    match id {
+        Some(slot) if slot == node as u64 => Some(unknown != 0),
+        _ => None,
+    }
+}
+
+/// An unrelated completed turn cannot take the running child's ticket.
+/// Even a successful turn has no breakdown without a known assistant reply.
+#[total]
+pub fn finish(running: Option<u64>, turn: u64, unknown: u64, answers: u64) -> (bool, bool)
+    ensures complete { (result.0 ≡ true) ↔ (running ≡ Some turn) }
+    ensures measured { (result.1 ≡ true) ↔ ((running ≡ Some turn) × (unknown ≡ 0) × (0 < answers)) }
+{
+    let completed = match running { Some(id) => id == turn, None => false };
+    (completed, completed & (unknown == 0) & (answers > 0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageSource { SkipUsage, RowUsage, SideUsage, AssistantUsage, UnknownUsage }
+
+/// A model_usage record with a missing source invalidates the whole
+/// breakdown. A well-formed but unrelated source is simply ignored.
+#[total]
+pub fn usage_source(kind: &str, custom: &str, source: Option<&str>, assistant: bool) -> UsageSource
+    ensures rowkind { result ≡ specs.childSource kind.now custom.now (elim source [ None ↦ None | Some s ↦ Some s.now ]) assistant }
+{
+    if kind.cmp("compaction").is_eq() { return UsageSource::RowUsage; }
+    if kind.cmp("custom").is_eq() & custom.cmp("model_usage").is_eq() {
+        let Some(tag) = source else { return UsageSource::UnknownUsage; };
+        if tag.cmp("compaction_discarded").is_eq() | tag.cmp("side_question").is_eq() {
+            return UsageSource::SideUsage;
+        }
+        return UsageSource::SkipUsage;
+    }
+    if assistant { UsageSource::AssistantUsage } else { UsageSource::SkipUsage }
+}
+
+/// Missing cache counters mean zero. A present but nonnumeric counter is
+/// unknown. Cache hits count toward the consistency check, never the split.
+#[total]
+pub fn usage_step(prior: (u64, u64), known: Option<bool>, input: Option<u64>, output: Option<u64>,
+                  read: Option<Option<u64>>, write: Option<Option<u64>>, total: Option<u64>) -> Option<(u64, u64)>
+    ensures measured { result ≡ specs.childUsage prior known input output read write total }
+    ensures incomplete { known ≡ Some false → result ≡ None }
+    ensures missing { ((input ≡ None) ⊎ (output ≡ None) ⊎ (total ≡ None)) → result ≡ None }
+{
+    if matches!(known, Some(false)) { return None; }
+    let Some(prompt) = input else { return None; };
+    let Some(reply) = output else { return None; };
+    let Some(reported) = total else { return None; };
+    let cached = match read { None => 0, Some(Some(n)) => n, Some(None) => return None };
+    let stored = match write { None => 0, Some(Some(n)) => n, Some(None) => return None };
+    let sum = prompt as u128 + reply as u128 + cached as u128 + stored as u128;
+    if sum != reported as u128 { return None; }
+    let incoming = prior.0 as u128 + prompt as u128;
+    let outgoing = prior.1 as u128 + reply as u128;
+    if (incoming > u64::MAX as u128) | (outgoing > u64::MAX as u128) { return None; }
+    Some((incoming as u64, outgoing as u64))
+}
+
+/// Scope every receipt to both process births, including when a PID is reused.
+#[total]
+pub fn receipt_name(kind: &str, owner: (u32, u64), worker: (u32, u64)) -> String
+    ensures identity { result ≡ specs.childReceipt kind.now owner worker }
+{
+    let mut name = String::from(kind);
+    name.push('-');
+    name.push_str(owner.0.to_string().as_str());
+    name.push('-');
+    name.push_str(owner.1.to_string().as_str());
+    name.push('-');
+    name.push_str(worker.0.to_string().as_str());
+    name.push('-');
+    name.push_str(worker.1.to_string().as_str());
+    name
+}
+
+/// The selected set includes the owner. An empty subtree is silent.
+#[total]
+pub fn report(selected: usize, peak_us: u128, tokens: u64, missing: usize, running: usize) -> String
+    ensures rendered { result ≡ specs.childReport selected peak_us tokens missing running }
+    ensures silent { selected ≤ 1 → result ≡ [] }
+{
+    if selected <= 1 { return String::new(); }
+    let mut text = String::from("\nChild collection peak acquisition (us)  ");
+    text.push_str(peak_us.to_string().as_str());
+    text.push_str("\nChild tasks  ");
+    text.push_str((selected - 1).to_string().as_str());
+    text.push_str("\nChild tokens reported  ");
+    text.push_str(tokens.to_string().as_str());
+    text.push_str("\nChild tasks with incomplete usage  ");
+    text.push_str(missing.to_string().as_str());
+    text.push_str("\nChild tasks pending  ");
+    text.push_str(running.to_string().as_str());
+    text
+}
