@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { discover, glueBudget, inputs, root, validate, type Inventory, type Sources } from "./inventory";
+import { discover, glueBudget, inputs, physicalLoc, root, validate, type Inventory, type Sources } from "./inventory";
 
 const files = inputs();
 const inventory: Inventory = JSON.parse(readFileSync(root + "/docs/PROOF_INVENTORY.json", "utf8"));
@@ -11,6 +11,12 @@ function changed(path: string, before: string, after: string): Sources {
   const value = files.get(path)!;
   expect(value).toContain(before);
   return new Map(files).set(path, value.replace(before, after));
+}
+
+// Pin mutation tests to their own unmodified inputs, even when the live
+// repository has headroom under the checked-in limits.
+function atLimit({ glueLoc, nonTestLoc }: Inventory["glueRatchet"]): Inventory {
+  return { ...inventory, glueRatchet: { glueLoc, nonTestLoc } };
 }
 
 // Use a tiny library to measure individual production lines independently of
@@ -145,7 +151,7 @@ test("a nested test config module cannot remove the CLI's production config from
     if (name === "config") {
       const path = "crates/codedive-cli/src/config.rt";
       nested.set(path, nested.get(path)!.replace("\n\n", "\nfn new_policy() {}\n"));
-      expect(() => validate(nested, inventory)).toThrow("glue exceeds ratchet");
+      expect(() => validate(nested, atLimit(before))).toThrow("glue exceeds ratchet");
     }
   }
 });
@@ -242,15 +248,15 @@ test("a new explicitly proved package is inventoried without exempting an unknow
   expect(after.addedProvedTargets).toContain("//crates/example:checks");
   expect(after.addedProvedLoc - before.addedProvedLoc).toBe(3);
   expect(after.nonTestLoc - before.nonTestLoc).toBe(3);
-  expect(after.nonTestLoc - after.addedProvedLoc).toBe(inventory.glueRatchet.nonTestLoc);
+  expect(after.nonTestLoc - after.addedProvedLoc).toBe(before.nonTestLoc - before.addedProvedLoc);
   expect(after.glueLoc).toBe(before.glueLoc);
-  expect(() => glueBudget(before, after)).toThrow("glue exceeds ratchet");
+  expect(after.gluePercent).toBeLessThan(before.gluePercent);
+  const shorter = added(rules, lib.replace("    check();\n", ""));
+  expect(() => validate(shorter, atLimit(after))).toThrow("glue exceeds ratchet");
 
-  // Listing the package moves its lines into the snapshot without changing
-  // live counts, omissions or either milestone verdict.
+  // Listing the package changes attribution without changing the budget.
   const listed = structuredClone(inventory);
   listed.proved["//" + pkg] = ["checks", "policy"];
-  listed.glueRatchet.nonTestLoc += 3;
   expect(validate(added(rules), listed)).toEqual({
     ...after, addedProvedTargets: before.addedProvedTargets, addedProvedLoc: before.addedProvedLoc,
   });
@@ -274,9 +280,19 @@ test("no proof escape hatches in BUILD, specification or kernel", () => {
   expect(() => validate(more, inventory)).toThrow("forbidden");
 });
 
-test("the ratchet rejects a diluted line increase and an unrounded ratio increase", () => {
+test("the stored budget allows reductions and regrowth, but rejects either limit exceeded by one line", () => {
+  const limit = { glueLoc: 100, nonTestLoc: 500 };
+  const reduced = { glueLoc: 80, nonTestLoc: 480 };
+  expect(glueBudget(reduced, limit).gluePercent).toBeLessThan(20);
+  expect(glueBudget({ glueLoc: 81, nonTestLoc: 481 }, limit).gluePercent).toBeLessThan(20);
+  expect(glueBudget(limit, limit).gluePercent).toBe(20);
+  // Dilution isolates the absolute cap. Removing a proved line isolates the ratio.
+  expect(() => glueBudget({ glueLoc: 101, nonTestLoc: 510 }, limit)).toThrow("glue exceeds ratchet");
+  expect(() => glueBudget({ glueLoc: 100, nonTestLoc: 499 }, limit)).toThrow("glue exceeds ratchet");
+});
+
+test("the ratchet compares exact fractions even when rounded percentages agree", () => {
   const limit = { glueLoc: 10000, nonTestLoc: 50000 };
-  expect(() => glueBudget({ glueLoc: 10001, nonTestLoc: 60000 }, limit)).toThrow("glue exceeds ratchet");
   expect(() => glueBudget({ glueLoc: 10000, nonTestLoc: 49999 }, limit)).toThrow("glue exceeds ratchet");
   // The cross-products differ by two but round to the same JS number.
   const n = 1_000_000_000;
@@ -334,7 +350,7 @@ test("replacing one of two terminal ABI lines with queue policy trips the glue r
   expect(after.hostedLoc).toBe(before.hostedLoc);
   expect(after.ffiLoc).toBe(before.ffiLoc - 1);
   expect(after.glueLoc).toBe(before.glueLoc + 1);
-  expect(() => validate(mixed, inventory)).toThrow("glue exceeds ratchet");
+  expect(() => validate(mixed, atLimit(before))).toThrow("glue exceeds ratchet");
 });
 
 test("unsafe queue policy still trips the terminal glue ratchet without a foreign call", () => {
@@ -345,7 +361,7 @@ test("unsafe queue policy still trips the terminal glue ratchet without a foreig
   expect(after.ffiLoc).toBe(before.ffiLoc - 1);
   expect(after.glueLoc).toBe(before.glueLoc + 1);
   expect(after.nonTestLoc).toBe(before.nonTestLoc);
-  expect(() => validate(mixed, inventory)).toThrow("glue exceeds ratchet");
+  expect(() => validate(mixed, atLimit(before))).toThrow("glue exceeds ratchet");
 });
 
 test("unsafe code in the CLI never receives a foreign deduction", () => {
@@ -495,12 +511,18 @@ test("adapters need an effect, a reason, a proved library, an executable oracle 
 });
 
 test("default src globs, explicit lists, test crates and probe sources are capped", () => {
+  const exact = structuredClone(inventory);
+  const targets = discover(files, inventory.missingProved);
+  for (const entry of [...exact.adapters, ...exact.testHarnesses]) {
+    entry.maxLoc = physicalLoc(files, targets.get(entry.target)!.files);
+  }
+  validate(files, exact);
   const more = new Map(files).set("crates/codedive-tls/src/extra.rt", "fn extra() {}\n");
-  expect(() => validate(more, inventory)).toThrow("LOC cap");
+  expect(() => validate(more, exact)).toThrow("LOC cap");
   for (const path of ["mcp/src/store", "tui/src/editor/tests", "jobs/src/check"]) {
     const file = "crates/codedive-" + path + ".rt";
-    const growth = new Map(files).set(file, files.get(file)! + "fn extra() {}\n".repeat(100));
-    expect(() => validate(growth, inventory)).toThrow("LOC cap");
+    const growth = new Map(files).set(file, files.get(file)! + "fn extra() {}\n");
+    expect(() => validate(growth, exact)).toThrow("LOC cap");
   }
 });
 
@@ -511,7 +533,8 @@ test("test harnesses cannot hide shells from the count", () => {
 });
 
 test("the aggregate limit is independent of adapter ceilings and cannot be diluted with tests", () => {
-  const data = structuredClone(inventory);
+  const baseline = validate(files, inventory);
+  const data = structuredClone(atLimit(baseline));
   for (const t of [...data.adapters, ...data.testHarnesses]) {
     if (t.target.startsWith("//crates/codedive-cli:")) t.maxLoc += 5000;
   }
@@ -519,7 +542,6 @@ test("the aggregate limit is independent of adapter ceilings and cannot be dilut
   const growth = changed("crates/codedive-cli/src/config.rt", "use ", extra + "use ");
   growth.set("crates/codedive-session/src/tests.rt", extra.repeat(2));
   expect(() => validate(growth, data)).toThrow("glue exceeds ratchet");
-  const baseline = validate(files, inventory);
   const moreTests = changed(source, "mod tests;", "mod tests;\n#[cfg(test)]\nmod checks {\n" + extra + "}\n");
   expect(validate(moreTests, inventory)).toEqual(baseline);
 });

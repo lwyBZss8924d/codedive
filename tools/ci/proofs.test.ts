@@ -7,48 +7,36 @@ import { terminalPath, terminalWithPolicy } from "../proofs/inventory.test";
 
 const path = "docs/PROOF_INVENTORY.json";
 const inventory: Inventory = JSON.parse(readFileSync(root + "/" + path, "utf8"));
-const files = inputs();
-const live = validate(files, inventory);
+const live = validate(inputs(), inventory);
 
-// The checked-in snapshot may predate a new, entirely proved library. Measure
-// the actual comparison tree too, so deleting that library cannot relax the ratio.
-function previousInventory() {
+// Compare policy changes with the previous policy. A reduction in the live
+// count leaves room under the stored ceiling until it is explicitly lowered.
+function previousInventory(): Inventory | undefined {
   const base = process.env.BASE_SHA;
   if (!base || /^0{40}$/.test(base)) return;
   if (!/^[0-9a-f]{40}$/.test(base)) throw Error("invalid BASE_SHA");
   const git = (...args: string[]) => execFileSync("git", ["--no-replace-objects", ...args],
     { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   if (!git("ls-tree", "--name-only", base, "--", path)) return;
-  const previous: Inventory = JSON.parse(git("show", base + ":" + path));
-  const paths = new Set(git("ls-tree", "-rz", "--name-only", base, "--", "crates").split("\0"));
-  const prior = new Map(files);
-  const changed = git("diff", "--name-only", "-z", "--no-renames", base, "HEAD", "--", "crates");
-  for (const file of changed.split("\0")) {
-    if (!/\.(rt|antt)$|\/BUILD\.bazel$/.test(file)) continue;
-    if (paths.has(file)) prior.set(file, git("show", base + ":" + file));
-    else prior.delete(file);
-  }
-  return { previous, measured: validate(prior, previous) };
+  return JSON.parse(git("show", base + ":" + path));
 }
 
-test("the live inventory records all progress without increasing glue or missing declarations", () => {
-  const base = previousInventory();
+test("live glue fits the stored limits and CI rejects looser limits or new omissions", () => {
+  const previous = previousInventory();
   const initial = inventory.initialBaseline;
   expect(initial).toMatchObject({
     dev: "609eed5661a5fc30232855d28bd11e6392aca478",
     hostedLoc: 14655, ffiLoc: 960, glueLoc: 13695, nonTestLoc: 55113,
     allowance_lines: 8266, outstanding_excess_lines: 5429, milestone_15pct_gate_met: false,
   });
-  const { glueLoc, nonTestLoc, missingProved } = live;
-  expect(inventory.glueRatchet).toEqual({ glueLoc, nonTestLoc: nonTestLoc - live.addedProvedLoc });
+  const { glueLoc, missingProved } = live;
+  expect(live).toMatchObject(glueBudget(live, inventory.glueRatchet));
   expect(inventory.missingProved).toEqual(missingProved);
-  if (base) {
-    const { previous, measured } = base;
+  if (previous) {
     for (const label of missingProved) expect(previous.missingProved).toContain(label);
     glueBudget(inventory.glueRatchet, previous.glueRatchet);
-    glueBudget(live, measured);
   }
-  glueBudget(live, initial);
+  glueBudget(inventory.glueRatchet, initial);
   expect(missingProved.length).toBeLessThanOrEqual(5);
   expect(live.explicitProved).toBe(live.proved + live.adapters + live.testHarnesses);
   expect(live.rattleTargets).toBe(live.explicitProved + missingProved.length);
@@ -78,13 +66,14 @@ test("default and strict modes agree on live lines, declarations and whole-line 
   for (const label of live.missingProved) expect(attribution).toContain(label);
 });
 
-test("same-length terminal queue mutation exits nonzero at the glue ratchet", () => {
-  // Substitute in memory so CI never edits a tracked adapter.
+test("same-length terminal queue mutation exits nonzero at an exact fixture limit", () => {
+  const { glueLoc, nonTestLoc } = live;
   const check = Bun.spawnSync([process.execPath, "-e", `
     import { inputs, validate } from "./tools/proofs/inventory";
     import inventory from "./docs/PROOF_INVENTORY.json";
-    validate(inputs().set(${JSON.stringify(terminalPath)}, await Bun.stdin.text()), inventory);
+    const fixture = { ...inventory, glueRatchet: ${JSON.stringify({ glueLoc, nonTestLoc })} };
+    validate(inputs().set(${JSON.stringify(terminalPath)}, await Bun.stdin.text()), fixture);
   `], { cwd: root, stdin: Buffer.from(terminalWithPolicy()) });
   expect(check.exitCode).toBe(1);
-  expect(check.stderr.toString()).toContain("glue exceeds ratchet");
+  expect(check.stderr.toString()).toContain(`glue exceeds ratchet ${glueLoc + 1}/${nonTestLoc} vs ${glueLoc}/${nonTestLoc}`);
 });

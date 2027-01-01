@@ -516,7 +516,7 @@ function ffiLines(file: string, sources: Sources, modules: Set<string>): number 
   return new Set(lines).size - glue.size;
 }
 
-// Keep both the absolute line count and the exact fraction from increasing.
+// Both the absolute line count and the exact fraction must fit the stored limits.
 // The milestone is a separate whole-line limit, even when CI passes the ratchet.
 export function glueBudget({ glueLoc, nonTestLoc }: GlueCounts, limit: GlueCounts) {
   const valid = (x: GlueCounts) => Number.isSafeInteger(x?.glueLoc) && Number.isSafeInteger(x.nonTestLoc) &&
@@ -541,6 +541,11 @@ function isProbe(t: Rule) {
   return (t.label.endsWith("_probe") && t.root === t.pkg + "/src/probe.rt") ||
     ["//crates/codedive-mcp:mcp_integration", "//crates/codedive-settings/probe:settings_writer",
      "//crates/codedive-edit:crash_writer", "//crates/codedive-cli:gated_job_probe"].includes(t.label);
+}
+
+// Physical caps include blank lines, inline tests and all test crate inputs.
+export function physicalLoc(files: Sources, paths: string[]) {
+  return paths.reduce((n, f) => n + files.get(f)!.split(/\n(?!$)/).length, 0);
 }
 
 export function validate(files: Sources, inventory: Inventory) {
@@ -591,8 +596,7 @@ export function validate(files: Sources, inventory: Inventory) {
     const oracle = targets.get(a.oracle);
     if (!kernel?.proved || kernel.defaulted || kernel.kind !== "rattle_library") throw Error("expected proved kernel " + t.label);
     if (!oracle || oracle.pkg !== t.pkg || !(oracle.crate || isProbe(oracle))) throw Error("invalid oracle " + t.label);
-    // Hard ceilings include blank lines, inline tests and all test crate inputs.
-    const raw = t.files.reduce((n, f) => n + files.get(f)!.split(/\n(?!$)/).length, 0);
+    const raw = physicalLoc(files, t.files);
     if (!Number.isSafeInteger(a.maxLoc) || a.maxLoc <= 0 || raw > a.maxLoc) {
       throw Error(`LOC cap ${t.label}: ${raw} > ${a.maxLoc}`);
     }
