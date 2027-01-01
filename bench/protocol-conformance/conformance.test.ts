@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "bun:test";
 import { admit, advance, checkWire, current, digest, replay, safety } from "./conformance";
 import { seal } from "./live-daemon-probe";
-import { delivery } from "./observe";
+import { delivery, monitor } from "./observe";
 import { frameLimit, primeLimit, protocol, tag, type Union } from "./prime";
 import { Lines, parse, readCommand, readEvent, stringify, writeCommand, writeEvent } from "./wire";
 import fixtures from "./fixtures.json";
@@ -231,3 +234,17 @@ test("wire coverage cannot override an unclassified difference or a failed live 
     assert.notEqual(digest({ ...payload, protocol_parity_passed: true }), receipt_sha256);
   }
 });
+
+test("manager exit with inherited pipes forces bounded cleanup and reports both holds", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pipe-control-"));
+  try {
+    const bin = join(dir, "manager");
+    writeFileSync(bin, "#!/bin/sh\nsleep 10 &\nexit 0\n", { mode: 0o700 });
+    const result = await monitor(bin, dir, 0).finish();
+    assert.equal(result.exit, 0);
+    assert.equal(result.forced, true);
+    assert.equal(result.post_exit_pipe_holds_over_100ms, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 6000);

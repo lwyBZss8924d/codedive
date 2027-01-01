@@ -115,12 +115,17 @@ export function monitor(bin: string, cwd: string, port: number) {
   let exitTime = Infinity;
   const child = Bun.spawn([bin, "serve", "--local", String(port), "--model", "wire"], {
     cwd, env: { HOME: cwd, CODEDIVE_HOME: cwd, PATH: "/usr/bin:/bin" },
-    stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    detached: true, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     onExit() { exitTime = Math.min(exitTime, performance.now()); },
   });
-  const pipes = [child.stdout, child.stderr].map(async stream => {
-    const text = await new Response(stream).text();
-    return { text, end: performance.now() };
+  const readers = [child.stdout, child.stderr].map(stream => stream.getReader());
+  const pipes = readers.map(async reader => {
+    const chunks: Uint8Array[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return { text: Buffer.concat(chunks).toString(), end: performance.now() };
+      chunks.push(value);
+    }
   });
   let drained = false;
   const output = Promise.all(pipes).then(data => { drained = true; return data; });
@@ -131,7 +136,14 @@ export function monitor(bin: string, cwd: string, port: number) {
       try { await until(() => !alive(child.pid), "shutdown timeout", 9000); }
       catch { forced = true; child.kill("SIGKILL"); }
       exitTime = Math.min(exitTime, performance.now());
-      await until(() => drained, "pipe EOF timeout", 2000);
+      try { await until(() => drained, "pipe EOF timeout", 2000); }
+      catch {
+        forced = true;
+        // The detached manager owns this group. Never signal unrelated container PIDs.
+        try { process.kill(-child.pid, "SIGKILL"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+        finally { await Promise.allSettled(readers.map(r => r.cancel())); }
+      }
       const code = await child.exited;
       const [out, err] = await output;
       const holds = [out, err].filter(p => p.end - exitTime > 100).length;
