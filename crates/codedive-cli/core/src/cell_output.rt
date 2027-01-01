@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+//! Bounded, chronological cell output measured in Unicode scalar values.
+
+use std::collections::VecDeque;
+
+const HEAD: usize = 49_152;
+const TAIL: usize = 16_384;
+
+#[total]
+fn head_room(used: usize) -> usize
+    ensures room { result ≡ specs.headRoom used }
+    ensures budget { used ≤ 49152 → used + result ≡ 49152 }
+{
+    if used < HEAD { HEAD - used } else { 0 }
+}
+
+// The replaced tail and skipped prefix are disjoint byte ranges. Widen
+// before adding, even though each range fits in one address space.
+#[total]
+fn displaced_bytes(skipped: usize, old_tail: usize) -> u128
+    ensures bytes { result ≡ skipped + old_tail }
+{
+    skipped as u128 + old_tail as u128
+}
+
+#[derive(Default)]
+pub struct Output {
+    head: Vec<(&'static str, String)>,
+    head_scalars: usize,
+    tail: VecDeque<(&'static str, char)>,
+    omitted: u128,
+}
+
+fn append(rows: &mut Vec<(&'static str, String)>, kind: &'static str, text: &str) {
+    if text.is_empty() { return; }
+    if let Some((previous, value)) = rows.last_mut() {
+        if *previous == kind {
+            value.push_str(text);
+            return;
+        }
+    }
+    rows.push((kind, text.to_string()));
+}
+
+impl Output {
+    /// Share one retention limit across stdout, stderr and result.
+    pub fn push(&mut self, kind: &'static str, mut text: &str) {
+        let room = head_room(self.head_scalars);
+        if room != 0 {
+            let mut end = 0;
+            for scalar in text.chars().take(room) {
+                end += scalar.len_utf8();
+                self.head_scalars += 1;
+            }
+            append(&mut self.head, kind, &text[..end]);
+            text = &text[end..];
+        }
+        if text.is_empty() { return; }
+
+        // A new full tail replaces the old tail. The byte offset measures
+        // the skipped middle without decoding or allocating it.
+        if let Some((start, _)) = text.char_indices().rev().nth(TAIL - 1) {
+            let old_tail = self.tail.iter().map(|(_, scalar)| scalar.len_utf8()).sum::<usize>();
+            self.omitted += displaced_bytes(start, old_tail);
+            self.tail.clear();
+            text = &text[start..];
+        }
+        for scalar in text.chars() {
+            if self.tail.len() == TAIL {
+                if let Some((_, old)) = self.tail.pop_front() {
+                    self.omitted += old.len_utf8() as u128;
+                }
+            }
+            self.tail.push_back((kind, scalar));
+        }
+    }
+
+    /// Join each distinct field with one extra newline, including after
+    /// a stream that already ends with a newline. Keep both ends of a
+    /// single long field on the same side of the separator.
+    pub fn text(self) -> String {
+        let mut parts = String::new();
+        let mut previous = "";
+        for (kind, text) in self.finish() {
+            if previous != kind && !parts.is_empty() { parts.push('\n'); }
+            previous = kind;
+            parts.push_str(&text);
+        }
+        parts
+    }
+
+    /// Emit retained chunks in order, coalescing adjacent equal channels.
+    pub fn finish(mut self) -> Vec<(&'static str, String)> {
+        if self.omitted != 0 {
+            append(&mut self.head, "stdout", &format!("\n[{} bytes omitted]\n", self.omitted));
+        }
+        let mut bytes = [0u8; 4];
+        for (kind, scalar) in self.tail {
+            append(&mut self.head, kind, scalar.encode_utf8(&mut bytes));
+        }
+        self.head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_separator_survives_multiple_writes_and_a_traceback() {
+        let mut output = Output::default();
+        output.push("stdout", "seen");
+        output.push("stdout", "\n");
+        output.push("result", "42");
+        output.push("error", "ZeroDivisionError\n");
+        assert_eq!(output.text(), "seen\n\n42\nZeroDivisionError\n");
+    }
+
+    #[test]
+    fn short_output_coalesces_only_adjacent_channels() {
+        let mut output = Output::default();
+        output.push("stdout", "one");
+        output.push("result", "");
+        output.push("stdout", "\nä");
+        output.push("stderr", "error");
+        output.push("stdout", "two");
+        output.push("result", "三");
+        assert_eq!(output.finish(), [
+            ("stdout", "one\nä".to_string()), ("stderr", "error".to_string()),
+            ("stdout", "two".to_string()), ("result", "三".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn exact_limit_keeps_every_scalar_across_channels() {
+        let head = "🙂".repeat(HEAD);
+        let tail = "é".repeat(TAIL);
+        let mut output = Output::default();
+        output.push("stdout", &head);
+        output.push("stderr", &tail);
+        assert_eq!(output.finish(), [("stdout", head), ("stderr", tail)]);
+    }
+
+    #[test]
+    fn a_million_chinese_scalars_keep_both_ends_and_exact_byte_count() {
+        let head = "首".repeat(HEAD);
+        let tail = "尾".repeat(TAIL);
+        let skipped = 1_000_000 - HEAD - TAIL;
+        let source = format!("{}{}{}", head, "中".repeat(skipped), tail);
+        assert_eq!(source.len(), 3_000_000);
+        let mut output = Output::default();
+        output.push("stdout", &source);
+        assert_eq!(output.head_scalars, HEAD);
+        assert_eq!(output.tail.len(), TAIL);
+        let expected = format!("{}\n[{} bytes omitted]\n{}", head, skipped * 3, tail);
+        assert_eq!(output.finish(), [("stdout", expected)]);
+    }
+
+    #[test]
+    fn bulk_replacement_and_tiny_writes_count_evicted_utf8_bytes() {
+        let head = "h".repeat(HEAD - 1);
+        let mut output = Output::default();
+        output.push("stdout", &head);
+        output.push("stderr", "界ž");
+        output.push("stdout", &"t".repeat(TAIL + 2));
+        output.push("result", "猫");
+        assert_eq!(output.finish(), [
+            ("stdout", head), ("stderr", "界".to_string()),
+            ("stdout", format!("\n[5 bytes omitted]\n{}", "t".repeat(TAIL - 1))),
+            ("result", "猫".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn many_alternating_writes_keep_chronological_channels() {
+        let count = 200_000;
+        let parts = [("stdout", "a"), ("stderr", "界"), ("result", "🙂")];
+        let mut output = Output::default();
+        for index in 0..count {
+            let (kind, text) = parts[index % parts.len()];
+            output.push(kind, text);
+        }
+        let retained = output.finish();
+        assert_eq!(retained.len(), HEAD + TAIL + 1);
+        let start = count - TAIL;
+        let omitted: usize = (HEAD..start).map(|index| parts[index % parts.len()].1.len()).sum();
+        assert_eq!(retained[HEAD], ("stdout", format!("\n[{} bytes omitted]\n", omitted)));
+        for (index, expected) in (0..HEAD).chain(start..count)
+            .map(|index| parts[index % parts.len()]).enumerate()
+        {
+            let kept = &retained[if index < HEAD { index } else { index + 1 }];
+            assert_eq!((kept.0, kept.1.as_str()), expected);
+        }
+    }
+}
