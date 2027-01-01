@@ -21,6 +21,15 @@ const messages = (text: string) => sse(
   { type: "content_block_stop", index: 0 } as any,
   { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } } as any, { type: "message_stop" });
 
+// The gateway streams a draft and then sends another text as the final message.
+const revised = sse(
+  { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "a", role: "assistant", content: [] } } as any,
+  { type: "response.content_part.added", output_index: 0, content_index: 0, part: { type: "output_text", text: "" } } as any,
+  { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "a draft that nobody keeps" } as any,
+  { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "a", role: "assistant",
+    content: [{ type: "output_text", text: "final words" }] } } as any,
+  { type: "response.completed", response: { status: "completed", output: [] } } as any);
+
 // AWS event stream frames carry a checksum of their first eight bytes and one of the whole frame.
 function frame(name: string, body: object) {
   const text = (s: string) => Buffer.from(s), number = (n: number) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
@@ -44,16 +53,19 @@ const server = createServer(async (request, response) => {
   }
   const native = request.url!.endsWith("/converse-stream");
   response.writeHead(200, { "content-type": native ? "application/vnd.amazon.eventstream" : "text/event-stream" });
-  const answer = native ? converse(`answer ${requests.length}`) : Buffer.from(messages("hello from a block"));
-  response.write(answer.subarray(0, 100));
+  const answer = native ? converse(`answer ${requests.length}`) :
+    Buffer.from(request.url!.endsWith("/responses") ? revised : messages("hello from a block"));
+  const draft = answer.indexOf("event: response.output_item.done");
+  response.write(answer.subarray(0, draft < 0 ? 100 : draft));
   await Bun.sleep(50);
-  response.end(answer.subarray(100));
+  response.end(answer.subarray(draft < 0 ? 100 : draft));
 });
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const { port } = server.address() as { port: number }, baseUrl = `http://127.0.0.1:${port}`;
 writeFileSync(join(root, "models.json"), JSON.stringify({ providers: {
   blocks: { baseUrl, api: "anthropic-messages", apiKey: "fixture-key", models: [{ id: "unit", maxTokens: 9000 }] },
+  items: { baseUrl, api: "openai-responses", apiKey: "fixture-key", models: [{ id: "unit" }] },
   cloud: { baseUrl, api: "bedrock-converse-stream", models: [{ id: "unit" }] } } }));
 writeFileSync(join(root, "settings.json"), '{"defaultProvider":"cloud","defaultModel":"unit"}');
 
@@ -79,13 +91,21 @@ try {
   assert(missing.code && missing.err.includes("AWS_ACCESS_KEY_ID"), missing.err);
   assert.equal(requests.length, 2, "a request left without a credential");
 
+  const items = ["--provider", "items", "--model", "unit"];
+  assert.deepEqual(await client(plain, "--no-session", ...items, "-p", "probe"), { code: 0, out: "final words\n", err: "" });
+
   let screen = "";
-  terminal = new Bun.Terminal({ cols: 100, rows: 30, data(_, bytes) { screen += Buffer.from(bytes).toString(); } });
-  ui = Bun.spawn([binary], { cwd: root, env: aws, terminal });
+  const open = (...args: string[]) => {
+    screen = "";
+    terminal = new Bun.Terminal({ cols: 100, rows: 30, data(_, bytes) { screen += Buffer.from(bytes).toString(); } });
+    return ui = Bun.spawn([binary!, ...args], { cwd: root, env: aws, terminal });
+  };
+  requests.length = 2;
+  const cloud = open();
   await wait("prompt", () => screen.includes("ready>"));
-  terminal.write("one\r");
+  terminal!.write("one\r");
   await wait("first answer through the manager", () => screen.includes("answer 3"));
-  terminal.write("two\r");
+  terminal!.write("two\r");
   await wait("second answer", () => screen.includes("answer 4"));
   const [first, second] = requests.slice(2);
   assert(first!.headers.authorization!.startsWith("AWS4-HMAC-SHA256 Credential=fixture-id/"));
@@ -96,6 +116,18 @@ try {
     .map(name => readFileSync(join(folder, name), "utf8")).join("");
   assert.equal(saved.match(/"api":"bedrock-converse-stream"/g)?.length, 2);
   assert(!saved.includes("fixture-secret"));
+  cloud.kill();
+  await cloud.exited;
+  terminal!.close();
+  // A running manager keeps the options of its first terminal.
+  assert.equal((await client(plain, "shutdown", "--force")).code, 0);
+
+  open(...items);
+  await wait("other prompt", () => screen.includes("ready>"));
+  terminal!.write("probe\r");
+  await wait("the replaced answer", () => screen.includes("[replaced by the provider]") && screen.includes("final words"));
+  await wait("the end of the turn", () => screen.includes("idle"));
+  assert(!screen.includes("incomplete"), screen);
   console.log(JSON.stringify({ requests: requests.length }));
 } finally {
   ui?.kill();
