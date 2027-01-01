@@ -27,6 +27,8 @@ const adjacent: Record<string, string[]> = {
   K5: ["keys"], K8: ["goals"],
 };
 const wave3aPairs = { K1: 6, K2: 10, K3: 10, K4: 7, K5: 6, K7: 4, K8: 7 };
+// Both halves of K6 and K7 must contribute, even if one alone meets a family floor.
+const wave3bPairs = { codedive_tls_policy: 2, codedive_sys_policy: 15, codedive_json: 4, tui_policy: 4 };
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message);
@@ -98,7 +100,18 @@ function inputs(crate: string, target: string) {
 type Target = ReturnType<typeof inputs>;
 
 function literalList(text: string) {
-  return text.split(", ").every(v => /^(?:true|false|0|[1-9]\d*|None|Some\(\d+\)|[A-Z]\w*::[A-Z]\w*|"[\p{L}0-9]*")$/u.test(v));
+  return text.split(", ").every(v => /^(?:true|false|0|[1-9]\d*|None|Some\(\d+\)|[A-Z]\w*::[A-Z]\w*|"[\p{L}0-9_ ]*")$/u.test(v));
+}
+
+function argumentsOnly(args: string) {
+  return literalList(args) || /^&\[\d+\](?:, (?:true|false), (?:true|false))?$/.test(args) ||
+    /^"[a-z]+", (?:true|false), (?:true|false), IpAddr::from\(\[(?:\d{1,3}, ){3}\d{1,3}\]\)$/.test(args);
+}
+
+function resultPattern(s: string) {
+  if (/^Ok\(\[\d+\]\)$|^Err\(\("INVALID_JSON", \[\d*\]\)\)$|^Some\(\[\d*\]\)$/.test(s)) return true;
+  const inner = s.match(/^Some\((.+)\)$/)?.[1] ?? s;
+  return literalList(inner.startsWith("(") && inner.endsWith(")") ? inner.slice(1, -1) : inner);
 }
 
 const clause = /^ +(?:ensures(?: ([a-z_0-9]+))?|requires(?: [a-z_0-9]+)?|spec) \{([^{}]+)\}$/gm;
@@ -106,12 +119,10 @@ const clause = /^ +(?:ensures(?: ([a-z_0-9]+))?|requires(?: [a-z_0-9]+)?|spec) \
 export function mutate(source: string, fn: string, edit: Edit) {
   fields(edit, "from to goal args before after");
   const { from, to, goal, args, before, after } = edit;
-  const result = (s: string) => /^Some\((?:\(\d+, \d+\)|\[\d*\])\)$/.test(s) ||
-    literalList(s.startsWith("(") && s.endsWith(")") ? s.slice(1, -1) : s);
   check(Object.values(edit).every(v => typeof v === "string" && v.trim() && v.length <= 256) &&
-    (literalList(args) || /^&\[\d+\]$/.test(args)) && result(before) && result(after) && before !== after,
+    argumentsOnly(args) && resultPattern(before) && resultPattern(after) && before !== after,
     `invalid witness for ${fn}`);
-  check([from, to].every(s => /^[\w (),.:&|!<>=+*-]+$/.test(s)) &&
+  check([from, to].every(s => /^[\w (),.:&|!<>=+*-]+$/.test(s.replace(/"[A-Z_]*"|b' '/g, "x"))) &&
     from.replaceAll(" ", "") !== to.replaceAll(" ", ""), `invalid edit for ${fn}`);
   check(/^[a-z][a-z_0-9]*$/.test(fn), "invalid function");
   const starts = [...source.matchAll(new RegExp(`^(?:pub )?fn ${fn}(?:<'[a-z]+>)?\\(`, "gm"))];
@@ -180,8 +191,8 @@ type Case = Plan["cases"][number];
 
 export function witness(c: Case, baseline: boolean) {
   const { args, before, after } = c.edit;
-  // Match the exact ancestry slice without moving the vector out of its Option.
-  const slice = [before, after].some(s => s.startsWith("Some([")) ? "let observed = observed.as_deref();" : "";
+  // Match borrowed slices of the ancestry vector or retained JSON frame.
+  const slice = [before, after].some(s => /^Some\((?:\[|")/.test(s)) ? "let observed = observed.as_deref();" : "";
   return `let observed = ${c.fn}(${args}); ${slice} assert!(matches!(observed, ${baseline ? before : after}));` +
     (baseline ? "" : ` assert!(!matches!(observed, ${before}));`);
 }
@@ -210,6 +221,7 @@ export function dialect(dir: string, source: string, checks: string[]) {
   const rust = project(source);
   writeFileSync(join(dir, "control.rs"), `${rust}\nfn main() {\n${checks.join("\n")}\n}\n`);
   success(command(dir, "rustc", [toolchain, "--edition=2024", "-D", "warnings", "control.rs", "-o", "control"]), "dialect");
+  console.error("control_sha256", artifact(dir, "control"));
   success(command(dir, "./control", [], 5_000), "witness");
 }
 
@@ -233,7 +245,7 @@ function step(dir: string, target: string, action: string, args: string[], timeo
 }
 
 function files(dir: string) {
-  return readdirSync(dir, { recursive: true }).filter(f => f.endsWith(".antt")).sort();
+  return readdirSync(dir, { recursive: true, encoding: "utf8" }).filter(f => f.endsWith(".antt")).sort();
 }
 
 function interfaces(names: string[], layout = true) {
@@ -441,6 +453,10 @@ export function receipt(p: Plan, evidence: { baselines: Evidence[]; mutants: Evi
   const criticalFunctions = new Set(critical.map(c => c.id)).size;
   const milestone = survivors === 0 && criticalKills >= 72 && criticalFunctions >= 36 &&
     Object.keys(kernels).every(f => families.includes(f));
+  const wave3a = survivors === 0 && adjacentKills >= 28 && Object.entries(wave3aPairs).every(([family, pairs]) =>
+    new Set(critical.filter(c => c.family === family).map(c => c.id)).size >= pairs);
+  const wave3b = wave3a && milestone && Object.entries(wave3bPairs).every(([target, pairs]) =>
+    new Set(critical.filter(c => c.t.target === target).map(c => c.id)).size >= pairs);
   const body = {
     schema: "codedive.proof-mutation-gate.v1",
     harness_sha256: sha(read(import.meta.path)), manifest_sha256: sha(read(manifest)),
@@ -455,8 +471,7 @@ export function receipt(p: Plan, evidence: { baselines: Evidence[]; mutants: Evi
     wave_1_passed: survivors === 0 && functions >= 18 && cases.length >= 36,
     wave_2_passed: survivors === 0 && criticalFunctions >= 27 && criticalKills >= 54 && adjacentKills >= 28 &&
       ["K3", "K4", "K5", "K8"].every(f => families.includes(f)),
-    wave_3a_passed: survivors === 0 && adjacentKills >= 28 && Object.entries(wave3aPairs).every(([family, pairs]) =>
-      new Set(critical.filter(c => c.family === family).map(c => c.id)).size >= pairs),
+    wave_3a_passed: wave3a, wave_3b_passed: wave3b,
     milestone_72_gate_met: milestone, proof_mutation_gate_passed: milestone, inputs, results,
   };
   return { ...body, receipt_sha256: hash(body) };
@@ -475,7 +490,7 @@ export function verifyReceipt(candidate: ReturnType<typeof receipt>) {
 }
 
 export function exitCode(result: ReturnType<typeof receipt>, milestone: boolean) {
-  return (milestone ? result.proof_mutation_gate_passed : result.wave_3a_passed) ? 0 : 1;
+  return (milestone ? result.proof_mutation_gate_passed : result.wave_3b_passed) ? 0 : 1;
 }
 
 if (import.meta.main) {

@@ -1,8 +1,8 @@
 # Stage-5 mutation gate
 
-Wave 3A checks 64 contracts with a guard relaxation and a state or witness
-corruption for each. The [manifest](mutants.v1.json) binds each edit to an
-input, the original and changed results, and one exact proof goal.
+Wave 3B checks 85 proved functions with a guard relaxation and a state or
+witness corruption for each. The [manifest](mutants.v1.json) binds each edit
+to an input, the original and changed results, and an exact proof goal.
 
 | Family | Mandatory policy | Pairs |
 | --- | --- | ---: |
@@ -11,29 +11,32 @@ input, the original and changed results, and one exact proof goal.
 | K3 | MCP authentication, protocol and registry | 10 |
 | K4 | OAuth and PKCE alphabet selection | 7 |
 | K5 | Settings | 6 |
+| K6 | TLS origin and DNS labels | 2 |
+| K6 | Process startup, supervision and service environment | 15 |
+| K7a | Lossless JSON refusal | 4 |
 | K7b | TUI UTF-8 cuts, clamping, movement and selections | 4 |
 | K8 | Swarm | 7 |
 
-The default `wave_3a_passed` floor requires at least these counts in each
-family, all 28 adjacent refusals from earlier waves and zero survivors.
-The 100 mandatory mutations cover seven families. K6 and the JSON part of
-K7 are pending. An adjacent policy cannot satisfy a missing family.
+The default `wave_3b_passed` floor requires these minimum counts, the 28
+adjacent refusals from earlier waves and zero survivors. The current plan
+has 142 mandatory and 28 adjacent mutations. K7a and K7b count as one
+family. TLS, system policy, JSON and TUI each have a separate minimum.
 
-Use the [offline setup and compiler pins](../../docs/PROOF_MUTATION_GATE.md#run-offline)
-with four CPUs, 6 GiB of memory, read-only inputs and disk-backed scratch.
-Run `bun test tools/proofs/` separately. In the disposable Linux container run
-`bun tools/proofs/mutation-gate.ts` and capture stdout outside the checkout.
-The gate rebuilds checked logic and library contracts, then proves the
-unmodified targets before trying any changes. Reused body digests invalidate
-the run. The Rust control checks the exact contents of the session path and
-both ends of each selection.
+Follow the [offline setup and compiler pins](../../docs/PROOF_MUTATION_GATE.md#run-offline).
+Run `bun test tools/proofs/` separately. In disposable Linux x86-64 scratch,
+run `bun tools/proofs/mutation-gate.ts` and capture stdout outside the checkout.
+The gate rebuilds checked logic and library contracts, then proves every
+unmodified target before trying changes. Reused body digests invalidate the run.
 
-On Darwin, set `RECEIPT` to the Linux x86-64 Stage-5 receipt path.
-Compare `shasum -a 256 "$RECEIPT"` with the published file digest.
-`--verify-receipt <path>` exits 2 without checking the file.
-For Wave 3A, expect exit 0 and byte-identical output from `--verify`.
-Run `bun tools/proofs/mutation-gate.ts --verify "$RECEIPT"` to recheck the
-receipt against the checkout. Adding `--require-milestone-floor` exits 1
-for Wave 3A even with 128 refusals. The milestone requires all eight
-families, at least 36 mandatory pairs and 72 mandatory refusals. Exit 2
-invalidates the run. Independent replay is still required.
+Compare `shasum -a 256 "$RECEIPT"` with the published file digest. On Darwin,
+both commands below should exit 0 and reproduce the Linux JSON byte for byte.
+
+```sh
+bun tools/proofs/mutation-gate.ts --verify "$RECEIPT"
+bun tools/proofs/mutation-gate.ts --verify "$RECEIPT" --require-milestone-floor
+```
+
+The second command checks the project milestone of eight families, at least
+36 mandatory pairs, 72 mandatory refusals and zero survivors. Exit 1 means
+the requested floor failed. Exit 2 invalidates the run. Independent replay
+is still required.

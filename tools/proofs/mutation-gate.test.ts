@@ -9,8 +9,8 @@ const p = plan(rows);
 const edge = p.cases[0];
 
 test("each contract has two different single-site edits in one total function", () => {
-  expect(rows.length).toBeGreaterThanOrEqual(64);
-  expect(p.cases.filter(c => c.critical).length).toBeGreaterThanOrEqual(100);
+  expect(rows.length).toBeGreaterThanOrEqual(85);
+  expect(p.cases.filter(c => c.critical).length).toBeGreaterThanOrEqual(142);
   expect(p.cases.filter(c => !c.critical).length).toBe(28);
   for (const family of ["K3", "K4", "K5"]) {
     expect(p.cases.some(c => c.critical && c.family === family && !["valid_state", "needs_refresh"].includes(c.fn))).toBe(true);
@@ -32,6 +32,39 @@ test("CLI, session and TUI cover every total policy function in both directions"
     const cases = p.cases.filter(c => c.t === t && c.critical && c.family === family);
     expect(cases.map(c => c.fn).sort()).toEqual(functions.flatMap(fn => [fn, fn]).sort());
   }
+});
+
+test("every group in the 53-name service allowlist has an extra and a dropped key", () => {
+  const sys = p.targets.find(t => t.target === "codedive_sys_policy")!;
+  const keys = [...sys.source.matchAll(/key\.cmp\("([A-Z_]+)"\)\.is_eq\(\)/g)].map(m => m[1]);
+  const spec = sys.specs.find(s => s.name === "Lib.antt")!;
+  const names = [...spec.text.matchAll(/text_eq key \[ ([\d, ]+) \]/g)]
+    .map(m => String.fromCharCode(...m[1].split(", ").map(Number)));
+  expect(new Set(keys).size).toBe(53);
+  expect(keys.sort()).toEqual(names.sort());
+  const groups = [...sys.source.matchAll(/^fn (\w+_key)\(key: &str\)/gm)].map(m => m[1]);
+  expect(groups.length).toBe(9);
+  for (const fn of [...groups, "service_key"]) {
+    const [guard, state] = p.cases.filter(c => c.t === sys && c.fn === fn);
+    expect(keys).not.toContain(JSON.parse(guard.edit.args));
+    expect(keys).toContain(JSON.parse(state.edit.args));
+    expect([guard.edit.before, guard.edit.after, state.edit.before, state.edit.after]).toEqual(["false", "true", "true", "false"]);
+  }
+});
+
+test("TLS and JSON compare the exact name, SNI flag, frame and refusal bytes", () => {
+  const state = (fn: string) => p.cases.find(c => c.fn === fn && c.polarity === "state_or_witness_corruption")!;
+  expect(witness(state("pin"), false)).toContain('Some(("host", false))');
+  expect(witness(state("frame"), true)).toContain("observed.as_deref()");
+  expect(witness(state("frame"), true)).toContain('Some("1 ")');
+  const args = state("arguments");
+  expect(witness(args, true)).toContain('Err(("INVALID_JSON", [255]))');
+  expect(witness(args, false)).toContain('Err(("INVALID_JSON", []))');
+  for (const change of [
+    { args: "&[call()], false, false" }, { args: '"host", false, true, IpAddr::from([192, 0, 2, call()])' },
+    { after: 'Err(("INVALID_JSON", [..]))' }, { after: "Ok(_)" }, { after: 'Some(("host", _))' },
+    { to: 'Err((INVALID_JSON, b"")); panic!()' },
+  ]) expect(() => mutate(args.t.source, args.fn, { ...args.edit, ...change })).toThrow();
 });
 
 test("ancestry, multibyte text and optional ranges use literal witnesses only", () => {
@@ -221,6 +254,8 @@ test("one survivor fails the wave, missing stages and baseline failures invalida
   expect(r.wave_1_passed).toBe(false);
   expect(r.wave_2_passed).toBe(false);
   expect(r.wave_3a_passed).toBe(false);
+  expect(r.wave_3b_passed).toBe(false);
+  expect(exitCode(r, true)).toBe(1);
   expect(r.critical_killed_by_proof).toBe(r.critical_functions * 2 - 1);
   expect(exitCode(r, false)).toBe(1);
   expect(r.killed_by_proof).toBe(r.total_mutants - 1);
@@ -233,24 +268,35 @@ test("one survivor fails the wave, missing stages and baseline failures invalida
 test("the default floor cannot substitute other families or adjacent pairs for a missing policy", () => {
   const cases = p.cases.map(c => c.fn === "walk" ? { ...c, family: "K1" } : c);
   const r = receipt({ ...p, cases }, evidence);
-  expect(r.critical_killed_by_proof).toBe(100);
+  expect(r.critical_killed_by_proof).toBe(142);
   expect(r.wave_2_passed).toBe(true);
   expect(r.wave_3a_passed).toBe(false);
   expect(exitCode(r, false)).toBe(1);
 });
 
-test("receipt binds current sources, manifest, proof evidence and totals without claiming the milestone", () => {
+test("one half of TLS/system or JSON/TUI cannot cover the other in Wave 3B", () => {
+  for (const target of ["codedive_tls_policy", "codedive_sys_policy", "codedive_json", "tui_policy"]) {
+    const cases = p.cases.filter(c => c.t.target !== target);
+    const r = receipt({ ...p, cases }, { ...evidence, mutants: cases.map(killed) });
+    expect(r.critical_families.length).toBe(8);
+    expect(r.wave_3b_passed).toBe(false);
+    expect(exitCode(r, false)).toBe(1);
+  }
+});
+
+test("receipt binds current sources, manifest, proof evidence and milestone totals", () => {
   const r = receipt(p, evidence);
   expect(verifyReceipt(JSON.parse(JSON.stringify(r))).wave_2_passed).toBe(true);
   expect(r.wave_3a_passed).toBe(true);
-  expect(r.critical_families).toEqual(["K1", "K2", "K3", "K4", "K5", "K7", "K8"]);
-  expect(r.critical_functions).toBe(50);
-  expect(r.critical_killed_by_proof).toBe(100);
-  expect(r.killed_by_proof).toBe(128);
+  expect(r.wave_3b_passed).toBe(true);
+  expect(r.critical_families).toEqual(["K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"]);
+  expect(r.critical_functions).toBe(71);
+  expect(r.critical_killed_by_proof).toBe(142);
+  expect(r.killed_by_proof).toBe(170);
   expect(r.critical_killed_by_proof + r.adjacent_killed_by_proof).toBe(r.killed_by_proof);
   expect(exitCode(r, false)).toBe(0);
-  expect(r.milestone_72_gate_met).toBe(false);
-  expect(r.proof_mutation_gate_passed).toBe(false);
+  expect(r.milestone_72_gate_met).toBe(true);
+  expect(r.proof_mutation_gate_passed).toBe(true);
   for (const key of Object.keys(r).filter(k => k.endsWith("_sha256"))) {
     expect(() => verifyReceipt({ ...r, [key]: digest })).toThrow();
   }
@@ -262,7 +308,7 @@ test("receipt binds current sources, manifest, proof evidence and totals without
   expect(() => verifyReceipt(copy)).toThrow();
 });
 
-test("CLI preserves a verified receipt but exits 1 for the missing milestone", () => {
+test("CLI preserves a verified receipt and exits 0 for the complete milestone", () => {
   const dir = mkdtempSync(join(tmpdir(), "check-mutations-"));
   try {
     const file = join(dir, "receipt.json");
@@ -270,7 +316,7 @@ test("CLI preserves a verified receipt but exits 1 for the missing milestone", (
     writeFileSync(file, bytes);
     const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "mutation-gate.ts"),
       "--verify", file, "--require-milestone-floor"]);
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(0);
     expect(result.stdout.toString()).toBe(bytes);
   } finally {
     rmSync(dir, { recursive: true, force: true });
