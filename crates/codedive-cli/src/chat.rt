@@ -11,7 +11,7 @@ use crate::steering::{self, Change, Command, Stop};
 use crate::transport;
 use crate::turn::{Feed, Reply, Update};
 use codedive_json::{Document, Kind, quote};
-use codedive_session::{Assistant, Lane, Session, Waiting};
+use codedive_session::{Assistant, Lane, Prompt, Session, Waiting};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -91,14 +91,17 @@ pub struct Chat {
     feed: Option<Feed>,
     saving: Option<Reply>,
     retry: Option<Instant>,
-    interrupted: Option<(String, String)>,
+    interrupted: Option<(String, Prompt)>,
     warning: Option<String>,
+    skills: codedive_skills::Catalog,
+    /// Unlike a warning it holds nothing up.
+    note: Option<String>,
     pub closing: bool,
 }
 
 impl Chat {
     pub fn new(settings: Settings, log: Session, recovering: bool) -> io::Result<Self> {
-        let mut chat = Self::create(settings, Some(log), true, recovering)?;
+        let mut chat = Self::create(settings, Some(log), true, recovering, crate::system::skills()?)?;
         if recovering {
             chat.interrupted = chat.log.interrupt(&chat.settings.provider, &chat.settings.model)?;
             chat.before_turn = chat.log.position();
@@ -108,11 +111,14 @@ impl Chat {
         Ok(chat)
     }
 
-    pub fn open(settings: Settings, log: Option<Session>) -> io::Result<Self> {
-        Self::create(settings, log, false, false)
+    pub fn open(settings: Settings, log: Option<Session>, skills: codedive_skills::Catalog) -> io::Result<Self> {
+        let chat = Self::create(settings, log, false, false, skills)?;
+        if let Some(note) = &chat.note { writeln!(io::stderr(), "codedive: {}", note)?; }
+        Ok(chat)
     }
 
-    fn create(mut settings: Settings, log: Option<Session>, persistent: bool, recovering: bool) -> io::Result<Self> {
+    fn create(mut settings: Settings, log: Option<Session>, persistent: bool, recovering: bool,
+              skills: codedive_skills::Catalog) -> io::Result<Self> {
         let (id, mut cells) = match &log {
             Some(saved) => {
                 (saved.id().to_string(), Cells::new(saved.path()))
@@ -144,10 +150,10 @@ impl Chat {
         let (queue, parked) = if log.storage_fd().is_some() { log.restore_queue(&route)? } else { (VecDeque::new(), false) };
         let next = queue.iter().map(Waiting::serial).max().unwrap_or(0) + 1;
         let key = settings.secret();
-        if !key.is_empty() && queue.iter().any(|p| p.text.contains(key)) {
+        if !key.is_empty() && queue.iter().any(|p| p.prompt.text.contains(key) || p.prompt.shown.contains(key)) {
             return Err(io::Error::other("waiting prompt includes the configured credential"));
         }
-        Ok(Self {
+        let mut chat = Self {
             id, cells, jobs, policy, batch: None, shell: None, rounds: 0,
             summary: None, checkpoint: None, recovered_length: false, first_answer: true,
             background: None, notice_retry: None, job_retry: None, sides: crate::side::Budget::default(),
@@ -156,8 +162,19 @@ impl Chat {
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
             completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None, interrupted: None,
-            warning: None, closing: false,
-        })
+            warning: None, skills, note: None, closing: false,
+        };
+        chat.compose(persistent)?;
+        Ok(chat)
+    }
+
+    // Once per session. Later edits of project files cannot break the provider's prefix cache.
+    fn compose(&mut self, live: bool) -> io::Result<()> {
+        let prompt = crate::system::build(&self.settings.prompt, &self.policy, self.cells.native(), live, &self.skills)?;
+        self.note = codedive_prompt::left_out(&self.skills.diagnostics, &prompt);
+        let settings = Arc::get_mut(&mut self.settings).ok_or_else(|| io::Error::other("session has started"))?;
+        settings.system = prompt.text().to_string();
+        Ok(())
     }
 
     pub fn manage(&mut self, door: &std::path::Path, origin: &str) -> io::Result<()> {
@@ -167,13 +184,9 @@ impl Chat {
         };
         let tree = crate::children::Tree::new(door, origin, &self.log, &self.id, &self.route,
                                                &self.settings.model, depth)?;
-        // Preserve the selected entry point. A configured interpreter
-        // remains the primary CodeAct tool when recursion is enabled.
-        let tools = self.policy.schema.strip_suffix(']').ok_or_else(|| io::Error::other("invalid tools"))?;
-        let separator = if tools == "[" { "" } else { "," };
-        self.policy.schema = format!("{tools}{separator}{}]", crate::children::TOOL);
+        self.policy.offer_children()?;
         self.cells.manage(tree);
-        Ok(())
+        self.compose(true)
     }
 
     pub fn fd(&self) -> i32 { self.feed.as_ref().map_or(-1, Feed::fd) }
@@ -209,16 +222,17 @@ impl Chat {
         let cell = self.cells.current().map_or_else(|| String::from("null"), quote);
         let warning = self.warning.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
         let error = self.last_error.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
+        let note = self.note.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
         line(format!(concat!("{{\"type\":\"snapshot\",\"seq\":{},\"id\":{},\"pid\":{},",
             "\"beforeTurn\":{},\"completedSeq\":{},\"lastError\":{},\"activeCell\":{},\"route\":{},",
             "\"state\":\"{}\",\"turn\":{},\"queued\":{},\"queue\":{},\"model\":{},\"provider\":{},",
             "\"thinking\":{},\"tools\":{},\"tokens\":{},\"truncated\":{},",
-            "\"prompt\":{},\"text\":{},\"warning\":{},\"interrupted\":{}}}"),
+            "\"prompt\":{},\"text\":{},\"warning\":{},\"note\":{},\"interrupted\":{}}}"),
             self.sequence, quote(&self.id), std::process::id(), self.before_turn, self.completed, error, cell, self.settings.worker_route(), state,
             self.current, self.queue.len(), self.preview(),
             quote(&self.settings.model), quote(&self.settings.provider),
             quote(&self.thinking), quote(&self.tools), self.token_count(), self.truncated,
-            quote(&self.prompt), quote(&self.text), warning, interrupted))
+            quote(&self.prompt), quote(&self.text), warning, note, interrupted))
     }
 
     fn token_count(&self) -> String {
@@ -264,7 +278,8 @@ impl Chat {
                 if !queue && (!self.idle() || !self.queue.is_empty()) {
                     return Err(io::Error::other("session is busy"));
                 }
-                self.admit(text, lane)
+                let prompt = self.expand(text)?;
+                self.admit(prompt, lane)
             }
             Command::Compact(instructions) => {
                 self.validate(&instructions)?;
@@ -277,10 +292,11 @@ impl Chat {
             Command::Info(name, arg) if name == "preference" => self.preference(&arg),
             Command::Info(name, arg) => self.info(&name, &arg),
             Command::Retry(id) => {
-                let text = self.interrupted.as_ref().filter(|(row, _)| row == &id)
+                let prompt = self.interrupted.as_ref().filter(|(row, _)| row == &id)
                     .ok_or_else(|| io::Error::other("no matching interrupted prompt"))?.1.clone();
                 if self.parked { return Err(io::Error::other("resume the waiting queue before retrying")); }
-                let reply = self.admit(text, Lane::FollowUp)?;
+                self.validate(&prompt.text)?;
+                let reply = self.admit(prompt, Lane::FollowUp)?;
                 self.interrupted = None;
                 self.emit("retried", self.current, "");
                 Ok(reply)
@@ -361,7 +377,7 @@ impl Chat {
     }
 
     fn route(settings: &Settings, policy: &Policy, model: &str, inference: &prefs::Inference) -> String {
-        codedive_session::checksum(&settings.active().route_key(&settings.system, &policy.profile, model, inference))
+        codedive_session::checksum(&settings.active().route_key(&codedive_prompt::pin(&settings.prompt), &policy.profile, model, inference))
     }
 
     fn preference(&mut self, arg: &str) -> io::Result<Line> {
@@ -518,14 +534,16 @@ impl Chat {
         self.queue.insert(at, item);
     }
 
-    fn revise(&mut self, edit: steering::Edit) -> io::Result<bool> {
+    fn revise(&mut self, mut edit: steering::Edit) -> io::Result<bool> {
         let Some(at) = edit.locate(&self.queue) else { return Ok(false); };
-        match edit.change {
+        // The selector is private to the state core. Take only the action
+        // after resolving it against the current queue.
+        match std::mem::replace(&mut edit.change, Change::Delete) {
             Change::Delete => self.remove(at)?,
             Change::Replace(text, lane) => {
-                self.validate(&text)?;
-                self.check_waiting(&text)?;
-                let item = self.log.revise(&self.route, &self.queue[at], text, lane, self.next)?;
+                let prompt = self.expand(text)?;
+                self.check_waiting(&prompt.text)?;
+                let item = self.log.revise(&self.route, &self.queue[at], prompt, lane, self.next)?;
                 if self.queue[at].lane == lane { self.queue[at] = item; }
                 else {
                     self.next += 1;
@@ -566,18 +584,24 @@ impl Chat {
         Ok(())
     }
 
-    fn admit(&mut self, text: String, lane: Lane) -> io::Result<Line> {
-        self.validate(&text)?;
+    /// Read the skills and templates of a prompt, once. Everything later uses this text.
+    fn expand(&self, typed: String) -> io::Result<Prompt> {
+        self.validate(&typed)?;
+        let text = self.skills.expand(&typed).map_err(io::Error::other)?;
+        Ok(Prompt { text, shown: typed })
+    }
+
+    fn admit(&mut self, prompt: Prompt, lane: Lane) -> io::Result<Line> {
         let reserved = usize::from(self.background.is_some());
         if self.queue.len() + reserved >= QUEUE { return Err(io::Error::other("session prompt queue is full")); }
         let id = self.next;
         if id == u64::MAX { return Err(io::Error::other("turn number exhausted")); }
         let kind = if self.idle() && self.queue.is_empty() {
-            self.begin(id, &text, &quote(&text), &[])?;
+            self.begin(id, &prompt.shown, &quote(&prompt.text), prompt.typed().as_deref(), &[])?;
             "accepted"
         } else {
-            self.check_waiting(&text)?;
-            let item = self.log.queue_prompt(&self.route, id, text, lane)?;
+            self.check_waiting(&prompt.text)?;
+            let item = self.log.queue_prompt(&self.route, id, prompt, lane)?;
             self.insert(item);
             self.emit("waiting", id, "");
             // Only an explicit resume or send-now command may release a parked queue.
@@ -588,7 +612,7 @@ impl Chat {
         Ok(line(format!("{{\"type\":\"{}\",\"turn\":{},\"queued\":{}}}", kind, id, kind == "queued")))
     }
 
-    fn begin(&mut self, id: u64, prompt: &str, content: &str, group: &[Waiting]) -> io::Result<()> {
+    fn begin(&mut self, id: u64, prompt: &str, content: &str, typed: Option<&str>, group: &[Waiting]) -> io::Result<()> {
         if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
         // Build and validate the exact POST before acknowledging any row.
         // Joining prompts is for display only. The provider sees one user
@@ -598,13 +622,13 @@ impl Chat {
         let previous = if group.len() > 1 {
             history.push_str(&context);
             for item in &group[..group.len() - 1] {
-                history.push_str(&transport::prompt(&self.settings, &quote(&item.text))?);
+                history.push_str(&transport::prompt(&self.settings, &quote(&item.prompt.text))?);
             }
             history.as_str()
         } else { context.as_ref() };
         let body = transport::request(&self.settings, previous, Some(content), Some(&self.policy.schema))?;
         let before = self.log.position();
-        if group.is_empty() { self.log.admit(content)?; } else {
+        if group.is_empty() { self.log.admit(content, typed)?; } else {
             self.log.promote_group(group)?;
             for record in group {
                 // A durable user ID settles this ticket even if cleanup fails.
@@ -626,8 +650,7 @@ impl Chat {
         self.tools.clear();
         self.truncated = false;
         self.last_error = None;
-        let display = if group.len() > 1 { quote(prompt) } else { content.to_string() };
-        self.emit("start", id, &format!(",\"prompt\":{},\"group\":{:?}", display, self.group));
+        self.emit("start", id, &format!(",\"prompt\":{},\"group\":{:?}", quote(prompt), self.group));
         match self.start_summary(Trigger::Threshold) {
             Ok(false) => self.provider(body),
             Ok(true) => {}
@@ -636,7 +659,7 @@ impl Chat {
         Ok(())
     }
 
-    pub fn print(mut self, mut content: String, options: codedive_cli_automation::Options<'_>)
+    pub fn print(mut self, mut content: String, mut typed: Option<&str>, options: codedive_cli_automation::Options<'_>)
         -> io::Result<crate::answer::Answer>
     {
         // The foreground driver and live socket share admission, execution,
@@ -648,7 +671,7 @@ impl Chat {
         self.goal_budget = options.budget;
         let mut turns = automation_runtime::Turns::new(options, self.log.stats());
         loop {
-            self.print_turn(turns.number, &content)?;
+            self.print_turn(turns.number, &content, typed.take())?;
             let next = turns.after(self.log.stats(), &self.text, |command| {
                 let stop = std::sync::atomic::AtomicBool::new(false);
                 let gate = autonomous_shell::check(&std::env::current_dir()?, command, Duration::from_secs(300), &stop)?;
@@ -662,8 +685,8 @@ impl Chat {
                                   ..crate::answer::Answer::default() })
     }
 
-    fn print_turn(&mut self, turn: u64, content: &str) -> io::Result<()> {
-        self.begin(turn, "", content, &[])?;
+    fn print_turn(&mut self, turn: u64, content: &str, typed: Option<&str>) -> io::Result<()> {
+        self.begin(turn, "", content, typed, &[])?;
         while !self.idle() {
             let mut interests = vec![(self.fd(), true, false)];
             self.cells.watch(&mut interests);
@@ -768,7 +791,7 @@ impl Chat {
             // A restore report belongs after every tool result in this
             // group. It travels on the ordinary continuation request.
             if let Some(note) = &batch.recovery {
-                self.log.admit(&quote(note))?;
+                self.log.admit(&quote(note), None)?;
                 batch.recovery = None;
             }
             let cancelled = batch.cancelled;
@@ -833,7 +856,7 @@ impl Chat {
         let text = transport::redact(&entry.text, self.settings.secret());
         let mut turn = None;
         if let Some(ticket) = self.log.prepared_notice(self.next, &entry.ticket, &text)? {
-            self.begin(self.next, &text, &quote(&text), &[ticket])?;
+            self.begin(self.next, &text, &quote(&text), None, &[ticket])?;
             turn = Some(self.next);
             self.next += 1;
         }
@@ -854,7 +877,7 @@ impl Chat {
 
     fn deliver(&mut self, id: &str, text: &str) -> io::Result<()> {
         if let Some(ticket) = self.log.prepared_notice(self.next, id, text)? {
-            self.begin(self.next, text, &quote(text), &[ticket])?;
+            self.begin(self.next, text, &quote(text), None, &[ticket])?;
             self.next += 1;
         }
         Ok(())
@@ -879,7 +902,7 @@ impl Chat {
         if let Some(fd) = self.log.storage_fd() { codedive_sys::require_space(fd)?; }
         let text = transport::redact(&text, self.settings.secret());
         let id = self.next;
-        let ticket = self.log.queue_prompt(&self.route, id, text, Lane::FollowUp)?;
+        let ticket = self.log.queue_prompt(&self.route, id, text.as_str().into(), Lane::FollowUp)?;
         self.insert(ticket);
         self.next += 1;
         self.background = None;
@@ -895,9 +918,9 @@ impl Chat {
         if !self.idle() || self.parked || self.queue.is_empty() { return; }
         let count = self.policy.modes.count(&self.queue, self.send);
         let group: Vec<_> = self.queue.drain(..count).collect();
-        let display = group.iter().map(|item| item.text.as_str()).collect::<Vec<_>>().join("\n");
-        let content = quote(&group[count - 1].text);
-        if let Err(error) = self.begin(group[0].turn, &display, &content, &group) {
+        let display = group.iter().map(|item| item.prompt.shown.as_str()).collect::<Vec<_>>().join("\n");
+        let content = quote(&group[count - 1].prompt.text);
+        if let Err(error) = self.begin(group[0].turn, &display, &content, None, &group) {
             // Keep every acknowledged ticket if the writer or its disk
             // becomes unavailable. Preflight failures can be edited away.
             for prompt in group.into_iter().rev() { self.queue.push_front(prompt); }
