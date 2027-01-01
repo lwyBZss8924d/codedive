@@ -56,13 +56,14 @@ pub fn installation(name: &str, provider: &str, settings: Value, catalog: Option
 
 pub fn traced(plain: Command, path: &Path) -> Command {
     let mut command = Command::new("strace");
-    command.args(["-A", "-f", "-qq", "-e", "trace=connect,sendto,sendmsg", "-o"]).arg(path)
+    command.args(["-A", "-f", "-qq", "-y", "-e", "trace=connect,sendto,sendmsg,fsync,fdatasync", "-o"]).arg(path)
         .arg(plain.get_program()).args(plain.get_args()).current_dir(plain.get_current_dir().unwrap()).env_clear()
         .envs(plain.get_envs().filter_map(|(name, value)| Some((name, value?))));
     command
 }
 
 // One CLI check runs at a time. Include failures from shutdown in Drop in its verdict.
+pub const PIPE_GRACE: Duration = Duration::from_millis(100);
 static FAILED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub fn take_failure() -> Option<String> { FAILED.lock().unwrap().take() }
 
@@ -86,7 +87,7 @@ fn capture(mut command: Command, mut input: &[u8], limit: Duration) -> std::io::
         loop {
             if status.is_none() {
                 status = child.try_wait()?;
-                if status.is_some() { deadline = deadline.min(Instant::now() + Duration::from_millis(100)); }
+                if status.is_some() { deadline = deadline.min(Instant::now() + PIPE_GRACE); }
             }
             if Instant::now() >= deadline {
                 let why = if status.is_some() { "inherited output pipe still open" } else { "command timed out" };
@@ -122,11 +123,17 @@ fn capture(mut command: Command, mut input: &[u8], limit: Duration) -> std::io::
         }
     })();
     if result.is_err() {
-        let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(child.id() as i32), nix::sys::signal::Signal::SIGKILL);
-        let _ = child.kill();
-        until(0.05, || child.try_wait().ok().flatten().is_some());
+        terminate(&mut child);
     }
     result
+}
+
+pub fn terminate(child: &mut std::process::Child) {
+    let _ = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(child.id() as i32), nix::sys::signal::Signal::SIGKILL);
+    let _ = child.kill();
+    if !until(1.0, || child.try_wait().ok().flatten().is_some()) {
+        FAILED.lock().unwrap().get_or_insert("could not reap timed-out command".into());
+    }
 }
 
 impl Product {
@@ -225,9 +232,12 @@ pub fn alive(pid: i32) -> bool {
     process(pid).is_some()
 }
 
+pub fn signal_owned(pid: i32, signal: nix::sys::signal::Signal) -> bool {
+    owned(pid) && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).is_ok()
+}
+
 pub fn kill(pid: i32) {
-    if !owned(pid) { return; }
-    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+    signal_owned(pid, nix::sys::signal::Signal::SIGKILL);
 }
 
 /// Poll `done` every 10 ms. False when the time ran out.
@@ -259,5 +269,16 @@ fn command_deadline_covers_unread_input_and_inherited_output() {
         let err = capture(shell(script), data, Duration::from_millis(500)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn short_lived_inherited_writers_fail_even_with_a_long_outer_budget() {
+    for script in ["sleep 0.5 2>/dev/null &", "sleep 0.5 >/dev/null &"] {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let error = capture(command, &[], Duration::from_secs(3)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "inherited output pipe still open");
     }
 }

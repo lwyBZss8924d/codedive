@@ -9,8 +9,26 @@ use std::time::{Duration, Instant};
 /// What a check saw: whether it matches the row, in words, and the raw facts.
 type Seen = Result<(bool, String, Value), String>;
 
+#[path = "wave.rs"]
+mod wave;
+use wave::*;
+
 type Row = (u32, &'static str, &'static str, fn() -> Seen);
 const ROWS: &[Row] = &[
+    (1, "Version and help", "Version and help aliases agree, command help is specific, and the empty state stays empty", row1),
+    (2, "Open a chat", "A cold prompt opens within a second, even with its surviving manager stopped, without saving a chat", row2),
+    (3, "Type before ready", "One immediate Unicode submission reaches the model unchanged, exactly once", row3),
+    (8, "Slash commands", "Built-in names and aliases complete locally, a typo is corrected, and distant slash text reaches the provider", row8),
+    (9, "Complete file names after @", "Completion respects ignored paths and inserts the selected project file at the start and in the middle", row9),
+    (10, "Run a shell line with !", "Shell output survives resume, only ! enters model context, and Escape stops a running job", row10),
+    (11, "Side question", "A side exchange during a held turn retains its own context and stays out of the main history", row11),
+    (12, "Images", "A PNG reaches a vision model byte-for-byte, a text model refuses it, and imageModel redirects it", row12),
+    (24, "Patch over several files", "A bad second hunk changes neither file, unsafe patches fail, and a good patch preserves mode and line endings", row24),
+    (36, "Read Prime Agent session files", "A version 3 journal with an unknown record opens intact and remains an exact prefix after a turn", row36),
+    (37, "Repair a cut-off file", "Truncated and zero-filled tails are removed without losing complete turns", row37),
+    (38, "Rows survive a crash", "A completed answer is synced to its journal and survives abrupt termination and resume", row38),
+    (39, "One writer per session", "A second opener joins the original worker, with a single request and a single journal entry per turn", row39),
+    (48, "Session without a file", "An ephemeral chat runs a turn, saves no journal and releases the worker within 40 seconds", row48),
     (15, "Python state persists", "A later turn reads a variable that an earlier turn set", row15),
     (16, "Errors and long output", "A traceback, then the session goes on; 1 MB of output comes back bounded, with its head and its tail", row16),
     (17, "Long cell moves to the background", "The call returns within 3 s, a second cell runs meanwhile, and the model hears of the end", row17),
@@ -24,8 +42,8 @@ const ROWS: &[Row] = &[
     (30, "Depth limit", "The third level is refused with an error that names the limit; a limit of 3 allows it", row30),
     (43, "Close the UI while work runs", "The tool runs and the next request arrives with no client open", row43),
     (44, "Reattach during a turn", "A client that attaches in mid-stream shows the text it missed, then the rest, each part once", row44),
-    (46, "The door dies", "The attached screen reaches the final text, and the next new client attaches to the same session", row46),
-    (47, "The session dies", "It restarts, its queued prompt is answered without the user, and a crash loop ends", row47),
+    (46, "The door dies", "A new manager appears unaided within 5 s, the worker saves the answer once, and the next client attaches immediately", row46),
+    (47, "The session dies", "Only queued prompts resume automatically, interruption is visible, and manual reopen works after at most five retries", row47),
     (25, "Python state after a reopen", "The variable is back and the model is told that the open socket is missing", row25),
     (26, "Python process dies", "The tool result is an error and the next cell runs", row26),
     (33, "Save and resume", "The old text is on screen by id and by path, and the next request has the full history", row33),
@@ -35,11 +53,11 @@ const ROWS: &[Row] = &[
     (66, "Offline and no tracking", "A full turn makes no connection that leaves the machine", row66),
     (4, "Streaming answer", "Chunk k is on screen before chunk k+3 is sent, and the final text is equal", row4),
     (5, "Steer and follow up while busy", "Steering reaches the provider before the follow-up, each once", row5),
-    (6, "Stop a turn", "The provider connection closes within 1 s and the next prompt works", row6),
+    (6, "Stop a turn", "The active stream closes within 1 s, the partial answer enters the next turn, and its tool call succeeds", row6),
     (18, "Stop a background cell", "The cell ends within 5 s and earlier variables exist; the model hears when state is lost", row18),
     (22, "Persistent shell", "The same process runs on after a shutdown, and its output has no gap", row22),
     (31, "Message to the parent", "A child's message wakes the idle parent", row31),
-    (54, "Retry", "429 heals after about the wait that the server asked for, 400 is asked once, a cut stream gives the final text once", row54),
+    (54, "Retry", "429 honors both Retry-After delays, 400 is asked once, a cut stream gives the final text once", row54),
 ];
 
 fn select(rows: &[u32]) -> Result<Vec<&'static Row>, Vec<u32>> {
@@ -239,6 +257,11 @@ fn row20() -> Seen {
         json!({"success_ms": good_ms, "success_notice": good, "failure_ms": bad_ms, "failure_notice": bad})))
 }
 
+pub fn within(start: Instant, seconds: u64, done: impl FnMut() -> bool) -> bool {
+    let limit = Duration::from_secs(seconds);
+    until(limit.saturating_sub(start.elapsed()).as_secs_f64(), done) && start.elapsed() <= limit
+}
+
 fn row21() -> Seen {
     let trial = Trial::new("row21", json!({}));
     let mut chat = trial.product.new_chat()?;
@@ -248,7 +271,7 @@ fn row21() -> Seen {
     let before: Vec<_> = pids.iter().map(|pid| alive(*pid)).collect();
     let start = Instant::now();
     trial.cell(&mut chat, "ask21b", "h.kill()\nprint('KILLED')")?;
-    let dead = until(6.0, || !pids.iter().any(|pid| alive(*pid)));
+    let dead = within(start, 6, || !pids.iter().any(|pid| alive(*pid)));
     let good = pids.len() == 2 && before == [true, true] && dead;
     Ok((good, format!("The shell and its child were alive, and both were gone {} ms after the prompt that killed them", start.elapsed().as_millis()),
         json!({"result": result, "pids": pids.len(), "alive_before": before, "dead": dead})))
@@ -357,11 +380,12 @@ fn row43() -> Seen {
     chat.see(20.0, "begun43")?;
     chat.send(QUIT);
     let left = chat.exit(10.0).ok_or("the UI did not quit")?;
+    let detached = Instant::now();
     let clients = with_role(Role::Ui).len();
     trial.provider.release("hold43");
     let next = trial.provider.wait_for("RAN43", 20.0);
     let ran = trial.product.project.join("ran43.txt").exists();
-    let good = clients == 0 && next.is_some() && ran;
+    let good = left.success() && clients == 0 && next.as_ref().is_some_and(|r| r.at >= detached && r.rule.as_deref() == Some("RAN43")) && ran;
     Ok((good, format!("The UI quit with {left}; {clients} clients were left. The tool ran: {ran}. The next request arrived: {}", next.is_some()), json!({"clients": clients, "tool_ran": ran})))
 }
 
@@ -401,27 +425,48 @@ fn row46() -> Seen {
     let killed = Instant::now();
     kill(door);
     // Does the attached client, or anything else, start a new door?
-    let door_returned = until(5.0, || with_role(Role::Door).iter().any(|process| process.pid != door));
+    // No list, attach or other command may trigger the replacement.
+    let mut replacement = None;
+    let door_returned = until(5.0, || {
+        if let [new] = with_role(Role::Door).as_slice() {
+            if new.pid != door && !alive(door) && killed.elapsed() <= Duration::from_secs(5) {
+                replacement = Some(new.pid);
+                return true;
+            }
+        }
+        false
+    });
     trial.provider.release("hold46");
     let whole = "first-46 half-46 second-46 end-46";
-    chat.see(30.0, whole)?;
+    let answered = |term: &Term| term.wait(30.0, |screen| {
+        screen.matches(whole).count() == 1 && screen.matches("ask46").count() == 1
+    }).is_ok();
+    let original = answered(&chat);
     let first_try = trial.product.attach(&session)?;
-    let at_once = first_try.see(5.0, whole).is_ok();
+    let at_once = first_try.wait(5.0, |s| s.matches(whole).count() == 1 && s.matches("ask46").count() == 1).is_ok();
     let refusal = first_try.text().lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("").trim().to_string();
-    let mut listed = vec![];
-    let known = until(30.0, || {
-        listed = trial.product.list();
-        !listed.is_empty()
+    let known = until(10.0, || {
+        let list = trial.product.list();
+        matches!(list.as_slice(), [one] if one["activeSessionId"] == session)
     });
     let known_ms = killed.elapsed().as_millis() as u64;
-    let id = trial.session()?;
-    let second = trial.product.attach(&id)?;
-    second.see(30.0, whole)?;
+    let id = trial.session().unwrap_or_default();
+    let again = id == session && trial.product.attach(&id).is_ok_and(|term| answered(&term));
+    let adopted = matches!(with_role(Role::Door).as_slice(), [one] if Some(one.pid) == replacement);
+    let saved = trial.product.session_files().iter().any(|p| {
+        std::fs::read_to_string(p).is_ok_and(|data| data.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["message"]["role"] == "assistant" && text_of(&row["message"]).trim() == whole)
+            .count() == 1)
+    });
     let same = with_role(Role::Session).iter().map(|process| process.pid).collect::<Vec<_>>() == [worker];
-    let requests = trial.provider.with("ask46").len();
-    Ok((at_once && same && requests == 1, format!("The attached screen reached the final text. With that client open, a new door started by itself within 5 s: {door_returned}. The next new client attached: {at_once} ({refusal:?}). A second try attached to the same session process: {same}, same id: {}. The provider saw {requests} request", id == session),
-        json!({"door_returned_by_itself": door_returned, "attached_at_once": at_once, "refusal": refusal, "listed": known, "listed_ms": known_ms, "id_before": session, "id_after": id,
-            "same_session_process": same, "requests": requests, "screen": compact(&second.text())})))
+    let requests = trial.provider.log().len();
+    let pass = original && door_returned && adopted && at_once && known && again && same && saved && requests == 1;
+    Ok((pass, format!("Spontaneous door: {door_returned}, still serving: {adopted}, original UI: {original}, first attach: {at_once}, listed: {known}, same ID on reattach: {again}, same worker: {same}, saved: {saved}, requests: {requests}"),
+        json!({"door_returned_by_itself": door_returned, "replacement_still_serving": adopted,
+            "attached_at_once": at_once, "refusal": refusal, "listed": known, "listed_ms": known_ms,
+            "id_before": session, "id_after": id, "original_screen": original, "same_session_process": same,
+            "reattached": again, "saved": saved, "requests": requests, "screen": compact(&chat.text())})))
 }
 
 /// Kill the session process during a turn and list what the provider gets afterwards without any user action.
@@ -458,6 +503,16 @@ fn crash(name: &'static str, second: Option<&[u8]>, after_a_cell: bool, client_s
     let screen = chat.map(|chat| compact(&chat.text()));
     Ok(json!({"session_restarted": restarted, "restart_ms": restart_ms, "later_requests": later,
         "half_answer_still_on_screen": screen.as_ref().map(|text| text.contains(&format!("half-{name}"))), "screen": screen}))
+}
+
+fn bounded_recovery(trials: &Value, restarts: usize, opens: bool, sent_again: usize) -> bool {
+    let interrupted = trials["nothing_queued"]["screen"].as_str().is_some_and(|s|
+        s.lines().any(|line| line.trim().eq_ignore_ascii_case("[interrupted]")));
+    let quiet = ["nothing_queued", "after_a_cell", "nothing_queued_no_client"].iter()
+        .all(|&case| trials[case]["later_requests"].as_array().is_some_and(Vec::is_empty));
+    let restarted = trials.as_object().is_some_and(|cases| cases.len() == 6 &&
+        cases.values().all(|case| case["session_restarted"] == true));
+    interrupted && quiet && restarted && (1..=5).contains(&restarts) && opens && sent_again == 0
 }
 
 fn row47() -> Seen {
@@ -501,7 +556,8 @@ fn row47() -> Seen {
     let queued_ran = ran("follow_up_queued") == ["user: then-47b"] && ran("steering_queued") == ["user: then-47c"] && ran("follow_up_queued_no_client") == ["user: then-47g"];
     let summary = format!("Prompts that ran again by themselves: with nothing queued {:?}; with a follow-up queued {:?}; with steering queued {:?}; after a finished cell {:?}; with no client open {:?} and, with a follow-up queued, {:?}. Killed at every start, the session was restarted {restarts} times in {took} ms, then no more for 45 s; opened by hand after that: {opens}, and its prompt was sent again {sent_again} times",
         ran("nothing_queued"), ran("follow_up_queued"), ran("steering_queued"), ran("after_a_cell"), ran("nothing_queued_no_client"), ran("follow_up_queued_no_client"));
-    Ok((queued_ran && restarts < 39, summary, json!({"trials": trials, "crash_loop": {"restarts": restarts, "kills_at_ms": starts, "sessions_listed_after": listed, "attached_screen_after": stale, "opens_again": opens,
+    let recovered = bounded_recovery(&trials, restarts, opens, sent_again);
+    Ok((queued_ran && recovered, summary, json!({"trials": trials, "queued_once": queued_ran, "bounded_recovery": recovered, "crash_loop": {"restarts": restarts, "kills_at_ms": starts, "sessions_listed_after": listed, "attached_screen_after": stale, "opens_again": opens,
         "requests_after_opening": sent_again, "screen_after_opening": compact(&again.text())}})))
 }
 
@@ -611,7 +667,7 @@ fn row51() -> Seen {
     let start = Instant::now();
     let output = trial.product.shutdown()?;
     let ours = || processes().into_iter().filter(|process| matches!(process.role, Role::Door | Role::Session | Role::Python)).collect::<Vec<_>>();
-    let gone = until(15.0, || ours().is_empty() && !alive(job));
+    let gone = within(start, 15, || ours().is_empty() && !alive(job));
     let took = start.elapsed().as_millis();
     // The open client could start the service again.
     pause(5.0);
@@ -656,7 +712,7 @@ fn row57() -> Seen {
 }
 
 /// Whether a traced call names an address on another machine.
-fn leaves_the_machine(call: &str) -> bool {
+pub fn leaves_the_machine(call: &str) -> bool {
     call.contains("sa_family=AF_INET") && !call.contains("inet_addr(\"127.") && !call.contains("\"::1\"")
 }
 
@@ -687,6 +743,7 @@ fn exact_answer(before: &str, screen: &str, prompt: &str, whole: &str) -> bool {
         let status = crate::prime::status_row(before, text);
         text.lines().map(str::trim).enumerate().filter_map(|(i, s)| (Some(i) != status && !s.is_empty()).then_some(s)).collect()
     }
+    if before.lines().count() == 36 && crate::prime::status_row(before, screen).is_none() { return false; }
     let (mut old, mut new) = (lines(before, before), lines(before, screen));
     new.retain(|line| match old.iter().position(|known| known == line) { Some(i) => { old.remove(i); false }, None => true });
     new == [whole] || (crate::prime::ECHOES_PROMPT_IN_NEW_LINES && new == [prompt, whole])
@@ -746,16 +803,55 @@ fn row5() -> Seen {
     Ok((good, format!("The follow-up was typed first. New text per request: {tails:?}"), json!({"requests": tails})))
 }
 
+fn active_stream(log: &[Request], rule: &str) -> Result<usize, String> {
+    let mut indices = log.iter().enumerate().filter(|(_, r)| r.rule.as_deref() == Some(rule));
+    match (indices.next(), indices.next()) {
+        (Some((i, r)), None) if r.ended.is_none() && r.sent.len() == 2 => Ok(i),
+        _ => Err(format!("expected one open {rule} stream after two parts")),
+    }
+}
+
+fn stop_delay(pressed: Instant, request: &Request) -> Option<Duration> {
+    let (closed, disconnected) = request.ended?;
+    let elapsed = closed.checked_duration_since(pressed)?;
+    (disconnected && elapsed < Duration::from_secs(1)).then_some(elapsed)
+}
+
+fn stopped_history(request: &Request) -> bool {
+    let turns: Vec<_> = messages(request).iter()
+        .filter(|m| matches!(m["role"].as_str(), Some("user" | "assistant")))
+        .map(|m| (m["role"].as_str().unwrap_or_default(), text_of(m))).collect();
+    turns.ends_with(&[("user", "ask6".into()), ("assistant", "first-6 half-6 ".into()), ("user", "next6".into())])
+}
+
 fn row6() -> Seen {
     let trial = Trial::new("row6", json!({}));
     let mut chat = half_answer(&trial, "6", "hold6")?;
+    let active = active_stream(&trial.provider.log(), "ask6")?;
     let pressed = Instant::now();
     trial.product.stop_turn(&mut chat);
-    let closed = trial.provider.wait(10.0, |log| log.first().is_some_and(|request| request.ended.is_some()));
-    let (at, hung_up) = trial.after("ask6", 0)?.ended.ok_or("the connection stayed open")?;
-    let next = trial.cell(&mut chat, "next6", "print('OK6')")?;
-    let good = closed && hung_up && ms(pressed, at) < 1000 && next.contains("OK6");
-    Ok((good, format!("The product closed the connection {} ms after the key, and the next prompt worked", ms(pressed, at)), json!({"closed_ms": ms(pressed, at), "next": next, "screen": compact(&chat.text())})))
+    if !trial.provider.wait(2.0, |log| log[active].ended.is_some()) {
+        return Err("the active provider stream stayed open after Escape".into());
+    }
+    let stopped = chat.wait(3.0, |s| s.contains("first-6 half-6") &&
+        (s.contains("Operation aborted") || s.lines().any(|l| l.trim() == "[incomplete]"))).is_ok();
+    trial.provider.on("next6", vec![cell("print('OK6')")]);
+    trial.provider.on("OK6", vec![say("next6-answered")]);
+    trial.submit(&mut chat, "next6", ENTER)?;
+    chat.see(15.0, "next6-answered")?;
+    let log = trial.provider.log();
+    let [aborted, next, back] = &log[active..] else { return Err("expected one follow-up and one tool reply after stop".into()); };
+    let delay = stop_delay(pressed, aborted);
+    let history = stopped_history(next);
+    let call = format!("call-{}-0", active + 1);
+    let matched = next.rule.as_deref() == Some("next6") && next.sent.len() == 1
+        && matches!(next.ended, Some((_, false))) && back.rule.as_deref() == Some("OK6")
+        && messages(back).last().is_some_and(|m| m["role"] == "tool" && m["tool_call_id"] == call && text_of(m).trim() == "OK6");
+    let ms = delay.map(|d| d.as_millis());
+    let timing = ms.map_or_else(|| "invalid".to_string(), |d| format!("{d} ms"));
+    Ok((delay.is_some() && stopped && history && matched,
+        format!("Active disconnect under 1 s: {timing}, marked stopped: {stopped}, partial answer in history: {history}, matching next tool response: {matched}"),
+        json!({"active_request":active,"closed_ms":ms,"stopped":stopped,"history":history,"matched_tool":matched,"screen":compact(&chat.text())})))
 }
 
 fn row18() -> Seen {
@@ -783,7 +879,7 @@ fn row22() -> Seen {
     let trial = Trial::new("row22", json!({}));
     let mut chat = trial.product.new_chat()?;
     let result = trial.cell(&mut chat, "ask22a", "h = bash('i=0; while true; do i=$((i+1)); echo TICK $i; sleep 0.5; done', persistent=True)\nprint('PID', h.pid)")?;
-    let pid = *numbers(&result, "PID").first().ok_or("no shell")?;
+    let pid = *numbers(&result, "PID").first().ok_or_else(|| format!("no persistent shell PID: {}", short(&result)))?;
     let file = trial.product.session_files().pop().ok_or("no session file")?;
     drop(chat);
     trial.product.shutdown()?;
@@ -841,10 +937,13 @@ fn retry_pair<'a>(requests: &'a [Request], rule: &str) -> Result<(i64, &'a Reque
     }
 }
 
+fn retry_delays(short_ms: i64, long_ms: i64) -> bool {
+    short_ms >= 1000 && (5000..8000).contains(&long_ms)
+}
+
 fn row54() -> Seen {
     let trial = Trial::new("row54", json!({}));
     let mut chat = trial.product.new_chat()?;
-    let count = |word: &str| trial.provider.with(word).len();
     trial.provider.on("busy54", vec![Part::Fail(429, "Retry-After: 1\r\n")]);
     trial.provider.on("busy54", vec![say("healed54")]);
     trial.submit(&mut chat, "busy54", ENTER)?;
@@ -869,10 +968,13 @@ fn row54() -> Seen {
     trial.provider.on("bad54", vec![Part::Fail(400, "")]);
     trial.submit(&mut chat, "bad54", ENTER)?;
     pause(8.0);
-    let good = gap >= 1000 && (4000..8000).contains(&slow_gap) && !resent_half && screen.matches("whole54").count() == 1 && count("bad54") == 1;
+    let bad = trial.provider.with("bad54");
+    let rejected = matches!(bad.as_slice(), [one] if one.rule.as_deref() == Some("bad54") &&
+        one.failure_status == Some(400) && !one.sent.is_empty());
+    let good = retry_delays(gap, slow_gap) && !resent_half && screen.matches("whole54").count() == 1 && rejected;
     Ok((good, format!("429 with a wait of 1 s: {} requests {gap} ms apart; with 5 s: {slow_gap} ms apart. Cut stream: {} requests {cut_gap} ms apart, the text once: {}, the lost half still shown: {}. 400: {} request in 8 s",
-        busy.len(), cuts.len(), screen.matches("whole54").count() == 1, screen.contains("lost-half54"), count("bad54")),
-        json!({"retry_after_1_gap_ms": gap, "retry_after_5_gap_ms": slow_gap, "cut_gap_ms": cut_gap, "lost_half_sent_to_the_model": resent_half, "bad_requests": count("bad54"), "screen": compact(&chat.text())})))
+        busy.len(), cuts.len(), screen.matches("whole54").count() == 1, screen.contains("lost-half54"), bad.len()),
+        json!({"retry_after_1_gap_ms": gap, "retry_after_5_gap_ms": slow_gap, "cut_gap_ms": cut_gap, "lost_half_sent_to_the_model": resent_half, "bad_requests": bad.len(), "sent_400":rejected, "screen": compact(&chat.text())})))
 }
 
 #[cfg(test)]
@@ -881,18 +983,101 @@ mod tests {
 
     #[test]
     fn selection_requires_every_requested_row_before_trials() {
-        assert_eq!(select(&[]).unwrap().len(), 29);
+        let registered = select(&[]).unwrap();
+        let ids = registered.iter().map(|r| r.0).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(registered.len(), 43);
+        assert_eq!(ids.len(), registered.len());
+        assert!(ids.iter().all(|id| (1..=67).contains(id)));
         assert_eq!(select(&[4]).unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), [4]);
-        for rows in [&[1][..], &[1, 4], &[4, 1]] {
-            assert_eq!(select(rows).unwrap_err(), [1]);
+        for rows in [&[0][..], &[0, 4], &[4, 0]] {
+            assert_eq!(select(rows).unwrap_err(), [0]);
         }
-        assert_eq!(select(&[1, 4, 2]).unwrap_err(), [1, 2]);
+        assert_eq!(select(&[0, 4, 68]).unwrap_err(), [0, 68]);
     }
 
     fn response(rule: &str) -> Request {
         let at = Instant::now();
         Request { at, body: Value::Null, rule: Some(rule.into()), tail: rule.into(),
             sent: vec![at], failure_status: Some(400), ended: Some((at, false)) }
+    }
+
+    #[test]
+    fn a_successful_reopen_cannot_excuse_replaying_unqueued_prompts() {
+        let mut cases = json!({});
+        for key in ["nothing_queued", "after_a_cell", "nothing_queued_no_client", "follow_up_queued",
+                    "steering_queued", "follow_up_queued_no_client"] {
+            cases[key] = json!({"session_restarted":true, "later_requests":[], "screen":"ask-47a\n[interrupted]"});
+        }
+        assert!(bounded_recovery(&cases, 5, true, 0));
+        assert!(!bounded_recovery(&cases, 6, true, 0));
+        assert!(!bounded_recovery(&cases, 5, false, 0));
+        assert!(!bounded_recovery(&cases, 5, true, 1));
+        for key in ["nothing_queued", "after_a_cell", "nothing_queued_no_client"] {
+            let mut replay = cases.clone();
+            replay[key]["later_requests"] = json!([{"conversation":["user: retry"]}]);
+            assert!(!bounded_recovery(&replay, 5, true, 0));
+        }
+        cases["nothing_queued"]["screen"] = json!("prompt interrupted?\nready>");
+        assert!(!bounded_recovery(&cases, 5, true, 0));
+    }
+
+    #[test]
+    fn stop_belongs_to_the_active_stream_and_requires_an_actual_disconnect() {
+        let mut current = response("ask6");
+        let now = current.at;
+        current.ended = None;
+        current.sent.push(now);
+        let earlier = response("earlier");
+        assert_eq!(active_stream(&[earlier.clone(), current.clone()], "ask6").unwrap(), 1);
+        assert!(active_stream(&[current.clone(), current.clone()], "ask6").is_err());
+        for (at, disconnected, valid) in [
+            (now - Duration::from_micros(1), true, false),
+            (now + Duration::from_millis(999), true, true),
+            (now + Duration::from_secs(1), true, false),
+            (now, false, false),
+        ] {
+            current.ended = Some((at, disconnected));
+            assert!(active_stream(&[current.clone()], "ask6").is_err());
+            assert_eq!(stop_delay(now, &current).is_some(), valid);
+        }
+    }
+
+    #[test]
+    fn next_turn_must_include_the_stopped_partial_answer_in_order() {
+        let mut request = response("next6");
+        request.body = json!({"messages":[{"role":"user","content":"ask6"},
+            {"role":"assistant","content":"first-6 half-6 "},{"role":"user","content":"next6"}]});
+        assert!(stopped_history(&request));
+        for i in 0..3 {
+            let mut wrong = request.clone();
+            wrong.body["messages"].as_array_mut().unwrap().remove(i);
+            assert!(!stopped_history(&wrong));
+        }
+        request.body["messages"][1]["content"] = json!("first-6 half-6 second-6");
+        assert!(!stopped_history(&request));
+    }
+
+    #[cfg(feature = "codedive")]
+    #[test]
+    fn wrong_full_screens_cannot_hide_in_status_or_prompt_rows() {
+        let mut rows = vec![""; 36];
+        rows[0] = "Codedive  fake-1  context 200000";
+        rows[34] = "0 (0%)";
+        rows[35] = "ready>";
+        let before = crate::prime::frame(rows.join("\n"));
+        rows[0] = "110 / 200000 tokens  fake-1";
+        rows[1] = "› ask4";
+        rows[2] = "one answer";
+        rows[34] = "idle";
+        let accepts = |lines: &[&str]| exact_answer(&before, &crate::prime::frame(lines.join("\n")), "ask4", "one answer");
+        assert!(accepts(&rows));
+        for (i, wrong) in [(0, "110 / 200000 tokens  fake-2"), (0, "110 / 22 tokens  fake-1"),
+            (1, "ask4"), (1, "› other"), (2, "one answer extra"), (3, "one answer"), (3, "› ask4"),
+            (3, "idle"), (3, "ready>"), (3, "0 (0%)"), (34, "running"), (35, "ready> bogus")] {
+            let mut altered = rows.clone();
+            altered[i] = wrong;
+            assert!(!accepts(&altered), "slot {i}: {wrong}");
+        }
     }
 
     #[test]
@@ -905,8 +1090,16 @@ mod tests {
         assert!(accepts(&whole) && accepts(&format!("  {whole} ")));
         assert!(exact_answer("logo\n>", &format!("logo\n{whole}\n>"), "ask4", &whole));
         for wrong in ["ask4\nA", "AWRONG", "A w19", "A\nw19", "A\nWRONG", "A\n\nWRONG", "WRONG\nA", "WRONG\n\nA", "extra A", "A\nA", "A\nask4", "A\n>", "ask4", "",
-            "A\nmodel p complete", "A\nmodel p1 complete", "A\nmodel p2 complete", "A\n← manage 0 (0%)", "A\n← manage WRONG%)"] {
+            "A\nidle", "A\n0 (0%)", "A\nready>", "A\nmodel p complete", "A\nmodel p1 complete", "A\nmodel p2 complete", "A\n← manage 0 (0%)", "A\n← manage WRONG%)"] {
             assert!(!accepts(&wrong.replace('A', &whole)), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn retry_after_is_a_lower_bound() {
+        assert!(retry_delays(1000, 5000));
+        for (short, long) in [(999, 5000), (1000, 4124), (1000, 4999), (1000, 8000)] {
+            assert!(!retry_delays(short, long));
         }
     }
 

@@ -10,7 +10,16 @@ use std::time::Instant;
 pub const PRODUCT: &str = "codedive";
 pub const ECHOES_PROMPT_IN_NEW_LINES: bool = true;
 pub const READY: &str = "ready>";
+pub fn inserted_path(prefix: &str, path: &str, suffix: &str) -> String {
+    format!("{prefix}@{path}{suffix}")
+}
+
+pub fn input_visible(screen: &str) -> bool {
+    screen.lines().any(|line| matches!(line.trim(), "opening>" | READY))
+}
+
 pub const ENTER: &[u8] = b"\r";
+pub const SIDE_FOLLOW_UP: &str = "/btw more11"; // repeat the command on the same connection
 pub const FOLLOW_UP: &[u8] = b"\x1b[13;3u"; // Alt+Enter
 pub const STOP: &[u8] = b"\x1b";
 pub const QUIT: &[u8] = b"\x04";
@@ -100,7 +109,7 @@ impl Product {
 
     fn socket(&self) -> PathBuf { self.root.join("door.sock") }
 
-    pub fn command(&self, args: &[&str]) -> Command {
+    fn base_command(&self) -> Command {
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&self.project).env_clear();
         for name in ["PATH", "NODE_EXTRA_CA_CERTS"] {
@@ -108,8 +117,13 @@ impl Product {
         }
         cmd.envs([("HOME", &self.root), ("TMPDIR", &self.root), ("CODEDIVE_STATE_DIR", &self.agent), ("CODEDIVE_HOME", &self.agent)])
             .envs([("DO_NOT_TRACK", "1"), ("PI_OFFLINE", "1"), ("TERM", "xterm-ghostty")]);
+        cmd
+    }
+
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.base_command();
         match args {
-            ["-p", ..] | ["--version" | "--help" | "help", ..] => { cmd.args(args); }
+            ["-p", ..] | ["--version" | "-v" | "--help" | "-h" | "help" | "--no-session", ..] | [_, "--help"] => { cmd.args(args); }
             _ => {
                 cmd.arg("--socket").arg(self.socket());
                 match args {
@@ -138,6 +152,11 @@ impl Product {
         *door = Some(child);
         if !ready || !self.socket().exists() { return Err("service did not open its socket".into()); }
         Ok(())
+    }
+
+    /// Start without pre-launching a manager. The startup rows must observe cold input.
+    pub fn cold_chat(&self) -> Result<Term, String> {
+        Term::spawn(self.base_command())
     }
 
     pub fn chat(&self, arguments: &[&str]) -> Result<Term, String> {

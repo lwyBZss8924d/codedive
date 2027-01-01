@@ -1,6 +1,9 @@
 # Parity kit
 
-Both Cargo adapters run the same 29 checks and measurements against a 120×36 terminal and a scripted loopback provider.
+Both Cargo adapters run the same 43 checks and measurements against a 120×36 terminal and a scripted loopback provider.
+The registry in `src/checks.rs` describes the acceptance condition for each check.
+`done-rows` lists the subset observed to pass on both products. A pass covers the stated scenario.
+It does not certify every behavior in that feature or establish a performance result.
 
 ## Build and test
 
@@ -43,14 +46,42 @@ cargo build --locked --offline --features codedive
 sh -fc 'rows=$(cat done-rows) && set -- $rows && [ "$#" -gt 0 ] && target/debug/parity-kit check "$@"'
 ```
 
-`parity-kit check` alone runs all 29 rows. Unregistered IDs stop the whole selection before any trial.
+`parity-kit check` alone runs all 43 rows. Unregistered IDs stop the whole selection before any trial.
 Check every JSON verdict even on exit 0. Missing capabilities, absent evidence and timeouts yield `DIFFERS`.
-Save each new Prime result in a private `results.jsonl` since terminal text and paths may appear.
+Save each product's JSON lines in a separate private file since terminal text and paths may appear.
+Use a fresh home, the same kit sources, the pinned Prime release and the same capability settings throughout a comparison.
+Reconcile by numeric row ID and reject missing or duplicate receipts before changing `done-rows`.
 
 Row 4 checks the complete answer and each word's timing. Row 33 checks all turns after resume by ID and by absolute path.
+Row 54 requires gaps of at least one and five seconds for the respective Retry-After responses.
 Row 57 requires an HTTP 400 and application failure, excluding signals and exit 124.
 
-Codedive starts `serve` on a private socket and the provider's loopback port. The kit opens `ui --sync --catalog`,
+Row 6 requires the held request to disconnect within one second of Escape. The screen must mark the stop.
+The next request must carry the partial answer and the following tool response must match its call ID.
+Row 46 waits up to five seconds for a new manager process before sending a management command.
+Reattachment must use the same worker and session. The journal must contain the answer exactly once.
+Row 47 kills session workers with and without queued input. Each queued request must run once.
+An interrupted prompt must stay stopped until the user retries. The check also requires a visible interruption
+marker and a successful manual reopen without an automatic send after at most five restarts.
+
+### Additional scenarios
+
+| Rows | What the kit observes |
+| --- | --- |
+| 1, 2, 3 | Version and help aliases, cold input with an unresponsive manager, and Unicode typed before readiness |
+| 8, 9 | Completion of 41 command names and five aliases, typo and literal dispatch, and insertion of a non-ignored project path at two cursor positions |
+| 10, 11 | Shell output in the next turn, exclusion with `!!`, cancellation and resume, and a side conversation while the main response is held |
+| 12, 24 | PNG bytes, refusal and image model fallback in print mode, plus invalid and valid multi-file patches through a cell |
+| 36, 37, 38, 39 | A version 3 fixture with an unknown record, incomplete tails, traced sync and crash recovery, and two openers of one live session |
+| 48 | A temporary chat without a saved transcript and release of its worker after exit |
+
+Rows 2 and 3 start the interactive executable with no arguments. The startup check measures each prompt
+before that opening creates a new journal. The file picker can insert one separator after a completed file.
+Prime adds it before the existing suffix. Codedive uses the existing space when present.
+Row 38 needs strace with file descriptor paths (`-y`). The crash follows a completed frame and checks
+for a successful journal sync after the provider received the request. This does not simulate power loss.
+
+For an ordinary interactive trial Codedive starts `serve` on a private socket and the provider's loopback port. The kit opens `ui --sync --catalog`,
 waits for `ready>` and sends plain text and Enter. Escape stops a turn. Ctrl-D detaches the display.
 The resume path forwards the complete ID or file argument. Session discovery reads v3 JSONL files.
 
@@ -84,7 +115,18 @@ A saved conversation opens through `--resume`. A live observer uses `attach ID`.
 
 The kit recognizes a native Python process by trial ancestry, the configured interpreter path and the initial cell-runner arguments. Use the direct [interpreter probes](../../docs/cells.md#test-the-native-runner) for executable identity, callback details and cancellation. A kit pass measures only the behavior specified by that row. Adding a capability to this adapter does not add a row to `done-rows`.
 
-After the Codedive build, expect 29 differences from this control in a fresh shell.
+### Additional diagnostics
+
+With the Codedive feature and `CODEDIVE_KIT_SHELL=1`, run `parity-kit direct` or select IDs from
+`6 16 19 20 21 43 51 66` to exercise direct shell tools. These diagnostics have a separate output
+field `"form":"direct tool"`. They never qualify a shared row for `done-rows`.
+
+`parity-kit measure 1 1` runs a kernel, turn and four-client measurement. The standalone kernel uses
+standard streams for Prime and the native control socket on descriptor 3 for Codedive. Readiness,
+each cell and exit each have a ten-second deadline. Each cell must return the expected value and
+finish successfully with its own ID. The kit emits kernel timings only after a clean exit.
+
+After the Codedive build, expect 43 differences from this control in a fresh shell.
 
 ```sh
 d=$(mktemp -d)

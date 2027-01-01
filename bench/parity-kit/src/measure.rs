@@ -4,7 +4,9 @@ use crate::prime::{kernel_like, open_saved, processes, with_role, Product, Role,
 use crate::provider::{cell, say, Part};
 use crate::term::Term;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::{net::UnixStream, process::CommandExt};
+use std::time::Duration;
 use std::process::Stdio;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -33,36 +35,135 @@ fn kernel(run: usize) -> Result<(), String> {
     let trial = Trial::new("measure-kernel", json!({}));
     let mut chat = trial.product.new_chat()?;
     trial.cell(&mut chat, "warm", "print('WARM')")?;
-    let model = with_role(Role::Python).pop().ok_or("no Python process")?.pid;
+    let workers = with_role(Role::Python);
+    let [worker] = workers.as_slice() else { return Err("expected one live Python process".into()); };
+    let model = worker.pid;
     let mut command = kernel_like(model).map_err(|error| error.to_string())?;
     drop(chat);
-    trial.product.shutdown()?;
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let start = Instant::now();
-    let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let mut input = child.stdin.take().ok_or("no input")?;
-    let mut events = BufReader::new(child.stdout.take().ok_or("no output")?).lines();
-    let mut wait = |name: &str| -> Result<Instant, String> {
-        loop {
-            let line = events.next().ok_or("the kernel closed its output")?.map_err(|error| error.to_string())?;
-            let at = Instant::now();
-            if serde_json::from_str::<Value>(&line).is_ok_and(|event| event["event"] == name) {
-                return Ok(at);
-            }
-        }
-    };
-    sample("kernel_ready", run, start, wait("ready")?);
-    for name in ["kernel_first_cell", "kernel_second_cell"] {
-        let sent = Instant::now();
-        writeln!(input, "{}", json!({"type": "execute", "id": name, "code": "1 + 1"})).map_err(|error| error.to_string())?;
-        sample(name, run, sent, wait("done")?);
-    }
-    drop(input);
-    child.wait().map_err(|error| error.to_string())?;
+    if !trial.product.shutdown()?.status.success() { return Err("warm kernel shutdown failed".into()); }
+    let times = exchange(&mut command, Duration::from_secs(10)).map_err(|e| e.to_string())?;
+    drop(trial);
+    if let Some(failure) = crate::common::take_failure() { return Err(failure); }
+    for (name, start, end) in times { sample(name, run, start, end); }
     Ok(())
 }
 
-/// Two plain turns, one turn with a cell, a new client on the live session, and the memory of each role.
+type Timing = (&'static str, Instant, Instant);
+
+/// One monotonic deadline per phase. Never publish samples from a failed process.
+fn exchange(command: &mut std::process::Command, limit: Duration) -> io::Result<Vec<Timing>> {
+    use std::io::{Error, ErrorKind};
+    let (mut control, peer) = UnixStream::pair()?;
+    control.set_nonblocking(true)?;
+    command.process_group(0).stderr(Stdio::null());
+    #[cfg(not(feature = "codedive"))]
+    {
+        use std::os::fd::OwnedFd;
+        command.stdin(OwnedFd::from(peer.try_clone()?)).stdout(OwnedFd::from(peer));
+    }
+    #[cfg(feature = "codedive")]
+    {
+        use std::os::fd::AsRawFd;
+        command.stdin(Stdio::null()).stdout(Stdio::null());
+        let fd = peer.as_raw_fd();
+        // The parent endpoint was allocated first. Only async-signal-safe calls in the child.
+        unsafe {
+            command.pre_exec(move || {
+                if fd == 3 {
+                    nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()))?;
+                } else {
+                    nix::unistd::dup2(fd, 3)?;
+                }
+                Ok(())
+            });
+        }
+    }
+    let start = Instant::now();
+    let mut child = command.spawn()?;
+    #[cfg(feature = "codedive")]
+    drop(peer);
+    // Command retains copies of any stdio handles across spawn.
+    command.stdin(Stdio::null()).stdout(Stdio::null());
+    let result = (|| {
+        let mut samples = Vec::new();
+        let mut pending = Vec::new();
+        let mut total = 0;
+        let mut buf = [0; 8192];
+        let mut exit = None;
+        let mut pipe_deadline = None;
+        for phase in ["kernel_ready", "kernel_first_cell", "kernel_second_cell", "kernel_exit"] {
+            let ready = phase == "kernel_ready";
+            let closing = phase == "kernel_exit";
+            let from = if ready { start } else { Instant::now() };
+            let mut deadline = from + limit;
+            if !closing && (!pending.is_empty() || exit.is_some()) {
+                return Err(Error::other(format!("premature output or exit before {phase}")));
+            }
+            let mut request = Vec::new();
+            if closing {
+                control.shutdown(std::net::Shutdown::Write)?;
+            } else if !ready {
+                writeln!(request, "{}", json!({"type":"execute","id":phase,"code":"1 + 1"}))?;
+            }
+            let mut out = request.as_slice();
+            let mut correct = false;
+            loop {
+                if exit.is_none() {
+                    exit = child.try_wait()?;
+                    if exit.is_some() { pipe_deadline = Some(Instant::now() + crate::common::PIPE_GRACE); }
+                }
+                if let Some(end) = pipe_deadline { deadline = deadline.min(end); }
+                if Instant::now() >= deadline {
+                    let why = if exit.is_some() { "inherited output pipe still open" } else { "timed out" };
+                    return Err(Error::new(ErrorKind::TimedOut, format!("{phase}: {why}")));
+                }
+                if !out.is_empty() {
+                    match control.write(out) {
+                        Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                        Ok(n) => out = &out[n..],
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => pause(0.001),
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
+                if let Some(end) = pending.iter().position(|b| *b == b'\n') {
+                    let event: Value = serde_json::from_slice(&pending[..end])?;
+                    pending.drain(..=end);
+                    match event["event"].as_str() {
+                        Some("ready") if ready && event["protocol"] == 3 => {}
+                        Some("result") if !ready && !closing && event["id"] == phase => {
+                            correct = event["text"] == "2";
+                            continue;
+                        }
+                        Some("done") if correct && event["id"] == phase && event["status"] == "ok" => {}
+                        _ => return Err(Error::other(format!("unexpected event during {phase}"))),
+                    }
+                    samples.push((phase, from, Instant::now()));
+                    break;
+                }
+                match control.read(&mut buf) {
+                    Ok(0) if !closing || !pending.is_empty() => return Err(ErrorKind::UnexpectedEof.into()),
+                    Ok(0) => match exit {
+                        Some(status) if status.success() => return Ok(samples),
+                        Some(status) => return Err(Error::other(format!("kernel exited with {status}"))),
+                        None => pause(0.001),
+                    },
+                    Ok(n) => {
+                        total += n;
+                        if total > 8 * 1024 * 1024 { return Err(Error::other("excessive kernel output")); }
+                        pending.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => pause(0.001),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(Error::other("missing kernel exit"))
+    })();
+    if result.is_err() { crate::common::terminate(&mut child); }
+    result
+}
+
 fn turn(run: usize) -> Result<(), String> {
     let trial = Trial::new("measure-turn", json!({}));
     let mut chat = trial.product.new_chat()?;
@@ -150,12 +251,16 @@ fn name_of(index: usize) -> String {
     format!("saved k{index:03}x")
 }
 
-fn tail_of(index: usize) -> String {
+pub(crate) fn tail_of(index: usize) -> String {
     format!("tail-of-{index:03}-{:06}", (index * 7919) % 1_000_000)
 }
 
 /// A finished session file as the product writes it: a header line, a name, and ten short exchanges.
 fn saved_session(product: &Product, index: usize) -> std::io::Result<()> {
+    fixture(product, index, 10, false).map(drop)
+}
+
+pub(crate) fn fixture(product: &Product, index: usize, turns: usize, unknown: bool) -> std::io::Result<std::path::PathBuf> {
     let id = format!("01a00000-{index:04x}-7000-8000-000000000000");
     let time = |row: usize| format!("2026-12-01T{:02}:{:02}:00.000Z", index / 60, (index + row) % 60);
     let mut lines = vec![json!({"type": "session", "version": 3, "id": id, "timestamp": time(0), "cwd": product.project, "rlmDepth": 0})];
@@ -172,12 +277,73 @@ fn saved_session(product: &Product, index: usize) -> std::io::Result<()> {
     push("model_change", json!({"provider": "parity", "modelId": "fake-1"}));
     push("session_info", json!({"name": name_of(index)}));
     let usage = json!({"input": 100, "output": 10, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 110, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}});
-    for turn in 0..10 {
-        let answer = if turn == 9 { tail_of(index) } else { format!("answer {turn} of session {index}") };
+    for turn in 0..turns {
+        if unknown && turn == 1 { push("future_record", json!({"opaque":"keep me"})); }
+        let answer = if turn + 1 == turns { tail_of(index) } else { format!("answer {turn} of session {index}") };
         push("message", json!({"message": {"role": "user", "content": [{"type": "text", "text": format!("question {turn} of session {index}")}], "timestamp": 1_764_547_200_000_u64}}));
         push("message", json!({"message": {"role": "assistant", "content": [{"type": "text", "text": answer}], "api": "openai-completions", "provider": "parity", "model": "fake-1", "usage": usage, "stopReason": "stop", "timestamp": 1_764_547_200_000_u64}}));
     }
     let folder = product.agent.join("sessions");
-    std::fs::create_dir_all(&folder)?;
-    std::fs::write(folder.join(format!("{id}.jsonl")), lines.iter().map(|line| format!("{line}\n")).collect::<String>())
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().mode(0o700).recursive(true).create(&folder)?;
+    let file = folder.join(format!("{id}.jsonl"));
+    let mut stream = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&file)?;
+    for row in lines { writeln!(stream, "{row}")?; }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn mock(body: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        let redirect = if cfg!(feature = "codedive") { "exec <&3 >&3\n" } else { "" };
+        cmd.arg("-c").arg(format!("{redirect}{body}"));
+        cmd
+    }
+
+    const RESPONSES: &str = r#"
+        echo '{"event":"ready","protocol":3}'
+        for id in kernel_first_cell kernel_second_cell; do
+            read -r request || exit 3
+            printf '{"event":"result","id":"%s","text":"2"}\n' "$id"
+            printf '{"event":"done","id":"%s","status":"ok"}\n' "$id"
+        done
+        read -r unexpected && exit 4
+    "#;
+
+    #[test]
+    fn kernel_samples_require_both_matching_replies_and_clean_exit() {
+        let run = |text: &str| exchange(&mut mock(text), Duration::from_secs(2));
+        let good = format!("{RESPONSES}\nexit 0");
+        assert_eq!(run(&good).unwrap().len(), 3);
+        for bad in [
+            good.replace("\"ok\"", "\"error\""),
+            good.replace("\"2\"", "\"3\""),
+            good.replace("kernel_second_cell", "kernel_first_cell"),
+            good.replace("exit 0", "exit 2"),
+            good.replace("\"protocol\":3", "\"protocol\":2"),
+        ] { assert!(run(&bad).is_err()); }
+    }
+
+    #[test]
+    fn silent_partial_and_stuck_shutdown_are_bounded() {
+        for setup in ["", "printf '{'", "echo '{\"event\":\"ready\",\"protocol\":3}'", RESPONSES] {
+            let mut cmd = mock(&format!("{setup}\nexec sleep 10"));
+            let start = Instant::now();
+            let error = exchange(&mut cmd, Duration::from_millis(180)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn detached_kernel_output_cannot_extend_shutdown() {
+        let mut cmd = mock(&format!("{RESPONSES}\nsleep 0.5 & exit 0"));
+        let error = exchange(&mut cmd, Duration::from_secs(3)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("inherited output"));
+    }
 }
