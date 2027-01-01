@@ -20,6 +20,8 @@ const plans = [
   { name: "exhausted", first: 11, total: "18" },
   { name: "throttle", first: null, total: "7 reported, 1 missing" },
   { name: "responses", first: 6, total: "20" },
+  { name: "responses-joined", first: 6, total: "20" },
+  { name: "responses-split", first: 6, total: "20" },
 ];
 let plan = plans[0], problem: unknown;
 const requests: Buffer[] = [];
@@ -35,7 +37,7 @@ const server = createServer(socket => {
       const end = bytes.indexOf("\r\n\r\n");
       if (end < 0) return;
       const headers = bytes.subarray(0,end).toString();
-      const native = plan.name === "responses";
+      const native = plan.name.startsWith("responses");
       if (native) {
         assert(/^POST \/v1\/responses HTTP\/1.1/.test(headers) && /authorization: Bearer fixture-native\r?$/im.test(headers));
       } else assert(/^POST \/v1\/chat\/completions HTTP\/1.1/.test(headers) && !/authorization:/i.test(headers));
@@ -63,6 +65,14 @@ const server = createServer(socket => {
           : "event: response.failed\n" + event({ type: "response.failed", response: { id: "resp", status: "failed",
               error: { code: "server_error" }, usage: { input_tokens: 12, output_tokens: 2, total_tokens: 14 } } });
       }
+      if (!first && plan.name.startsWith("responses-")) {
+        const failure = "event: error\n" + event({ type: "error", code: "server_error", message: "transient" });
+        const frame = (payload: string) => Buffer.byteLength(payload).toString(16) + "\r\n" + payload + "\r\n";
+        const payload = plan.name === "responses-split" ? frame(failure) + frame(result) : frame(failure + result);
+        socket.end("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n" +
+          "Transfer-Encoding: chunked\r\n\r\n" + payload + "0\r\n\r\n");
+        return;
+      }
       const size = Buffer.byteLength(result) + (first && plan.name === "framing" ? 64 : 0);
       socket.end("HTTP/1.1 " + (limited ? "429 Busy" : "200 OK") + "\r\nConnection: close\r\nContent-Type: " +
         (limited ? "application/json" : "text/event-stream") + "\r\nContent-Length: " + size + "\r\n\r\n" + result);
@@ -71,7 +81,7 @@ const server = createServer(socket => {
 });
 
 async function check(base: string, id?: string) {
-  const native = plan.name === "responses";
+  const native = plan.name.startsWith("responses");
   const route = native ? ["--provider", "local"] : ["--base-url", base];
   const child = Bun.spawn([bin, "session", "serve", "--offline", ...route, "--model", "usage",
     ...(id ? ["--resume",id] : [])], { cwd: home, env, stdin: "ignore", stdout: "pipe", stderr: "inherit", timeout: 12000 });

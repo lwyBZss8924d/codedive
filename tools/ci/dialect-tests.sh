@@ -50,7 +50,8 @@ for unit in json subagents jobs message retry session compact edit tui files htt
                      -e '/^ *ensures [a-z]* { .* }$/d')
         fi
         if [[ $unit/$module == edit/disk.rt || $unit/$module == retry/single.rt ||
-              $unit/$module == session/receipt.rt || $unit/$module == responses/subset.rt ]]; then
+              $unit/$module == session/receipt.rt || $unit/$module == responses/subset.rt ||
+              $unit/$module == responses/stream.rt ]]; then
             # The external Rust control cannot check Rattle postconditions.
             # Bazel still verifies the original proved library.
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
