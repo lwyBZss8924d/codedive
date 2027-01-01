@@ -1031,7 +1031,7 @@ mod tests {
 
     fn response(rule: &str) -> Request {
         let at = Instant::now();
-        Request { at, route: String::new(), marker_header: false, body: Value::Null, rule: Some(rule.into()), tail: rule.into(),
+        Request { at, route: String::new(), transport: "http/1.1", media: Default::default(), marker_header: false, body: Value::Null, rule: Some(rule.into()), tail: rule.into(),
             sent: vec![at], failure_status: Some(400), ended: Some((at, false)) }
     }
 

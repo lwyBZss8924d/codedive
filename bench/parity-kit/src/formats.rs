@@ -11,10 +11,13 @@ pub(super) const APIS: [&str; 9] = [
     "google-generative-ai",
     "google-vertex",
     "mistral-conversations",
-    "bedrock-converse-stream",
+    BEDROCK,
 ];
 
 const CODE: &str = "print(5200 + 7)";
+const BEDROCK: &str = "bedrock-converse-stream";
+/// Prime Agent uses HTTP/2 for Bedrock unless this variable is set.
+const HTTP1: &str = "AWS_BEDROCK_FORCE_HTTP1";
 
 fn stream(events: Vec<Value>) -> Vec<Part> {
     let mut data = String::new();
@@ -171,20 +174,39 @@ fn reply(api: &str, tool: bool) -> Vec<Part> {
         }
         "mistral-conversations" if tool => vec![Part::MistralThink("reason52".into()), say(text), cell(CODE)],
         "mistral-conversations" => vec![say(text)],
-        "bedrock-converse-stream" => bedrock(tool),
+        BEDROCK => bedrock(tool),
         _ => responses(tool),
     }
 }
 
+/// Both requests go to the same route of the API, and the second one holds the first answer and the result of its call.
+/// The Bedrock rules are the same over cleartext HTTP/2 and HTTP/1.1.
+fn paired(api: &str, log: &[Request]) -> bool {
+    let (suffix, field) = match api {
+        "openai-completions" => ("/chat/completions", "messages"),
+        "anthropic-messages" => ("/messages", "messages"),
+        "google-generative-ai" | "google-vertex" => (":streamGenerateContent", "contents"),
+        "mistral-conversations" => ("/chat/completions", "messages"),
+        BEDROCK => ("/converse-stream", "messages"),
+        _ => ("/responses", "input"),
+    };
+    matches!(log,[a,b] if a.route.ends_with(suffix) && b.route==a.route && b.transport==a.transport
+        && a.body[field].to_string().contains("ask52") && b.body[field].to_string().contains("5207")
+        && b.body[field].to_string().contains("begin52") && b.body[field].to_string().contains(CODE))
+        && (api != BEDROCK || log.iter().all(|r| r.media[0] == "application/json" && !r.media[1].is_empty()))
+}
+
 pub(super) fn probe(api: &str) -> Result<Value, String> {
     let mut t = Trial::new("format", json!({"retry":{"enabled":false}}));
-    if api == "bedrock-converse-stream" {
+    let forced = std::env::var_os(HTTP1).filter(|_| api == BEDROCK);
+    if api == BEDROCK {
         t.product.extra_env = vec![
             ("AWS_REGION", "us-east-1".into()),
             ("AWS_ACCESS_KEY_ID", "fixture52".into()),
             ("AWS_SECRET_ACCESS_KEY", "fixture52".into()),
             ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", t.provider.url.clone().into()),
         ];
+        if let Some(value) = &forced { t.product.extra_env.push((HTTP1, value.clone())); }
     }
     config(&t.product, "models.json", |m| {
         m["providers"]["parity"]["api"] = json!(api);
@@ -203,17 +225,7 @@ pub(super) fn probe(api: &str) -> Result<Value, String> {
     t.provider.on("", reply(api, false));
     let out = t.product.print("ask52", &["--thinking", "high"], None)?;
     let log = t.provider.log();
-    let (suffix, field) = match api {
-        "openai-completions" => ("/chat/completions", "messages"),
-        "anthropic-messages" => ("/messages", "messages"),
-        "google-generative-ai" | "google-vertex" => (":streamGenerateContent", "contents"),
-        "mistral-conversations" => ("/chat/completions", "messages"),
-        "bedrock-converse-stream" => ("h2", "messages"),
-        _ => ("/responses", "input"),
-    };
-    let wire = matches!(log.as_slice(),[a,b] if a.route.ends_with(suffix) && b.route==a.route
-        && a.body[field].to_string().contains("ask52") && b.body[field].to_string().contains("5207")
-        && b.body[field].to_string().contains("begin52") && b.body[field].to_string().contains(CODE));
+    let wire = paired(api, &log) && (forced.is_none() || log.iter().all(|r| r.transport == "http/1.1"));
     let mut turn = false;
     for file in t.product.session_files() {
         turn |= journal(&io(fs::read(file))?)?.iter().any(|r| {
@@ -230,13 +242,66 @@ pub(super) fn probe(api: &str) -> Result<Value, String> {
     }
     let pass = wire && turn && out.status.success() && String::from_utf8_lossy(&out.stdout).contains("done52");
     Ok(
-        json!({"api":api,"pass":pass,"paired":wire,"turn":turn,"exit":out.status.code(),"requests":log.len(),"transport":log.first().map(|r| &r.route)}),
+        json!({"api":api,"pass":pass,"paired":wire,"turn":turn,"exit":out.status.code(),"requests":log.len(),"transport":log.iter().map(|r| r.transport).collect::<Vec<_>>(),
+            "route":log.first().map(|r| &r.route),"media":log.first().map(|r| &r.media)}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::frame;
+    use std::io::{Read, Write};
+
+    fn post(server: &Provider, h2: bool, method: &str, path: &str, media: [&str; 2], body: Value) {
+        let mut stream = std::net::TcpStream::connect(server.url.split('/').nth(2).unwrap()).unwrap();
+        let body = body.to_string();
+        if h2 {
+            let mut block = vec![];
+            for (name, value) in [(":method", method), (":path", path), ("content-type", media[0]), ("accept", media[1])] {
+                if value.is_empty() { continue; }
+                block.push(0);
+                for text in [name, value] {
+                    block.push(text.len() as u8);
+                    block.extend(text.as_bytes());
+                }
+            }
+            stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+            for (name, flags, id, payload) in [(4, 0, 0, &[][..]), (1, 4, 1, &block), (0, 1, 1, body.as_bytes())] {
+                frame(&mut stream, name, flags, id, payload).unwrap();
+            }
+        } else {
+            write!(stream, "{method} {path} HTTP/1.1\r\n").unwrap();
+            for (name, value) in ["Content-Type", "Accept"].iter().zip(media).filter(|(_, value)| !value.is_empty()) {
+                write!(stream, "{name}: {value}\r\n").unwrap();
+            }
+            write!(stream, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        }
+        let _ = stream.read_to_end(&mut vec![]);
+    }
+
+    #[test]
+    fn a_wrong_bedrock_follow_up_fails_on_both_transports() {
+        let (path, media) = ("/model/fake-1/converse-stream", ["application/json"; 2]);
+        for h2 in [false, true] {
+            let check = |method: &str, second: &str, changed: [&str; 2], result: &str| {
+                let server = Provider::start();
+                for _ in 0..2 { server.on("", vec![Part::Converse(vec![0])]); }
+                post(&server, h2, "POST", path, media, json!({"messages":["ask52"]}));
+                post(&server, h2, method, second, changed, json!({"messages":["ask52", "begin52", CODE, result]}));
+                let log = server.log();
+                assert!(log.iter().all(|r| r.transport == if h2 { "h2" } else { "http/1.1" }));
+                paired(BEDROCK, &log)
+            };
+            assert!(check("POST", path, media, "5207"));
+            assert!(!check("POST", "/model/fake-1/converse", media, "5207"));
+            assert!(!check("PUT", path, media, "5207"));
+            assert!(!check("POST", path, media, "other"));
+            for bad in [["", media[1]], [media[0], ""], ["text/plain", media[1]]] {
+                assert!(!check("POST", path, bad, "5207"), "{bad:?}");
+            }
+        }
+    }
 
     #[test]
     fn nine_distinct_families_and_two_valid_event_checksums() {
