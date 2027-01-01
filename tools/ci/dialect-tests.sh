@@ -57,6 +57,9 @@ for unit in json subagents jobs message retry session compact edit tui files htt
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
         elif [[ $unit/$module == compact/session.rt || $unit/$module == json/lib.rt ]]; then
             filter+=(-e '/^ *#\[total\]$/d' -e '/^ *ensures { .* }$/d')
+        elif [[ $unit == http ]]; then
+            filter+=(-e '/^ *#\[total\]$/d' -e '/^ *#\[never_panics\]$/d'
+                     -e '/^ *requires { .* }$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
         fi
         sed -e "${filter[@]}" "$path" > "$scratch/$unit/${module%.rt}.rs"
     done < <(find "$src" -type f -name '*.rt' -print0)

@@ -12,31 +12,121 @@ pub struct Endpoint {
     path: String,
 }
 
+/// The port of an address that names none.
+#[total]
+fn usual(secure: bool) -> u16
+    ensures https { secure ≡ true → result ≡ 443 }
+    ensures http { secure ≡ false → result ≡ 80 }
+{
+    if secure { 443 } else { 80 }
+}
+
+/// The bytes that a part of an address can have.
+#[derive(Clone, Copy)]
+pub(crate) enum Part { Address, Host, Numbers }
+
+#[total]
+pub(crate) fn only(part: Part, text: &[u8]) -> bool
+    ensures exact { result ≡ specs.all (specs.allowed part) text.now }
+{
+    for byte in text {
+        let byte = *byte;
+        let fits = match part {
+            Part::Address => byte.is_ascii_graphic() & (byte != b'?') & (byte != b'#') & (byte != b'\\') & (byte != b'@'),
+            Part::Host => byte.is_ascii_alphanumeric() | (byte == b'-') | (byte == b'.') | (byte == b'_'),
+            Part::Numbers => byte.is_ascii_digit() | (byte == b'.'),
+        };
+        if !fits { return false; }
+    }
+    true
+}
+
+/// The text before the first mark and the text behind it. Without a mark all of it is before.
+#[total]
+pub(crate) fn cut<'a>(text: &'a str, mark: &str) -> (&'a str, Option<&'a str>)
+    requires { (mark.now ≡ [ specs.at mark.now 0 ]) × (specs.at mark.now 0 < 128) }
+    ensures before { result.0.now ≡ specs.before (specs.at mark.now 0) text.now }
+    ensures behind { specs.per (λ it. it.now) result.1 ≡ specs.behind (specs.at mark.now 0) text.now }
+{
+    let Some((before, behind)) = text.split_once(mark) else { return (text, None); };
+    (before, Some(behind))
+}
+
+#[total]
+pub(crate) fn number(digits: &str) -> Option<u32>
+    ensures exact { result ≡ specs.number digits.now }
+{
+    if digits.starts_with("+") { return None; }
+    digits.parse::<u32>().ok()
+}
+
+/// A number above zero. Without digits it is the usual port.
+#[total]
+fn port(secure: bool, digits: Option<&str>) -> Option<u16>
+    ensures exact { result ≡ specs.port secure (specs.per (λ it. it.now) digits) }
+{
+    let Some(digits) = digits else { return Some(usual(secure)); };
+    let Some(port) = number(digits) else { return None; };
+    if (port == 0) | (port > 65535) { return None; }
+    Some(port as u16)
+}
+
+/// The host and the port. An IPv6 address stands in brackets.
+#[never_panics]
+fn host(secure: bool, authority: &str) -> Option<(&str, u16)>
+    ensures only { (name : _) (port : _) → result ≡ Some (name, port) → specs.Host secure authority.now name.now port }
+    ensures every { result ≡ None → (name : _) (port : _) → ¬ specs.Host secure authority.now name port }
+{
+    let Some(rest) = authority.strip_prefix("[") else {
+        let (host, digits) = cut(authority, ":");
+        if !name(host) { return None; }
+        return Some((host, port(secure, digits)?));
+    };
+    let (host, rest) = cut(rest, "]");
+    let (between, digits) = cut(rest?, ":");
+    if !between.is_empty() { return None; }
+    if !v6(host) { return None; }
+    Some((host, port(secure, digits)?))
+}
+
+#[total]
+fn name(host: &str) -> bool
+    ensures exact { result ≡ specs.is_name host.now }
+{
+    !host.is_empty() & only(Part::Host, host.as_bytes())
+}
+
+#[never_panics]
+fn v6(text: &str) -> bool
+    ensures exact { (result ≡ true) ↔ specs.V6 text.now }
+{
+    match text.parse::<Ipv6Addr>() { Ok(_) => true, Err(_) => false }
+}
+
 impl Endpoint {
     /// Accept an `https://` or `http://` base without user info, query and fragment.
-    pub fn parse(base: &str) -> Option<Self> {
-        if !base.bytes().all(|b| b.is_ascii_graphic()) || base.contains(['?', '#', '\\', '@']) { return None; }
-        let (secure, rest) = match base.strip_prefix("https://") {
-            Some(rest) => (true, rest),
-            None => (false, base.strip_prefix("http://")?),
-        };
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let (host, suffix) = if let Some(v6) = authority.strip_prefix('[') {
-            let (host, suffix) = v6.split_once(']')?;
-            host.parse::<Ipv6Addr>().ok()?;
-            (host, suffix)
-        } else {
-            let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-            if host.is_empty() || !host.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')) { return None; }
-            (host, suffix)
-        };
-        let port = if suffix.is_empty() { if secure { 443 } else { 80 } } else {
-            let digits = suffix.strip_prefix(':')?;
-            if !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
-            digits.parse::<u16>().ok().filter(|port| *port > 0)?
-        };
-        Some(Self { secure, authority: authority.to_string(), host: host.to_string(), port,
-            path: path.trim_end_matches('/').to_string() })
+    #[never_panics]
+    pub fn parse(base: &str) -> Option<Self>
+        ensures only { (e : _) → result ≡ Some e → specs.Address base.now e.secure e.authority e.host e.port e.path }
+        ensures every { result ≡ None → (secure : _) (authority host : _) (port : _) (path : _) → ¬ specs.Address base.now secure authority host port path }
+    {
+        match base.strip_prefix("https://") {
+            Some(rest) => Self::server(true, rest),
+            None => Self::server(false, base.strip_prefix("http://")?),
+        }
+    }
+
+    /// The address behind its scheme.
+    #[never_panics]
+    pub(crate) fn server(secure: bool, text: &str) -> Option<Self>
+        ensures only { (e : _) → result ≡ Some e → (e.secure ≡ secure) × specs.Server secure text.now e.authority e.host e.port e.path }
+        ensures every { result ≡ None → (authority host : _) (port : _) (path : _) → ¬ specs.Server secure text.now authority host port path }
+    {
+        if !only(Part::Address, text.as_bytes()) { return None; }
+        let (authority, path) = cut(text, "/");
+        let path = match path { Some(path) => path, None => "" };
+        let (host, port) = host(secure, authority)?;
+        Some(Self { secure, authority: String::from(authority), host: String::from(host), port, path: String::from(path.trim_end_matches("/")) })
     }
 
     /// The request target of `resource` below the base. A base that ends in the resource names it already.
@@ -55,6 +145,7 @@ fn addresses_keep_their_scheme_port_and_path() {
         ("http://api.example", false, "api.example", 80, "/chat/completions"),
         ("https://[::1]:8443/v1/", true, "::1", 8443, "/v1/chat/completions"),
         ("http://127.0.0.1:82/v1/chat/completions", false, "127.0.0.1", 82, "/v1/chat/completions"),
+        ("http://local_model:8000/v1", false, "local_model", 8000, "/v1/chat/completions"),
         ("https://gateway.example/chat/completions/", true, "gateway.example", 443, "/chat/completions"),
         ("https://gateway.example/mychat/completions", true, "gateway.example", 443, "/mychat/completions/chat/completions"),
     ] {
