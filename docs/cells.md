@@ -126,6 +126,32 @@ Python exposes enabled names as globals and through `rlm`. The file helpers retu
 
 The typed asynchronous `rlm.host_request` returns the result value when awaited. Its synchronous counterpart runs immediately. `rlm.repl.host_request` and `rlm.repl.host_request_sync` return the entire reply. A new Python 3.11 process launched by a cell can import `rlm` and use the immutable `rlm.BashResult(exit_code, output, duration)` record. Its `running` attribute is false. You can copy, pickle and unpickle trusted values across those processes. Never load an untrusted pickle. A subprocess has no control connection to the session, so asking it to invoke host functions raises an error.
 
+## Start a child session
+
+A managed terminal session can give a named task to a second session. The child runs in the same project with the same model and tool settings. It has its own worker, stream, transcript and Python interpreter if needed. It can edit the same files as its parent when those permissions are enabled. Give parallel tasks distinct files.
+
+Child sessions are off by default. Merge the following settings into the private `settings.json` and open a fresh managed chat. Keep the state directory at mode 0700 and settings at 0600. Preserve any existing tool restrictions.
+
+```json
+{
+  "tools": { "allowSubagents": true },
+  "rlmMaxDepth": 2
+}
+```
+
+The model can call `spawn` with `{"name":"reader","prompt":"Read the project notes and summarize the next action."}` directly. With the stock interpreter configured, it can use the same operation in a cell.
+
+```python
+h = await rlm.spawn("Read the project notes and summarize the next action.", name="reader")
+print(h.name, h.rlm_child_id)
+```
+
+The handle also gives the inherited model and the path to a private directory for this child. A handle acknowledges admission. The task waits until the parent saves its final answer. An interrupted or cancelled parent does not release a waiting task. The parent receives the child's answer or failure as a follow-up after its queue drains. A parked queue remains parked. A follow-up holds at most 128 KiB, including its heading and any truncation notice. The full saved answer stays in the child transcript.
+
+The root is depth zero. The default allows a child and a grandchild. Setting `rlmMaxDepth` to zero prevents new children. Sibling names must be unique. Denying either `spawn` or `rlm.run` blocks both entry points. This first interface inherits the parent's route and rejects overrides. A standalone print request cannot start a child.
+
+Use `/context all` to see reported child tokens separately from the parent's main conversation. A missing usage receipt stays visible. The client does not infer cost from tokens. Each child can make its own provider requests and incur charges. A depth limit does not cap cost. Use a separately budgeted provider or an offline fixture.
+
 ## Test the native runner
 
 Use Bun 1.3.14 in a disposable Linux environment with a reaping init process, procfs and loopback. Keep external networking disabled. Run from the repository root after building with the paths above.
@@ -138,6 +164,8 @@ bun crates/codedive-sys/cpython/probe/cell-print.ts "$bin" "$python_bin" "$libra
 bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library" --boundary
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/spawn.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-cli/probe/children.ts "$bin"
 bun crates/codedive-sys/cpython/probe/background.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/notice-recovery.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$library"
@@ -147,6 +175,8 @@ bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$
 ```
 
 Run each Bun probe directly under the container init. The background probe checks two cells exchanging a value through an async event, a completion with no terminal, invalid requests, cleanup before a cooperative stop returns and state loss after a forced stop.
+
+The child probes run directly under a disposable Linux init with pidfd support and no external network. They check delayed kickoff, one complete follow-up after detaching, separate usage, refusal of a duplicate name, cancellation before release and worker loss during a streamed response. The direct probe uses no interpreter.
 
 The variable probe checks a clean shutdown, a failed interpreter startup, named omissions, corrupt state and no replay. Its extended run kills eight session processes immediately after their durable tool result. Use `--trusted-dill` with the supported package to check object recovery, revocation and file preservation. Use `--missing-dill` in a clean environment without it. The direct variable test checks writer exclusion, delayed changes, folder binding and data limits. Its extended run needs 550 MiB of free scratch space.
 

@@ -1,0 +1,482 @@
+//! Managed recursive calls. Each child is a normal session owned by the
+//! same manager. Admission, release and reporting are separate commits.
+use crate::{config, registry};
+use codedive_jobs::Process;
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_session::{Transcript, checksum, private_dir};
+use codedive_subagents::{self as agents, Birth, Exit, Pool, Runtime, Spec, State, Usage, Worker};
+use codedive_sys::service;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const TOOL: &str = r#"{"type":"function","function":{"name":"spawn","description":"Start a named child in this project. Its task starts after this turn. Its answer arrives as a follow-up.","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"name":{"type":"string"}},"required":["prompt"],"additionalProperties":false}}}"#;
+const TICK: Duration = Duration::from_millis(60);
+const MAX_FILE: u64 = 8 * 1024 * 1024;
+
+fn bad() -> io::Error { io::Error::other("invalid child session or task") }
+fn refused() -> io::Error { io::Error::other("child sessions require tools.allowSubagents and a managed chat") }
+fn text(v: Value<'_>, key: &str) -> io::Result<String> {
+    config::single(v, key)?.and_then(Value::text).filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(bad)
+}
+
+pub fn depth(settings: Value<'_>) -> io::Result<u32> {
+    match config::single(settings, "rlmMaxDepth")? {
+        None => Ok(agents::DEFAULT_DEPTH),
+        Some(v) => v.unsigned().and_then(|n| n.try_into().ok()).ok_or_else(bad),
+    }
+}
+
+pub fn binding(value: &str) -> io::Result<(&str, usize)> {
+    let (family, slot) = value.split_once(':').ok_or_else(bad)?;
+    let id: usize = slot.parse().map_err(|_| bad())?;
+    if family.len() != 64 || !family.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        id == 0 || id.to_string() != slot { return Err(bad()); }
+    Ok((family, id))
+}
+
+fn boot() -> io::Result<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    if id.trim().len() != 36 { return Err(bad()); }
+    Ok(id.trim().into())
+}
+
+fn birth(pid: u32) -> io::Result<Birth> {
+    let process = Process::observe(pid)?;
+    Ok(Birth { pid, start_time: process.start_time })
+}
+
+fn same(worker: Worker) -> bool {
+    birth(worker.process.pid).is_ok_and(|p| worker.process.matches(p))
+}
+
+fn read(path: &Path) -> io::Result<Option<String>> {
+    let m = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if !m.is_file() || m.nlink() != 1 || m.mode() & 0o077 != 0 || m.len() > MAX_FILE { return Err(bad()); }
+    let file = OpenOptions::new().read(true).custom_flags(0o404000).open(path)?;
+    let now = file.metadata()?;
+    if (m.dev(), m.ino(), m.len()) != (now.dev(), now.ino(), now.len()) || !now.is_file() { return Err(bad()); }
+    let mut data = String::new();
+    file.take(MAX_FILE + 1).read_to_string(&mut data)?;
+    if data.len() as u64 != m.len() { return Err(bad()); }
+    Ok(Some(data))
+}
+
+fn required(file: &Path) -> io::Result<String> { read(file)?.ok_or_else(bad) }
+
+// The pool lease or the session writer owns each receipt. A retry must
+// match the original bytes even after an ambiguous directory sync.
+fn publish(file: &Path, data: &str) -> io::Result<()> {
+    if data.len() as u64 > MAX_FILE { return Err(bad()); }
+    let root = file.parent().ok_or_else(bad)?;
+    let dir = File::open(root)?;
+    if let Some(current) = read(file)? {
+        if current != data { return Err(bad()); }
+        return dir.sync_all();
+    }
+    let stage = root.join(format!(".ready-{}-{}", std::process::id(), unique()?));
+    let mut output = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&stage)?;
+    let result = (|| {
+        output.write_all(data.as_bytes())?;
+        output.sync_all()?;
+        fs::rename(&stage, file)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&stage);
+        return Err(e);
+    }
+    dir.sync_all()
+}
+
+fn unique() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn receipt(root: &Path, worker: Worker, kind: &str) -> PathBuf {
+    root.join(format!("{}-{}-{}-{}-{}", kind, worker.owner.pid, worker.owner.start_time,
+                      worker.process.pid, worker.process.start_time))
+}
+
+#[derive(Clone)]
+struct Local {
+    state: PathBuf,
+    door: PathBuf,
+    family: String,
+    route: String,
+    boot: String,
+}
+
+impl Local {
+    fn directory(&self) -> PathBuf { self.state.join(format!("family-{}", self.family)) }
+
+    fn child_dir(&self, token: &str) -> io::Result<PathBuf> {
+        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(bad()); }
+        Ok(self.directory().join(format!("child-{token}")))
+    }
+
+    fn task(&self, slot: usize) -> io::Result<Document> {
+        let raw = required(&agents::task_path(&self.directory(), slot))?;
+        let task = Document::parse(&raw).map_err(|_| bad())?;
+        if text(task.root(), "route")? != self.route || text(task.root(), "boot")? != self.boot {
+            return Err(io::Error::other("child route or boot changed"));
+        }
+        self.child_dir(&text(task.root(), "token")?)?;
+        Ok(task)
+    }
+}
+
+
+impl Runtime for Local {
+    fn start(&mut self, root: &Path, id: usize, shell: bool) -> io::Result<Worker> {
+        if shell || root != self.directory() { return Err(bad()); }
+        let task = self.task(id)?;
+        let cwd = text(task.root(), "cwd")?;
+        let mut door = registry::address(&self.door)?;
+        let timeout = Some(Duration::from_secs(9));
+        door.set_write_timeout(timeout)?;
+        door.set_read_timeout(timeout)?;
+        let owner = birth(service::peer_pid(&door)?.try_into().map_err(|_| bad())?)?;
+        writeln!(door, "{{\"op\":\"open\",\"family\":{},\"cwd\":{}}}",
+                 quote(&format!("{}:{}", self.family, id)), quote(&cwd))?;
+        let raw = registry::read_record(&door, 128 * 1024)?;
+        let opened = Document::parse(&raw).map_err(|_| bad())?;
+        let room = opened.root();
+        let session = text(room, "activeSessionId")?;
+        let address = text(room, "socket")?;
+        let socket = Path::new(&address);
+        let channel = socket.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+        let pid: i32 = room.get("pid").and_then(Value::unsigned)
+            .and_then(|n| n.try_into().ok()).ok_or_else(bad)?;
+        let process = birth(pid.try_into().map_err(|_| bad())?)?;
+        let worker = Worker { owner, process };
+        let result = (|| {
+            let _peer = registry::live_address(&self.state, socket, pid)?;
+            if !same(worker) || birth(owner.pid)? != owner { return Err(bad()); }
+            let record = format!("{{\"id\":{},\"session\":{},\"channel\":{},\"boot\":{}}}",
+                                 id, quote(&session), quote(channel), quote(&self.boot));
+            let dir = self.child_dir(&text(task.root(), "token")?)?;
+            publish(&dir.join("session"), &record)?;
+            publish(&receipt(root, worker, "binding"), &record)
+        })();
+        if let Err(e) = result {
+            if same(worker) { let _ = registry::stop_child(&self.state, channel, &session, pid); }
+            return Err(e);
+        }
+        Ok(worker)
+    }
+
+    fn observe(&self, pid: u32) -> io::Result<Option<Birth>> {
+        match birth(pid) {
+            Ok(process) => Ok(Some(process)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn stop(&mut self, root: &Path, worker: Worker) -> io::Result<()> {
+        if !same(worker) { return Ok(()); }
+        let binding = required(&receipt(root, worker, "binding"))?;
+        let bound = Document::parse(&binding).map_err(|_| bad())?;
+        let row = bound.root();
+        if text(row, "boot")? != self.boot { return Err(bad()); }
+        registry::stop_child(&self.state, &text(row, "channel")?, &text(row, "session")?,
+                             worker.process.pid.try_into().map_err(|_| bad())?)
+    }
+
+    fn poll(&mut self, root: &Path, worker: Worker, shell: bool) -> io::Result<Option<Exit>> {
+        if shell { return Err(bad()); }
+        if let Some(outcome) = read(&receipt(root, worker, "outcome"))? {
+            let doc = Document::parse(&outcome).map_err(|_| bad())?;
+            let row = doc.root();
+            let answer = row.get("answer").and_then(Value::text).ok_or_else(bad)?;
+            let ok = row.get("success").and_then(Value::boolean).ok_or_else(bad)?;
+            let tokens = row.get("tokens").and_then(Value::unsigned).ok_or_else(bad)?;
+            // A session can remain attached after its task settles. Its
+            // immutable receipt, not a later turn, controls the rollup.
+            return Ok(Some(Exit { code: if ok { 0 } else { 1 }, answer,
+                usage: Some(Usage { tokens, micros: 0 }) }));
+        }
+        if same(worker) { return Ok(None); }
+        Ok(Some(Exit { code: 255, answer: String::new(), usage: None }))
+    }
+}
+
+
+pub struct Entry {
+    pub text: String,
+    pub ticket: String,
+    job: Option<Worker>,
+    seen: Option<PathBuf>,
+}
+
+pub struct Tree {
+    local: Local,
+    node: usize,
+    depth: u32,
+    model: String,
+    anchor: Option<String>,
+    next: Option<Instant>,
+    launch: Option<PathBuf>,
+    running: Option<(u64, Worker)>,
+    result: Option<(Worker, String)>,
+}
+
+impl Tree {
+    pub fn new(door: &Path, origin: &str, log: &Transcript, session: &str,
+               route: &str, model: &str, depth: u32) -> io::Result<Self> {
+        let state = fs::canonicalize(config::session_dir()?)?;
+        let metadata = fs::symlink_metadata(log.path().ok_or_else(bad)?)?;
+        let key = checksum(&format!("{}:{}:{}", metadata.dev(), metadata.ino(), session));
+        let path = state.join(format!("agent-{key}"));
+        let saved = read(&path)?;
+        let marker = if origin.is_empty() { saved.as_deref().unwrap_or("") } else { origin };
+        let (family, node) = if marker.is_empty() { (key.as_str(), agents::ROOT) } else { binding(marker)? };
+        let local = Local { state, door: door.to_path_buf(), family: family.into(), route: route.into(), boot: boot()? };
+        let mut launch = None;
+        if node != agents::ROOT {
+            let task = local.task(node)?;
+            if saved.is_none() {
+                launch = Some(local.directory().join(format!("go-{}", text(task.root(), "token")?)));
+            }
+            publish(&path, marker)?;
+        }
+        let next = local.directory().try_exists()?.then(Instant::now);
+        Ok(Self { local, node, depth, model: model.into(), anchor: None, next,
+                  launch, running: None, result: None })
+    }
+
+    pub fn deadline(&self) -> Option<Instant> { self.next }
+
+    /// Read the leaf's inclusive counter exactly once. Summing every
+    /// subtotal would count a grandchild twice. Missing provider usage
+    /// stays unknown and a running task is not a measured zero.
+    pub fn report(&self) -> io::Result<String> {
+        if !self.local.directory().try_exists()? { return Ok(String::new()); }
+        let pool = self.pool()?;
+        let owner = pool.get(self.node)?;
+        let tokens = owner.total.tokens.checked_sub(owner.own.tokens).ok_or_else(bad)?;
+        let mut selected = std::collections::BTreeSet::new();
+        selected.insert(self.node);
+        let mut missing = 0;
+        let mut running = 0;
+        let mut id = self.node + 1;
+        while let Ok(row) = pool.get(id) {
+            id += 1;
+            if !selected.contains(&row.parent) { continue; }
+            selected.insert(row.id);
+            if !row.state.settled() { running += 1; continue; }
+            let outcome = match row.worker {
+                Some(w) => read(&receipt(&self.local.directory(), w, "outcome"))?,
+                None => None,
+            };
+            let Some(data) = outcome else { missing += 1; continue; };
+            let doc = Document::parse(&data).map_err(|_| bad())?;
+            if doc.root().get("unknown").and_then(Value::unsigned) != Some(0) { missing += 1; }
+        }
+        if selected.len() == 1 { return Ok(String::new()); }
+        Ok(format!("\nChild tasks  {}\nChild tokens reported  {tokens}\nChild tasks with incomplete usage  {missing}\nChild tasks pending  {running}",
+                   selected.len() - 1))
+    }
+
+    pub fn arm(&mut self, log: &Transcript) -> io::Result<()> {
+        self.anchor = Some(log.committed()?.last().and_then(|row| row.id()).ok_or_else(bad)?);
+        Ok(())
+    }
+
+    fn pool(&self) -> io::Result<Pool<Local>> {
+        let mut pool = Pool::open(&self.local.directory(), self.local.clone())?;
+        if self.node == agents::ROOT && pool.max_depth() != self.depth { pool.set_max_depth(self.depth)?; }
+        if self.depth != pool.max_depth() { return Err(bad()); }
+        Ok(pool)
+    }
+
+    // Only acquisition can be retried. Never replay a start or a commit
+    // whose effect is uncertain. Scheduled ticks yield on contention.
+    fn admission(&self) -> io::Result<Pool<Local>> {
+        let until = Instant::now() + Duration::from_millis(100);
+        loop {
+            match self.pool() {
+                Err(e) if e.to_string() == "session pool already owned" && Instant::now() < until =>
+                    std::thread::sleep(Duration::from_millis(2)),
+                other => return other,
+            }
+        }
+    }
+
+    fn add(&mut self, name: String, prompt: String) -> io::Result<String> {
+        let anchor = self.anchor.as_deref().ok_or_else(refused)?;
+        let token = unique()?;
+        let cwd = std::env::current_dir()?;
+        let task = format!(
+            "{{\"prompt\":{},\"token\":{},\"anchor\":{},\"route\":{},\"boot\":{},\"cwd\":{}}}",
+            quote(&prompt), quote(&token), quote(anchor), quote(&self.local.route),
+            quote(&self.local.boot), quote(cwd.to_str().ok_or_else(bad)?));
+        let mut pool = self.admission()?;
+        if pool.get(self.node)?.depth >= pool.max_depth() {
+            return Err(io::Error::other(format!("child depth exceeds rlmMaxDepth limit {}", pool.max_depth())));
+        }
+        if pool.list(self.node)?.iter().any(|row| row.name == name) {
+            return Err(io::Error::other("duplicate child name"));
+        }
+        let dir = self.local.child_dir(&token)?;
+        private_dir(&dir)?;
+        if let Err(e) = pool.spawn(Spec::new(self.node, &name, &task)) {
+            let _ = fs::remove_dir(&dir);
+            return Err(e);
+        }
+        self.next = Some(Instant::now());
+        Ok(format!("{{\"rlm_child_id\":{},\"name\":{},\"session_dir\":{},\"model\":{}}}",
+                   quote(&token), quote(&name), quote(dir.to_str().ok_or_else(bad)?), quote(&self.model)))
+    }
+
+    // Only a committed final answer following this exact tool batch can
+    // release the child. Recovery folds the same rows after a worker exit.
+    fn release(&self, pool: &mut Pool<Local>, slot: usize, task: Value<'_>, log: &Transcript) -> io::Result<()> {
+        use codedive_message::{Role, StopReason};
+        let path = self.local.directory().join(format!("go-{}", text(task, "token")?));
+        let anchor = text(task, "anchor")?;
+        if let Some(permit) = read(&path)? {
+            return if permit == anchor { Ok(()) } else { Err(bad()) };
+        }
+        let mut after = false;
+        for row in log.committed()? {
+            if !after {
+                after = row.id().as_deref() == Some(&anchor);
+                continue;
+            }
+            let Some(message) = row.message() else { continue; };
+            match message.role() {
+                Some(Role::Assistant) => match message.stop_reason() {
+                    Some(StopReason::Stop | StopReason::Length) => return publish(&path, &anchor),
+                    Some(StopReason::ToolUse) => {}
+                    _ => break,
+                },
+                Some(Role::User) => break,
+                _ => {}
+            }
+        }
+        pool.cancel(slot)
+    }
+
+    fn start(&mut self, pool: &Pool<Local>) -> io::Result<Option<Entry>> {
+        let row = pool.get(self.node)?;
+        let here = birth(std::process::id())?;
+        let Some(worker) = row.worker.filter(|w| w.process == here && row.state == State::Running) else {
+            // A replacement session must never replay a lost provider call.
+            self.launch = None;
+            return Ok(None);
+        };
+        let task = self.local.task(self.node)?;
+        let ticket = text(task.root(), "token")?;
+        let path = self.local.directory().join(format!("go-{ticket}"));
+        let Some(anchor) = read(&path)? else { return Ok(None); };
+        if birth(worker.owner.pid)? != worker.owner ||
+           anchor != text(task.root(), "anchor")? || !agents::published(&self.local.directory(), self.node, worker)? {
+            return Err(bad());
+        }
+        Ok(Some(Entry { text: text(task.root(), "prompt")?, ticket, job: Some(worker), seen: None }))
+    }
+
+    pub fn promoted(&mut self, entry: Entry, turn: Option<u64>) -> io::Result<()> {
+        if let Some(worker) = entry.job {
+            self.launch = None;
+            self.running = turn.map(|id| (id, worker));
+        }
+        if let Some(file) = entry.seen { publish(&file, &entry.ticket)?; }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, turn: u64, log: &Transcript, answer: &str, success: bool) {
+        self.anchor = None;
+        let Some((id, worker)) = self.running else { return; };
+        if id != turn { return; }
+        let stats = log.stats();
+        let tokens = stats.total_tokens.saturating_add(stats.side_tokens).saturating_add(stats.summary_tokens);
+        self.result = Some((worker, format!(
+            "{{\"success\":{},\"answer\":{},\"tokens\":{},\"unknown\":{},\"cost\":null}}",
+            success, quote(answer), tokens, stats.unknown)));
+        self.running = None;
+        self.next = Some(Instant::now());
+    }
+
+    pub fn tick(&mut self, log: &Transcript) -> io::Result<Option<Entry>> {
+        if self.next.is_none_or(|at| at > Instant::now()) { return Ok(None); }
+        self.next = Some(Instant::now() + TICK);
+        let root = self.local.directory();
+        if let Some((worker, output)) = &self.result {
+            publish(&receipt(&root, *worker, "outcome"), output)?;
+            self.result = None;
+        }
+        // The opening process publishes the whole batch while holding
+        // the writer lease. Parked children only watch their own permit.
+        // They must not compete with their parent's next admission.
+        if let Some(permit) = &self.launch {
+            if !permit.try_exists()? { return Ok(None); }
+        }
+        let mut pool = match self.pool() {
+            Err(e) if e.to_string() == "session pool already owned" => return Ok(None),
+            result => result?,
+        };
+        if self.launch.is_some() {
+            let start = self.start(&pool)?;
+            if self.launch.is_some() { return Ok(start); }
+        }
+        pool.tick()?;
+        let mut pending = false;
+        for row in pool.list(self.node)? {
+            // A user cancellation closes the task without creating
+            // another provider request or waking a parked queue.
+            if row.state == State::Cancelled { continue; }
+            let seen = root.join(format!("seen-{}", row.id));
+            if read(&seen)?.is_some() { continue; }
+            let task = self.local.task(row.id)?;
+            if !row.state.settled() {
+                self.release(&mut pool, row.id, task.root(), log)?;
+                pending = true;
+                continue;
+            }
+            let token = text(task.root(), "token")?;
+            let ticket = checksum(&format!("child:{token}"))[..32].to_string();
+            let mut notice = format!("Child {} ({:?})\n{}", row.name, row.state, row.notice);
+            // Use one durable ticket for oversized notices as well. The
+            // complete answer remains in the private outcome and tree.
+            if notice.len() > 128 * 1024 {
+                let mut cut = 128 * 1024 - 96;
+                while !notice.is_char_boundary(cut) { cut -= 1; }
+                notice.truncate(cut);
+                notice.push_str("\n[child answer truncated in notice]");
+            }
+            return Ok(Some(Entry { text: notice, ticket, job: None, seen: Some(seen) }));
+        }
+        if !pending { self.next = None; }
+        Ok(None)
+    }
+}
+
+pub fn spawn(tree: &mut Option<Tree>, args: Value<'_>, native: bool, secret: &str) -> io::Result<String> {
+    let owner = tree.as_mut().ok_or_else(refused)?;
+    let allowed: &[&str] = if native { &["type","prompt","kwargs"] } else { &["prompt","name"] };
+    if args.kind() != Kind::Object || args.members().any(|(k, _)| !allowed.contains(&k.as_str())) { return Err(bad()); }
+    let options = if native {
+        if text(args, "type")? != "rlm.run" { return Err(bad()); }
+        let opts = config::single(args, "kwargs")?.ok_or_else(bad)?;
+        if opts.kind() != Kind::Object || opts.members().any(|(k, _)| k != "name") { return Err(bad()); }
+        opts
+    } else { args };
+    let name = match config::single(options, "name")? {
+        Some(v) => v.text().ok_or_else(bad)?.trim().to_string(),
+        None => format!("child-{}", &unique()?[..12]),
+    };
+    let prompt = text(args, "prompt")?;
+    if prompt.len() > 120 * 1024 || (!secret.is_empty() && (name.contains(secret) || prompt.contains(secret))) {
+        return Err(bad());
+    }
+    owner.add(name, prompt)
+}

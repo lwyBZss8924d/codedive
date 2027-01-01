@@ -145,6 +145,22 @@ impl Chat {
         })
     }
 
+    pub fn manage(&mut self, door: &std::path::Path, origin: &str) -> io::Result<()> {
+        let Some(depth) = self.policy.children else {
+            if !origin.is_empty() { return Err(io::Error::other("child sessions are disabled")); }
+            return Ok(());
+        };
+        let tree = crate::children::Tree::new(door, origin, &self.log, &self.id, &self.route,
+                                               &self.settings.model, depth)?;
+        // Preserve the selected entry point. A configured interpreter
+        // remains the primary CodeAct tool when recursion is enabled.
+        let tools = self.policy.schema.strip_suffix(']').ok_or_else(|| io::Error::other("invalid tools"))?;
+        let separator = if tools == "[" { "" } else { "," };
+        self.policy.schema = format!("{tools}{separator}{}]", crate::children::TOOL);
+        self.cells.manage(tree);
+        Ok(())
+    }
+
     pub fn fd(&self) -> i32 { self.feed.as_ref().map_or(-1, Feed::fd) }
     pub fn stop(&mut self) {
         if let Some(feed) = self.feed.take() { feed.cancel(); }
@@ -160,7 +176,10 @@ impl Chat {
             .or_else(|| (self.saving.is_some() || self.checkpoint.is_some() || (self.idle() && (self.sides.dirty() || (!self.parked && !self.queue.is_empty()))) ||
             self.batch.as_ref().is_some_and(|batch| !batch.waiting())).then(Instant::now));
         let jobs = if self.notice_ready() { self.job_retry.or_else(|| self.jobs.notice_deadline()) } else { None };
-        wake.into_iter().chain(self.notice_retry).chain(jobs).min()
+        let children = if self.notice_ready() {
+            self.cells.children.as_ref().and_then(crate::children::Tree::deadline)
+        } else { None };
+        wake.into_iter().chain(self.notice_retry).chain(jobs).chain(children).min()
     }
 
     pub fn idle(&self) -> bool { !self.sides.writing() && self.feed.is_none() && self.checkpoint.is_none() && self.saving.is_none() && self.batch.is_none() && self.shell.is_none() && !self.cells.busy() }
@@ -339,9 +358,13 @@ impl Chat {
                 let total = if stats.answers == stats.unknown { String::from("unknown") }
                     else if stats.unknown == 0 { stats.total_tokens.to_string() }
                     else { format!("{} reported, {} missing", stats.total_tokens, stats.unknown) };
-                format!("Current session  {}\nModel  {}\nLast response  {} tokens\nTotal tokens  {}{}\nSaved side tokens  {}\nSaved summary tokens  {}\nCost  unavailable",
+                let children = match &self.cells.children {
+                    Some(tree) if arg == "all" => tree.report()?,
+                    _ => String::new(),
+                };
+                format!("Current session  {}\nModel  {}\nLast response  {} tokens\nTotal tokens  {}{}\nSaved side tokens  {}\nSaved summary tokens  {}{}\nCost  unavailable",
                     self.id, self.settings.model, latest, total, self.sides.report(),
-                    stats.side_tokens, stats.summary_tokens)
+                    stats.side_tokens, stats.summary_tokens, children)
             }
             "system-prompt" if arg.is_empty() => self.settings.system.clone(),
             "copy" if arg.is_empty() => stats.last_answer.as_deref().map(str::trim)
@@ -727,6 +750,28 @@ impl Chat {
         self.idle() && !self.parked && !self.closing && self.queue.is_empty() && self.background.is_none()
     }
 
+    fn child_notice(&mut self) -> io::Result<()> {
+        if !self.notice_ready() { return Ok(()); }
+        let Some(tree) = self.cells.children.as_mut() else { return Ok(()); };
+        if tree.deadline().is_none_or(|at| at > Instant::now()) { return Ok(()); }
+        let entry = tree.tick(&self.log)?;
+        // A delayed child stop can outlive its control socket. Clear
+        // only this channel's warning after the next successful check.
+        if self.warning.as_deref().is_some_and(|s| s.starts_with("cannot deliver child session: ")) {
+            self.warning = None;
+        }
+        let Some(entry) = entry else { return Ok(()); };
+        let text = transport::redact(&entry.text, self.settings.secret());
+        let mut turn = None;
+        if let Some(ticket) = self.log.prepared_notice(self.next, &entry.ticket, &text)? {
+            self.begin(self.next, &text, &quote(&text), &[ticket])?;
+            turn = Some(self.next);
+            self.next += 1;
+        }
+        if let Some(tree) = &mut self.cells.children { tree.promoted(entry, turn)?; }
+        Ok(())
+    }
+
     fn job_notice(&mut self) -> io::Result<()> {
         self.jobs.reconcile()?;
         if !self.notice_ready() { return Ok(()); }
@@ -795,6 +840,9 @@ impl Chat {
             self.emit("done", other, &format!("{},\"batchTurn\":{}", fields, self.current));
         }
         self.completed = self.sequence;
+        if let Some(tree) = &mut self.cells.children {
+            tree.finish(self.current, &self.log, &self.text, error.is_none());
+        }
         self.last_error = error;
         self.advance();
     }
@@ -965,12 +1013,18 @@ impl Chat {
                 self.tokens = tokens(reply.usage.as_deref());
                 let mut calls = reply.calls;
                 if self.rounds >= self.policy.requests { calls.fault = Some(String::from("tool request budget exhausted")); }
+                if calls.list.iter().any(|call| matches!(call.name.as_str(), "spawn" | "python_repl")) {
+                    if let Some(tree) = &mut self.cells.children { tree.arm(&self.log)?; }
+                }
                 self.batch = Some(Batch::new(calls));
                 return Ok(());
             }
             self.tokens = tokens(reply.usage.as_deref());
             self.truncated = reply.truncated;
             self.finish(reply.error);
+        }
+        if let Err(error) = self.child_notice() {
+            self.warn(&format!("cannot deliver child session: {}", error));
         }
         if self.job_retry.is_none_or(|deadline| deadline <= Instant::now()) {
             match self.job_notice() {

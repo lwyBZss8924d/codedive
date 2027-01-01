@@ -1,0 +1,79 @@
+//! Python-side child admission. The host owns routes, limits and sessions.
+
+use crate::functions;
+use crate::python::{Py, Raw, Result, keywords, raise};
+use std::ptr::null_mut;
+
+const HANDLE: &[u8] = b"RLMSpawnHandle\0";
+
+fn request(args: Raw, kwargs: Raw) -> Result<Py> {
+    let args = Py::borrow(args)?;
+    let mut prompt = match args.argc()? {
+        0 => None,
+        1 => Some(args.arg(0)?),
+        _ => return raise(b"TypeError\0", "rlm.spawn expects one prompt and keyword options"),
+    };
+    let fields = Py::dict()?;
+    let string = Py::builtin(b"str\0")?;
+    let none = Py::builtin(b"None\0")?;
+    if !kwargs.is_null() {
+        let input = Py::borrow(kwargs)?;
+        let mut position = 0;
+        while let Some((key, value)) = input.dict_next(&mut position)? {
+            let name = key.unicode()?;
+            if name == "prompt" {
+                if prompt.is_some() { return raise(b"TypeError\0", "rlm.spawn received prompt twice"); }
+                prompt = Some(value);
+                continue;
+            }
+            let field: &'static [u8] = match name {
+                "name" => b"name\0",
+                "model" => b"model\0",
+                "thinking" => b"thinking\0",
+                "subagent_effort" => b"subagentEffort\0",
+                "cwd" => b"cwd\0",
+                "kind" => b"kind\0",
+                _ => return raise(b"TypeError\0", "rlm.spawn received an unexpected keyword"),
+            };
+            if name != "name" && value.0 == none.0 { continue; }
+            if !value.instance(&string)? {
+                return raise(b"TypeError\0", "rlm.spawn keyword options must be strings");
+            }
+            fields.insert(field, &value)?;
+        }
+    }
+    let Some(prompt) = prompt else { return raise(b"TypeError\0", "rlm.spawn requires a prompt"); };
+    if !prompt.instance(&string)? { return raise(b"TypeError\0", "rlm.spawn prompt must be a string"); }
+    let data = Py::dict()?;
+    data.insert(b"type\0", &Py::string("rlm.run")?)?;
+    data.insert(b"prompt\0", &prompt)?;
+    data.insert(b"kwargs\0", &fields)?;
+    Ok(data)
+}
+
+extern "C" fn spawn(owner: Raw, args: Raw, kwargs: Raw) -> Raw {
+    let call = || functions::pending(&Py::borrow(owner)?, &request(args, kwargs)?, "spawn");
+    call().map_or(null_mut(), Py::give)
+}
+
+pub fn handle(payload: &Py) -> Result<Py> {
+    let invalid = || raise(b"RuntimeError\0", "rlm.spawn returned an invalid spawn handle");
+    if payload.object_type()?.0 != Py::builtin(b"dict\0")?.0 { return invalid(); }
+    let string = Py::builtin(b"str\0")?;
+    let mut values = Vec::new();
+    for key in [b"rlm_child_id\0".as_slice(), b"name\0", b"session_dir\0", b"model\0"] {
+        let Ok(value) = payload.get(key) else { return invalid(); };
+        if !value.instance(&string)? || value.unicode()?.is_empty() { return invalid(); }
+        values.push(value);
+    }
+    let path = Py::import(b"pathlib\0")?.invoke(b"Path\0", &[&values[2]])?;
+    Py::import(b"rlm\0")?.invoke(HANDLE, &[&values[0], &values[1], &path, &values[3]])
+}
+
+pub fn install(rlm: &Py, pending: &Py) -> Result<()> {
+    let class = Py::import(b"collections\0")?.invoke(b"namedtuple\0", &[
+        &Py::string("RLMSpawnHandle")?, &Py::string("rlm_child_id name session_dir model")?])?;
+    class.set(b"__module__\0", &Py::string("rlm")?)?;
+    rlm.set(HANDLE, &class)?;
+    rlm.set(b"spawn\0", &keywords(b"spawn\0", spawn, pending)?)
+}
