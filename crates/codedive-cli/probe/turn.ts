@@ -34,7 +34,7 @@ const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request
     return new Response(new ReadableStream({ async start(out) {
       for (const frame of [...frames, end]) {
         out.enqueue(new TextEncoder().encode(frame));
-        if (frame !== end) await Bun.sleep(35);
+        if (frame !== end && !(token === "test" && frame === frames.at(-1))) await Bun.sleep(35);
       }
       out.close();
     } }), { headers: { "content-type": "text/event-stream" } });
@@ -69,12 +69,12 @@ async function check(local: boolean) {
       buffer = lines.pop()!;
       for (const line of lines) {
         const row = JSON.parse(line);
-        // This short answer is entirely held until the redaction pass finishes.
-        if (row.type === "delta" && row.text === "ok") {
+        // Both a burst ending with DONE and a redacted tail arrive with their journal row.
+        if (row.type === "delta" && (row.text === "ok" || row.text.endsWith(" passed"))) {
           const journal = readFileSync(join(home, "sessions", id + ".jsonl"), "utf8");
           const last = JSON.parse(journal.trimEnd().split("\n").at(-1)!).message;
           assert.equal(last.role, "assistant");
-          assert.equal(last.content[0].text, row.text);
+          assert.equal(last.content[0].text, local ? "test passed" : "ok");
         }
         rows.push(row);
       }
