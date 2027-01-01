@@ -3,6 +3,13 @@
 `endpoint::Endpoint::parse` splits an `https://` or `http://` base address into
 its parts and `target` adds a resource to its path. The library resolves no name.
 
+`proxy::Proxy::select` reads the usual proxy variables for an endpoint. `None` means a direct
+connection and an address it cannot use is an error. `tunnel` is the `CONNECT` request for an
+`https://` endpoint, and `proxy::opened` checks the answer before the TLS handshake. `forward`
+changes the head of an unencrypted request for the proxy. The order of the variables and the
+rules of `NO_PROXY` are those of Prime Agent with three exceptions. Loopback is always direct,
+`*` covers IP addresses too, and `REQUEST_METHOD` does not switch the variables off.
+
 This Rattle library reads a single GET or POST response from a `Read` stream.
 `post` validates headers and the request target, then buffers the headers
 and JSON body for one `write_all` call. For HTTPS, authenticate with
