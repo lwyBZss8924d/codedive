@@ -23,8 +23,9 @@ test("the manifest, Rattle and AnTT tables agree with both directions of the pin
 test("every command is sent with a unique id, only session commands can use the worker", async () => {
   const seen = new Set<string>(), ids = new Set<string>(), workers: string[] = [];
   const live = new Coverage();
-  const stats = await sweep("room", async (frame, direct) => {
+  const stats = await sweep((command, exercise) => exercise("room", async (frame, direct) => {
     const name = String(frame.command.type);
+    assert.equal(name, command);
     assert.deepEqual(frame.protocol, protocol);
     assert.deepEqual(JSON.parse(writeCommand(readCommand(stringify(frame)))), frame);
     if ("activeSessionId" in frame.command) assert.equal(frame.command.activeSessionId, "room");
@@ -37,7 +38,7 @@ test("every command is sent with a unique id, only session commands can use the 
     ids.add(frame.id);
     seen.add(name);
     return [unsupported];
-  }, live);
+  }), live);
   assert.deepEqual([...seen], manifest.commands.map(c => c.type));
   assert.deepEqual(workers, manifest.commands.filter(c => c.plane === "session").map(c => c.type));
   assert.deepEqual(stats, { manager: 128, direct: 78, manager_rejected: 128, direct_rejected: 78 });
@@ -52,18 +53,71 @@ test("every command is sent with a unique id, only session commands can use the 
 
 test("a lost reply ends the sweep without resending the mutation", async () => {
   let sends = 0;
-  await assert.rejects(sweep("room", async () => {
+  await assert.rejects(sweep((_, exercise) => exercise("room", async () => {
     sends++;
     throw Error("disconnected");
-  }, new Coverage()), /disconnected/);
+  }), new Coverage()), /disconnected/);
   assert.equal(sends, 1);
 });
 
 test("a partial exchange, duplicate terminal or mismatched id fails closed", async () => {
   for (const rows of [[], [unsupported, unsupported], [reply]]) {
     let sends = 0;
-    await assert.rejects(sweep("room", async () => { sends++; return rows; }, new Coverage()));
+    await assert.rejects(sweep((_, exercise) => exercise("room", async () => { sends++; return rows; }), new Coverage()));
     assert.equal(sends, 1);
+  }
+});
+
+test("prompt, kill, restart and shutdown receive separate fixtures and cannot consume later cases", async () => {
+  let opened = 0, active = 0;
+  const live = new Coverage();
+  const stats = await sweep(async (name, exercise) => {
+    assert.equal(active++, 0);
+    const activeSessionId = "room-" + ++opened;
+    await exercise(activeSessionId, async ({ id, command }) => {
+      if ("activeSessionId" in command) assert.equal(command.activeSessionId, activeSessionId);
+      switch (name) {
+        case "prompt": case "prompt_and_wait": case "prepare_update_restart": case "restart":
+          return [{ type: "response", id, command: name, success: true }];
+        case "kill": return [{ type: "session_closed", activeSessionId, reason: "killed" }];
+        case "shutdown": return [{ type: "daemon_closing", reason: "shutdown" }];
+        default: return [unsupported];
+      }
+    });
+    active--;
+  }, live);
+  assert.equal(opened, 128);
+  assert.equal(stats.manager, 128);
+  assert.equal(live.report().inbound.covered, 6);
+});
+
+test("session_attached can complete attach without a generic reply, only for the bound session", async () => {
+  const root = mkdtempSync(join(tmpdir(), "wire-"));
+  const path = join(root, "attach.sock");
+  const live = new Coverage();
+  const attached = { type: "session_attached", activeSessionId: "room", state: {}, messages: [] };
+  const server = createServer(socket => socket.once("data", () => socket.end(stringify(attached) + "\n")));
+  try {
+    server.listen(path);
+    await once(server, "listening");
+    await sweep(async (name, exercise) => exercise("room", async frame => {
+      if (name !== "attach") return [unsupported];
+      const peer = new Peer(path);
+      try { return await request(peer, frame); }
+      finally { peer.socket.destroy(); }
+    }), live);
+    assert.equal(live.report().outbound.covered, 1);
+    assert.equal(live.report().inbound.covered, 1);
+    assert(!live.report().inbound.MISSING.includes("attach"));
+    for (const change of [{ activeSessionId: "wrong" }, { id: "old" }, { messages: 1 }]) {
+      const other = new Coverage();
+      await assert.rejects(sweep((name, exercise) => exercise("room", async () =>
+        name === "attach" ? [{ ...attached, ...change }] : [unsupported]), other));
+      assert(other.report().inbound.MISSING.includes("attach"));
+    }
+  } finally {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

@@ -49,8 +49,13 @@ sha256sum "$bin"
 bun bench/protocol-parity/live-daemon-probe.ts --codedive-bin "$bin"
 ```
 
-The probe verifies both running process images against the requested binary.
-It sends all 128 v7 envelopes over the manager's Unix socket. Only a definitive
+The native control runs first. Each of the 128 v7 commands then gets a fresh
+manager, worker, private directory and loopback provider. Cases run serially
+and check process cleanup before continuing. A prompt can receive an immediate
+stream without touching the native control. Stopping a worker or manager
+affects only that command. Each process image must match the requested binary.
+
+Each v7 envelope goes to the manager's Unix socket. Only a definitive
 native rejection permits a second attempt for one of the 78 session commands
 over the worker socket. A timeout, malformed frame or ambiguous reply fails
 the run. The separate native control drops a split, exactly 128 KiB prompt's
@@ -63,7 +68,9 @@ Read the single JSON receipt on stdout, preserving the exit code.
 * `offline` counts the frozen contract. `live` lists distinct observed names
   as counts and enumerates every remaining name under `MISSING`. Inbound
   credit requires a matching response ID and command with success or one of
-  the two exact reference refusals. A list success must carry sessions.
+  the two exact reference refusals, or a matching lifecycle event. An attach
+  can complete with a typed `session_attached` for the requested session on
+  its dedicated connection. Any supplied request ID must agree. A list success must carry sessions.
   The outbound and error counts require decoded frames from the binary.
   Missing means this run has no qualifying evidence for that name.
 * `observations` reports requests on each socket, provider POSTs, duplicate
