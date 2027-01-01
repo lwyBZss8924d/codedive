@@ -241,12 +241,16 @@ impl Door {
         Ok(self.transaction()?.state.jobs)
     }
 
-    fn insert(&self, session: &str, message: &str, due: u64, interval: u64, model: bool, now: u64) -> io::Result<Job> {
+    fn insert(&self, session: &str, message: &str, due: u64, interval: u64, model: bool, now: u64,
+              expected: Option<u64>) -> io::Result<Job> {
         session_id(session)?;
         prompt(message)?;
         if due <= now || due > MAX_TIME_MS { return Err(bad("schedule time must be in the future within the ISO date range")); }
         if interval != 0 && !valid_interval(interval) { return Err(bad("heartbeat requires at least 10 seconds")); }
         let mut tx = self.transaction()?;
+        if expected.is_some_and(|generation| tx.state.generation != generation) {
+            return Err(bad("schedule changed during admission, check the live session and retry"));
+        }
         let job = Job {
             id: format!("s{}", tx.state.next()?), session_id: session.to_string(), prompt: message.trim().to_string(),
             next_due_ms: due, interval_ms: interval, epoch: 0, pending: false, model,
@@ -260,7 +264,15 @@ impl Door {
     }
 
     pub fn add(&self, session: &str, time: &str, message: &str, now: u64) -> io::Result<Job> {
-        self.insert(session, message, absolute(time)?, 0, false, now)
+        self.insert(session, message, absolute(time)?, 0, false, now, None)
+    }
+
+    pub fn add_live(&self, session: &str, time: &str, message: &str,
+                    live: impl FnOnce(&str) -> io::Result<()>) -> io::Result<Job> {
+        // The manager can be handling stop, so release the store lock before asking it.
+        let generation = self.transaction()?.state.generation;
+        live(session)?;
+        self.insert(session, message, absolute(time)?, 0, false, now_ms()?, Some(generation))
     }
 
     pub fn heartbeat(&self, session: &str, duration: &str, message: &str, now: u64) -> io::Result<Job> {
@@ -270,27 +282,28 @@ impl Door {
     fn repeat(&self, session: &str, duration: &str, message: &str, model: bool, now: u64) -> io::Result<Job> {
         let interval = interval_ms(duration)?;
         let due = now.checked_add(interval).ok_or_else(|| bad("heartbeat time overflow"))?;
-        self.insert(session, message, due, interval, model, now)
+        self.insert(session, message, due, interval, model, now, None)
     }
 
-    fn remove(&self, predicate: impl Fn(&Job) -> bool) -> io::Result<usize> {
+    fn remove(&self, fence: bool, predicate: impl Fn(&Job) -> bool) -> io::Result<usize> {
         let mut tx = self.transaction()?;
         let before = tx.state.jobs.len();
         tx.state.jobs.retain(|j| !predicate(j));
         let count = before - tx.state.jobs.len();
-        if count > 0 { tx.commit(false)?; }
+        // Even an empty stop must invalidate an add still waiting for a live reply.
+        if fence || count > 0 { tx.commit(false)?; }
         Ok(count)
     }
 
     pub fn cancel(&self, id: &str) -> io::Result<()> {
-        if self.remove(|j| j.id == id)? == 0 { return Err(bad("unknown schedule ID")); }
+        if self.remove(false, |j| j.id == id)? == 0 { return Err(bad("unknown schedule ID")); }
         Ok(())
     }
 
     /// Explicit session stop removes every outstanding instruction, including pending retries.
     pub fn stop(&self, session: &str) -> io::Result<usize> {
         session_id(session)?;
-        self.remove(|j| j.session_id == session)
+        self.remove(true, |j| j.session_id == session)
     }
 
     /// The callback acknowledges a durable inbox append, never a full model turn.
@@ -398,7 +411,7 @@ impl Door {
                 table(&jobs)
             }
             ("/heartbeat", "off" | "cancel" | "stop" | "clear") => {
-                self.remove(|j| j.session_id == session && j.interval_ms != 0 && !j.model)?;
+                self.remove(false, |j| j.session_id == session && j.interval_ms != 0 && !j.model)?;
                 Ok("Heartbeat off".to_string())
             }
             ("/heartbeat", _) => {
@@ -421,7 +434,7 @@ impl Door {
         let v = doc.root();
         let job = match name {
             "schedule.add" if fields(v, &["time", "prompt"]) =>
-                self.insert(session, &text(v, "prompt")?, absolute(&text(v, "time")?)?, 0, true, now)?,
+                self.insert(session, &text(v, "prompt")?, absolute(&text(v, "time")?)?, 0, true, now, None)?,
             "heartbeat.set" if fields(v, &["interval", "prompt"]) =>
                 self.repeat(session, &text(v, "interval")?, &text(v, "prompt")?, true, now)?,
             "schedule.list" if fields(v, &[]) => {
@@ -431,13 +444,13 @@ impl Door {
             }
             "schedule.cancel" if fields(v, &["id"]) => {
                 let id = text(v, "id")?;
-                if self.remove(|j| j.model && j.session_id == session && j.id == id)? == 0 {
+                if self.remove(false, |j| j.model && j.session_id == session && j.id == id)? == 0 {
                     return Err(bad("unknown schedule ID"));
                 }
                 return Ok(format!(r#"{{"cancelled":{}}}"#, quote(&id)));
             }
             "heartbeat.clear" if fields(v, &[]) => {
-                let count = self.remove(|j| j.model && j.session_id == session && j.interval_ms != 0)?;
+                let count = self.remove(false, |j| j.model && j.session_id == session && j.interval_ms != 0)?;
                 return Ok(format!(r#"{{"cleared":{}}}"#, count));
             }
             _ => return Err(bad("unknown schedule tool or invalid arguments")),

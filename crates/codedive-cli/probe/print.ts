@@ -1,6 +1,6 @@
 // Offline Step 3 print-mode probe. The synthetic provider binds only IPv4 loopback.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 const [binary, option, ...extra] = Bun.argv.slice(2);
@@ -364,6 +364,45 @@ try {
   failed(await invoke(["--offline", "--print", "pending request", "--continue", "--goal", "finish",
     "--goal-token-budget", "8000"]), /goal token usage unavailable/);
   assert.equal(contacts - beforeSummary, 2);
+  active = undefined;
+
+  // A bill is required before the first tool, even if the next reply would be metered.
+  const usage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 };
+  const sessions = join(home, "sessions");
+  const journals = () => readdirSync(sessions).filter(name => name.endsWith(".jsonl"));
+  for (const kind of ["unmetered", "partial", "metered", "plain"]) {
+    const prior = journals(), before = contacts;
+    const prompt = "check " + kind;
+    active = { prompt, response() {
+      if (kind === "plain") return answer("done\n[goal: complete]");
+      active = { prompt: "echo received", response: () => Response.json({
+        choices: [{ message: { content: "done\n[goal: complete]" }, finish_reason: "stop" }], usage,
+      }) };
+      const call = { id: "goal-echo", type: "function", function: { name: "echo", arguments: '{"text":"echo received"}' } };
+      return Response.json({ choices: [{ message: { content: "", tool_calls: [call] }, finish_reason: "tool_calls" }],
+        usage: kind === "metered" ? usage : kind === "partial" ? { total_tokens: 15 } : undefined });
+    } };
+    const result = await invoke(["--offline", "--print", prompt, "--goal", "finish", "--goal-token-budget", "100"]);
+    const added = journals().filter(name => !prior.includes(name));
+    assert.equal(added.length, 1);
+    const rows = readFileSync(join(sessions, added[0]), "utf8").trimEnd().split("\n")
+      .map(line => JSON.parse(line).message).filter(Boolean);
+    if (kind === "metered") {
+      visible(result, "done\n[goal: complete]");
+      assert.equal(contacts - before, 2);
+      assert.deepEqual(rows.map(m => m.role), ["user", "assistant", "toolResult", "assistant"]);
+      assert.equal(rows[2].toolCallId, "goal-echo");
+    } else {
+      failed(result, /goal token usage unavailable/);
+      assert.equal(contacts - before, 1);
+      assert.deepEqual(rows.map(m => m.role), ["user", "assistant"]);
+      assert.equal(rows[1].usageKnown, false);
+      if (kind !== "plain") {
+        assert.equal(rows[1].stopReason, "error");
+        assert(!rows[1].content.some((part: any) => part.type === "toolCall"));
+      }
+    }
+  }
   active = undefined;
 
   const beforeExternal = contacts;

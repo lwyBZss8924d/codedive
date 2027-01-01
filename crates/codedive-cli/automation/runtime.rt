@@ -2,7 +2,7 @@
 
 //! Foreground turn control and delivery to the existing leased session worker.
 use codedive_cli_automation::{self as automation, Job, Options, Schedule, State, Step};
-use codedive_schedule::{Door, iso, now_ms};
+use codedive_schedule::{Door, iso};
 use codedive_session::{Stats, checksum};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,17 @@ fn billed(stats: &Stats) -> u64 { stats.total_tokens.saturating_add(stats.summar
 pub fn require_usage(budget: u64, known: bool) -> io::Result<()> {
     if budget != 0 && !known { return Err(io::Error::other("goal token usage unavailable")); }
     Ok(())
+}
+
+/// A tool can take effect before the next turn. Require the same usage
+/// fields the journal needs to mark an assistant row as metered.
+pub fn require_tool_usage(budget: u64, raw: Option<&str>) -> io::Result<()> {
+    if budget == 0 { return Ok(()); }
+    let usage = raw.and_then(|s| codedive_json::Document::parse(s).ok());
+    require_usage(budget, usage.is_some_and(|doc| {
+        ["prompt_tokens", "completion_tokens", "total_tokens"].iter()
+            .all(|key| doc.root().get(key).and_then(|v| v.unsigned()).is_some())
+    }))
 }
 
 pub struct Turns<'a> {
@@ -114,8 +125,7 @@ pub fn schedule(root: &Path, args: &[String], live: impl FnOnce(&str) -> io::Res
     match command {
         Schedule::Add { session, at, prompt, .. } => {
             if prompt.len() > 128 * 1024 { return Err(usage()); }
-            live(session)?;
-            let job = store.add(session, at, prompt, now_ms()?)?;
+            let job = store.add_live(session, at, prompt, live)?;
             Ok(format!("Scheduled {} next={}", job.id, at))
         }
         Schedule::Cancel(id) => {
@@ -203,6 +213,48 @@ mod tests {
         assert!(fresh.after(&stats, "done\n[goal: complete]", |_| panic!()).unwrap().is_none());
         stats.unknown += 1;
         assert!(fresh.after(&stats, "", |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn tool_admission_needs_a_complete_bill_only_for_budgeted_goals() {
+        for raw in [None, Some("{}"), Some(r#"{"total_tokens":3}"#),
+                    Some(r#"{"prompt_tokens":1,"completion_tokens":2}"#)] {
+            assert!(require_tool_usage(100, raw).is_err());
+            assert!(require_tool_usage(0, raw).is_ok());
+        }
+        require_tool_usage(100, Some(r#"{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}"#)).unwrap();
+    }
+
+    #[test]
+    fn stop_fences_live_admission_in_both_orders_even_on_an_empty_store() {
+        use std::sync::Barrier;
+        let root = std::env::temp_dir().join(format!("schedule-order-{}", std::process::id()));
+        let due = codedive_schedule::now_ms().unwrap() / 1000 * 1000 + 60_000;
+        let at = format!("at {}", iso(due).unwrap().replace(".000Z", "Z"));
+        let add = args(&["schedule", "add", "A", &at, "--", "once"]);
+        for stop_first in [true, false] {
+            let observed = Barrier::new(2);
+            let release = Barrier::new(2);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    let result = schedule(&root, &add, |id| {
+                        assert_eq!(id, "A");
+                        if stop_first { observed.wait(); release.wait(); }
+                        Ok(())
+                    });
+                    if !stop_first { observed.wait(); release.wait(); }
+                    result
+                });
+                observed.wait();
+                stop(&root, "A").unwrap();
+                release.wait();
+                assert_eq!(writer.join().unwrap().is_err(), stop_first);
+            });
+            let reopened = Door::open(&root.join("schedules")).unwrap();
+            assert!(reopened.list().unwrap().is_empty());
+            assert_eq!(reopened.tick(due + 1, |_| panic!("stale firing")).unwrap(), 0);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
