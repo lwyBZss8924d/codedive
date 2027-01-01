@@ -242,6 +242,8 @@ Print and interactive turns share the same retry policy. By default Codedive can
 
 An interrupted stream that has shown tool data in any choice cannot trigger an automatic resend. Context overflow is separate from transient throttling. With compaction enabled, a qualifying length rejection can still lead to a shorter request. The session total includes reported tokens from discarded attempts and shows how many reports are missing. Retry receipts omit the draft and tool arguments. The latest response count covers only that response.
 
+Cancelling during a retry delay discards the failed attempt's preview. The usage receipt stays in the session. Cancelling an active stream keeps the partial answer you saw.
+
 If the worker stops while waiting to retry, recovery keeps the previous charge without adding another missing report. Immediately before starting a saved retry, the worker records its intent to send. After that point a crash can leave the actual send uncertain, so recovery counts a missing report unless the answer was saved. Older receipts without a wait marker use the same conservative rule. Reopening the session never resends the interrupted request automatically.
 
 Codedive identifies itself as Codedive and does not impersonate another client. Gateways can omit the function type or ID or end a complete call with `stop`. A missing ID is generated deterministically from the request and the call order. The server can reuse a call ID in a later reply. Duplicate IDs within the same reply are rejected. A clean `[DONE]` can finish a complete streamed call. A lost stream without a finish signal cannot. The deprecated singular `function_call` field is unsupported and any non-null value stops the turn. Each tool still requires complete JSON matching its schema. Codedive never fixes a backslash escape, adds a missing quote or executes a payload marked `INVALID_JSON`. Even a valid-looking prefix stays inert after truncation. The error includes the original arguments with known credentials redacted. Later requests replace broken arguments with `{}`, because many servers refuse a conversation that contains broken JSON.
@@ -403,6 +405,7 @@ Run the manager crash probes inside a disposable Linux container with an init pr
 ```sh
 bun crates/codedive-cli/probe/worker-crash.ts "$bin"
 bun crates/codedive-cli/probe/retry-crash.ts "$bin"
+bun crates/codedive-cli/probe/retry-cancel.ts "$bin"
 bun crates/codedive-cli/probe/worker-guard.ts "$bin"
 bun crates/codedive-cli/probe/worker-retry.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 bun crates/codedive-cli/probe/side.ts "$bin"
