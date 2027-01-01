@@ -1,0 +1,417 @@
+//! Only the selected user configuration may name an endpoint. Reading
+//! configuration never runs a shell, launches a helper or edits a file.
+
+use codedive_json::{Document, Kind, Value};
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const LIMIT: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct Options {
+    provider: Option<String>,
+    model: Option<String>,
+    base: Option<String>,
+    key: Option<String>,
+    key_env: Option<String>,
+    thinking: Option<String>,
+    system: Option<String>,
+    pub offline: bool,
+    pub print: bool,
+    pub no_session: bool,
+    pub resume: Option<String>,
+    pub continuing: bool,
+    pub words: Vec<String>,
+}
+
+fn usage() -> io::Error { io::Error::other("invalid print options, see codedive --help") }
+pub fn bad() -> io::Error { io::Error::other("invalid provider configuration") }
+
+#[total]
+fn session_conflict(disabled: bool, resume: bool, continuing: bool) -> bool
+    ensures flags { (result ≡ true) ↔ specs.Conflict disabled resume continuing }
+{
+    (disabled & (resume | continuing)) | (resume & continuing)
+}
+
+impl Options {
+    pub fn parse(args: &[String], lookup: impl Fn(&str) -> Option<String>) -> io::Result<Self> {
+        let mut result = Self::default();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let field = match arg.as_str() {
+                "--provider" => &mut result.provider,
+                "--model" => &mut result.model,
+                "--base-url" => &mut result.base,
+                "--api-key" => &mut result.key,
+                "--api-key-env" => &mut result.key_env,
+                "--thinking" => &mut result.thinking,
+                "--system-prompt" => &mut result.system,
+                "-p" | "--print" => { result.print = true; continue; }
+                "--offline" => { result.offline = true; continue; }
+                "--no-session" => { result.no_session = true; continue; }
+                "--resume" => &mut result.resume,
+                "--continue" => { result.continuing = true; continue; }
+                "--" => { result.words.extend(iter.cloned()); break; }
+                _ if arg.starts_with('-') && !arg.starts_with("---") => return Err(usage()),
+                _ => { result.words.push(arg.clone()); continue; }
+            };
+            let value = iter.next().ok_or_else(usage)?;
+            if field.is_some() || value.is_empty() { return Err(usage()); }
+            *field = Some(value.clone());
+        }
+        if session_conflict(result.no_session, result.resume.is_some(), result.continuing) {
+            return Err(usage());
+        }
+        if let Some(name) = &result.key_env {
+            if result.key.is_some() || name.is_empty() || name.as_bytes()[0].is_ascii_digit() ||
+                !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(usage());
+            }
+            let key = lookup(name).ok_or_else(|| io::Error::other("selected credential unavailable"))?;
+            if key.is_empty() { return Err(io::Error::other("selected credential is empty")); }
+            result.key = Some(key);
+        }
+        result.offline = result.offline || lookup("PI_OFFLINE").as_deref() == Some("1");
+        Ok(result)
+    }
+}
+
+pub struct Settings {
+    pub provider: String,
+    pub model: String,
+    pub window: u64,
+    pub max_tokens: u64,
+    pub base: String,
+    pub key: String,
+    placeholder: bool,
+    pub thinking: Option<String>,
+    pub system: String,
+    pub offline: bool,
+}
+
+// The UI needs to check a worker after attachment as well as the
+// manager. A live worker can outlast the manager that created it.
+// Never include credentials, prompt text or raw URLs in a control record.
+fn route(fields: [(&str, Option<&str>); 5], offline: bool) -> String {
+    let mut pins = Vec::new();
+    for (name, field) in fields {
+        if let Some(text) = field {
+            pins.push(format!("\"{}\":\"{}\"", name, codedive_session::checksum(text)));
+        }
+    }
+    if offline { pins.push(String::from("\"offline\":\"required\"")); }
+    format!("{{{}}}", pins.join(","))
+}
+
+impl Options {
+    pub fn requested_route(&self) -> String {
+        route([("provider", self.provider.as_deref()), ("model", self.model.as_deref()),
+               ("base", self.base.as_deref()), ("thinking", self.thinking.as_deref()),
+               ("system", self.system.as_deref())], self.offline)
+    }
+}
+
+pub fn require_route(request: Value<'_>, current: Value<'_>, final_check: bool) -> io::Result<()> {
+    if request.kind() != Kind::Object { return Err(bad()); }
+    for (key, expected) in request.members() {
+        let value = current.get(&key);
+        if value.is_none() && !final_check && key != "offline" { continue; }
+        if value.is_none_or(|v| v.raw() != expected.raw()) {
+            return Err(io::Error::other("session settings conflict with this terminal, use a separate state directory"));
+        }
+    }
+    Ok(())
+}
+
+impl Settings {
+    pub fn worker_route(&self) -> String {
+        route([("provider", Some(&self.provider)), ("model", Some(&self.model)),
+               ("base", Some(&self.base)), ("thinking", self.thinking.as_deref()),
+               ("system", Some(&self.system))], self.offline)
+    }
+
+    /// Only explicit local placeholders can be ordinary prompt words.
+    pub fn secret(&self) -> &str { if self.placeholder { "" } else { &self.key } }
+}
+
+// Comments occupy whitespace, including between adjacent JSON tokens.
+// Leave quotes, slashes and escapes inside strings untouched.
+pub fn jsonc(source: &str) -> io::Result<Document> {
+    let mut bytes = source.as_bytes().to_vec();
+    let mut i = 0;
+    let mut quoted = false;
+    let mut comma = None;
+    let mut previous = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quoted {
+            if c == b'\\' { i += 2; continue; }
+            if c == b'"' { quoted = false; }
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') { bytes[i] = b' '; i += 1; }
+            continue;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            if i + 1 >= bytes.len() { return Err(bad()); }
+            i += 2;
+            bytes[start..i].fill(b' ');
+            continue;
+        } else if !c.is_ascii_whitespace() {
+            if c == b',' && matches!(previous, b'{' | b'[' | b',') { return Err(bad()); }
+            if let Some(index) = comma {
+                if matches!(c, b'}' | b']') { bytes[index] = b' '; }
+            }
+            comma = if c == b',' { Some(i) } else { None };
+            previous = c;
+            if c == b'"' { quoted = true; }
+        }
+        i += 1;
+    }
+    let doc = Document::parse_bytes(&bytes).map_err(|_| bad())?;
+    if doc.root().kind() != Kind::Object { return Err(bad()); }
+    Ok(doc)
+}
+
+/// A snapshot of the selected inputs. Missing files supply an empty object.
+/// Keep paths lossless and distinguish a missing variable from invalid text.
+pub trait Source {
+    fn var_os(&self, name: &str) -> Option<OsString>;
+    fn exists(&self, path: &Path) -> io::Result<bool>;
+    fn contents(&self, path: &Path) -> io::Result<Option<String>>;
+}
+
+fn variable(source: &impl Source, name: &str) -> io::Result<Option<String>> {
+    source.var_os(name).map(|v| v.into_string().map_err(|_| bad())).transpose()
+}
+
+pub fn config(source: &impl Source, dir: &Path, filename: &str) -> io::Result<Document> {
+    let data = source.contents(&dir.join(filename))?;
+    let raw = data.as_deref().unwrap_or("{}");
+    if raw.len() > LIMIT { return Err(bad()); }
+    jsonc(raw)
+}
+
+pub fn preferred_provider(source: &impl Source, root: &Path) -> io::Result<Option<String>> {
+    field(config(source, root, "settings.json")?.root(), "defaultProvider")
+}
+
+pub fn session_dir(source: &impl Source) -> io::Result<PathBuf> {
+    if let Some(path) = source.var_os("CODEDIVE_HOME").or_else(|| source.var_os("CODEDIVE_STATE_DIR")) {
+        let dir = PathBuf::from(path);
+        return if dir.is_absolute() { Ok(dir) } else { Err(bad()) };
+    }
+    let home = PathBuf::from(source.var_os("HOME").ok_or_else(bad)?);
+    if !home.is_absolute() { return Err(bad()); }
+    Ok(home.join(".codedive"))
+}
+
+fn config_dir(source: &impl Source) -> io::Result<PathBuf> {
+    if source.var_os("CODEDIVE_HOME").is_some() || source.var_os("CODEDIVE_STATE_DIR").is_some() {
+        return session_dir(source);
+    }
+    if let Some(path) = source.var_os("PRIME_AGENT_CODING_AGENT_DIR") {
+        let dir = PathBuf::from(path);
+        return if dir.is_absolute() { Ok(dir) } else { Err(bad()) };
+    }
+    let own = session_dir(source)?;
+    if source.exists(&own.join("settings.json"))? || source.exists(&own.join("models.json"))? {
+        return Ok(own);
+    }
+    Ok(own.parent().ok_or_else(bad)?.join(".prime/agent"))
+}
+
+// Preserve duplicate members in files, but do not make security decisions
+// about a key, provider or endpoint with two different interpretations.
+pub fn single<'a>(object: Value<'a>, key: &str) -> io::Result<Option<Value<'a>>> {
+    if object.kind() != Kind::Object { return Err(bad()); }
+    let mut matches = object.members().filter(|(k, _)| k == key);
+    let found = matches.next().map(|(_, v)| v);
+    if matches.next().is_some() { return Err(bad()); }
+    Ok(found)
+}
+
+fn field(object: Value<'_>, key: &str) -> io::Result<Option<String>> {
+    single(object, key)?.map(|value| value.text().ok_or_else(bad)).transpose()
+}
+
+// Pass one environment-backed profile across an exec under fixed names.
+// A configuration file must never choose a variable that the loader reads.
+const PROFILE: &str = "_CODEDIVE_PROFILE_BINDING";
+const BEARER: &str = "_CODEDIVE_PROFILE_VALUE";
+
+fn binding(provider: &str, url: &str, name: &str) -> String {
+    format!("{:?}", (provider, url, name))
+}
+
+pub fn service_profile(source: &impl Source, root: &Path, args: &[String], vars: &mut Vec<(String, String)>) -> io::Result<()> {
+    let options = Options::parse(args, |key| variable(source, key).ok().flatten())?;
+    // With implicit state, HOME already locates the session store. Resolve
+    // the provider once before starting a service and pin that directory
+    // across both execs. Forcing CODEDIVE_HOME here would mask a compatible
+    // profile and could select a different credential in the worker.
+    let implicit = source.var_os("CODEDIVE_HOME").is_none() && source.var_os("CODEDIVE_STATE_DIR").is_none()
+        && session_dir(source).is_ok_and(|path| path == root);
+    let (name, selected) = if implicit && (options.base.is_none() || options.model.is_none()) {
+        ("PRIME_AGENT_CODING_AGENT_DIR", config_dir(source)?)
+    } else {
+        ("CODEDIVE_HOME", root.to_path_buf())
+    };
+    let dir = selected.as_path();
+    vars.push((name.into(), dir.to_str().ok_or_else(bad)?.to_string()));
+    if options.base.is_some() { return Ok(()); }
+    // Preserve the original binding through the manager. The worker
+    // checks it against the very same parsed profile used for the request.
+    let pair = if let Ok(Some(tag)) = variable(source, PROFILE) {
+        (tag, variable(source, BEARER)?.ok_or_else(bad)?)
+    } else {
+        let provider = match options.provider {
+            Some(p) => p,
+            None => {
+                let settings = config(source, dir, "settings.json")?;
+                let Some(p) = field(settings.root(), "defaultProvider")? else { return Ok(()); };
+                p
+            }
+        };
+        let models = config(source, dir, "models.json")?;
+        let Some(list) = single(models.root(), "providers")? else { return Ok(()); };
+        let Some(profile) = single(list, &provider)? else { return Ok(()); };
+        let Some(name) = field(profile, "apiKey")? else { return Ok(()); };
+        if name.starts_with('!') || name.contains('\0') || name == PROFILE || name == BEARER {
+            return Err(bad());
+        }
+        let Some(value) = variable(source, &name)? else { return Ok(()); };
+        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
+        (binding(&provider, &url, &name), value)
+    };
+    vars.push((PROFILE.to_string(), pair.0));
+    vars.push((BEARER.to_string(), pair.1));
+    Ok(())
+}
+
+pub fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>,
+               lookup: impl Fn(&str) -> io::Result<Option<String>>) -> io::Result<Settings> {
+    let provider = options.provider.or(field(settings, "defaultProvider")?);
+    let model = options.model.or(field(settings, "defaultModel")?)
+        .ok_or_else(|| io::Error::other("select --model or set defaultModel"))?;
+    let thinking = options.thinking.or(field(settings, "defaultThinkingLevel")?);
+    if let Some(level) = &thinking {
+        if !matches!(level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+            return Err(usage());
+        }
+    }
+    let mut placeholder = false;
+    let (mut window, mut max_tokens) = (0, 0);
+    // An explicit URL does not inherit credentials from another origin.
+    let (base, provider) = if let Some(base) = options.base {
+        (base, String::from("custom"))
+    } else {
+        let selected = provider.ok_or_else(|| io::Error::other("select --provider or give --base-url"))?;
+        let providers = single(models, "providers")?.ok_or_else(bad)?;
+        let profile = single(providers, &selected)?.ok_or_else(|| io::Error::other("unknown provider"))?;
+        if let Some(api) = field(profile, "api")? {
+            if api != "openai-completions" {
+                return Err(io::Error::other("print mode requires an OpenAI chat completions provider"));
+            }
+        }
+        let url = field(profile, "baseUrl")?.ok_or_else(bad)?;
+        if let Some(entries) = single(profile, "models")? {
+            if entries.kind() != Kind::Array { return Err(bad()); }
+            let mut seen = false;
+            for item in entries.items() {
+                if item.get("id").and_then(Value::text).as_deref() != Some(model.as_str()) { continue; }
+                if seen || field(item, "id")?.as_deref() != Some(model.as_str()) { return Err(bad()); }
+                seen = true;
+                let number = |key| single(item, key)?.map(|v| v.unsigned()
+                    .filter(|n| *n <= u32::MAX as u64).ok_or_else(bad)).transpose();
+                window = number("contextWindow")?.unwrap_or(0);
+                max_tokens = number("maxTokens")?.unwrap_or(0);
+            }
+        }
+        if options.key.is_none() {
+            // As in Prime, the value names an environment variable or is the key itself.
+            if let Some(key) = field(profile, "apiKey")? {
+                if key.starts_with('!') || key.contains('\0') || key == PROFILE || key == BEARER { return Err(bad()); }
+                let value = if let Ok(Some(tag)) = lookup(PROFILE) {
+                    if tag != binding(&selected, &url, &key) {
+                        return Err(io::Error::other("credential profile changed, restart the session manager"));
+                    }
+                    Some(lookup(BEARER)?.ok_or_else(bad)?)
+                } else { lookup(&key)? };
+                options.key = Some(match value {
+                    Some(value) if value.is_empty() => return Err(io::Error::other("selected credential is empty")),
+                    Some(value) => value,
+                    None => {
+                        placeholder = matches!(key.as_str(), "test" | "dummy" | "unused");
+                        key
+                    }
+                });
+            }
+        }
+        (url, selected)
+    };
+    let key = options.key.unwrap_or_default();
+    if key.starts_with('!') || !key.bytes().all(|c| c.is_ascii_graphic()) ||
+        model.trim().is_empty() || model.chars().any(|c| c.is_control()) {
+        return Err(bad());
+    }
+    let system = options.system.unwrap_or_else(|| String::from("You are Codedive, a coding assistant."));
+    Ok(Settings { provider, model, window, max_tokens, base, key, placeholder, system, thinking, offline: options.offline })
+}
+
+pub fn load(source: &impl Source, options: Options) -> io::Result<Settings> {
+    let lookup = |key: &str| variable(source, key);
+    if options.base.is_some() && options.model.is_some() {
+        let empty = jsonc("{}")?;
+        return resolve(options, empty.root(), empty.root(), lookup);
+    }
+    let dir = config_dir(source)?;
+    let settings = config(source, &dir, "settings.json")?;
+    let models = config(source, &dir, "models.json")?;
+    resolve(options, settings.root(), models.root(), lookup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_are_not_string_content_or_token_splices() {
+        let d = jsonc("{//中文\n\"k\":\"http://local/\\\"/*ok*/\", /*tail*/}").unwrap();
+        assert_eq!(field(d.root(), "k").unwrap().as_deref(), Some("http://local/\"/*ok*/"));
+        for broken in [r#"{"n":1/**/2}"#, "{} /*", "[1,2]", r#"{"k":"//}"#, "{,}", r#"{"n":[,]}"#] {
+            assert!(jsonc(broken).is_err());
+        }
+    }
+
+    #[test]
+    fn argument_lookup_is_explicit_and_session_modes_exclude_each_other() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let input = args(&["--api-key-env", "SELECTED", "--", "--model"]);
+        let parsed = Options::parse(&input, |s| match s {
+            "SELECTED" => Some("dummy".into()), "PI_OFFLINE" => Some("1".into()), _ => None,
+        }).unwrap();
+        assert!(parsed.offline);
+        assert_eq!(parsed.key.as_deref(), Some("dummy"));
+        assert_eq!(parsed.words, ["--model"]);
+        assert!(Options::parse(&input, |_| None).is_err());
+        assert!(Options::parse(&args(&["--resume", "id", "--continue"]), |_| None).is_err());
+    }
+
+    #[test]
+    fn keys_stay_with_one_named_profile() {
+        let d = jsonc(r#"{"defaultProvider":"p","defaultModel":"m"}"#).unwrap();
+        let m = jsonc(r#"{"providers":{"p":{"baseUrl":"http://localhost/v1","apiKey":"marker"}}}"#).unwrap();
+        let mut cfg = resolve(Options::default(), d.root(), m.root(), |_| Ok(None)).unwrap();
+        assert_eq!((cfg.key.as_str(), cfg.secret()), ("marker", "marker"));
+        cfg.key = "changed".to_string();
+        assert_eq!(cfg.secret(), cfg.key);
+        let o = Options { base: Some("http://localhost:321/v1".to_string()), ..Options::default() };
+        assert!(resolve(o, d.root(), m.root(), |_| Ok(None)).unwrap().key.is_empty());
+        let duplicate = jsonc(r#"{"providers":{"p":{"baseUrl":"a","base\u0055rl":"b"}}}"#).unwrap();
+        assert!(resolve(Options::default(), d.root(), duplicate.root(), |_| Ok(None)).is_err());
+    }
+}
