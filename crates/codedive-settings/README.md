@@ -18,6 +18,7 @@ Use `Catalog::models` for the Ctrl+L picker and pass the selected model's `refer
 - `/effort` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A wired `thinkingLevelMap` enables controls even without `reasoning`. Null disables a level. The two highest levels require an explicit mapping. The effective choice searches up then down without altering the preference.
 - `/tier` accepts `auto`, `default`, `flex` and `priority`. Saved service tiers also accept `scale`, ignore surrounding whitespace and case, and fall back to `default` for unknown values. `/fast` toggles priority with an empty argument and accepts `on` or `off` explicitly.
 - `Catalog::list` supplies the plain table for `codedive model list`. A custom provider can specify `baseUrl`, `api`, `models` and per-ID `modelOverrides`. Each model can override its own endpoint and wire format. Custom API names, optional nulls and video inputs are accepted. The transport decides which APIs it implements.
+- `Model::wire` gives the fields that a chat completions request has beside its model, tools and messages. They follow the provider's name or address as in Prime, and `compat` in `models.json` corrects them. `Model::chosen` reads just the description of one configured model, without the rest of the catalog.
 
 ## Persistence and trust boundary
 
@@ -27,7 +28,7 @@ Both files accept line and block comments and trailing commas. Edits keep the or
 
 The policy subcrate uses total Rattle functions. AnTT checks the decoded key predicate against its UTF-8 specification and proves a rejection lemma for each forbidden key. The loader calls it on every decoded top-level project key before merging, including duplicate and escaped names. Warnings name the blocked key and omit its value.
 
-The same subcrate decides which project root to consult, when to inherit, replace or recurse, label admission, model API precedence, effort rank and support, and tier admission. The proved `codedive_settings_core` library handles JSONC parsing, diagnostics, token replacement, scope merging and catalog selection. It supplies the decoded keys, Unicode trim facts and JSON kinds to the policy. The host resolves the paths, reads each file and publishes changes under the writer lock.
+The same subcrate decides which project root to consult, when to inherit, replace or recurse, label admission, model API precedence, effort rank and support, the level a model gets, and tier admission. It also decides which fields a chat server takes, which limits a listed model has if it names none, what an entry or a `null` in `compat` changes, and how a request names its limit, its thinking level and its instructions. The proved `codedive_settings_core` library handles JSONC parsing, diagnostics, token replacement, scope merging and catalog selection. It supplies the decoded keys, Unicode trim facts and JSON kinds to the policy. The host resolves the paths, reads each file and publishes changes under the writer lock.
 
 Global dotfiles may be links. A project target must resolve within the project root. Use a stable directory hierarchy during reads. Atomic replacement updates the canonical target of a symlink. Other hard links keep their previous snapshot.
 

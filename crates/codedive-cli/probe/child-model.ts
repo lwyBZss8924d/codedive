@@ -60,15 +60,15 @@ const seen: string[] = [];
 // Keeps the turn of a parent open after its tool call.
 let held: Promise<void> | undefined;
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
-  const { model, reasoning_effort, service_tier, messages } = await request.json() as
-    { model: string; reasoning_effort?: string; service_tier?: string; messages: { role: string; content: string | { text: string }[] }[] };
+  const { model, reasoning, service_tier, messages } = await request.json() as
+    { model: string; reasoning?: { effort: string }; service_tier?: string; messages: { role: string; content: string | { text: string }[] }[] };
   const last = messages.at(-1)!, text = typeof last.content === "string" ? last.content : last.content.map(part => part.text).join("");
   const call = (name: string, args: object) => ({ tool_calls: [{ index: 0, id: "call-" + seen.length, type: "function",
     function: { name, arguments: JSON.stringify(args) } }] });
   let delta: object = { content: "answer to " + text };
   if (last.role === "tool") { await held; delta = { content: "ok" }; }
   else if (text.startsWith("start ")) delta = call("spawn", { prompt: "task " + text.slice(6), name: text.slice(6) });
-  seen.push(`${model} ${reasoning_effort ?? "-"} ${service_tier ?? "-"} ${last.role === "tool" ? "result" : text.split("\n")[0]}`);
+  seen.push(`${model} ${reasoning?.effort ?? "-"} ${service_tier ?? "-"} ${last.role === "tool" ? "result" : text.split("\n")[0]}`);
   const chunk = (value: object, finish: string | null) => "data: " + JSON.stringify({ model, choices: [{ index: 0, delta: value, finish_reason: finish }] }) + "\n\n";
   return new Response(chunk(delta, null) + chunk({}, "tool_calls" in delta ? "tool_calls" : "stop") + "data: [DONE]\n\n",
     { headers: { "content-type": "text/event-stream" } });
@@ -141,8 +141,21 @@ try {
   child = connect((await restarted(third.activeSessionId)).socket);
   await child.prompt("hello");
   await expect("own choice of the third child after a crash", "a - flex hello");
+  child.close();
+
+  // The parent asked for "high", but its model cannot think. A child that gets another model remembers it.
+  await parent.choose("/select openrouter/a");
+  await parent.prompt("start four");
+  await expect("fourth child", "a - flex start four", "a - flex result", "a - flex task four", "a - flex Child four (Done)");
+  const fourth = (await rooms()).find(row => ![...before, third.activeSessionId].includes(row.activeSessionId))!;
+  await other.choose("/select openrouter/b");
+  await other.choose("/effort low");
+  child = connect((await restarted(fourth.activeSessionId)).socket);
+  await child.choose("/select openrouter/b");
+  await child.prompt("hello");
+  await expect("what the parent of the fourth child asked for", "b high flex hello");
   for (const peer of [child, parent, other]) peer.close();
-  console.log(JSON.stringify({ children: 3, crashes: 3 }));
+  console.log(JSON.stringify({ children: 4, crashes: 4 }));
 } finally {
   await command("shutdown", "--force").exited;
   manager?.kill("SIGKILL");

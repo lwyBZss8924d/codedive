@@ -128,7 +128,7 @@ async function main() {
       const plan = pending;
       assert(plan, "unexpected or replayed provider request");
       pending = undefined;
-      const body = await request.json() as { model: string; messages: Message[]; tools?: unknown[]; max_tokens?: number };
+      const body = await request.json() as { model: string; messages: Message[]; tools?: unknown[]; max_completion_tokens?: number };
       assert.equal(body.model, model);
       assert.equal(body.messages[0]?.role, "system");
       if (plan.request === "turn") {
@@ -146,8 +146,9 @@ async function main() {
       summaries++;
       assert.deepEqual(body.messages.map(row => row.role), ["system", "user"]);
       assert(text(body.messages[0].content).includes("You write summaries."), "summary inherited the normal system prompt");
-      assert.deepEqual(body.tools, []);
-      assert(Number.isSafeInteger(body.max_tokens) && body.max_tokens! > 0 && body.max_tokens! <= Math.floor(reserve * 4 / 5),
+      assert.equal(body.tools, undefined);
+      const cap = body.max_completion_tokens!;
+      assert(Number.isSafeInteger(cap) && cap > 0 && cap <= Math.floor(reserve * 4 / 5),
         "summary output cap");
       const input = text(body.messages[1].content);
       const conversation = /<conversation>\n([\s\S]*?)\n<\/conversation>/.exec(input)?.[1];
@@ -258,13 +259,13 @@ async function main() {
       };
       exercise = (body: any) => {
         assert.equal(body.model, model);
-        assert.equal(body.max_tokens, max);
+        assert.equal(body.max_completion_tokens, max);
         const rows = body.messages.map((m: Message) => text(m.content));
         const last = rows.at(-1);
         if (rows[0].includes("You write summaries.")) {
           trace.push("summary");
           assert.equal(rows.length, 2);
-          assert.deepEqual(body.tools, []);
+          assert.equal(body.tools, undefined);
           if (name === "threshold" && trace.length === 2) {
             assert(last.includes("recent42") && !last.includes("retired42"));
             return reply("start of the retained turn", 20);
