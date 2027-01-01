@@ -38,6 +38,21 @@ export function advance(cursor: bigint, next: bigint, bound: boolean, durable: b
   return bound && durable && next <= 0xffffffffffffffffn && next === cursor + 1n ? next : cursor;
 }
 
+function variant(union: object, name: string) {
+  const found = Object.keys(union).find(key => tag(key) === name);
+  assert(found);
+  return found;
+}
+
+export function checkErrorEnvelope(text: string, expected: typeof fixtures.errors[number]) {
+  const { type, errorInfo, ...fields } = expected;
+  const { code, ...detail } = errorInfo;
+  const error = { variant: variant(shapes.errors, code), fields: detail };
+  const model = { variant: variant(shapes.outbound, type), fields, error };
+  assert.deepEqual(readEvent(text), model);
+  assert.deepEqual(parse(writeEvent(model)), expected);
+}
+
 export function checkWire(primeRepo?: string) {
   if (primeRepo) assert.deepEqual(reference(primeRepo), shapes);
   // Ordered Phase 1 manifest projection and independently frozen Prime serde outputs.
@@ -51,11 +66,6 @@ export function checkWire(primeRepo?: string) {
   });
   assert.deepEqual(counts, [128, 20, 11]);
   assert.equal(shapes.known.length, 126);
-  function variant(union: object, name: string) {
-    const found = Object.keys(union).find(key => tag(key) === name);
-    assert(found);
-    return found;
-  }
   for (const command of fixtures.commands) {
     const envelope = { type: "command", id: "request", clientId: "reader", protocol, command };
     const { type, ...fields } = command;
@@ -76,14 +86,7 @@ export function checkWire(primeRepo?: string) {
     assert.deepEqual(readEvent(JSON.stringify(event)), model);
     assert.deepEqual(parse(writeEvent(model)), event);
   }
-  for (const response of fixtures.errors) {
-    const { type, errorInfo, ...fields } = response;
-    const { code, ...detail } = errorInfo;
-    const error = { variant: variant(shapes.errors, code), fields: detail };
-    const model = { variant: variant(shapes.outbound, type), fields, error };
-    assert.deepEqual(readEvent(JSON.stringify(response)), model);
-    assert.deepEqual(parse(writeEvent(model)), response);
-  }
+  for (const response of fixtures.errors) checkErrorEnvelope(JSON.stringify(response), response);
   const fallback = readEvent(stringify({ ...fixtures.errors.at(-1), errorInfo: { code: "future_code", extra: true } }));
   assert.equal(fallback.error?.variant, "Unknown");
   assert.deepEqual(parse(writeEvent(fallback)), fixtures.errors.at(-1));

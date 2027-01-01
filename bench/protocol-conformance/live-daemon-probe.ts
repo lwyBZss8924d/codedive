@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { checkWire, digest, safety } from "./conformance";
 import { alive, delivery, descriptors, monitor, Peer, pids, until } from "./observe";
 import { frameLimit, pin, protocol, schemaRevision } from "./prime";
@@ -66,9 +67,18 @@ async function framing(attach: () => Promise<Peer>) {
   return partial.rows.slice(1).some(r => r.type === "queue");
 }
 
-function answerIs(row: ObjectValue, name: string, success: boolean) {
-  if (row.type !== "response" || row.command !== name || row.success !== success || row.id !== "request") return false;
-  return readEvent(stringify(row)).variant === "Response";
+export function matchesProbeReply({ id, command }: { id: string; command: ObjectValue }, reply: ObjectValue) {
+  const response = { type: "response", id, command: command.type };
+  if (command.type === "list")
+    return object(reply.data) && Array.isArray(reply.data.sessions) &&
+      isDeepStrictEqual(reply, { ...response, success: true, data: reply.data });
+
+  // Prime v0.10.10 passes None for error_info on these two refusal paths.
+  if (command.type === "factory_activity" && command.action === "overview")
+    return isDeepStrictEqual(reply, { ...response, success: false, error: "the factory is disabled; run /factory on to enable it" });
+  if (command.type === "worker_idle_passivation" && command.workerToken === "")
+    return isDeepStrictEqual(reply, { ...response, success: false, error: "Worker authentication failed" });
+  return false;
 }
 
 async function probe(bin: string) {
@@ -150,8 +160,8 @@ async function probe(bin: string) {
       const frame = envelope(command);
       readCommand(stringify(frame));
       const reply = await manager(frame);
-      const recognized = answerIs(reply, command.type, true) ||
-        (command.type !== "list" && answerIs(reply, command.type, false) && object(reply.errorInfo));
+      const recognized = matchesProbeReply(frame, reply);
+      if (recognized) assert.equal(readEvent(stringify(reply)).variant, "Response");
       outcomes[command.type] = recognized ? "response" : reply.type === "error" ? "native_error" : "unexpected";
       if (!recognized) differences.add("v7_" + command.type + "_envelope");
     }

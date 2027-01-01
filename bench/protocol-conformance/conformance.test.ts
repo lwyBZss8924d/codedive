@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import { admit, advance, checkWire, current, digest, replay, safety } from "./conformance";
-import { seal } from "./live-daemon-probe";
+import { admit, advance, checkErrorEnvelope, checkWire, current, digest, replay, safety } from "./conformance";
+import { matchesProbeReply, seal } from "./live-daemon-probe";
 import { delivery, monitor } from "./observe";
 import { frameLimit, primeLimit, protocol, tag, type Union } from "./prime";
 import { Lines, parse, readCommand, readEvent, stringify, writeCommand, writeEvent } from "./wire";
@@ -93,6 +93,43 @@ test("missing, known, malformed, and unrecognized errorInfo stay distinct", () =
   const future = read({ code: "unrecognized", extension: true });
   assert.equal(future.error?.variant, "Unknown");
   assert.deepEqual(parse(writeEvent(future)), { ...response, errorInfo: { code: "unknown" } });
+});
+
+test("structured Prime refusals still require their errorInfo code", () => {
+  for (const expected of fixtures.errors) {
+    const { errorInfo, ...plain } = expected;
+    assert.throws(() => checkErrorEnvelope(stringify(plain), expected));
+    const code = errorInfo.code === "worker_overloaded" ? "update_restarting" : "worker_overloaded";
+    assert.throws(() => checkErrorEnvelope(stringify({ ...plain, errorInfo: { code } }), expected));
+  }
+});
+
+for (const [command, error] of [
+  [{ type: "factory_activity", activeSessionId: "example", action: "overview" }, "the factory is disabled; run /factory on to enable it"],
+  [{ type: "worker_idle_passivation", workerToken: "", idleMinutes: 1 }, "Worker authentication failed"],
+] as const) {
+  const frame = { id: "request", command };
+  const response = { type: "response", id: frame.id, command: command.type };
+  test(command.type + " requires the correlated Prime refusal without errorInfo", () => {
+    const refusal = { ...response, success: false, error };
+    assert(matchesProbeReply(frame, refusal));
+    assert(!matchesProbeReply({ ...frame, id: "other" }, refusal));
+    for (const change of [{ id: undefined }, { id: "other" }, { command: "list" }, { type: "error" },
+      { error: "refused" }, { error: undefined }, { errorInfo: { code: "worker_overloaded" } }, { data: {} }])
+      assert(!matchesProbeReply(frame, { ...refusal, ...change }));
+  });
+  test(command.type + " rejects empty success on the refusal fixture", () => {
+    assert(!matchesProbeReply(frame, { ...response, success: true, data: {} }));
+  });
+}
+
+test("list requires a correlated success with a sessions array", () => {
+  const frame = { id: "request", command: { type: "list" } };
+  const reply = { type: "response", id: frame.id, command: "list", success: true, data: { sessions: [] } };
+  assert(matchesProbeReply(frame, reply));
+  for (const change of [{ data: {} }, { data: undefined }, { data: { sessions: {} } }, { id: "other" },
+    { command: "other" }, { success: false }, { error: "refused" }])
+    assert(!matchesProbeReply(frame, { ...reply, ...change }));
 });
 
 test("lossless integer limits, optional cursor fields and typed arrays", () => {
