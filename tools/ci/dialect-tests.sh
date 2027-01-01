@@ -30,9 +30,9 @@ cli_core() {
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
 for unit in json subagents jobs message session compact edit tui files http tls \
-            anthropic responses google-mistral bedrock providers cli; do
+            anthropic responses google-mistral bedrock providers prompt skills cli; do
     src=crates/codedive-$unit/src
-    mkdir "$scratch/$unit"
+    mkdir -p "$scratch/$unit"
     root=lib
     if [[ $unit == cli ]]; then root=main; fi
     grep -Fxq '#![dialect(Rust)]' "$src/$root.rt"
@@ -40,11 +40,11 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         module=${path#"$src"/}
         mkdir -p "$scratch/$unit/$(dirname "$module")"
         filter=('1{/^#!\[dialect(Rust)\]$/d;}')
-        if [[ $unit/$module == subagents/lib.rt || $unit/$module == subagents/policy.rt ]]; then
+        if [[ $unit/$module == subagents/lib.rt || $unit/$module == subagents/policy.rt || $unit == skills ]]; then
             filter+=(-e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#!\[total\]$/d'
                      -e '/^ *ensures [a-z_]* { .* }$/d')
         fi
-        if [[ $unit/$module == jobs/lib.rt ]]; then
+        if [[ $unit/$module == jobs/lib.rt || $unit == prompt ]]; then
             # The external control runs the same code without AnTT annotations.
             filter+=(-e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#\[total\]$/d'
                      -e '/^ *ensures [a-z]* { .* }$/d')
@@ -65,14 +65,17 @@ for unit in json subagents jobs message session compact edit tui files http tls 
     fi
     name=codedive_${unit//-/_}
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
-    if [[ $unit == session || $unit == tui || $unit == providers ]]; then
+    if [[ $unit == session || $unit == tui || $unit == providers || $unit == skills ]]; then
         policy=${unit}_policy
         policy_src=crates/codedive-$unit/policy/src/lib.rt
-        if [[ $unit == providers ]]; then policy_src=crates/codedive-providers/src/policy.rt; fi
+        case $unit in
+            providers) policy_src=$src/policy.rt ;;
+            skills) policy=skill_policy policy_src=$src/policy.rt ;;
+        esac
         # Typecheck the executable subset here. Stage-5 consumes the original
         # contracts and proves the policy and its tests separately.
-        sed -e '/^#!*\[dialect(Rust)\]$/d' -e '/^#!*\[total\]$/d' -e '/^    ensures [a-z][a-z]* { .* }$/d' \
-            -e '/^    spec { .* }$/d' "$policy_src" > "$scratch/$policy.rs"
+        sed -e '/^#!*\[dialect(Rust)\]$/d' -e '/^#!*\[targets("x86_64-linux")\]$/d' -e '/^#!*\[total\]$/d' \
+            -e '/^    ensures [a-z_]* { .* }$/d' -e '/^    spec { .* }$/d' "$policy_src" > "$scratch/$policy.rs"
         policy_args=(--edition 2024 --crate-name "$policy" -D warnings "$scratch/$policy.rs")
         rustc "+$toolchain" "${policy_args[@]}" --crate-type lib -o "$scratch/lib$policy.rlib"
         rustc "+$toolchain" "${policy_args[@]}" --test -o "$scratch/test-$policy"
@@ -98,13 +101,18 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         args+=(--extern "subagents_policy=$scratch/libsubagents_policy.rlib")
     fi
     case $unit in
-        session|compact|anthropic|responses|google-mistral|bedrock|providers|cli)
+        session|compact|anthropic|responses|google-mistral|bedrock|providers|prompt|cli)
             args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib") ;;
     esac
     if [[ $unit == providers ]]; then
         for dep in anthropic bedrock google_mistral http responses; do
             args+=(--extern "codedive_$dep=$scratch/libcodedive_$dep.rlib")
         done
+    fi
+    if [[ $unit == skills ]]; then
+        bash tools/ci/preferences-dialect.sh "$scratch" "$toolchain"
+        args+=(--extern "codedive_http=$scratch/libcodedive_http.rlib"
+               --extern "codedive_settings_core=$scratch/libcodedive_settings_core.rlib" -L "dependency=$scratch")
     fi
     if [[ $unit == cli ]]; then
         args+=(--extern "codedive_compact=$scratch/libcodedive_compact.rlib"
@@ -113,7 +121,9 @@ for unit in json subagents jobs message session compact edit tui files http tls 
                --extern "codedive_http=$scratch/libcodedive_http.rlib"
                --extern "codedive_subagents=$scratch/libcodedive_subagents.rlib"
                --extern "codedive_jobs=$scratch/libcodedive_jobs.rlib"
+               --extern "codedive_prompt=$scratch/libcodedive_prompt.rlib"
                --extern "codedive_providers=$scratch/libcodedive_providers.rlib"
+               --extern "codedive_skills=$scratch/libcodedive_skills.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib"
@@ -124,7 +134,6 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         cli_core state_core json session tui
     fi
     if [[ $unit == cli ]]; then
-        bash tools/ci/preferences-dialect.sh "$scratch" "$toolchain"
         args+=(--extern "codedive_settings=$scratch/libcodedive_settings.rlib"
                --extern "codedive_cli_preferences=$scratch/libcodedive_cli_preferences.rlib")
         if [[ $(uname -sm) == "Linux x86_64" ]]; then
@@ -170,6 +179,7 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/early.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/https.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/formats.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/system.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/terminal-options.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/typing.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"

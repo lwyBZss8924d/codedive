@@ -16,10 +16,11 @@ UTF-8 bytes in the assembled message, including a context file's heading.
 
 ## Session-free command
 
-`prompt_command` takes the same inputs as the provider builder and returns
-the report without creating a session. Pass arguments after the subcommand
-to `Options::flags`. A standalone target exercises this command with an empty
-host table. The shared CLI supplies its actual registry when integrating.
+The CLI builds its message with `session_prompt`, which adds the Python guide
+and the skills that fit the tools of the session. `codedive prompt` shows it.
+`prompt_command` takes the inputs of `build_prompt` and returns the report
+without creating a session. Pass arguments after the subcommand to
+`Options::flags`. A standalone target exercises it with an empty host table.
 
 ```sh
 bazel run //crates/codedive-prompt:prompt_inspect -- prompt --cwd "$PWD" --json
