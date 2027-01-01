@@ -1,0 +1,318 @@
+//! A side thread belongs to one client connection. Never enqueue a
+//! question, continuation or answer as a turn of the shared conversation.
+use crate::Model;
+use codedive_compact::{Exchange, SideQuestion};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_message::{Message, SessionRow};
+use codedive_session::ToolCall;
+use std::cell::Cell;
+use std::io;
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub type Line = Arc<Vec<u8>>;
+
+fn line(body: String) -> Line {
+    let mut bytes = body.into_bytes();
+    bytes.push(b'\n');
+    Arc::new(bytes)
+}
+
+#[derive(Default)]
+pub struct Reply<'a> {
+    pub text: &'a str,
+    pub calls: &'a [ToolCall],
+    pub usage: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub truncated: bool,
+}
+
+const EXCHANGES: usize = 32;
+const TURN_BYTES: usize = 64 * 1024;
+const THREAD_BYTES: usize = 512 * 1024;
+
+fn invalid() -> io::Error { io::Error::other("invalid side question") }
+fn full() -> io::Error { io::Error::other("side thread full, use /btw --close to start over") }
+
+#[total]
+fn turn_fits(bytes: usize) -> bool
+    ensures turn { (result ≡ true) ↔ specs.Turn bytes }
+{
+    bytes <= TURN_BYTES
+}
+
+#[total]
+fn thread_fits(exchanges: usize, used: usize, next: usize) -> bool
+    ensures thread { (result ≡ true) ↔ specs.ThreadFits exchanges used next }
+{
+    (exchanges < EXCHANGES) & (used as u128 + next as u128 <= THREAD_BYTES as u128)
+}
+
+// Ephemeral v3 row for the pure reducer. It synthesizes an error receipt
+// for each requested tool. This path never reaches a tool dispatcher.
+pub fn assistant(reply: &Reply<'_>) -> io::Result<SessionRow> {
+    let mut parts = Vec::new();
+    if !reply.text.is_empty() {
+        parts.push(format!("{{\"type\":\"text\",\"text\":{}}}", quote(reply.text)));
+    }
+    for call in reply.calls {
+        let parsed = Document::parse(&call.arguments).ok();
+        let args = parsed.as_ref().map(|d| d.root()).filter(|v| v.kind() == Kind::Object)
+            .map(|v| v.raw().replace('\n', " ").replace('\r', " ")).unwrap_or_else(|| String::from("{}"));
+        parts.push(format!("{{\"type\":\"toolCall\",\"id\":{},\"name\":{},\"arguments\":{}}}",
+                           quote(&call.id), quote(&call.name), args));
+    }
+    let raw = reply.usage.and_then(|s| Document::parse(s).ok());
+    let count = |key| raw.as_ref().and_then(|d| d.root().get(key)).and_then(|v| v.unsigned()).unwrap_or(0);
+    let input = count("prompt_tokens");
+    let output = count("completion_tokens");
+    let total = count("total_tokens").max(input.saturating_add(output));
+    let state = if reply.error.is_some() { "error" } else if !reply.calls.is_empty() { "toolUse" }
+        else if reply.truncated { "length" } else { "stop" };
+    let error = reply.error.map(quote).unwrap_or_else(|| "null".into());
+    let json = format!(concat!("{{\"type\":\"message\",\"message\":{{\"role\":\"assistant\",",
+        "\"content\":[{}],\"stopReason\":\"{}\",\"errorMessage\":{},",
+        "\"usage\":{{\"input\":{},\"output\":{},\"totalTokens\":{}}}}}}}"),
+        parts.join(","), state, error, input, output, total);
+    SessionRow::parse(&json).map_err(|_| invalid())
+}
+
+// Only active exchanges hold a reference to this session budget. Dropping
+// a client, including a failed write or hangup, immediately frees its slot.
+// Nothing about the prompts or responses is collected here.
+const CONCURRENT: usize = 2;
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    started: u64,
+    measured: u64,
+    total: u64,
+    input: u64,
+    output: u64,
+    unsaved: u64,
+}
+
+#[derive(Default)]
+pub struct Budget {
+    usage: Rc<Cell<Counts>>,
+    writing: bool,
+}
+
+impl Budget {
+    fn reserve(&self) -> io::Result<Rc<Cell<Counts>>> {
+        if Rc::strong_count(&self.usage) > CONCURRENT {
+            return Err(io::Error::other("too many active side questions"));
+        }
+        Ok(self.usage.clone())
+    }
+
+    pub fn idle(&self) -> bool { Rc::strong_count(&self.usage) == 1 && !self.dirty() }
+
+    pub fn dirty(&self) -> bool { self.writing || self.usage.get().unsaved != 0 }
+
+    pub fn writing(&self) -> bool { self.writing }
+
+    pub fn flushed(&mut self) { self.writing = false; }
+
+    // Only the session owner drains reported usage, between main turns.
+    // No question, model response, or tool argument crosses this boundary.
+    pub fn usage_row(&self, provider: &str, model: &str, id: &str, parent: Option<&str>, at: &str)
+        -> io::Result<Option<SessionRow>> {
+        let data = self.usage.get();
+        if data.unsaved == 0 { return Ok(None); }
+        let parent = parent.map(quote).unwrap_or_else(|| "null".to_string());
+        let body = format!(concat!(
+            "{{\"type\":\"custom\",\"id\":\"{}\",\"parentId\":{},\"timestamp\":\"{}\",",
+            "\"customType\":\"model_usage\",\"data\":{{\"source\":\"side_question\",",
+            "\"provider\":{},\"modelId\":{},\"costKnown\":false,",
+            "\"usage\":{{\"input\":{},\"output\":{},\"totalTokens\":{}}}}}}}"),
+            id, parent, at, quote(provider), quote(model),
+            data.input, data.output, data.unsaved);
+        SessionRow::parse(&body).map(Some).map_err(|_| invalid())
+    }
+
+    /// A short write retains the row in the journal. Do not charge it a
+    /// second time when the owner finishes flushing those same bytes.
+    pub fn saved(&mut self, appended: bool, needs_flush: bool) {
+        self.writing = needs_flush;
+        if appended || needs_flush {
+            let mut data = self.usage.get();
+            data.input = 0;
+            data.output = 0;
+            data.unsaved = 0;
+            self.usage.set(data);
+        }
+    }
+
+    pub fn report(&self) -> String {
+        let counts = self.usage.get();
+        if counts.started == 0 { return String::new(); }
+        format!("\nSide requests this run  {}\nSide tokens reported  {}\nSide requests without usage  {}",
+                counts.started, counts.total, counts.started.saturating_sub(counts.measured))
+    }
+}
+
+struct Active {
+    counts: Rc<Cell<Counts>>,
+    question: String,
+    query: SideQuestion,
+    remaining: usize,
+}
+
+impl Active {
+    fn answer(&mut self, reply: &Reply<'_>) -> io::Result<Option<String>> {
+        let row = assistant(reply)?;
+        if let Some(usage) = row.message().and_then(|m| m.usage()).filter(|u| u.total_tokens().unwrap_or(0) > 0) {
+            let n = usage.total_tokens().unwrap_or(0);
+            let mut counts = self.counts.get();
+            counts.input = counts.input.saturating_add(usage.input().unwrap_or(0));
+            counts.output = counts.output.saturating_add(usage.output().unwrap_or(0));
+            counts.unsaved = counts.unsaved.saturating_add(n);
+            counts.total = counts.total.saturating_add(n);
+            counts.measured = counts.measured.saturating_add(1);
+            self.counts.set(counts);
+        }
+        let status = self.query.answer(&row);
+        if reply.truncated { return Err(io::Error::other("side answer hit the output limit")); }
+        match status {
+            codedive_compact::Reply::Done(answer) => {
+                if !reply.calls.is_empty() { return Err(io::Error::other("tools are disabled in a side thread")); }
+                Ok(Some(answer))
+            }
+            codedive_compact::Reply::Failed(why) => Err(io::Error::other(why)),
+            codedive_compact::Reply::Again => Ok(None),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Thread {
+    history: Vec<Exchange>,
+    bytes: usize,
+    active: Option<Active>,
+}
+
+fn result(answer: &str, error: Option<&str>) -> Line {
+    let error = error.map(quote).unwrap_or_else(|| String::from("null"));
+    line(format!("{{\"type\":\"sideResult\",\"text\":{},\"error\":{}}}", quote(answer), error))
+}
+
+impl Thread {
+    pub fn active(&self) -> bool { self.active.is_some() }
+
+    /// Defer the committed snapshot until the question and slot pass
+    /// admission. Send the start line only after the feed starts.
+    pub fn control(&mut self, req: Value<'_>, key: &str, limit: usize, budget: &Budget,
+                   snapshot: impl FnOnce() -> io::Result<Vec<SessionRow>>) -> io::Result<Line> {
+        let op = req.get("type").and_then(Value::text).ok_or_else(invalid)?;
+        match op.as_str() {
+            "btw_cancel" if req.len() == 1 => {
+                if self.active.take().is_none() { return Err(io::Error::other("no active side question")); }
+                Ok(result("", Some("cancelled")))
+            }
+            "btw_close" if req.len() == 1 => {
+                *self = Self::default();
+                Ok(line(String::from("{\"type\":\"sideClosed\"}")))
+            }
+            "btw" if req.len() == 2 => {
+                if self.active.is_some() { return Err(io::Error::other("a side question is running")); }
+                let question = req.get("text").and_then(Value::text)
+                    .filter(|s| !s.trim().is_empty() && turn_fits(s.len())).ok_or_else(invalid)?;
+                if !thread_fits(self.history.len(), self.bytes, question.len()) { return Err(full()); }
+                if !key.is_empty() && question.contains(key) {
+                    return Err(io::Error::other("side question includes the configured credential"));
+                }
+                let counts = budget.reserve()?;
+                let rows = snapshot()?;
+                let query = SideQuestion::new(&rows, None, &self.history, &question);
+                self.active = Some(Active { counts, question, query, remaining: limit.min(3) });
+                Ok(line(String::from("{\"type\":\"sideStarted\"}")))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    pub fn request(&mut self, model: &Model<'_>, project: fn(&[Message<'_>]) -> io::Result<String>) -> io::Result<String> {
+        let mut active = self.active.take().ok_or_else(invalid)?;
+        if active.remaining == 0 { return Err(io::Error::other("side question request limit reached")); }
+        active.remaining -= 1;
+        let context = project(&active.query.list())?;
+        let body = model.body(&context, "[]")?;
+        self.active = Some(active);
+        Ok(body)
+    }
+
+    pub fn started(&self) {
+        if let Some(active) = &self.active {
+            let mut counts = active.counts.get();
+            counts.started = counts.started.saturating_add(1);
+            active.counts.set(counts);
+        }
+    }
+
+    pub fn failed(&mut self, reason: &str) -> Line {
+        self.active = None;
+        result("", Some(reason))
+    }
+
+    /// No line with a still-active question means another tools-off request.
+    pub fn answer(&mut self, reply: &Reply<'_>) -> Option<Line> {
+        let mut active = self.active.take()?;
+        let response = match active.answer(reply) {
+            Ok(None) => { self.active = Some(active); return None; }
+            Err(e) => return Some(result("", Some(&e.to_string()))),
+            Ok(Some(answer)) => answer,
+        };
+        if !turn_fits(response.len()) { return Some(result("", Some(&full().to_string()))); }
+        let bytes = active.question.len() + response.len();
+        if !thread_fits(self.history.len(), self.bytes, bytes) {
+            return Some(result("", Some(&full().to_string())));
+        }
+        let reply = result(&response, None);
+        self.bytes += bytes;
+        self.history.push(Exchange { question: active.question, answer: response });
+        Some(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disconnected_client_frees_its_slot() {
+        let budget = Budget::default();
+        let first = budget.reserve().unwrap();
+        let second = budget.reserve().unwrap();
+        assert!(budget.reserve().is_err());
+        drop(first);
+        assert!(budget.reserve().is_ok());
+        assert!(!budget.idle());
+        drop(second);
+        assert!(budget.idle());
+    }
+
+    #[test]
+    fn a_side_thread_saves_only_usage_and_releases_its_slot() {
+        let mut budget = Budget::default();
+        let mut thread = Thread::default();
+        let ask = Document::parse(r#"{"type":"btw","text":"private question"}"#).unwrap();
+        thread.control(ask.root(), "", 1, &budget, || Ok(vec![])).unwrap();
+        thread.started();
+        let reply = Reply { text: "answer", usage: Some(r#"{"prompt_tokens":12,"completion_tokens":4}"#),
+            ..Reply::default() };
+        assert_eq!(&**thread.answer(&reply).unwrap(), b"{\"type\":\"sideResult\",\"text\":\"answer\",\"error\":null}\n");
+        assert!(!thread.active() && budget.dirty());
+        let row = budget.usage_row("p", "m", "id", None, "time").unwrap().unwrap();
+        assert!(row.raw().contains("\"totalTokens\":16") && !row.raw().contains("private question"));
+        budget.saved(false, true);
+        assert!(budget.writing() && budget.usage_row("p", "m", "id", None, "time").unwrap().is_none());
+    }
+
+    #[test]
+    fn reservations_count_exchanges_and_utf8_bytes() {
+        assert!(thread_fits(31, THREAD_BYTES - 3, "雪".len()));
+        assert!(!thread_fits(32, 0, 1) && !thread_fits(1, THREAD_BYTES - 2, "雪".len()));
+        assert!(turn_fits(TURN_BYTES) && !turn_fits(TURN_BYTES + 1));
+    }
+}

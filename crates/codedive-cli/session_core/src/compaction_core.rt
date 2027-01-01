@@ -1,0 +1,188 @@
+//! One bounded summary transaction. The owner checks storage and commits
+//! the prepared row at the original position after the provider replies.
+use crate::{Model, single, side_core::{Reply, assistant}};
+use codedive_compact::{Compaction, Plan, Refusal, Room, context_tokens, is_due, plan, text_tokens};
+use codedive_json::{Kind, Value, quote};
+use codedive_message::{Role, SessionRow};
+use std::borrow::Cow;
+use std::io;
+
+type Preferences = codedive_compact::Settings;
+fn invalid() -> io::Error { io::Error::other("invalid compaction settings") }
+
+pub fn read(value: Option<Value<'_>>) -> io::Result<Preferences> {
+    let mut p = Preferences::default();
+    let Some(v) = value else { return Ok(p) };
+    if v.kind() != Kind::Object { return Err(invalid()); }
+    if let Some(x) = single(v, "enabled")? {
+        p.enabled = x.boolean().ok_or_else(invalid)?;
+    }
+    if let Some(x) = single(v, "thresholdPercent")? {
+        p.threshold_percent = x.raw().parse::<f64>().ok()
+            .filter(|n| (1.0..=100.0).contains(n)).ok_or_else(invalid)?;
+    }
+    let count = |v: Value<'_>| v.unsigned().filter(|n| *n <= u32::MAX as u64).ok_or_else(invalid);
+    if let Some(x) = single(v, "reserveTokens")? {
+        p.reserve_tokens = count(x)?;
+        if p.reserve_tokens == 0 { return Err(invalid()); }
+    }
+    if let Some(x) = single(v, "keepRecentTokens")? { p.keep_recent_tokens = count(x)?; }
+    Ok(p)
+}
+
+pub fn history<'a>(context: &'a str, compacted: bool, project: impl FnOnce() -> io::Result<String>)
+    -> io::Result<Cow<'a, str>> {
+    if !compacted { return Ok(Cow::Borrowed(context)); }
+    Ok(Cow::Owned(project()?))
+}
+
+#[total]
+fn eligible(manual: bool, enabled: bool, saved: bool) -> bool
+    ensures admission { (result ≡ true) ↔ specs.Eligible manual enabled saved }
+{
+    manual | (enabled & saved)
+}
+
+#[total]
+fn budget(manual: bool, pending: usize, remaining: usize) -> bool
+    ensures reserve { (result ≡ true) ↔ specs.Budget manual pending remaining }
+{
+    (pending < remaining) | (manual & (pending == remaining))
+}
+
+#[derive(Clone, Copy)]
+pub enum Trigger<'a> {
+    Manual(&'a str),
+    Threshold,
+    Overflow,
+}
+
+impl Trigger<'_> {
+    /// Apply before checking free space or reading the journal.
+    pub fn check(&self, saved: bool, enabled: bool, window: u64) -> io::Result<bool> {
+        if !eligible(matches!(self, Self::Manual(_)), enabled, saved) { return Ok(false); }
+        if matches!(self, Self::Threshold) && window == 0 { return Ok(false); }
+        if !saved { return Err(io::Error::other("a saved session is required")); }
+        Ok(true)
+    }
+}
+
+pub struct Job {
+    task: Plan,
+    index: usize,
+    pub position: u64,
+    pub manual: bool,
+}
+
+impl Job {
+    /// Supply a snapshot of a saved session after the storage preflight.
+    pub fn start(rows: &[SessionRow], position: u64, model: &Model<'_>, schema: &str,
+                 settings: &Preferences, reason: Trigger<'_>, group: usize) -> io::Result<Option<Self>> {
+        if !reason.check(true, settings.enabled, model.window)? { return Ok(None); }
+        let manual = matches!(reason, Trigger::Manual(_));
+        let automatic = matches!(reason, Trigger::Threshold);
+        let mut room = Room {
+            window: model.window, max_output: model.max_tokens,
+            overhead: text_tokens(model.system).saturating_add(text_tokens(schema)),
+        };
+        if automatic && !is_due(context_tokens(rows, None, room.overhead), &room, settings) {
+            return Ok(None);
+        }
+        let instructions = if let Trigger::Manual(focus) = reason { Some(focus) } else { None };
+        // A group admitted together must stay together. Make the first
+        // unanswered prompt the tip during planning. The planner retains
+        // that prompt and finish() preserves the rows that follow it.
+        let end = if !manual && group > 1 {
+            let (head, _) = rows.iter().enumerate().rev().filter(|(_, r)|
+                r.message().is_some_and(|m| m.role() == Some(Role::User))).nth(group - 1)
+                .ok_or_else(|| io::Error::other("missing grouped prompt"))?;
+            for row in &rows[head + 1..] {
+                room.overhead = room.overhead.saturating_add(text_tokens(row.raw()));
+            }
+            head + 1
+        } else { rows.len() };
+        let task = match plan(&rows[..end], None, &room, settings, instructions, !automatic) {
+            Ok(task) => task,
+            Err(Refusal::TooShort | Refusal::AlreadyCompacted) if automatic => return Ok(None),
+            Err(e) => return Err(io::Error::other(e.to_string())),
+        };
+        Ok(Some(Self { task, index: 0, position, manual }))
+    }
+
+    pub fn request(&self, model: &Model<'_>, remaining: usize) -> io::Result<String> {
+        let pending = self.task.requests().len() - self.index;
+        if !budget(self.manual, pending, remaining) {
+            return Err(io::Error::other("compaction request budget exhausted"));
+        }
+        let req = self.task.requests().get(self.index).ok_or_else(|| io::Error::other("missing summary request"))?;
+        model.validate()?;
+        model.checked(format!(concat!(
+            "{{\"model\":{},\"stream\":true,\"max_tokens\":{},\"tools\":[],\"messages\":[",
+            "{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}"),
+            quote(model.model), req.max_output, quote(req.system), quote(&req.text)))
+    }
+
+    pub fn answered(&mut self, reply: &Reply<'_>) -> io::Result<bool> {
+        let answer = assistant(reply)?;
+        if self.task.answer(self.index, &answer).map_err(|e| io::Error::other(e.to_string()))? {
+            self.index += 1;
+        }
+        Ok(self.index == self.task.requests().len())
+    }
+
+    /// Recheck the live branch against the plan before replacing any rows.
+    pub fn finish(&self, rows: &[SessionRow], id: &str, at: &str) -> io::Result<Compaction> {
+        self.task.finish(rows, None, id, at).map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    pub fn cost_row(&self, provider: &str, model: &str, id: &str, parent: Option<&str>, at: &str)
+        -> Option<SessionRow> {
+        self.task.cost_row(provider, model, id, parent, at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codedive_json::Document;
+
+    #[test]
+    fn preferences_reject_ambiguous_switches_and_impossible_budgets() {
+        let read_config = |json: &str| read(Some(Document::parse(json).unwrap().root()));
+        let prefs = read_config(r#"{"enabled":false,"reserveTokens":2048,"keepRecentTokens":0}"#).unwrap();
+        assert!(!prefs.enabled && prefs.reserve_tokens == 2048 && prefs.keep_recent_tokens == 0);
+        for text in [r#"{"enabled":true,"enabled":false}"#, r#"{"enabled":0}"#,
+                     r#"{"reserveTokens":0}"#, r#"{"thresholdPercent":101}"#, r#"{"keepRecentTokens":-1}"#] {
+            assert!(read_config(text).is_err());
+        }
+    }
+
+    #[test]
+    fn only_manual_summaries_may_use_the_last_request() {
+        assert!(budget(true, 2, 2) && !budget(false, 2, 2));
+        assert!(!budget(true, 2, 1) && budget(false, 2, 3));
+        assert!(!Trigger::Overflow.check(false, true, 1000).unwrap());
+        assert!(Trigger::Overflow.check(true, true, 0).unwrap());
+        assert!(!Trigger::Threshold.check(true, true, 0).unwrap());
+        assert!(Trigger::Manual("").check(false, false, 0).is_err());
+    }
+
+    #[test]
+    fn a_manual_summary_preserves_the_newest_prompt() {
+        let model = Model { base: "https://example.org", model: "chat", system: "", thinking: None,
+            max_tokens: 4096, window: 128_000, key: "" };
+        let settings = Preferences { keep_recent_tokens: 0, ..Preferences::default() };
+        let rows = [
+            r#"{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"first"}}"#,
+            r#"{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}"#,
+            r#"{"type":"message","id":"c","parentId":"b","message":{"role":"user","content":"last"}}"#,
+        ].map(|s| SessionRow::parse(s).unwrap());
+        let mut job = Job::start(&rows, 3, &model, "[]", &settings, Trigger::Manual("focus"), 1).unwrap().unwrap();
+        assert!(job.request(&model, 0).is_err());
+        let body = job.request(&model, 1).unwrap();
+        assert!(body.contains("focus") && body.contains("\"tools\":[]"));
+        assert!(job.answered(&Reply { text: "brief", ..Reply::default() }).unwrap());
+        let done = job.finish(&rows, "d", "now").unwrap();
+        assert_eq!(done.row.value().get("firstKeptEntryId").unwrap().text().unwrap(), "c");
+    }
+}
