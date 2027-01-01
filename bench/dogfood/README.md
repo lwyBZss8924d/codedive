@@ -22,11 +22,12 @@ candidate SHA to the build log and artifact hashes in the review record.
 
 Run from the checkout containing this harness. Set `candidate` to the full
 lowercase Git revision of the **product build**. The harness can be on a later
-commit. Keep receipts outside the checkout.
+commit. Set `seat` to the authenticated operator's seat ID from the private
+dispatch. Keep receipts outside the checkout.
 
 ```sh
 bun test bench/dogfood
-bun bench/dogfood/dogfood.ts --role builder \
+bun bench/dogfood/dogfood.ts --role builder --seat "$seat" \
   --codedive-bin "$bin" --candidate-sha "$candidate" \
   --python-bin "$python_bin" --cells-lib "$library" --evidence-dir "$out" \
   > "$out/builder.json" 2> "$out/builder.log"
@@ -78,7 +79,7 @@ The default path makes no external API calls.
 | 3 | Detach a PTY during a held stream. Reattach to the same live worker, observe both halves, compare the four journal messages and verify that same session with `resume --state-dir DIR --task ID --verify`. Exactly two provider POSTs are allowed. |
 | 4 | Send 100 turns with a 120 by 36 terminal attached. Count saved answer bytes only. Check the tail, middle, top and return frames using Page Up and Page Down. Type `/compact`, check the manual checkpoint, and inspect the next request for the summary and retained tail. A split turn can require a second summary. |
 | 5 | Validate the live shell, child and grandchild parentage. Cancel and check all three PIDs disappeared. Kill the streaming worker via its owned pidfd. Require automatic replacement under the same manager, retained history and a clean new turn. |
-| 6 | Two concurrent subscribers must agree on the entire sequenced history. A configured MCP server must receive `tools/list` and return its fixture error. Check byte-preserving refusal of malformed JSON and the `INVALID_JSON` envelope, a subsequent successful tool call and durable journal entries. |
+| 6 | Two concurrent subscribers must agree on the entire sequenced history. The fixture must receive one `tools/list` and return JSON-RPC error `-32603`. Require `isError: true` and the local `MCP RPC error` diagnostic. Reject the remote message in the tool output, journal or model context. Check byte-preserving refusal of malformed JSON and the `INVALID_JSON` envelope, a subsequent successful tool call and durable journal entries. |
 
 The initial candidate exposes two gaps. `managed-session-verify` tracks the
 rejection of a live ID by the smoke-only verification command.
@@ -104,7 +105,11 @@ Both known issues are required even if omitted from the input. Preserve new
 failures and review the complete ledger against earlier receipts. Run the
 following in a checkout with the candidate and regression Git objects.
 The independent non-founder verifier repeats the run with `--role verifier`
-on the identical binary, interpreter, bridge and harness.
+and their own `--seat` on the identical binary, interpreter, bridge and harness.
+The runner trims and lowercases the non-empty ID, then seals its UTF-8 SHA-256
+as `seat_sha256`. Both receipts must have distinct, valid lowercase digests.
+The three founding seats may build but cannot verify. Receipts without seat
+or inventory evidence must be rerun.
 
 ```sh
 bun bench/dogfood/dogfood.ts --verify-pair "$out/builder.json" "$out/verifier.json"
@@ -114,6 +119,6 @@ Only a clean, distinct 12/12 pair yields `dogfood_passed: true` for the
 [C01 manifest](../c01-scorer/score.ts). A missing, corrupt, mismatched or
 failed receipt yields false and exit 1. Code can import `verifyDogfoodPair`
 from `dogfood.ts` and pass the two parsed objects in builder-first order.
-Digests detect accidental changes. Independent review must authenticate
-operator identities, build provenance, the complete defect history and the
-actual red and green evidence before adopting the result.
+The digest binds a declared ID to the receipt. Independent review must match
+it to the authenticated dispatch and check build provenance, the complete
+defect history and the actual red and green evidence before adopting the result.

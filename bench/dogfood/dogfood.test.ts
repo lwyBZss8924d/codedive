@@ -2,7 +2,9 @@ import { afterAll, expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { saveEvidence } from "./dogfood";
+import { saveEvidence, seatDigest } from "./dogfood";
+import { Provider, type Trial } from "./runtime";
+import { tasks } from "./tasks";
 import { knownDefects, seal, sha256 } from "./verify-receipt";
 
 // Exercise the real ancestry and file checks in an isolated repository, including in source archives.
@@ -40,10 +42,12 @@ function receipt(role: "builder" | "verifier") {
       frames: { top: digest, middle: other, tail: third, return: third },
       manual_compact: true, summary_reused: true, summary_posts: 2 },
     { tree: [20, 21, 22], surviving_pids: [], killed_worker: 8, replacement: 24, recovered: true },
-    { clients: [digest, digest], invalid_json: true, mcp_errors: 1, recovered: true },
+    { clients: [digest, digest], invalid_json: true, inventory_requests: 1, mcp_errors: 1,
+      mcp_rpc_error: true, mcp_remote_text: false, recovered: true },
   ];
   return seal({
     schema: "dogfood.v1", run_id: crypto.randomUUID(), role, platform: "linux-x64",
+    seat_sha256: sha256(role + "-seat"),
     evidence_dir: "/tmp/dogfood-evidence-" + role,
     scratch: "/tmp/dogfood-" + role, started_at: date + "T00:00:00.000Z", finished_at: date + "T00:01:00.000Z",
     candidate_sha: candidate, binary_sha256: digest, cells_sha256: digest, python_sha256: digest,
@@ -77,6 +81,103 @@ test("only a matching clean pair can supply the manifest boolean", () => {
     expect(verifyDogfoodPair(pair[0], pair[1]).dogfood_passed).toBe(false);
   b.tasks[0].pipe_ms[0] = 1;
   expect(verifyDogfoodPair(a, b).dogfood_passed).toBe(false);
+});
+
+test("normalize the seat before hashing and reject missing or blank CLI identity", () => {
+  expect(seatDigest("  Builder-SEAT-Alpha\n")).toBe(sha256("builder-seat-alpha"));
+  for (const flags of [[], ["--seat", "  "]]) {
+    const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--role", "builder",
+      "--candidate-sha", candidate, "--codedive-bin", "/unused", ...flags]);
+    expect(run.exitCode).toBe(1);
+    expect(JSON.parse(run.stdout.toString())).toMatchObject({ dogfood_passed: false, reason: expect.stringContaining("--seat") });
+  }
+});
+
+const founders = [
+  "2c89d7254ee813c683e834e05f40780b3d5671a4653d20bb3591b21b46d3be39",
+  "0f04b5ac3fc9507fde289089370b16ea3a0216746fbd9263f69b55ca28390c7b",
+  "9c32473f2ae3c12b4cf0aefd5e27c58c55163e033c6ea957aa51d2fc3c721a69",
+];
+
+function checkSeats(builder: unknown, verifier: unknown, reason?: string) {
+  const a = seal({ ...receipt("builder"), seat_sha256: builder });
+  const b = seal({ ...receipt("verifier"), seat_sha256: verifier });
+  const expected = reason ? { dogfood_passed: false, reason } : { dogfood_passed: true, passed: 12 };
+  expect(verifyDogfoodPair(a, b)).toMatchObject(expected);
+  const files = [a, b].map(r => {
+    const path = join(repo, r.role + ".json");
+    writeFileSync(path, JSON.stringify(r));
+    return path;
+  });
+  const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files]);
+  expect(run.exitCode).toBe(reason ? 1 : 0);
+  expect(JSON.parse(run.stdout.toString())).toMatchObject(expected);
+}
+
+for (const [name, bad] of Object.entries({
+  missing: undefined, null: null, blank: "", number: 123, emptyDigest: sha256(""),
+  uppercase: digest.toUpperCase(), nonhex: "g".repeat(64), short: digest.slice(1), long: digest + "0",
+})) {
+  test("reject invalid seat on either role: " + name, () => {
+    checkSeats(bad, other, "invalid builder seat_sha256");
+    checkSeats(other, bad, "invalid verifier seat_sha256");
+  });
+}
+
+test("require seat identity in the sealed data", () => {
+  checkSeats(undefined, undefined, "invalid builder seat_sha256");
+  const a = receipt("builder");
+  a.seat_sha256 = other;
+  expect(verifyDogfoodPair(a, receipt("verifier")).dogfood_passed).toBe(false);
+});
+
+test("reject a reused seat even on distinct runs", () => {
+  checkSeats(digest, digest, "builder and verifier must use distinct seats");
+});
+
+for (const [i, founder] of founders.entries()) {
+  test(`founder ${i + 1} may build but may not verify`, () => {
+    checkSeats(digest, founder, "founder seat cannot verify");
+    checkSeats(founder, other);
+  });
+}
+
+test("Task 6 requires the fixture RPC failure and keeps its message out of both clients, journal and model context", async () => {
+  const provider = new Provider();
+  try {
+    const remote = "fixture inventory unavailable", local = "MCP RPC error";
+    const bad = '{"command":';
+    const invalid = (raw: string) => ({ isError: true, text: JSON.stringify({ error: "invalid tool arguments", raw }) });
+    async function exercise(text: string, isError: unknown = true, saved = text, model = text) {
+      const replies = [{ text, isError }, invalid(bad), invalid(JSON.stringify({ INVALID_JSON: bad })), { text: "healthy" }];
+      const frames = replies.flatMap((tool, seq) => [{ type: "toolResult", seq, ...tool }, { type: "done" }]);
+      const log = replies.map(tool => ({ message: { role: "toolResult", ...tool } }));
+      log[0].message = { role: "toolResult", isError: true, text: saved };
+      provider.posts = [{ messages: [{ role: "tool", content: model }] }];
+      const trial = {
+        provider, client: { frames }, connect: async () => ({ frames }), evidence: {}, failures: [],
+        turn: async () => [replies.shift()],
+        journal: () => [...log, { message: { content: "Both clients recovered." } }],
+      };
+      await tasks[5](trial as unknown as Trial);
+      expect(trial.evidence).toMatchObject({ invalid_json: true, recovered: true });
+      return trial.failures.length === 0;
+    }
+    expect(await exercise("Tool mcp.list_tools not found")).toBe(false);
+    expect(await exercise(local)).toBe(false);
+    const response = await provider.server.fetch(new Request(new URL("/mcp", provider.server.url), {
+      method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }));
+    expect(await response.json()).toMatchObject({ error: { code: -32603, message: remote } });
+    expect(await exercise(local)).toBe(true);
+    expect(await exercise(local, false)).toBe(false);
+    expect(await exercise(local, 1)).toBe(false);
+    expect(await exercise("Tool mcp.list_tools not found")).toBe(false);
+    expect(await exercise(remote)).toBe(false);
+    expect(await exercise(local + " " + remote)).toBe(false);
+    expect(await exercise(local, true, remote)).toBe(false);
+    expect(await exercise(local, true, local, remote)).toBe(false);
+  } finally { provider.server.stop(true); }
 });
 
 type Data = Record<string, any>;
@@ -120,6 +221,11 @@ const mutations: Record<string, (b: Data, a: Data) => void> = {
   "divergent clients": b => b.tasks[5].evidence.clients[1] = other,
   "one client": b => b.tasks[5].evidence.clients.pop(),
   "unwired MCP": b => b.tasks[5].evidence.mcp_errors = 0,
+  "multiple MCP errors": b => b.tasks[5].evidence.mcp_errors = 2,
+  "no inventory request": b => b.tasks[5].evidence.inventory_requests = 0,
+  "missing typed RPC error": b => b.tasks[5].evidence.mcp_rpc_error = false,
+  "remote error exposed": b => b.tasks[5].evidence.mcp_remote_text = true,
+  "unverified remote text": b => delete b.tasks[5].evidence.mcp_remote_text,
   "missing INVALID_JSON": b => delete b.tasks[5].evidence.invalid_json,
   "open defect": b => b.open_defects = 1,
   "hidden open defect": b => b.defects.push({ id: "broken", status: "open" }),

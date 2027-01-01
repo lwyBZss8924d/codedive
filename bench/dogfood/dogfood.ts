@@ -7,6 +7,12 @@ export { verifyDogfoodPair };
 const json = (path: string) => JSON.parse(readFileSync(path, "utf8"));
 const digest = (path: string) => sha256(readFileSync(path));
 
+export function seatDigest(seat?: string) {
+  const id = seat?.trim().toLowerCase();
+  if (!id) throw new Error("expected non-empty --seat ID");
+  return sha256(id);
+}
+
 export function saveEvidence(directory: string, id: number, data: unknown) {
   const bytes = JSON.stringify(data) + "\n";
   writeFileSync(`${directory}/task-${id}.json`, bytes, { flag: "wx", mode: 0o600 });
@@ -15,13 +21,14 @@ export function saveEvidence(directory: string, id: number, data: unknown) {
 
 async function run(args: string[]) {
   const { values: flags } = parseArgs({ args, options: {
-    role: { type: "string" }, "candidate-sha": { type: "string" },
+    role: { type: "string" }, seat: { type: "string" }, "candidate-sha": { type: "string" },
     "codedive-bin": { type: "string" }, "python-bin": { type: "string", default: "/usr/bin/python3.11" },
     "cells-lib": { type: "string", default: process.env.HOME + "/.local/lib/codedive/cells-311" },
     "evidence-dir": { type: "string", default: "/tmp" },
     defects: { type: "string" }, "live-provider": { type: "boolean" },
   } });
   const role = flags.role, candidate = flags["candidate-sha"];
+  const seat_sha256 = seatDigest(flags.seat);
   if ((role !== "builder" && role !== "verifier") || !flags["codedive-bin"] ||
       !candidate || !/^[a-f0-9]{40}$/.test(candidate) || /^0+$/.test(candidate))
     throw new Error("expected --role builder|verifier --codedive-bin PATH --candidate-sha REVISION");
@@ -43,7 +50,7 @@ async function run(args: string[]) {
       defects.push({ ...issue, status: "open" });
   }
   const identity = {
-    schema: "dogfood.v1", role, platform: "linux-x64", run_id: crypto.randomUUID(),
+    schema: "dogfood.v1", role, seat_sha256, platform: "linux-x64", run_id: crypto.randomUUID(),
     started_at: new Date().toISOString(), candidate_sha: candidate, binary_sha256: digest(options.binary),
     python_sha256: digest(options.python),
     cells_sha256: digest(options.library + "/sitecustomize.cpython-311-x86_64-linux-gnu.so"),

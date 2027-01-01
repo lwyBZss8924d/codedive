@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { call, check, crashWorker, exists, owned, Trial, wait, type Row } from "./runtime";
-import { sha256 } from "./verify-receipt";
+import { inventoryPassed, sha256 } from "./verify-receipt";
 
 const bug = "return price + count";
 const fix = "return price * count";
@@ -224,10 +224,11 @@ async function recover(t: Trial) {
   const peer = await t.connect();
   const [mcp] = await t.turn("List tools on the failing fixture server.",
     call("mcp.list_tools", { server: "fixture" }), "The inventory failed.");
+  t.evidence.inventory_requests = t.provider.requests.filter(({ path, body }) =>
+    path === "/mcp" && JSON.parse(body).method === "tools/list").length;
   t.evidence.mcp_errors = t.provider.mcpErrors;
-  if (!mcp.isError || !t.provider.mcpErrors || !mcp.text.includes("fixture inventory unavailable")) {
-    t.failures.push("MCP error not exercised: " + mcp.text.slice(0, 140));
-  }
+  t.evidence.mcp_rpc_error = mcp.isError === true && typeof mcp.text === "string" &&
+    mcp.text.includes("MCP RPC error");
   const bad = '{"command":';
   const [error] = await t.turn("Try the malformed tool call.", call("bash", bad), "Invalid arguments.");
   const [sentinel] = await t.turn("Retry with the invalid argument envelope.",
@@ -250,6 +251,8 @@ async function recover(t: Trial) {
   t.evidence.clients = histories;
   check(histories[0] === histories[1], "divergent clients");
   const log = t.journal();
+  t.evidence.mcp_remote_text = JSON.stringify([mcp, log, t.provider.posts]).includes("fixture inventory unavailable");
+  if (!inventoryPassed(t.evidence)) t.failures.push("expected one inventory request and a sanitized MCP RPC error");
   check(log.filter(r => r.message?.role === "toolResult" && r.message.isError).length === 3 &&
     content(log.at(-1)!) === "Both clients recovered.", "lost durable errors or recovery");
   t.evidence.recovered = true;

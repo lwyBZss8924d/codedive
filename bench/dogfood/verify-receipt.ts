@@ -8,6 +8,12 @@ export function sha256(data: string | Uint8Array) {
 
 type RecordData = Record<string, any>;
 
+const BARRED_FOUNDER_VERIFIER_SEAT_SHA256 = new Set([
+  "2c89d7254ee813c683e834e05f40780b3d5671a4653d20bb3591b21b46d3be39",
+  "0f04b5ac3fc9507fde289089370b16ea3a0216746fbd9263f69b55ca28390c7b",
+  "9c32473f2ae3c12b4cf0aefd5e27c58c55163e033c6ea957aa51d2fc3c721a69",
+]);
+
 // A later clean run cannot silently drop an already observed defect.
 export const knownDefects = [
   { id: "managed-session-verify", task: 3 },
@@ -17,10 +23,16 @@ const hex = (s: unknown, n = 64) => typeof s === "string" &&
   s.length === n && /^[a-f0-9]+$/.test(s) && !/^0+$/.test(s);
 const pid = (n: unknown) => Number.isSafeInteger(n) && Number(n) > 1;
 const empty = (v: unknown) => Array.isArray(v) && v.length === 0;
+const validSeat = (s: unknown) => hex(s) && s !== sha256("");
 
 export function seal(body: RecordData): RecordData {
   const { receipt_sha256, ...data } = body;
   return { ...data, receipt_sha256: sha256(JSON.stringify(data)) };
+}
+
+export function inventoryPassed(e: RecordData) {
+  return e.inventory_requests === 1 && e.mcp_errors === 1 &&
+    e.mcp_rpc_error === true && e.mcp_remote_text === false;
 }
 
 export function taskPassed(row: RecordData) {
@@ -53,7 +65,7 @@ export function taskPassed(row: RecordData) {
         e.tree.every(pid) && new Set(e.tree).size === 3 && empty(e.surviving_pids) && pid(e.killed_worker) &&
         pid(e.replacement) && e.killed_worker !== e.replacement && e.recovered === true;
     case 6:
-      return posts === 8 && turns === 4 && e.mcp_errors === 1 && e.invalid_json === true &&
+      return posts === 8 && turns === 4 && inventoryPassed(e) && e.invalid_json === true &&
         Array.isArray(e.clients) && e.clients.length === 2 && hex(e.clients[0]) &&
         e.clients[0] === e.clients[1] && e.recovered === true;
     default: return false;
@@ -104,6 +116,10 @@ export function verifyDogfoodPair(builder?: unknown, verifier?: unknown) {
   try {
     const a = builder as RecordData, b = verifier as RecordData;
     if (!a || !b) return no("both receipts required");
+    if (!validSeat(a.seat_sha256)) return no("invalid builder seat_sha256");
+    if (!validSeat(b.seat_sha256)) return no("invalid verifier seat_sha256");
+    if (a.seat_sha256 === b.seat_sha256) return no("builder and verifier must use distinct seats");
+    if (BARRED_FOUNDER_VERIFIER_SEAT_SHA256.has(b.seat_sha256)) return no("founder seat cannot verify");
     if (!validate(a, "builder")) return no("invalid or incomplete builder receipt");
     if (!validate(b, "verifier")) return no("invalid or incomplete verifier receipt");
     for (const key of ["candidate_sha", "binary_sha256", "cells_sha256", "python_sha256", "harness_sha256"])
