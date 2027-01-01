@@ -1,0 +1,136 @@
+use super::*;
+
+#[test]
+fn every_command_in_both_directions() {
+    for (i, tag) in COMMANDS.iter().enumerate() {
+        assert!(command(tag) == i && wire_tag(Field::CommandType, i) == Some(*tag));
+        assert!(command(&format!("{}!", tag)) == 128);
+        assert!(classify(i, true) == Parse::Typed);
+        assert!(classify(i, false) == if i < 126 { Parse::Invalid } else { Parse::UnknownCommand });
+        assert!(admit(i, false, Update::Ready, false));
+        assert!(admit(i, true, Update::Ready, false) == session(i));
+        assert!(!admit(i, false, Update::Ready, true));
+        assert!(admit(i, false, Update::Fenced, false) == read_only(i));
+    }
+    for tag in ["factory_activity", "worker_idle_passivation"] {
+        let id = command(tag);
+        assert!(classify(id, true) == Parse::Typed && classify(id, false) == Parse::UnknownCommand);
+    }
+    for tag in ["", "Prompt", "prompt ", "prompt\0", "session_event", "λ"] {
+        let id = command(tag);
+        assert!(id == 128 && encode(&COMMANDS, id).is_none());
+        assert!(classify(id, true) == Parse::UnknownCommand && !admit(id, false, Update::Ready, false));
+    }
+}
+
+#[test]
+fn reconnect_and_drain_do_not_bypass_fences() {
+    let valid = "prime-agent.daemon";
+    assert!(current(valid, 7, 5, 5, 6, 6));
+    assert!(!current(valid, 7, 4, 5, 6, 6) && !current(valid, 7, 5, 5, 7, 6));
+    assert!(!current(valid, 6, 5, 5, 6, 6) && !current(valid, 8, 5, 5, 6, 6));
+    assert!(!current("foreign", 7, 5, 5, 6, 6));
+    assert!(session(command("attach")) && !session(command("reattach")));
+    for tag in ["attach", "reattach", "get_direct_worker_transport"] {
+        assert!(read_only(command(tag)) && !admit(command(tag), false, Update::Stopping, false));
+    }
+    for tag in ["abort", "abort_bash", "kill_kernel_bash", "abort_branch_summary", "abort_compaction", "abort_retry"] {
+        assert!(admit(command(tag), true, Update::Draining, false) && !read_only(command(tag)));
+    }
+    let mut draining = 0;
+    let mut stopping = 0;
+    let mut direct = 0;
+    for i in 0..128 {
+        if admit(i, false, Update::Draining, false) { draining += 1; }
+        if admit(i, false, Update::Stopping, false) { stopping += 1; }
+        if admit(i, true, Update::Ready, false) { direct += 1; }
+    }
+    assert!(draining == 48 && stopping == 39 && direct == 78);
+    assert!(admit(command("list"), false, Update::Stopping, false));
+    assert!(!admit(command("prompt"), false, Update::Draining, false));
+    assert!(!admit(usize::MAX, false, Update::Ready, false));
+}
+
+#[test]
+fn events_and_structured_refusals() {
+    for (i, tag) in EVENTS.iter().enumerate() {
+        assert!(event(tag) == i && wire_tag(Field::EventType, i) == Some(*tag));
+        assert!(family(event(&format!("{}!", tag))) == Family::UnknownEvent);
+        assert!((family(i) == Family::Snapshot) == tag.starts_with("session_snapshot_"));
+    }
+    assert!(family(event("session_event")) == Family::Stream);
+    assert!(family(event("session_binding")) == Family::Binding);
+    assert!(family(event("prompt")) == Family::UnknownEvent);
+    let expected = [
+        ErrorCode::MissingSessionCwd, ErrorCode::SessionImportFileNotFound,
+        ErrorCode::SessionAlreadyActive, ErrorCode::SessionRecovering, ErrorCode::UpdateRestarting,
+        ErrorCode::SupervisorShuttingDown, ErrorCode::CommandResultUncertain, ErrorCode::UpdatePrepareRefused,
+        ErrorCode::ModelProviderUnauthenticated, ErrorCode::WorkerOverloaded, ErrorCode::Unknown,
+    ];
+    for (i, tag) in ERRORS.iter().enumerate() {
+        assert!(error_slot(tag) == i && wire_tag(Field::ErrorInfoCode, i) == Some(*tag));
+        assert!(error_code(error_slot(tag)) == expected[i]);
+        assert!(error_code(error_slot(&format!("{}!", tag))) == ErrorCode::Unknown);
+    }
+    assert!(error_code(error_slot("future")) == ErrorCode::Unknown);
+    assert!(encode(&ERRORS, usize::MAX).is_none());
+}
+
+#[test]
+fn cursor_precedence_and_durable_progress() {
+    assert!(resume_sequence(None, None) == 0 && resume_sequence(None, Some(7)) == 7);
+    assert!(resume_sequence(Some(0), Some(7)) == 0);
+    assert!(replay(false, Some("old"), "live", 5, 4) == Replay::Complete);
+    assert!(replay(true, Some("old"), "live", 5, 4) == Replay::GenerationChanged);
+    assert!(replay(true, Some("live"), "live", 4, 4) == Replay::Complete);
+    assert!(replay(true, None, "live", 5, 4) == Replay::Ahead);
+    assert!(replay(true, None, "live", 3, 4) == Replay::Unavailable);
+    assert!(advance(7, 8, true, true) == 8 && advance(8, 8, true, true) == 8);
+    assert!(advance(7, 8, true, false) == 7 && advance(7, 8, false, true) == 7);
+    assert!(advance(7, 9, true, true) == 7 && advance(u64::MAX, 0, true, true) == u64::MAX);
+}
+
+#[test]
+fn split_coalesced_and_bounded_jsonl() {
+    let line = b"{\"type\":\"list\"}\r\n";
+    for i in 0..line.len() {
+        assert!(frame(&line[..i]) == Frame::Pending);
+        let mut buf = line[..i].to_vec();
+        buf.extend_from_slice(&line[i..]);
+        buf.extend_from_slice(b"{}\n");
+        assert!(frame(&buf) == Frame::Line(line.len()));
+        assert!(frame(&buf[line.len()..]) == Frame::Line(3));
+    }
+    let mut buf = vec![b' '; 131073];
+    buf[131072] = b'\n';
+    assert!(frame(&buf[..131071]) == Frame::Pending);
+    assert!(frame(&buf) == Frame::Oversize);
+    buf[131071] = b'\n';
+    assert!(frame(&buf) == Frame::Line(131072));
+}
+
+#[test]
+fn dispatch_requires_typed_input_and_live_binding() {
+    for tag in COMMANDS {
+        let slot = command(tag);
+        let (i, status, effect) = inbound(tag, true, true, false, Update::Ready, false);
+        assert!(i == slot && status == Parse::Typed && effect);
+        assert!(!inbound(tag, true, false, false, Update::Ready, false).2);
+        let (_, malformed, sent) = inbound(tag, false, true, false, Update::Ready, false);
+        assert!(!sent && malformed == classify(slot, false));
+    }
+    let (id, _, effect) = inbound("future", true, true, false, Update::Ready, false);
+    assert!(!effect && wire_tag(Field::CommandType, id).is_none());
+    for tag in EVENTS {
+        let (slot, class) = outbound(tag);
+        assert!(slot == event(tag) && class == family(slot));
+    }
+    let (slot, class) = outbound("future");
+    assert!(class == Family::UnknownEvent && wire_tag(Field::EventType, slot).is_none());
+    for tag in ERRORS {
+        let (slot, class) = refusal(tag);
+        assert!(slot == error_slot(tag) && class == error_code(slot));
+    }
+    let (slot, code) = refusal("future");
+    assert!(code == ErrorCode::Unknown && wire_tag(Field::ErrorInfoCode, slot) == Some("unknown"));
+}

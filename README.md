@@ -45,7 +45,9 @@ printf '%s\n' 'a = 6 * 7' | codedive --offline \
 
 `--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. An `http://` connection is not encrypted. Keep credentials and private material off untrusted networks. The command sends your input to the server. The server can request visible files in the project directory. Use a trusted server and check the [tool permissions](#tool-permissions) before sharing a project.
 
-An `https://` server needs a certificate that matches its host name and that this system trusts. `NODE_EXTRA_CA_CERTS` can name a PEM file with a private CA. The first HTTPS request loads OpenSSL 3 (`libssl.so.3`) from the system. TLS 1.2 and 1.3 are accepted and a refused certificate never leads to an unencrypted retry. Proxy variables are not read yet.
+An `https://` server needs a certificate that matches its host name and that this system trusts. `NODE_EXTRA_CA_CERTS` can name a PEM file with a private CA. The first HTTPS request loads OpenSSL 3 (`libssl.so.3`) from the system. TLS 1.2 and 1.3 are accepted and a refused certificate never leads to an unencrypted retry.
+
+`HTTPS_PROXY` and `HTTP_PROXY` name the proxy for each kind of address and `ALL_PROXY` covers both. `NO_PROXY` lists hosts, addresses and networks that connect directly. Lowercase names work too. Write a proxy as `http://HOST:PORT` or `http://USER:PASSWORD@HOST:PORT`. An `https://` request goes through a tunnel, so the proxy learns only the name of the server. Loopback addresses and `--offline` never use a proxy. If a proxy fails or has another form, such as `socks5://`, the request ends with an error and never connects directly. A running manager keeps the variables it was started with. After a change, end it and its live chats with `codedive shutdown --force`.
 
 ### Chat in a terminal
 
