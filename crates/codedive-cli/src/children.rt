@@ -536,15 +536,70 @@ impl Tree {
 // Report direct model usage. A partial breakdown is unknown even if
 // the provider supplied a total. Never infer a price from token counts.
 fn reported(log: &Transcript) -> Option<(u64,u64)> {
+    if log.stats().unknown > 0 || log.stats().answers == 0 { return None; }
+    breakdown(&log.committed().ok()?)
+}
+
+#[cfg(test)]
+#[test]
+fn child_breakdown_counts_summary_and_side_calls_or_stays_unknown() {
+    use codedive_message::SessionRow;
+    let mut rows = Vec::new();
+    for body in [
+        r#"{"type":"message","message":{"role":"assistant","usage":{"input":9,"output":4,"totalTokens":13}}}"#,
+        r#"{"type":"compaction","usage":{"input":7,"output":3,"totalTokens":10}}"#,
+        r#"{"type":"custom","customType":"model_usage","data":{"source":"compaction_discarded","usage":{"input":6,"output":2,"totalTokens":8}}}"#,
+        r#"{"type":"custom","customType":"model_usage","data":{"source":"side_question","usage":{"input":5,"output":1,"totalTokens":6}}}"#,
+        r#"{"type":"custom","customType":"unrelated","data":{"usage":{"totalTokens":20}}}"#,
+    ] {
+        rows.push(SessionRow::parse(body).unwrap());
+    }
+    assert_eq!(breakdown(&rows), Some((27, 10)));
+    for invalid in [
+        r#"{"type":"compaction"}"#,
+        r#"{"type":"compaction","usage":{"input":3,"totalTokens":7}}"#,
+        r#"{"type":"compaction","usage":{"input":0,"output":0,"totalTokens":7}}"#,
+        r#"{"type":"custom","customType":"model_usage","data":{"source":"side_question","usage":{"totalTokens":12}}}"#,
+        r#"{"type":"compaction","usage":{"input":18446744073709551615,"output":0,"totalTokens":18446744073709551615}}"#,
+    ] {
+        rows.push(SessionRow::parse(invalid).unwrap());
+        assert_eq!(breakdown(&rows), None);
+        rows.pop();
+    }
+}
+
+fn breakdown(rows: &[codedive_message::SessionRow]) -> Option<(u64,u64)> {
     let mut input = 0u64;
     let mut output = 0u64;
-    if log.stats().unknown > 0 || log.stats().answers == 0 { return None; }
-    for row in log.committed().ok()? {
-        let Some(message) = row.message() else { continue; };
-        if message.role() != Some(codedive_message::Role::Assistant) { continue; }
-        let usage = message.usage()?;
-        input = input.checked_add(usage.input()?)?;
-        output = output.checked_add(usage.output()?)?;
+    for row in rows {
+        // Match the committed usage sources in the session history.
+        // Compaction and side requests have no assistant message.
+        let body = match row.kind().as_deref() {
+            Some("compaction") => row.value(),
+            Some("custom") if row.value().get("customType").and_then(Value::text).as_deref() == Some("model_usage") => {
+                let data = row.value().get("data")?;
+                if !matches!(data.get("source")?.text()?.as_str(), "compaction_discarded" | "side_question") {
+                    continue;
+                }
+                data
+            }
+            _ => {
+                let Some(message) = row.message() else { continue; };
+                if message.role() != Some(codedive_message::Role::Assistant) { continue; }
+                message.value()
+            }
+        };
+        if body.get("usageKnown").and_then(Value::boolean) == Some(false) { return None; }
+        let usage = body.get("usage")?;
+        let prompt = usage.get("input")?.unsigned()?;
+        let reply = usage.get("output")?.unsigned()?;
+        let mut total = prompt.checked_add(reply)?;
+        for key in ["cacheRead", "cacheWrite"] {
+            if let Some(n) = usage.get(key) { total = total.checked_add(n.unsigned()?)?; }
+        }
+        if total != usage.get("totalTokens")?.unsigned()? { return None; }
+        input = input.checked_add(prompt)?;
+        output = output.checked_add(reply)?;
     }
     Some((input, output))
 }

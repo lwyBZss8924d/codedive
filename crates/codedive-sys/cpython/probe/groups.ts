@@ -1,12 +1,15 @@
 // Run directly as PID 2 under Linux x86-64 --init --network=none.
-// Usage: bun groups.ts /abs/codedive /abs/python3.11 /abs/plugin
+// Usage: bun groups.ts /abs/codedive /abs/python3.11 /abs/plugin [--large]
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
   realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
 const args = Bun.argv.slice(2);
+const large = args.at(-1) === "--large";
+if (large) args.pop();
 assert(process.platform === "linux" && process.arch === "x64" && process.pid === 2 && process.ppid === 1 &&
   args.length === 3 && args.every(isAbsolute), "expected PID 2 and three absolute paths");
 assert(/^(docker-init|tini(?:-static)?|catatonit|dumb-init|podman-init)$/.test(readFileSync("/proc/1/comm", "utf8").trim()) &&
@@ -30,8 +33,17 @@ const model = "fixture-s34", ask = "Exercise the ten-child group fixture.",
 const specs = ["held", "zulu", "bravo", "delta", "charlie", "echo", "whiskey", "golf", "tango", "india"]
   .map((name, i) => ({ name, prompt: "S34 TASK " + i }));
 const indices = specs.map((_, i) => i), fast = indices.slice(1), mix = [8, 2, 5];
-const childAnswer = (i: number) => "S34 RESULT " + i + "\nComplete synthetic child answer Ω" + i;
-const notice = (i: number) => "Child " + specs[i].name + " (Done)\n" + childAnswer(i);
+const childAnswer = (i: number) => "S34 RESULT " + i + "\nComplete synthetic child answer Ω" + i +
+  (large && i >= 8 ? "雪🙂".repeat(19400) + "-ONLY-IN-TAIL-" + i : "");
+const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+function notice(i: number): string {
+  const full = "Child " + specs[i].name + " (Done)\n" + childAnswer(i);
+  const bytes = Buffer.from(full);
+  if (bytes.length <= 128 * 1024) return full;
+  let end = 128 * 1024 - 96;
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString() + "\n[child answer truncated in notice]";
+}
 const acknowledgment = (i: number) => "S34 NOTICE ACK " + i;
 type Usage = readonly [number, number];
 const childUsage = (i: number): Usage => [100 + i * 3, 11 + i * 2];
@@ -40,7 +52,7 @@ const initialUsage: Usage = [19, 7], continuationUsage: Usage = [81, 13];
 const total = ([input, output]: Usage) => input + output;
 
 const code = [
-  "import asyncio, json, os, time",
+  "import asyncio, hashlib, json, os, time",
   "specs = " + JSON.stringify(specs),
   "def checkpoint(name, value):",
   "    path = 'sync/' + name",
@@ -55,9 +67,14 @@ const code = [
   "    try: await make()",
   "    except kind as exc: assert reason in str(exc).lower(), str(exc)",
   "    else: raise AssertionError('unexpected child admission or selector success')",
+  // Keep the full result in the cell. Compare digests outside it so
+  // a truncated notice or a clipped display cannot pass this check.
+  "def evidence(text):",
+  "    if text is None: return None",
+  "    return " + (large ? "hashlib.sha256(text.encode()).hexdigest()" : "text"),
   "def view(items):",
   "    return [dict(id=r.rlm_child_id, name=r.session_name, status=r.status, settled=r.settled,",
-  "                 answer=r.answer_text, input=r.input_tokens, output=r.output_tokens, cost=r.cost_usd) for r in items]",
+  "                 answer=evidence(r.answer_text), input=r.input_tokens, output=r.output_tokens, cost=r.cost_usd) for r in items]",
   "bad = [{'name':'bad-fresh','prompt':'S34 FORBIDDEN 1'}, {'name':'same','prompt':'S34 FORBIDDEN 2'},",
   "       {'name':' same ','prompt':'S34 FORBIDDEN 3'}]",
   "await refuse(lambda: rlm.spawn_many(bad), ValueError, 'unique')",
@@ -287,7 +304,7 @@ function checkRows(rows: Collected[], want: number[], done: number[], handles: s
     const result = rows[at];
     assert.equal(result.cost, null);
     if (done.includes(i)) {
-      assert(result.settled && result.status === "done" && result.answer === childAnswer(i));
+      assert(result.settled && result.status === "done" && result.answer === (large ? digest(childAnswer(i)) : childAnswer(i)));
       assert.deepEqual([result.input, result.output], childUsage(i));
     } else {
       assert(!result.settled && ["queued", "running"].includes(result.status));
@@ -529,8 +546,13 @@ try {
     [...rooms.values(), interpreter!].every(gone) ? true : undefined, 5000);
   if (fault) throw fault;
   assert(posts === 26 && started.length === 10 && ended.size === 10 && peak === 8 && active.size === 0);
+  const largeResults = large ? [8, 9].map(i => {
+    const answer = childAnswer(i);
+    assert(answer.endsWith("-ONLY-IN-TAIL-" + i) && !notice(i).includes("ONLY-IN-TAIL"));
+    return { index: i, bytes: Buffer.byteLength(answer), sha256: digest(answer), noticeBytes: Buffer.byteLength(notice(i)) };
+  }) : [];
   complete = true;
-  console.log(JSON.stringify({ posts, handles: handles.length, childRequests: started.length, peak,
+  console.log(JSON.stringify({ largeResults, posts, handles: handles.length, childRequests: started.length, peak,
     overflow: started.slice(8), directNotices: noticed.size, childTokens, parentTokens, cancelledChildPosts,
     snapshotMs: snap.ms, waitAnyMs: any.ms, timeoutMs: timed.ms, cleanup: "reaped" }));
 } finally {

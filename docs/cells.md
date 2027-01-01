@@ -169,7 +169,9 @@ for row in first:
 
 With no timeout, `collect` returns a snapshot and leaves unstarted tasks on hold. A positive timeout releases selected tasks from the current turn or a successfully completed turn. It cannot start a pending task from a failed or cancelled turn. A result is published as soon as the original task has been saved, even if the child has another prompt queued. The entire wait shares one deadline. A timeout returns the current results, including any unfinished rows. Interrupting a waiter leaves child work intact.
 
-Use `await rlm.list_subagents()` to see direct children. Select by handle, roster row, child ID, session ID or exact name. An empty list selects all direct children. Unknown or ambiguous selectors fail before releasing any task. Results follow selector order. Calling `collect` again reads the same completed result. The normal completion notice is delivered separately. A missing usage breakdown or price is `None`.
+Use `await rlm.list_subagents()` to see direct children. Select by handle, roster row, child ID, session ID or exact name. An empty list selects all direct children. Unknown or ambiguous selectors fail before releasing any task. Results follow selector order. If two selectors identify the same child, count its usage once by child ID. Calling `collect` again reads the same completed result. The normal completion notice is delivered separately. A missing usage breakdown or price is `None`. The reported input and output include recorded summary and side requests.
+
+For a long answer, process `row.answer_text` in the cell and print just the part you need. The completion notice is clipped separately at 128 KiB. If the combined response exceeds 8 MiB, collect smaller groups by handle. Run the group probe with `--large` to check the full contents of two answers against their original digests.
 
 ## Test the native runner
 
