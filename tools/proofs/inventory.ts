@@ -295,6 +295,20 @@ function stripTests(path: string, code: string, dir: string, testOnly: boolean,
           scan(i + 1, close[i], nested, hidden || cfg);
           i = close[i];
         } else throw Error(error);
+      } else if (cfg && t[i] === "use") {
+        // Consume exactly one import. Searching for the next semicolon could
+        // swallow a production item when the import is unterminated.
+        i++;
+        if (t[i] === ":" && t[i + 1] === ":") i += 2;
+        const ident = /^(?:r#)?\w+$/;
+        while (ident.test(t[i]) && t[i + 1] === ":" && t[i + 2] === ":") i += 3;
+        if (t[i] === "{") i = close[i] + 1;
+        else if (t[i] === "*") i++;
+        else if (ident.test(t[i])) {
+          i++;
+          if (t[i] === "as" && ident.test(t[i + 1])) i += 2;
+        } else throw Error(error);
+        if (i >= end || t[i] !== ";") throw Error(error);
       } else if (test || cfg) {
         if (t[i] !== "fn" && t[i] !== "impl") throw Error(error);
         i = close[itemBody(t, close, i, end, error)];

@@ -122,6 +122,15 @@ test("multiline cfg(test) selects external modules, inline modules and impls wit
   })).toBe(4);
 });
 
+test("a cfg(test) SessionRow import ends before the production I/O import", () => {
+  const testImport = "#[cfg(test)]\nuse codedive_message::SessionRow;";
+  expect(count("fn live() {}\n" + testImport)).toBe(1);
+  expect(count(testImport + "\nuse std::io;")).toBe(1);
+  expect(count(testImport + "\nuse std::io;\nfn live() {}")).toBe(2);
+  expect(count("#[cfg(test)] pub(crate) use messages::{\n  SessionRow, nested::{A, B},\n}; use std::io;")).toBe(1);
+  expect(() => count("#[cfg(test)] use codedive_message::SessionRow\nuse std::io;")).toThrow("test item");
+});
+
 test("a nested test config module cannot remove the CLI's production config from glue", () => {
   const main = "crates/codedive-cli/src/main.rt";
   const cli = "crates/codedive-cli/BUILD.bazel";
@@ -233,8 +242,19 @@ test("a new explicitly proved package is inventoried without exempting an unknow
   expect(after.addedProvedTargets).toContain("//crates/example:checks");
   expect(after.addedProvedLoc - before.addedProvedLoc).toBe(3);
   expect(after.nonTestLoc - before.nonTestLoc).toBe(3);
+  expect(after.nonTestLoc - after.addedProvedLoc).toBe(inventory.glueRatchet.nonTestLoc);
   expect(after.glueLoc).toBe(before.glueLoc);
   expect(() => glueBudget(before, after)).toThrow("glue exceeds ratchet");
+
+  // Listing the package moves its lines into the snapshot without changing
+  // live counts, omissions or either milestone verdict.
+  const listed = structuredClone(inventory);
+  listed.proved["//" + pkg] = ["checks", "policy"];
+  listed.glueRatchet.nonTestLoc += 3;
+  expect(validate(added(rules), listed)).toEqual({
+    ...after, addedProvedTargets: before.addedProvedTargets, addedProvedLoc: before.addedProvedLoc,
+  });
+
   expect(() => validate(added(rules.replace(", proved=True", "")), inventory)).toThrow("needs explicit");
   expect(() => validate(added(rules.replaceAll("=True", "=False")), inventory)).toThrow("unclassified");
   const binary = 'rattle_binary(name="helper", root="src/lib.rt", proved=True)';

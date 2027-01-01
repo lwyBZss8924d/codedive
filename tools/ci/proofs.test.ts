@@ -35,9 +35,9 @@ test("the live inventory records all progress without increasing glue or missing
   const base = previousInventory();
   const initial = inventory.initialBaseline;
   expect(initial).toMatchObject({
-    dev: "0d5c0ebc5404ccd1991c589429065157753ee475",
-    hostedLoc: 14599, ffiLoc: 960, glueLoc: 13639, nonTestLoc: 54106,
-    allowance_lines: 8115, outstanding_excess_lines: 5524, milestone_15pct_gate_met: false,
+    dev: "609eed5661a5fc30232855d28bd11e6392aca478",
+    hostedLoc: 14655, ffiLoc: 960, glueLoc: 13695, nonTestLoc: 55113,
+    allowance_lines: 8266, outstanding_excess_lines: 5429, milestone_15pct_gate_met: false,
   });
   const { glueLoc, nonTestLoc, missingProved } = live;
   expect(inventory.glueRatchet).toEqual({ glueLoc, nonTestLoc: nonTestLoc - live.addedProvedLoc });
@@ -49,7 +49,7 @@ test("the live inventory records all progress without increasing glue or missing
     glueBudget(live, measured);
   }
   glueBudget(live, initial);
-  expect(missingProved.length).toBeLessThanOrEqual(9);
+  expect(missingProved.length).toBeLessThanOrEqual(5);
   expect(live.explicitProved).toBe(live.proved + live.adapters + live.testHarnesses);
   expect(live.rattleTargets).toBe(live.explicitProved + missingProved.length);
   expect(live.adapters).toBeLessThanOrEqual(30);
