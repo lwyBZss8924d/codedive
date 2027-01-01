@@ -73,8 +73,8 @@ for unit in json subagents jobs message session compact edit tui files http tls 
             # The external Rust control cannot check Rattle postconditions.
             # Bazel still verifies the original proved library.
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
-        elif [[ $unit/$module == compact/session.rt ]]; then
-            filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures { .* }$/d')
+        elif [[ $unit/$module == compact/session.rt || $unit/$module == json/lib.rt ]]; then
+            filter+=(-e '/^ *#\[total\]$/d' -e '/^ *ensures { .* }$/d')
         fi
         sed -e "${filter[@]}" "$path" > "$scratch/$unit/${module%.rt}.rs"
     done < <(find "$src" -type f -name '*.rt' -print0)
@@ -103,6 +103,15 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         json|tui|files|http|tls) ;;
         *) args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib") ;;
     esac
+    if [[ $unit == tls ]]; then
+        sed -e '/^#\[total\]$/d' -e '/^    ensures { .* }$/d' \
+            crates/codedive-tls/policy/src/lib.rt > "$scratch/tls_policy.rs"
+        policy_args=(--edition 2024 --crate-name codedive_tls_policy -D warnings "$scratch/tls_policy.rs")
+        rustc "+$toolchain" "${policy_args[@]}" --crate-type lib -o "$scratch/libcodedive_tls_policy.rlib"
+        rustc "+$toolchain" "${policy_args[@]}" --test -o "$scratch/test-tls-policy"
+        "$scratch/test-tls-policy" --nocapture
+        args+=(--extern "codedive_tls_policy=$scratch/libcodedive_tls_policy.rlib")
+    fi
     if [[ $unit == subagents ]]; then
         rustc "+$toolchain" --edition 2024 --crate-name subagents_policy -D warnings \
             --crate-type lib "$scratch/subagents/policy.rs" -o "$scratch/libsubagents_policy.rlib"
