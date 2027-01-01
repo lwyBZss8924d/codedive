@@ -1,0 +1,81 @@
+# CLI preferences
+
+The library has no file, terminal, session or network effects. Its inputs are the
+decoded catalog, preference values and key events. The settings store owns
+locking, JSONC parsing, lossless user-file updates and publication. The existing
+`Bindings` decoder owns keybindings JSONC and chord normalization.
+
+## Integration boundary
+
+Pass the trimmed line to `words` and its two results to `command`. Open a picker
+for `Pick` or `Settings`. Use `header` with the current query and `row` for each
+visible entry. Filter `Catalog::models()` in order using `visible` on the full
+reference or name. Keep the ID intact even when it contains a slash. In settings
+use `label` and the effective boolean. General defaults to quiet startup off,
+Editor to emoji shortcodes on. A present `.codedive/settings.json` takes the
+place of `.pi/settings.json`. Missing project values inherit from the user.
+
+The event loop can use the following calls at its existing I/O boundaries.
+`hits` is the filtered list before this key, `shown` is the displayed flag,
+and `keys` is a persistent `Bindings` initialized with its defaults.
+Map Up and Down to Ctrl+P and Ctrl+N after decoding terminal sequences.
+
+```rust
+let (verb, arg) = words(line);
+let action = command(verb, arg);
+match action {
+    Action::Pick | Action::Settings => ui = open(action),
+    Action::Reload => status = reload_status(keys.reload(agent).is_ok()),
+    Action::Effort | Action::Tier => {
+        let (key, token) = change(action, arg, false);
+        store.set(key, &token)?;
+    }
+    _ => {}
+}
+
+let index = ui.cursor;
+match step(&mut ui, ch, hits.len()) {
+    Action::Select => store.select(&catalog, &hits[index].reference())?,
+    action @ (Action::Quiet | Action::Emoji) => {
+        let (key, token) = change(action, "", shown);
+        store.set(key, &token)?;
+    }
+    _ => {}
+}
+
+let action = resolve(byte, keys.keys("app.exit"), keys.keys("app.clear"), repeated);
+let choice = catalog.choice(&store.load().settings).ok_or_else(invalid)?;
+let m = &choice.model;
+let capable = m.reasoning || m.thinking_level_map.values().any(Option::is_some);
+let fields = project(&m.provider, &m.id, capable, &choice.effort, &choice.tier, responses);
+```
+
+Use the settings row count (zero or one) in place of the model count on
+settings tabs. `Select` is valid only for the saved index. `Store::select`
+writes the provider, ID and recents atomically. `selection` gives the minimal
+model and optional provider delta for a session snapshot. For toggles, apply
+only the returned key to the user store. `writeback` specifies the effect
+on each raw member, including opaque siblings. Never save the merged document.
+
+Resolve exit on the empty prompt before editor bindings. Clear the repeat bit
+on reload and intervening input. Use the same request projection after a live
+edit and resume. Omit absent options, encoding effort under `reasoning` for
+Responses and as `reasoning_effort` for completions. Use the transport's JSON
+encoder for strings. Service tier defaults to `default` on OpenAI, Codex and
+OpenRouter. Other providers omit it.
+
+Pass effective thinking support to `project`. A model with `reasoning: false`
+can still support effort through a non-null entry in `thinkingLevelMap`.
+For example, if only `xhigh` is mapped and the saved level is `high`, use the
+catalog's resolved `xhigh` on both APIs. An all-null map alone enables nothing.
+
+## Verification
+
+```sh
+bazel build //crates/codedive-cli/preferences:codedive_cli_preferences
+bazel test //crates/codedive-cli/preferences:cli_preferences_test
+```
+
+The contracts cover the transitions over decoded values. The tests also
+exercise real JSON parsing, replay from persisted values and all 256 byte
+values after rebinding. CLI wiring and end-to-end terminal parity are separate.
