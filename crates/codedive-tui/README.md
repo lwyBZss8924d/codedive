@@ -50,6 +50,14 @@ stay data. Invalid UTF-8 becomes the replacement character.
 
 ## Unicode and output
 
+The [editor policy](policy/specs/Lib.antt) checks byte offsets against
+Rattle's UTF-8 boundary and range definitions. It clamps to the greatest
+valid cut at or below a requested byte. Movement checks both endpoints,
+and a selection returns the ordered, nonempty range in either direction.
+Completion rejects invalid offsets before changing the draft. Grapheme
+segmentation still determines the movement distance and snaps joined
+clusters. See the [shared proof and mutation checks](../codedive-session/policy/README.md).
+
 `text` uses Unicode 17.0 extended grapheme boundaries (UAX #29) and a terminal
 width policy based on East Asian Width (UAX #11) and emoji properties.
 The [Unicode data license](LICENSE.unicode.txt) covers the embedded tables.

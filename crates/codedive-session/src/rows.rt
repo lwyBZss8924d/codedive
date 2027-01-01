@@ -267,54 +267,68 @@ fn damaged(path: &Path, offset: u64) {
     let _ = writeln!(io::stderr(), "codedive: damaged or disconnected record in {} at byte {}", quote(name), offset);
 }
 
+fn unique_fields(row: &SessionRow) -> bool {
+    let mut id = 0;
+    let mut parent = 0;
+    for (key, _) in row.value().members() {
+        if key == "id" { id += 1; }
+        if key == "parentId" { parent += 1; }
+    }
+    id == 1 && parent == 1
+}
+
+fn root_row(row: &SessionRow) -> bool {
+    row.value().get("parentId").is_some_and(|v| v.kind() == Kind::Null)
+}
+
 /// Most histories are linear. Only allocate the parent index when a row
 /// does not continue the preceding row. A branch may return to an older
 /// leaf. Unknown record kinds count as links just like messages.
 fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -> Vec<(usize, usize)> {
     let mut ids = std::collections::BTreeMap::new();
     let mut spans = Vec::new();
+    let mut parents = Vec::new();
     let mut start = 0;
-    let mut last = None;
+    let mut versionless = false;
     for bytes in data.split(|&c| c == b'\n') {
         let at = start;
         let offset = base + at as u64;
         start += bytes.len() + 1;
-        if offset == 0 || at == data.len() { continue; }
+        if offset == 0 {
+            versionless = SessionRow::parse_bytes(bytes).is_ok_and(|r| r.value().get("version").is_none());
+            continue;
+        }
+        if at == data.len() { continue; }
         let Some(row) = SessionRow::parse_bytes(bytes).ok() else { damaged(path, offset); continue; };
         let Some(id) = row.id() else { damaged(path, offset); continue; };
         if row.message().is_some_and(|m| m.role() == Some(Role::User)) {
             // A ticket already delivered on another branch is still spent.
             users.insert(id.clone());
         }
+        // A partial view may begin below its parent. Full v3 logs always
+        // require a null root, even if the missing parent is named "0".
         let parent = match row.parent_id() {
-            Some(key) => match ids.get(&key) {
-                Some(&number) => Some(number),
-                None => {
-                    // A missing or cut middle line should not silently erase
-                    // all intact lines above it in a linear chat.
-                    if last.is_some() { damaged(path, offset); }
-                    last
-                }
-            },
-            None if row.value().get("parentId").is_some_and(|v| v.kind() == Kind::Null) => None,
-            None => {
-                if last.is_some() { damaged(path, offset); }
-                last
-            }
+            Some(key) if key != id && (at == 0 || (versionless && spans.is_empty())) => 0,
+            Some(key) => ids.get(&key).copied().unwrap_or(usize::MAX),
+            None if root_row(&row) => 0,
+            None => usize::MAX,
         };
-        let index = spans.len();
-        if ids.insert(id, index).is_some() { damaged(path, offset); }
-        spans.push((at, at + bytes.len(), parent));
-        last = Some(index);
+        let index = spans.len() + 1;
+        let repeated = ids.contains_key(&id) || !unique_fields(&row) || id.is_empty();
+        let Some(parent) = session_policy::link(index, parent, repeated) else {
+            // Reserve disconnected IDs, but never let a duplicate poison
+            // the first binding. A recovered writer can still extend it.
+            damaged(path, offset);
+            ids.entry(id).or_insert(usize::MAX);
+            continue;
+        };
+        ids.insert(id, index);
+        spans.push((at, at + bytes.len()));
+        parents.push(parent);
     }
-    let mut chain = Vec::new();
-    while let Some(index) = last {
-        let (start, end, parent) = spans[index];
-        chain.push((start, end));
-        last = parent;
-    }
-    chain.reverse();
-    chain
+    parents.reverse();
+    let chain = session_policy::walk(&parents).unwrap_or_default();
+    chain.into_iter().rev().map(|i| spans[i]).collect()
 }
 
 pub(super) fn committed(path: &Path, data: &[u8]) -> io::Result<Vec<SessionRow>> {
@@ -398,12 +412,17 @@ impl History {
 
     fn scan(&mut self, path: &Path, mut offset: u64, data: &[u8], detect_branch: bool) -> bool {
         let end = offset + data.len() as u64;
+        let mut seen = BTreeSet::new();
         for bytes in data.split(|&c| c == b'\n') {
             let start = offset;
             offset += bytes.len() as u64 + 1;
             if start == 0 || start == end { continue; }
             let Ok(row) = SessionRow::parse_bytes(bytes) else { damaged(path, start); continue; };
             let Some(id) = row.id() else { damaged(path, start); continue; };
+            if detect_branch && (id.is_empty() || !unique_fields(&row) || !seen.insert(id.clone()) ||
+                (self.parent.is_none() && !root_row(&row))) {
+                return false;
+            }
             if self.parent.is_some() && row.parent_id() != self.parent {
                 if detect_branch { return false; }
                 damaged(path, start);
