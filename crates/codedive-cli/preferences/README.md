@@ -95,7 +95,10 @@ manager can use the configured provider's matching catalog entries. A
 replacement worker checks the chat's private preference checkpoint against
 the catalog and route before loading queued work. This preserves acknowledged
 changes even before the first answer and leaves other sessions' startup
-pins alone. An ordinary resume starts a new supervision lifetime. For the
+pins alone. The display keeps those edits for a worker replacement in the
+same chat. After `/new`, `/clear` or a switch to another chat, it checks the
+first snapshot against the original terminal flags before sending a prompt.
+An ordinary resume starts a new supervision lifetime. For the
 local proxy it restores a changed model only when the last assistant message
 and the saved user selection agree. Project settings never supply credentials.
 

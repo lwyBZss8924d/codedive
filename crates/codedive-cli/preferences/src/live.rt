@@ -31,40 +31,47 @@ pub fn pins(fields: [Option<&str>; 5], offline: bool, digest: impl Fn(&str) -> S
     format!("{{{}}}", pins.join(","))
 }
 
+/// Only the manager can defer a missing non-offline pin to the first snapshot.
+#[total]
+fn accepts_pin(present: bool, matches: bool, offline: bool, final_check: bool) -> bool
+    ensures allowed { result ≡ specs.accepts_pin present matches offline final_check }
+    ensures snapshot { final_check ≡ true → present ≡ false → result ≡ false }
+    ensures conflict { present ≡ true → matches ≡ false → result ≡ false }
+{
+    if present { matches } else { !offline & !final_check }
+}
+
 pub fn require_route(request: Value<'_>, current: Value<'_>, final_check: bool) -> io::Result<()> {
     if request.kind() != Kind::Object { return Err(io::Error::other("invalid provider configuration")); }
     for (key, expected) in request.members() {
-        let value = current.get(&key);
-        if value.is_none() && !final_check && key != "offline" { continue; }
-        if value.is_none_or(|v| v.raw() != expected.raw()) {
+        let value = single(current, &key)?;
+        if !accepts_pin(value.is_some(), value.is_some_and(|v| v.raw() == expected.raw()), key == "offline", final_check) {
             return Err(io::Error::other("session settings conflict with this terminal, use a separate state directory"));
         }
     }
     Ok(())
 }
 
-pub fn check_snapshot(pins: Option<&Document>, event: Value<'_>) -> io::Result<()> {
-    let Some(required) = pins.filter(|p| !p.root().is_empty()) else { return Ok(()); };
-    let observed = event.get("route").ok_or_else(||
-        io::Error::other("worker cannot confirm terminal settings, restart the session"))?;
-    require_route(required.root(), observed, true)
+#[total]
+fn editable_pin(key: &str) -> bool
+    ensures editable { result ≡ specs.editable_pin key.now }
+{
+    key.cmp("model").is_eq() | key.cmp("thinking").is_eq()
 }
 
 /// A matched, private reply carries the worker's effective route. Never adopt
 /// new pins, or change a terminal's provider, endpoint, system or offline pin.
-pub fn refresh_route(pins: &mut Document, current: Value<'_>) -> io::Result<()> {
+fn acknowledged_route(pins: &Document, current: Value<'_>) -> io::Result<Document> {
     let mut fields = Vec::new();
     for (key, old) in pins.root().members() {
-        let pin = match key.as_str() {
-            "model" | "thinking" => single(current, &key)?.filter(|v| v.kind() == Kind::String).ok_or_else(invalid)?,
-            _ => old,
-        };
+        let pin = if editable_pin(&key) {
+            single(current, &key)?.filter(|v| v.kind() == Kind::String).ok_or_else(invalid)?
+        } else { old };
         fields.push(format!("{}:{}", quote(&key), pin.raw()));
     }
     let next = Document::parse(&format!("{{{}}}", fields.join(","))).map_err(|_| invalid())?;
     require_route(next.root(), current, true)?;
-    *pins = next;
-    Ok(())
+    Ok(next)
 }
 
 pub enum Effect {
@@ -164,6 +171,9 @@ impl Panel {
 
 #[derive(Default)]
 pub struct Controls {
+    // Controls live for one chat, including replacement workers. A new chat
+    // receives the terminal's original pins and starts without this override.
+    acknowledged: Option<Document>,
     pub keys: Bindings,
     pub panel: Option<Panel>,
     pub repeated: bool,
@@ -172,6 +182,19 @@ pub struct Controls {
 pub enum Control { Exit, Select, Consumed, Pass }
 
 impl Controls {
+    pub fn acknowledge(&mut self, launch: &Document, current: Value<'_>) -> io::Result<()> {
+        self.acknowledged = Some(acknowledged_route(launch, current)?);
+        Ok(())
+    }
+
+    pub fn check_snapshot(&self, launch: Option<&Document>, event: Value<'_>) -> io::Result<()> {
+        let pins = self.acknowledged.as_ref().or(launch);
+        let Some(required) = pins.filter(|p| !p.root().is_empty()) else { return Ok(()); };
+        let observed = event.get("route").ok_or_else(||
+            io::Error::other("worker cannot confirm terminal settings, restart the session"))?;
+        require_route(required.root(), observed, true)
+    }
+
     /// Only plain control bytes on an empty prompt reach this boundary.
     pub fn control(&mut self, byte: u8) -> Control {
         if !(1..=26).contains(&byte) { self.repeated = false; return Control::Pass; }
