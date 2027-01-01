@@ -20,7 +20,9 @@ answer is printed. Missing usage stops a budgeted run.
 
 With `--autonomous --autonomous-gate "make test" --autonomous-gate-retries 1`,
 the user-supplied shell command runs after each answer. Use only trusted
-commands. A second failure exits with status 1. Without a gate, autonomous
+commands. A retry shares the failed command, exit code and bounded output
+with the model. Keep secrets out of the command and its output. A second
+failure prints the diagnostic to stderr and exits with status 1. Without a gate, autonomous
 mode uses the completion line and stops at `--autonomous-max-turns`.
 
 Use `schedule add ID 'at YYYY-MM-DDTHH:MM:SSZ' -- 'prompt'` for a live

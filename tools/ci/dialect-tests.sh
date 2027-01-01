@@ -6,9 +6,6 @@ unset CDPATH
 cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-toolchain=nightly-2025-09-03
-bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
-rustc "+$toolchain" --version
 automation_control() {
     local name=$1 source=$2 dep
     shift 2
@@ -23,6 +20,10 @@ automation_control() {
         "$scratch/test-$name" --nocapture
     fi
 }
+
+toolchain=nightly-2025-09-03
+bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
+rustc "+$toolchain" --version
 for unit in json subagents jobs message session compact edit tui files http tls cli; do
     src=crates/codedive-$unit/src
     mkdir "$scratch/$unit"
@@ -134,6 +135,7 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
     echo "Executable CLI controls require Linux x86-64."
     exit 0
 fi
+sha256sum "$scratch/print-control"
 bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/compat.ts "$scratch/print-control"

@@ -333,6 +333,39 @@ try {
       [], undefined, false, 60_000), "Many reasoning events complete.");
   }
 
+  const gate = "cat check.out; cat check.err >&2; exit 7";
+  writeFileSync(join(project, "check.out"), "failed assertion " + marker);
+  writeFileSync(join(project, "check.err"), "expected two items");
+  const attempts = contacts;
+  active = { prompt: "repair", response() {
+    active = { prompt: "gate-failed", contents: [gate, "exited 7", "failed assertion [redacted]", "expected two items"],
+      response: () => answer("trying again") };
+    return answer("first attempt");
+  } };
+  const rejected = await invoke(["--offline", "-p", "repair", "--autonomous", "--autonomous-gate", gate,
+    "--autonomous-gate-retries", "1"]);
+  failed(rejected, /gate failed/i);
+  assert.equal(contacts - attempts, 2);
+  assert(rejected.stderr.includes("failed assertion [redacted]") && rejected.stderr.includes("expected two items"));
+
+  // A summary without a bill must stop the goal before resending the pending prompt.
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ defaultProvider: "parity", defaultModel: "fake-1",
+    compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 2 } }));
+  for (const prompt of ["retired request", "recent request"]) {
+    const text = (prompt + " answer ").repeat(48).trimEnd();
+    active = { prompt, response: () => answer(text) };
+    visible(await invoke(["--offline", "--print", prompt, "--continue"]), text);
+  }
+  const beforeSummary = contacts;
+  active = { prompt: "pending request", response() {
+    active = { prompt: "retired request", response: () => answer("summary without usage") };
+    return new Response(JSON.stringify({ error: { message: "maximum context length exceeded" } }), { status: 400 });
+  } };
+  failed(await invoke(["--offline", "--print", "pending request", "--continue", "--goal", "finish",
+    "--goal-token-budget", "8000"]), /goal token usage unavailable/);
+  assert.equal(contacts - beforeSummary, 2);
+  active = undefined;
+
   const beforeExternal = contacts;
   models("http://provider-do-not-contact.invalid/v1");
   failed(await invoke(["--offline", "-p", "EXTERNAL_NEGATIVE"]), /\boffline\b|\bloopback\b/i);

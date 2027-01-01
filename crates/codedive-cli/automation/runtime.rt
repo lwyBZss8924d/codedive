@@ -48,6 +48,11 @@ pub fn initial(options: Options<'_>, words: &mut Vec<String>) {
 
 fn billed(stats: &Stats) -> u64 { stats.total_tokens.saturating_add(stats.summary_tokens) }
 
+pub fn require_usage(budget: u64, known: bool) -> io::Result<()> {
+    if budget != 0 && !known { return Err(io::Error::other("goal token usage unavailable")); }
+    Ok(())
+}
+
 pub struct Turns<'a> {
     options: Options<'a>,
     initial: u64,
@@ -62,24 +67,29 @@ impl<'a> Turns<'a> {
     }
 
     /// Stats include tool rounds. Count only answers billed during this invocation.
-    pub fn after(&mut self, stats: &Stats, answer: &str, check: impl FnOnce(&str) -> io::Result<i32>)
+    pub fn after(&mut self, stats: &Stats, answer: &str, check: impl FnOnce(&str) -> io::Result<(i32, String)>)
         -> io::Result<Option<String>>
     {
         let o = self.options;
         if o.goal.is_empty() && !o.autonomous { return Ok(None); }
         let complete = answer.lines().last().is_some_and(|s| s.trim() == "[goal: complete]");
+        let mut failure = None;
         let step = if !o.goal.is_empty() {
-            if o.budget != 0 && stats.unknown != self.unknown {
-                return Err(io::Error::other("goal token usage unavailable"));
-            }
+            require_usage(o.budget, stats.unknown == self.unknown)?;
             automation::goal_step(complete, self.wrapped, billed(stats) - self.initial, o.budget)
         } else if !o.gate.is_empty() {
-            automation::gate_step(check(o.gate)? == 0, self.number, o.retries, o.max_turns)
+            let (code, detail) = check(o.gate)?;
+            if code != 0 { failure = Some(detail); }
+            automation::gate_step(code == 0, self.number, o.retries, o.max_turns)
         } else if o.autonomous && !complete {
             if self.number >= o.max_turns { return Err(io::Error::other("autonomous turn limit reached")); }
             Step::Continue
         } else { return Ok(None); };
         let (exit, mut text) = automation::render_step(step, o.goal);
+        if let Some(detail) = failure {
+            text.push('\n');
+            text.push_str(&detail);
+        }
         match exit {
             Some(0) => Ok(None),
             Some(_) => Err(io::Error::other(text)),
@@ -201,9 +211,13 @@ mod tests {
                                          "--autonomous-gate-retries", "1"]).unwrap();
         let stats = Stats::default();
         let mut turns = Turns::new(opts, &stats);
-        let retry = turns.after(&stats, "", |cmd| { assert_eq!(cmd, "check"); Ok(7) }).unwrap().unwrap();
-        assert!(retry.contains("gate-failed"));
-        assert!(turns.after(&stats, "", |_| Ok(0)).unwrap().is_none());
+        let failed = |cmd: &str| { assert_eq!(cmd, "check"); Ok((7, String::from("broken assertion"))) };
+        let retry = turns.after(&stats, "", failed).unwrap().unwrap();
+        assert!(retry.contains("gate-failed") && retry.contains("broken assertion"));
+        assert!(turns.after(&stats, "", |_| Ok((0, String::new()))).unwrap().is_none());
+        let mut twice = Turns::new(opts, &stats);
+        twice.after(&stats, "", failed).unwrap();
+        assert!(twice.after(&stats, "", failed).unwrap_err().to_string().contains("broken assertion"));
         assert!(Turns::new(opts, &stats).after(&stats, "", |_| Err(usage())).is_err());
     }
 }

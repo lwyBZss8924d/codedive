@@ -53,6 +53,7 @@ pub struct Chat {
     settings: Arc<Settings>,
     log: codedive_session::Transcript,
     foreground: bool,
+    goal_budget: u64,
     before_turn: u64,
     pub cells: Cells,
     pub jobs: crate::jobs::Jobs,
@@ -136,7 +137,7 @@ impl Chat {
             id, cells, jobs, policy, batch: None, shell: None, rounds: 0,
             summary: None, checkpoint: None, recovered_length: false, first_answer: true,
             background: None, notice_retry: None, job_retry: None, sides: crate::side::Budget::default(),
-            settings: Arc::new(settings), before_turn: log.position(), log, foreground: false,
+            settings: Arc::new(settings), before_turn: log.position(), log, foreground: false, goal_budget: 0,
             route, queue, next, parked, queue_dirty: false, send: None, group: Vec::new(),
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
@@ -598,12 +599,14 @@ impl Chat {
             return Err(io::Error::other("resume the live session to finish waiting prompts before printing"));
         }
         self.foreground = true;
+        self.goal_budget = options.budget;
         let mut turns = automation_runtime::Turns::new(options, self.log.stats());
         loop {
             self.print_turn(turns.number, &content)?;
             let next = turns.after(self.log.stats(), &self.text, |command| {
                 let stop = std::sync::atomic::AtomicBool::new(false);
-                Ok(autonomous_shell::check(&std::env::current_dir()?, command, Duration::from_secs(300), &stop)?.code)
+                let gate = autonomous_shell::check(&std::env::current_dir()?, command, Duration::from_secs(300), &stop)?;
+                Ok((gate.code, gate.diagnostic(command, |s| transport::redact(s, self.settings.secret()))))
             })?;
             let Some(prompt) = next else { break; };
             content = prompt;
@@ -657,7 +660,10 @@ impl Chat {
 
     fn next_summary(&mut self, reply: Reply) -> io::Result<()> {
         let job = self.summary.as_mut().ok_or_else(|| io::Error::other("no summary in progress"))?;
-        if job.answered(&reply)? {
+        let done = job.answered(&reply)?;
+        // Check each response before summarization can fold missing usage into zero.
+        automation_runtime::require_usage(self.goal_budget, tokens(reply.usage.as_deref()).is_some())?;
+        if done {
             self.end_summary(None);
         } else {
             let body = job.request(&self.settings, self.policy.requests.saturating_sub(self.rounds))?;
