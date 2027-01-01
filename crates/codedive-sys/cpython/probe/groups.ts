@@ -1,5 +1,5 @@
 // Run directly as PID 2 under Linux x86-64 --init --network=none.
-// Usage: bun groups.ts /abs/codedive /abs/python3.11 /abs/plugin [--large]
+// Usage: bun groups.ts /abs/codedive /abs/python3.11 /abs/plugin [--large|--paged|--distinct]
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
@@ -8,7 +8,9 @@ import { createConnection } from "node:net";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
 const args = Bun.argv.slice(2);
-const large = args.at(-1) === "--large";
+const paged = args.at(-1) === "--paged";
+const distinct = args.at(-1) === "--distinct";
+const large = distinct || paged || args.at(-1) === "--large";
 if (large) args.pop();
 assert(process.platform === "linux" && process.arch === "x64" && process.pid === 2 && process.ppid === 1 &&
   args.length === 3 && args.every(isAbsolute), "expected PID 2 and three absolute paths");
@@ -34,7 +36,7 @@ const specs = ["held", "zulu", "bravo", "delta", "charlie", "echo", "whiskey", "
   .map((name, i) => ({ name, prompt: "S34 TASK " + i }));
 const indices = specs.map((_, i) => i), fast = indices.slice(1), mix = [8, 2, 5];
 const childAnswer = (i: number) => "S34 RESULT " + i + "\nComplete synthetic child answer Ω" + i +
-  (large && i >= 8 ? "雪🙂".repeat(19400) + "-ONLY-IN-TAIL-" + i : "");
+  (large && i >= (distinct ? 1 : 8) ? "雪🙂".repeat(distinct ? 135000 : 19400) + "-ONLY-IN-TAIL-" + i : "");
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 function notice(i: number): string {
   const full = "Child " + specs[i].name + " (Done)\n" + childAnswer(i);
@@ -50,6 +52,11 @@ const childUsage = (i: number): Usage => [100 + i * 3, 11 + i * 2];
 const noticeUsage = (i: number): Usage => [300 + i * 5, 13 + i];
 const initialUsage: Usage = [19, 7], continuationUsage: Usage = [81, 13];
 const total = ([input, output]: Usage) => input + output;
+const pageRepeats = 14, pageSelectors = 6 * pageRepeats;
+const pageExpected = paged ? [8, 9].map(i => {
+  const answer = childAnswer(i);
+  return [Buffer.byteLength(answer), digest(answer), ...childUsage(i)];
+}) : [];
 
 const code = [
   "import asyncio, hashlib, json, os, time",
@@ -105,6 +112,52 @@ const code = [
   "selected = await rlm.collect([handles[8], roster[specs[2]['name']], ' '+specs[5]['name']+' '], timeout_ms=0)",
   "checkpoint('fast', dict(rows=view(settled), held=view(held), mixed=view(selected),",
   "                        roster=[[r.session_name,r.rlm_child_id,r.session_id,r.status] for r in roster.values()]))",
+  ...(paged ? [
+    "await gate('paged')",
+    // Simulate a busy writer after settlement. The cell must get a bounded
+    // refusal, then be able to read the original results without a restart.
+    "import fcntl",
+    "lease = os.open(os.path.dirname(handles[8].session_dir), os.O_RDONLY | os.O_DIRECTORY)",
+    "try:",
+    "    until = time.monotonic() + 3",
+    "    while True:",
+    "        try: fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB); break",
+    "        except BlockingIOError:",
+    "            assert time.monotonic() < until, 'fixture could not hold the pool'",
+    "            await asyncio.sleep(0.01)",
+    "    waiting = time.monotonic()",
+    "    await refuse(lambda: rlm.collect(handles[8]), RuntimeError, 'session pool already owned')",
+    "    waited = time.monotonic() - waiting",
+    "    assert 1.9 <= waited < 5, 'unexpected admission wait'",
+    "finally:",
+    "    os.close(lease)",
+    "expected = " + JSON.stringify(pageExpected),
+    "selectors = [handles[8], handles[9], specs[8]['name'], ' '+specs[9]['name']+' ',",
+    "             roster[specs[8]['name']], roster[specs[9]['name']]] * " + pageRepeats,
+    "assert len(selectors) == " + pageSelectors,
+    "at = time.monotonic()",
+    "group = await rlm.collect(selectors, timeout_ms=0)",
+    "elapsed = round((time.monotonic()-at)*1000)",
+    "assert len(group) == len(selectors), 'collected selector count changed'",
+    "proof = []",
+    "combined = hashlib.sha256()",
+    "answer_bytes = 0",
+    "for offset, row in enumerate(group):",
+    "    idx = 8 + (offset % 2)",
+    "    assert (row.rlm_child_id, row.session_name) == (handles[idx].rlm_child_id, specs[idx]['name']), 'collect reordered selectors'",
+    "    assert row.settled and row.status == 'done' and row.cost_usd is None",
+    "    assert isinstance(row.answer_text, str), 'missing full answer'",
+    "    raw = row.answer_text.encode('utf-8')",
+    "    checksum = hashlib.sha256(raw).hexdigest()",
+    "    answer_bytes += len(raw)",
+    "    combined.update(raw)",
+    "    assert [len(raw), checksum, row.input_tokens, row.output_tokens] == expected[idx-8], 'collect altered answer or usage'",
+    "    proof.append(dict(id=row.rlm_child_id, name=row.session_name, status=row.status, settled=row.settled,",
+    "                      answer=checksum, bytes=len(raw), input=row.input_tokens, output=row.output_tokens, cost=row.cost_usd))",
+    "assert answer_bytes > 8 * 1024 * 1024, 'fixture did not cross aggregate limit'",
+    "checkpoint('paged', dict(rows=proof, answerBytes=answer_bytes, sha256=combined.hexdigest(), ms=elapsed, lockMs=round(waited*1000)))",
+    "await gate('finish-paged')",
+  ] : []),
   "print(" + JSON.stringify(cellOutput) + ")",
 ].join("\n");
 const call = { id: "fixture-ten-children", type: "function",
@@ -130,7 +183,7 @@ type Room = { activeSessionId: string; socket: string; pid: number };
 type Birth = { pid: number; birth: string };
 type Owned = Room & Birth;
 type Frame = { type?: string; seq?: number; id?: string; pid?: number; turn?: number; state?: string;
-  error?: unknown; command?: string; body?: string; saved?: boolean };
+  completedSeq?: number; lastError?: unknown; error?: unknown; message?: string; command?: string; body?: string; saved?: boolean };
 type Message = { role: string; content?: unknown; tool_calls?: unknown[]; tool_call_id?: string; toolCallId?: string;
   toolName?: string; isError?: boolean; stopReason?: string; usageKnown?: boolean;
   usage?: { input: number; output: number; totalTokens: number } };
@@ -236,9 +289,10 @@ function connect<T extends object>(path: string) {
   return {
     send: (value: object) => session.write(JSON.stringify(value) + "\n"),
     close: () => session.destroy(),
-    seen(predicate: (frame: T) => boolean) {
+    position: () => frames.length,
+    seen(predicate: (frame: T) => boolean, from = 0) {
       if (error) throw error;
-      const response = frames.find(predicate);
+      const response = frames.find((frame, index) => index >= from && predicate(frame));
       if (!response && closed) throw new Error("fixture socket closed before reply");
       return response;
     },
@@ -265,7 +319,7 @@ function journal(id: string): Message[] {
   assert(/^[a-z0-9-]{5,96}$/.test(id));
   const bytes = available(() => readFileSync(join(state, "sessions", id + ".jsonl")));
   if (!bytes?.length || bytes.at(-1) !== 10) return [];
-  assert(bytes.length <= 512 * 1024);
+  assert(bytes.length <= (distinct ? 2 * 1024 * 1024 : 512 * 1024));
   const rows = new TextDecoder("utf8", { fatal: true }).decode(bytes).trimEnd().split("\n").map(line => JSON.parse(line));
   assert(rows[0].type === "session" && rows[0].version === 3 && rows[0].cwd === cwd && rows[0].id === id);
   return rows.filter(row => row.type === "message").map(row => row.message);
@@ -279,13 +333,13 @@ function checkUsage(row: Message, usage: Usage) {
   const [input, output] = usage;
   assert(row.usageKnown === true && row.usage?.input === input && row.usage.output === output && row.usage.totalTokens === total(usage));
 }
-async function checkpoint<T>(name: string): Promise<T> {
+async function checkpoint<T>(name: string, ms = 15000): Promise<T> {
   return await wait("CPython " + name, () => {
     const bytes = available(() => readFileSync(join(markers, name)));
     if (!bytes) return;
     assert(bytes.length <= 128 * 1024);
     return JSON.parse(bytes.toString("utf8")) as T;
-  }, 15000);
+  }, ms);
 }
 const proceed = (name: string) => writeFileSync(join(markers, "go-" + name), "", marked);
 const families = () => readdirSync(state).filter(name => /^family-[0-9a-f]{64}$/.test(name));
@@ -325,7 +379,7 @@ try {
   for (const path of [state, cwd, markers]) mkdirSync(path, { mode: 0o700 });
   writeFileSync(join(state, "settings.json"), JSON.stringify({ cell: { python, library },
     tools: { allowSubagents: true, deny: ["echo", "read_file", "list_files"] } }), marked);
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 50, maxRequestBodySize: 1024 * 1024,
+  server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: paged ? 80 : 50, maxRequestBodySize: distinct ? 2 * 1024 * 1024 : 1024 * 1024,
     async fetch(request) {
       try {
         posts++;
@@ -364,7 +418,10 @@ try {
           return sse(call, initialUsage);
         }
         if (last?.role === "tool" && last.tool_call_id === call.id) {
-          assert(initial && !continuation && utterance.trim() === cellOutput);
+          assert(initial && !continuation, "unexpected cell continuation");
+          assert(utterance.trim() === cellOutput,
+            utterance.includes("collect fewer children") ? "collect refused the aggregate result" :
+            "unexpected cell output " + utterance.slice(-320));
           assert.deepEqual(rows.at(-2)?.tool_calls, [call]);
           continuation = true;
           return sse(parentAnswer, continuationUsage);
@@ -377,7 +434,7 @@ try {
           peak = Math.max(peak, active.size);
           assert(peak <= 8, "ninth concurrent provider request");
           try {
-            await bounded(gates[index].promise, "held child " + index, 45000);
+            await bounded(gates[index].promise, "held child " + index, paged ? 75000 : 45000);
             if (closing) return new Response(null, { status: 503 });
             ended.add(index);
             return sse(childAnswer(index), childUsage(index));
@@ -465,10 +522,53 @@ try {
     assert(index >= 0 && id === handles[index] && rooms.has(savedId) && savedId !== parent.activeSessionId &&
       status === (index === 0 ? "running" : "completed"), "wrong native child roster record");
   }
-  await wait("spawning parent answer saved", () => {
+  let pagedCollect: { selectors: number; answerBytes: number; sha256: string; ms: number; lockMs: number; providerPosts: number } | undefined;
+  if (paged) {
+    // Keep the parent from posting its continuation until the outer
+    // assertions finish, so any extra POST during collection is observable.
+    assert.equal(posts, 11);
+    const before = posts;
+    assert.equal(started.length, 10);
+    assert.deepEqual([...active], [0]);
+    proceed("paged");
+    const evidence = await checkpoint<{ rows: (Collected & { bytes: number })[];
+      answerBytes: number; sha256: string; ms: number; lockMs: number }>("paged", 25000);
+    assert.equal(posts, before, "large collect caused an extra provider POST");
+    assert.equal(started.length, 10);
+    assert.deepEqual([...active], [0]);
+    const order = Array.from({ length: pageSelectors }, (_, at) => 8 + (at % 2));
+    assert.equal(evidence.rows.length, 84);
+    checkRows(evidence.rows, order, [8, 9], handles);
+    const aggregate = createHash("sha256");
+    const buffers = [Buffer.from(childAnswer(8)), Buffer.from(childAnswer(9))];
+    assert.deepEqual(buffers.map(buffer => buffer.length), [135863, 135863]);
+    let totalBytes = 0;
+    for (const [at, row] of evidence.rows.entries()) {
+      const buffer = buffers[order[at] - 8];
+      assert.equal(row.bytes, buffer.length);
+      aggregate.update(buffer);
+      totalBytes += buffer.length;
+    }
+    assert(evidence.answerBytes === totalBytes && totalBytes === 11412492 && totalBytes > 8 * 1024 * 1024);
+    assert.equal(evidence.sha256, aggregate.digest("hex"));
+    assert(evidence.ms >= 0 && evidence.ms < 25000, "paged collect exceeded checkpoint window");
+    pagedCollect = { selectors: evidence.rows.length, answerBytes: evidence.answerBytes, sha256: evidence.sha256,
+      ms: evidence.ms, lockMs: evidence.lockMs, providerPosts: posts - before };
+    proceed("finish-paged");
+  }
+
+  // Many long child notifications can replace the event backlog with a
+  // snapshot. Confirm the same worker and the actual saved parent answer.
+  const completion = await wait("spawning parent answer saved", () => {
     const end = peer.seen(row => row.type === "done" && row.turn === turn.turn);
     if (end) assert(end.saved === true && end.error === null);
-    return end && recorded(parentAnswer) ? true : undefined;
+    if (end && recorded(parentAnswer)) return "done";
+    if (!distinct || !continuation) return;
+    const replacement = peer.seen(row => row.type === "snapshot" && row.id === parent!.activeSessionId &&
+      row.pid === parent!.pid && (row.turn ?? 0) >= turn.turn! &&
+      (row.completedSeq ?? 0) > (initialState.seq ?? 0) && (row.completedSeq ?? 0) <= (row.seq ?? 0) &&
+      row.lastError === null);
+    if (replacement && recorded(parentAnswer)) return "snapshot";
   });
   await wait("nine notices saved while the first child is held", () => fast.every(i => recorded(acknowledgment(i))) ? true : undefined);
   assert.deepEqual([...active], [0]);
@@ -494,9 +594,58 @@ try {
   }
   const childTokens = indices.map(i => total(childUsage(i))).reduce((a, b) => a + b, 0),
     parentTokens = total(initialUsage) + total(continuationUsage) + indices.map(i => total(noticeUsage(i))).reduce((a, b) => a + b, 0);
-  peer.send({ type: "info", command: "context", argument: "all" });
-  const report = await wait("parent context totals", () => peer.seen(row => row.type === "info" && row.command === "context"));
+  // Only this read is safe to repeat on the specific busy response.
+  // A fresh cursor excludes every earlier frame on the same connection.
+  const context = async (until: number) => {
+    const cursor = peer.position();
+    peer.send({ type: "info", command: "context", argument: "all" });
+    const frame = await wait("parent context totals", () => peer.seen(row =>
+      row.type === "error" || (row.type === "info" && row.command === "context"), cursor),
+      until - performance.now());
+    if (frame.type !== "error") return frame;
+    if (frame.message === "session pool already owned") return;
+    throw new Error("parent context refused: " + frame.message);
+  };
+
+  let contextBusyMs: number | undefined;
+  if (paged) {
+    // Keep the writer lease until the worker explicitly refuses the read.
+    // Releasing it in finally also covers a failure in the timing check.
+    const dirs = families();
+    assert.equal(dirs.length, 1);
+    const lock = Bun.spawn([python, "-I", "-S", "-B", "-c", [
+      "import fcntl, os, sys",
+      "fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)",
+      "fcntl.flock(fd, fcntl.LOCK_EX)",
+      "print('ready', flush=True)",
+      "sys.stdin.buffer.read(1)",
+    ].join("\n"), join(state, dirs[0])], {
+      cwd, env: { HOME: root, PATH: "/usr/bin:/bin" }, stdin: "pipe", stdout: "pipe", stderr: "inherit", timeout: 6000,
+    });
+    try {
+      const ready = await bounded(lock.stdout.getReader().read(), "context writer", 3000);
+      assert.equal(new TextDecoder().decode(ready.value), "ready\n");
+      const at = performance.now();
+      assert.equal(await context(at + 2000), undefined, "report escaped the held lease");
+      contextBusyMs = Math.round(performance.now() - at);
+      assert(contextBusyMs >= 90 && contextBusyMs < 2000, "context acquisition wait was not bounded: " + contextBusyMs);
+    } finally {
+      lock.stdin.end();
+      assert.equal(await bounded(lock.exited, "context writer exit", 3000), 0);
+    }
+  }
+  const until = performance.now() + 3000;
+  let report = await context(until);
+  while (!report && performance.now() < until) {
+    await Bun.sleep(20);
+    if (performance.now() < until) report = await context(until);
+  }
+  assert(report, "parent context stayed busy");
   const lines = report.body?.split("\n") ?? [];
+  const peakLine = lines.find(line => /^Child collection peak acquisition \(us\)  \d+$/.test(line));
+  assert(peakLine, "missing collection acquisition timing");
+  const peakAcquireUs = Number(peakLine.split("  ")[1]);
+  assert(Number.isSafeInteger(peakAcquireUs) && peakAcquireUs > 0);
   for (const line of ["Total tokens  " + parentTokens, "Child tasks  10", "Child tokens reported  " + childTokens,
     "Child tasks with incomplete usage  0", "Child tasks pending  0"]) assert(lines.includes(line), "parent usage report: " + line);
   peer.close();
@@ -546,15 +695,22 @@ try {
     [...rooms.values(), interpreter!].every(gone) ? true : undefined, 5000);
   if (fault) throw fault;
   assert(posts === 26 && started.length === 10 && ended.size === 10 && peak === 8 && active.size === 0);
-  const largeResults = large ? [8, 9].map(i => {
+  const largeResults = large ? (distinct ? fast : [8, 9]).map(i => {
     const answer = childAnswer(i);
     assert(answer.endsWith("-ONLY-IN-TAIL-" + i) && !notice(i).includes("ONLY-IN-TAIL"));
     return { index: i, bytes: Buffer.byteLength(answer), sha256: digest(answer), noticeBytes: Buffer.byteLength(notice(i)) };
   }) : [];
   complete = true;
-  console.log(JSON.stringify({ largeResults, posts, handles: handles.length, childRequests: started.length, peak,
+  if (distinct) {
+    assert.equal(largeResults.length, 9);
+    assert.equal(new Set(largeResults.map(r => r.sha256)).size, 9);
+    assert(largeResults.reduce((sum, r) => sum + r.bytes, 0) > 8 * 1024 * 1024);
+  }
+  console.log(JSON.stringify({ ...(distinct ? { distinctBytes: largeResults.reduce((sum, r) => sum + r.bytes, 0), completion } : {}),
+    ...(pagedCollect ? { pagedCollect, contextBusyMs } : {}), largeResults, posts,
+    handles: handles.length, childRequests: started.length, peak,
     overflow: started.slice(8), directNotices: noticed.size, childTokens, parentTokens, cancelledChildPosts,
-    snapshotMs: snap.ms, waitAnyMs: any.ms, timeoutMs: timed.ms, cleanup: "reaped" }));
+    peakAcquireUs, snapshotMs: snap.ms, waitAnyMs: any.ms, timeoutMs: timed.ms, cleanup: "reaped" }));
 } finally {
   closing = true;
   dropAbandonedReply.resolve();

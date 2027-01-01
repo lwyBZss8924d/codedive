@@ -171,7 +171,7 @@ With no timeout, `collect` returns a snapshot and leaves unstarted tasks on hold
 
 Use `await rlm.list_subagents()` to see direct children. Select by handle, roster row, child ID, session ID or exact name. An empty list selects all direct children. Unknown or ambiguous selectors fail before releasing any task. Results follow selector order. If two selectors identify the same child, count its usage once by child ID. Calling `collect` again reads the same completed result. The normal completion notice is delivered separately. A missing usage breakdown or price is `None`. The reported input and output include recorded summary and side requests.
 
-For a long answer, process `row.answer_text` in the cell and print just the part you need. The completion notice is clipped separately at 128 KiB. If the combined response exceeds 8 MiB, collect smaller groups by handle. Run the group probe with `--large` to check the full contents of two answers against their original digests.
+For a long answer, process `row.answer_text` in the cell and print just the part you need. The completion notice is clipped separately at 128 KiB. The native runner reads a large collection in pages from one snapshot. It retries a busy session pool for up to two seconds per acquisition while the cell remains interruptible. The wait for children starts after admission. Each page holds up to 8 MiB of serialized rows. It returns the ordered list after the last page. If one row exceeds that bound or a collection needs more than 16 pages, the call fails without returning a partial list. Use smaller groups by handle for the latter case. Run the group probe with `--large` to check two long answers or `--paged` to verify over 8 MiB across repeated selectors without submitting another model request. Use `--distinct` to collect nine different answers totaling over 8 MiB during a positive wait.
 
 ## Test the native runner
 
@@ -187,6 +187,8 @@ bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$libra
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/spawn.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/groups.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/groups.ts "$bin" "$python_bin" "$library" --distinct
+bun crates/codedive-sys/cpython/probe/groups.ts "$bin" "$python_bin" "$library" --paged
 bun crates/codedive-cli/probe/children.ts "$bin"
 bun crates/codedive-cli/probe/descendants.ts "$bin"
 bun crates/codedive-cli/probe/child-queued.ts "$bin"
@@ -200,6 +202,10 @@ bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$
 ```
 
 Run each Bun probe directly under the container init. The background probe checks two cells exchanging a value through an async event, a completion with no terminal, invalid requests, cleanup before a cooperative stop returns and state loss after a forced stop.
+
+For the collection contention regression, run `--distinct` ten times in fresh containers with two CPUs each, sequentially with ordinary scheduling. Keep every result and stop at the first failure. Each run must recover nine distinct answers totaling 8,505,567 bytes, verify usage and reap all workers. Report the largest `peakAcquireUs`. This is the worker's longest observed pool acquisition for collect or list, including busy polls and tree validation. It excludes the wait for children to finish. The same value appears under `/context all` and resets with the worker.
+
+Run `--paged` separately. It deliberately holds the writer lock through the two-second busy refusal, then checks collection after release without extra provider calls. Large trees are decoded outside the writer lock. A writer must acquire the lock again and compare the entire current tree before using that decoded state.
 
 The child probes run directly under a disposable Linux init with pidfd support and no external network. They check delayed kickoff, one complete follow-up after detaching, separate usage, refusal of a duplicate name, cancellation before release and worker loss during a streamed response. The direct probe uses no interpreter. The group probe holds eight concurrent requests, checks both overflow admissions, then completes nine siblings while keeping the first task pending. It checks all ten notices and the parent and child token counts. Allow enough memory for eleven resident workers. Inspect the guest's memory events as well as the reported result.
 
