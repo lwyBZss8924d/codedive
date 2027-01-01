@@ -180,3 +180,87 @@ fn reload_replaces_both_quit_paths_and_rejects_bad_json_atomically() {
     assert_eq!(key(&keys, 5, false), AppAction::Continue);
     assert_eq!(key(&keys, 4, false), AppAction::Exit);
 }
+
+fn catalog() -> codedive_settings_core::Catalog {
+    codedive_settings_core::Catalog::new(Vec::new()).unwrap().with_custom(&Document::parse(r#"
+        {"providers":{"openrouter":{"api":"openai-completions","baseUrl":"http://127.0.0.1:1234/v1","models":[
+            {"id":"plain"},{"id":"group/reason","name":"Explorer","reasoning":true,"contextWindow":8192},
+            {"id":"other-origin","baseUrl":"https://elsewhere.example/v1"},{"id":"other-api","api":"openai-responses"}
+        ]}}}"#).unwrap()).unwrap()
+}
+
+#[test]
+fn filtered_selection_cycles_and_restores_only_the_committed_model() {
+    use codedive_tui::keys::Action as Key;
+    let catalog = catalog();
+    let user = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"plain","defaultThinkingLevel":"high"}"#).unwrap();
+    let mut panel = Panel::new(Action::Pick, &catalog, Document::parse("{}").unwrap());
+    panel.key(Key::Up);
+    panel.key(Key::Paste("EXPLORE".into()));
+    assert_eq!(panel.draw().1, "> openrouter/group/reason");
+    let Effect::Send(line) = panel.key(Key::Enter) else { panic!("selection expected") };
+    let inference = Inference::new(None, None, user.root(), true);
+    let active = Active { model: "plain", provider: "custom", inference: &inference,
+        base: "http://127.0.0.1:1234/v1", offline: true, keyless: true };
+    for pick in [&line[..], "/model prev", "/model next"] {
+        let (write, next) = active.plan(&catalog, &user, pick).unwrap();
+        assert!(matches!(write, Write::Select(id) if id == "openrouter/group/reason"));
+        assert_eq!((&next.model[..], next.window, next.inference.as_deref()), ("group/reason", 8192, Some("high")));
+    }
+    let selected = Active { model: "group/reason", ..active };
+    let (write, next) = selected.plan(&catalog, &user, "/tier flex").unwrap();
+    assert!(matches!(write, Write::Set("defaultServiceTier", token) if token == quote("flex")));
+    assert_eq!(next.inference.with_tier(String::new()), ",\"service_tier\":\"flex\"");
+    let (write, _) = selected.plan(&catalog, &user, "/effort next").unwrap();
+    assert!(matches!(write, Write::Set("defaultThinkingLevel", token) if token == quote("off")));
+    let saved = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"group/reason",
+        "recentModels":["openrouter/group/reason"],"defaultThinkingLevel":"high","defaultServiceTier":"flex"}"#).unwrap();
+    let duplicate = Document::parse(r#"{"defaultProvider":"openai","defaultProvider":"openai"}"#).unwrap();
+    assert!(active.plan(&catalog, &duplicate, "/model next").is_err());
+    assert!(active.restore(&catalog, &duplicate, || panic!("unnecessary transcript scan")).is_none());
+    assert!(active.restore(&catalog, &saved, || Some("plain".into())).is_none());
+    let again = active.restore(&catalog, &saved, || Some("group/reason".into())).unwrap();
+    assert_eq!((again.inference.as_deref(), again.inference.service_tier.as_deref()), (Some("high"), Some("flex")));
+}
+
+#[test]
+fn switching_checks_the_worker_and_exact_profile_before_any_write() {
+    for mask in 0..32 {
+        assert_eq!(can_switch(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0, mask & 16 != 0), mask == 3);
+    }
+    let user = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"plain"}"#).unwrap();
+    let inference = Inference::new(None, None, user.root(), true);
+    let active = Active { model: "plain", provider: "openrouter", inference: &inference,
+        base: "http://127.0.0.1:1234/v1", offline: false, keyless: false };
+    for line in ["/select openrouter/other-origin", "/select openrouter/other-api", "/select plain",
+        "/select openrouter/gro", "/tier scale", "/effort low extra", "/model", "/reload"] {
+        assert!(active.plan(&catalog(), &user, line).is_err());
+    }
+    for wrong in [Active { provider: "different", ..active }, Active { base: "https://other.example/v1", ..active },
+        Active { provider: "custom", offline: true, ..active }] {
+        assert!(wrong.plan(&catalog(), &user, "/model next").is_err());
+    }
+}
+
+#[test]
+fn toggles_use_the_displayed_value_and_rebinding_preserves_the_editor() {
+    use codedive_tui::keys::Action as Key;
+    let doc = Document::parse(r#"{"emojiShortcodes":false,"quietStartup":true}"#).unwrap();
+    let mut panel = Panel::new(Action::Settings, &catalog(), doc);
+    panel.key(Key::Char('4'));
+    assert!(panel.draw().1.contains("Emoji shortcodes  false"));
+    panel.key(Key::Char('1'));
+    panel.key(Key::Char('q'));
+    assert!(matches!(panel.key(Key::Enter), Effect::Toggle("quietStartup", value) if value == "false"));
+    assert!(matches!(panel.key(Key::Stop), Effect::Draw));
+    assert!(matches!(panel.key(Key::Stop), Effect::Close));
+    assert!(matches!(instruction("/thinking low"), Some(Effect::Send(s)) if s == "/effort low"));
+    let mut keys = Controls::default();
+    assert!(matches!(keys.control(12), Control::Select));
+    assert!(matches!(keys.control(3), Control::Consumed));
+    assert!(matches!(keys.control(3), Control::Exit));
+    keys.keys.replace(r#"{"app.exit":["ctrl+e"]}"#).unwrap();
+    assert!(matches!(keys.control(4), Control::Consumed));
+    assert!(matches!(keys.control(5), Control::Exit));
+    assert!(matches!(keys.control(1), Control::Pass));
+}

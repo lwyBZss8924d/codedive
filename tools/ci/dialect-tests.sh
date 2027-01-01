@@ -81,6 +81,9 @@ for unit in json subagents jobs message session compact edit tui files http tls 
                --extern "codedive_tls=$scratch/libcodedive_tls.rlib" -L "dependency=$scratch")
     fi
     if [[ $unit == cli ]]; then
+        bash tools/ci/preferences-dialect.sh "$scratch" "$toolchain"
+        args+=(--extern "codedive_settings=$scratch/libcodedive_settings.rlib"
+               --extern "codedive_cli_preferences=$scratch/libcodedive_cli_preferences.rlib")
         if [[ $(uname -sm) == "Linux x86_64" ]]; then
             rustc "+$toolchain" "${args[@]}" -o "$scratch/print-control"
         else

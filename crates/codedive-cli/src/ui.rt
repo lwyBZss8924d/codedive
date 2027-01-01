@@ -2,6 +2,7 @@
 //! screen connects directly to its session, so manager loss cannot end a turn.
 
 use crate::{catalog, commands, config, door, registry, roster, viewport::{Lane, Queue, Queued, View}};
+use codedive_cli_preferences::{self as prefs, Control, Effect};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::{guard, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
@@ -446,6 +447,7 @@ struct Ui {
     pending: Option<Pending>,
     switching: Option<commands::New>,
     picker: roster::Picker,
+    preferences: prefs::Controls,
     reading: Option<Preview>,
     selecting: Option<Selection>,
     parked: std::collections::BTreeMap<String, Editor>,
@@ -469,7 +471,9 @@ struct Ui {
 
 impl Ui {
     fn new(root: PathBuf, report: bool) -> Self {
-        Self {
+        let mut preferences = prefs::Controls::default();
+        let _ = preferences.keys.reload(&root);
+        Self { preferences,
             root, report, route: None, view: View::default(), saved: None, opening: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
             switching: None, switch_sent: false, clipboard: None,
             picker: roster::Picker::default(), reading: None, selecting: None,
@@ -697,6 +701,10 @@ impl Ui {
                 if let Some(reason) = error { self.view.notice = format!("side question: {}", reason); }
                 else { self.panel("Side answer", string(event, "text").ok_or_else(bad)?); }
             }
+            Some("preferences") if sequence.is_some() => {
+                self.view.model = string(event, "model").ok_or_else(bad)?;
+                self.view.window = event.get("window").and_then(Value::unsigned);
+            }
             Some("info") if sequence.is_none() => self.info(event)?,
             Some("shell_started") if sequence.is_none() && self.take_reply(Reply::Shell) => {
                 self.clear_pending();
@@ -898,6 +906,7 @@ impl Ui {
         }
         if !matches!(reply, Some(Reply::Info(key)) if key == name) { return Err(bad()); }
         self.clear_pending();
+        if name == "preference" { self.view.notice = format!("Saved preferences for {}", body); return Ok(()); }
         self.acknowledge_draft();
         self.view.menu.clear();
         match name.as_str() {
@@ -1169,6 +1178,34 @@ impl Ui {
         self.prepare(Reply::Prompt, body);
     }
 
+    fn preference(&mut self, effect: Effect) {
+        let project = self.saved.as_ref().map_or(Path::new("."), |s| Path::new(s.project()));
+        let store = codedive_settings::Store::new(&self.root, project);
+        self.view.panel = None;
+        match effect {
+            Effect::Open(action) => {
+                let catalog = store.catalog(&codedive_settings::Catalog::new(Vec::new()).unwrap(), &mut Vec::new());
+                self.preferences.panel = Some(prefs::Panel::new(action, &catalog, store.load().settings));
+            }
+            Effect::Toggle(key, token) => {
+                if let Err(e) = store.set(key, &token) { self.preferences.panel = None; self.refused(e.to_string()); return; }
+                if let Some(p) = &mut self.preferences.panel { p.settings = store.load().settings; }
+            }
+            Effect::Send(line) => {
+                self.preferences.panel = None;
+                self.inspect("preference", &line, Reply::Info("preference"));
+            }
+            Effect::Invalid => self.view.notice = "Invalid preference or argument".into(),
+            Effect::Reload => self.view.notice = prefs::reload_status(self.preferences.keys.reload(&self.root).is_ok()).into(),
+            Effect::Close => self.preferences.panel = None,
+            Effect::Draw => {}
+        }
+        if let Some(p) = &self.preferences.panel {
+            let (title, body) = p.draw();
+            self.panel(&title, body);
+        }
+    }
+
     fn submit(&mut self, lane: Lane) {
         if let Some(edit) = &self.edit {
             let text = edit.draft.text();
@@ -1193,6 +1230,10 @@ impl Ui {
                     self.prepare(Reply::Shell, format!(concat!("{{\"type\":\"shell\",",
                         "\"command\":{},\"excludeFromContext\":{}}}"), quote(command), exclude));
                 }
+            } else if let Some(effect) = prefs::instruction(self.draft.text().trim()) {
+                self.view.menu.clear();
+                self.acknowledge_draft();
+                self.preference(effect);
             } else if let Some(command) = commands::parse(self.draft.text()) {
                 self.command(command);
             } else { self.prompt(lane); }
@@ -1245,6 +1286,12 @@ impl Ui {
                 continue;
             }
             if self.reading.is_some() { self.preview_key(key); continue; }
+            self.preferences.repeated = false;
+            if let Some(p) = &mut self.preferences.panel {
+                let effect = p.key(key);
+                self.preference(effect);
+                continue;
+            }
             if let Some((_, panel)) = self.view.panel.as_mut() {
                 match key {
                     Action::PageUp | Action::Up => { panel.page(true); continue; }
@@ -1270,12 +1317,10 @@ impl Ui {
                 }
             }
             match key {
-                Action::Quit if self.edit.is_none() && self.draft.text().is_empty() => { self.quit = true; return; }
+                Action::Quit if self.edit.is_none() && self.draft.text().is_empty() && self.preferences.keys.matches("ctrl+d", "app.exit") => { self.quit = true; return; }
                 Action::Stop if self.edit.is_some() => { self.close_edit(); self.view.notice.clear(); }
                 Action::Stop => self.abort(),
                 Action::Interrupt if self.view.running => self.abort(),
-                Action::Interrupt if self.pending.is_none() && self.edit.is_none()
-                    && self.draft.text().is_empty() => { self.quit = true; return; }
                 Action::Interrupt => {}
                 Action::Left if self.edit.is_none() && self.draft.cursor_byte() == 0 =>
                     self.picker.show(String::new()),
@@ -1349,17 +1394,25 @@ impl Tty {
         };
         let mut start = 0;
         for (i, &byte) in bytes[..count].iter().enumerate() {
-            if !matches!(byte, 3 | 26) { continue; }
+            if !(1..=26).contains(&byte) { continue; }
             ui.actions(self.decoder.feed(&bytes[start..i]));
             start = i + 1;
-            if self.decoder.in_paste() { ui.actions(self.decoder.feed(&[byte])); }
-            else if byte == 26 {
+            if !self.decoder.in_paste() && !ui.picker.open && ui.reading.is_none() && ui.view.panel.is_none()
+                && ui.draft.text().is_empty() && ui.edit.is_none() && ui.pending.is_none() && !ui.view.running {
+                match ui.preferences.control(byte) {
+                    Control::Exit => { ui.quit = true; return Ok(()); }
+                    Control::Select => { ui.preference(Effect::Open(prefs::Action::Pick)); continue; }
+                    Control::Consumed => continue,
+                    Control::Pass => {}
+                }
+            }
+            if !self.decoder.in_paste() && byte == 26 {
                 guard::suspend()?;
                 self.render.invalidate();
                 self.bytes.clear();
                 self.offset = 0;
                 ui.dirty = true;
-            } else { ui.actions(vec![Action::Interrupt]); }
+            } else { ui.actions(self.decoder.feed(&[byte])); }
         }
         let browsing = ui.picker.open || ui.reading.is_some();
         ui.actions(self.decoder.feed(&bytes[start..count]));

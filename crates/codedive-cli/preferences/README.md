@@ -79,3 +79,24 @@ bazel test //crates/codedive-cli/preferences:cli_preferences_test
 The contracts cover the transitions over decoded values. The tests also
 exercise real JSON parsing, replay from persisted values and all 256 byte
 values after rebinding. CLI wiring and end-to-end terminal parity are separate.
+
+## Interactive use
+
+Open the model picker with `/model` or Ctrl+L on an empty prompt. Search by
+name or reference, move with the arrows, and press Enter to select. Use
+`/model next` or `/model prev` to cycle compatible models. Set a level with
+`/effort high` or `/thinking high`, or use `/effort next` and `/effort prev`
+to cycle supported levels. Set a service tier with `/tier flex`.
+
+A live change requires an idle session with an empty queue and no child store or
+pending shell notices on either route. Selections keep the current
+provider, endpoint and chat completions format. An offline keyless local
+manager can use the configured provider's matching catalog entries. On
+resume it restores a changed model only when the last assistant message
+and the saved user selection agree. Project settings never supply credentials.
+
+In `/settings`, press 1 for General or 4 for Editor. Filter by typing,
+toggle with Enter and use Escape to clear the filter or close the panel.
+`/reload` reads the user keybindings again. For example, setting
+`{"app.exit":["ctrl+e"]}` replaces Ctrl+D on an empty prompt. A nonempty
+editor retains its normal cursor shortcuts.
