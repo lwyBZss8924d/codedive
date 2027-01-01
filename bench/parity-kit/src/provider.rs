@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)] // Script vocabulary also used by upcoming parity checks.
 pub enum Part {
     Raw(Vec<u8>),
+    Converse(Vec<u8>),
     HoldAfterDone(&'static str),
     Think(String),
+    MistralThink(String),
     Tool(String, Value),
     /// One text delta.
     Say(String),
@@ -47,6 +49,8 @@ pub struct Request {
     /// When each part of the answer was written.
     pub sent: Vec<Instant>,
     pub failure_status: Option<u16>,
+    pub marker_header: bool,
+    pub route: String,
     /// When the stream ended, and whether the product hung up first.
     pub ended: Option<(Instant, bool)>,
 }
@@ -81,6 +85,16 @@ impl Drop for TempCaPaths {
 
 impl TempCaPaths {
     fn generate() -> Self {
+        Self::issue_for("subjectAltName=DNS:localhost,IP:127.0.0.1")
+    }
+
+    pub fn search_server() -> (Self, SslAcceptor) {
+        let ca = Self::issue_for("subjectAltName=DNS:google.serper.dev");
+        let listener = ca.acceptor(false, false);
+        (ca, listener)
+    }
+
+    fn issue_for(names: &str) -> Self {
         let dir = nix::unistd::mkdtemp(&std::env::temp_dir().join("parity-tls-XXXXXX")).unwrap();
         let paths = Self { root_ca: dir.join("ca.crt"), leaf: dir.join("server.crt"), wrong_leaf: dir.join("wrong.crt"), dir };
         let issue = |subject: &str, section: &[&str], cert: &PathBuf, secret: &str| {
@@ -92,7 +106,7 @@ impl TempCaPaths {
         issue("/CN=Parity test CA", &["-addext", "basicConstraints=critical,CA:TRUE",
               "-addext", "keyUsage=critical,keyCertSign"], &paths.root_ca, "issuer.secret");
         for (host, san, path, secret) in [
-            ("/CN=localhost", "subjectAltName=DNS:localhost,IP:127.0.0.1", &paths.leaf, "server.secret"),
+            ("/CN=localhost", names, &paths.leaf, "server.secret"),
             ("/CN=wrong.invalid", "subjectAltName=DNS:wrong.invalid", &paths.wrong_leaf, "wrong.secret"),
         ] {
             issue(host, &["-CA", "ca.crt", "-CAkey", "issuer.secret", "-addext", "basicConstraints=CA:FALSE",
@@ -102,13 +116,20 @@ impl TempCaPaths {
     }
 
     pub fn serve(&self, wrong_host: bool) -> Provider {
+        self.server(wrong_host, false)
+    }
+    pub fn server(&self, wrong_host: bool, tls12: bool) -> Provider {
+        Provider::listen(Some(self.acceptor(wrong_host, tls12)))
+    }
+    fn acceptor(&self, wrong_host: bool, tls12: bool) -> SslAcceptor {
         let (cert, secret) = if wrong_host { (&self.wrong_leaf, "wrong.secret") } else { (&self.leaf, "server.secret") };
         let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
         tls.set_min_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        if tls12 { tls.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap(); }
         tls.set_certificate_file(cert, SslFiletype::PEM).unwrap();
         tls.set_private_key_file(self.dir.join(secret), SslFiletype::PEM).unwrap();
         tls.check_private_key().unwrap();
-        Provider::listen(Some(tls.build()))
+        tls.build()
     }
 }
 
@@ -217,22 +238,49 @@ impl Provider {
         let mut reader = BufReader::new(stream);
         loop {
             let (mut line, mut length) = (String::new(), 0);
+            let mut route = String::new();
+            let mut h2 = None;
+            let mut upgrade = false;
+            let mut marker_header = false;
+            let (mut auth_count, mut markers) = (0, 0);
             loop {
                 line.clear();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
                     return;
                 }
-                if line == "\r\n" {
+                if line == "PRI * HTTP/2.0\r\n" {
+                    let Some(request) = read_converse(&mut reader) else { return; };
+                    h2 = Some(request);
+                    route = "h2".into();
                     break;
+                }
+                if line == "\r\n" { break; }
+                markers += line.matches("kit-marker-14").count();
+                if line.starts_with("GET ") { upgrade = true; }
+                if let Some(path) = line.strip_prefix("POST ").and_then(|s| s.split_whitespace().next()) {
+                    route = path.split('?').next().unwrap_or_default().to_string();
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("authorization") {
+                        auth_count += 1;
+                        marker_header = v.trim() == "Bearer kit-marker-14";
+                    }
                 }
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     length = value.trim().parse().unwrap_or(0);
                 }
             }
-            let mut body = vec![0; length];
-            if reader.read_exact(&mut body).is_err() {
+            if upgrade {
+                // Decline WebSocket negotiation without consuming the queued SSE response.
+                let _ = reader.get_mut().write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 return;
             }
+            let (stream_id,body) = if let Some(request) = h2 { request } else {
+                if length > 8*1024*1024 { return; }
+                let mut body = vec![0; length];
+                if reader.read_exact(&mut body).is_err() { return; }
+                (0,body)
+            };
             let at = Instant::now();
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let tail = new_text(&body);
@@ -246,10 +294,14 @@ impl Provider {
                     None => (None, vec![say("UNSCRIPTED")]),
                 };
                 let tool = body["tools"][0]["function"]["name"].as_str().unwrap_or("python_repl").to_string();
-                state.log.push(Request { at, body, tail, rule: name, sent: vec![], failure_status: None, ended: None });
+                state.log.push(Request { at, body, tail, route, marker_header: marker_header && auth_count == 1 && markers == 1, rule: name, sent: vec![], failure_status: None, ended: None });
                 (state.log.len() - 1, (parts, tool))
             });
-            let finished = self.answer(&mut reader, socket, index, &parts.0, &parts.1);
+            let finished = if let [Part::Converse(bytes)] = parts.0.as_slice() {
+                send_converse(reader.get_mut(),stream_id,bytes).map(|_|false)
+            } else {
+                self.answer(&mut reader, socket, index, &parts.0, &parts.1)
+            };
             self.edit(|state| state.log[index].ended = Some((Instant::now(), finished.is_err())));
             if !matches!(finished, Ok(true)) {
                 return;
@@ -282,6 +334,8 @@ impl Provider {
             match part {
                 Part::Raw(bytes) => stream.write_all(bytes)?,
                 Part::Say(text) => event(stream, json!({"role": "assistant", "content": text}), None)?,
+                Part::MistralThink(text) => event(stream, json!({"role":"assistant","content":[{"type":"thinking",
+                    "thinking":[{"type":"text","text":text}]}]}), None)?,
                 Part::Think(text) => event(stream, json!({"role": "assistant", "reasoning_content": text}), None)?,
                 Part::Cell(_, _) | Part::Tool(_, _) => {
                     let (name, arguments) = match part {
@@ -302,7 +356,7 @@ impl Provider {
                 Part::Hold(name) => self.hold(reader, socket, Some(name), Duration::from_secs(600))?,
                 Part::Sleep(ms) => self.hold(reader, socket, None, Duration::from_millis(*ms))?,
                 Part::Cut => return Ok(false),
-                Part::Fail(..) => unreachable!("a failure is the whole answer"),
+                Part::Fail(..) | Part::Converse(..) => unreachable!("a failure is the whole answer"),
             }
             self.edit(|state| state.log[index].sent.push(Instant::now()));
         }
@@ -343,6 +397,55 @@ impl Provider {
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         result
     }
+}
+
+// One request per HTTP/2 connection, solely for the loopback ConverseStream fixture.
+// Bound both the frame count and the body. The SDK opens a fresh connection on EOF.
+fn read_converse<T: Read + Write>(reader: &mut BufReader<T>) -> Option<(u32, Vec<u8>)> {
+    let mut preface = [0;8];
+    reader.read_exact(&mut preface).ok()?;
+    if &preface != b"\r\nSM\r\n\r\n" { return None; }
+    frame(reader.get_mut(),4,0,0,&[]).ok()?;
+    let mut id = 0;
+    let mut data = vec![];
+    for _ in 0..128 {
+        let mut h = [0;9];
+        reader.read_exact(&mut h).ok()?;
+        let size = u32::from_be_bytes([0,h[0],h[1],h[2]]) as usize;
+        if size > 16384 { return None; }
+        let stream = u32::from_be_bytes(h[5..].try_into().ok()?);
+        let mut packet = vec![0;size];
+        reader.read_exact(&mut packet).ok()?;
+        match h[3] {
+            4 if h[4] & 1 == 0 => frame(reader.get_mut(),4,1,0,&[]).ok()?,
+            1 if stream != 0 && id == 0 => id = stream,
+            0 if id != 0 && stream == id && h[4] & 8 == 0 => {
+                data.extend(packet);
+                if h[4] & 1 != 0 { return Some((id,data)); }
+            }
+            3 | 7 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn frame(w: &mut impl Write, kind:u8, flags:u8, stream:u32, payload:&[u8]) -> std::io::Result<()> {
+    w.write_all(&(payload.len() as u32).to_be_bytes()[1..])?;
+    w.write_all(&[kind,flags])?;
+    w.write_all(&stream.to_be_bytes())?;
+    w.write_all(payload)
+}
+
+fn send_converse(w:&mut impl Write, id:u32, data:&[u8]) -> std::io::Result<()> {
+    if id == 0 { return Err(std::io::Error::other("expected HTTP/2")); }
+    let mime=b"application/vnd.amazon.eventstream";
+    // HPACK static :status 200 and literal content-type (indexed name 31).
+    let mut fields=vec![0x88,0x0f,0x10,mime.len() as u8];
+    fields.extend(mime);
+    frame(w,1,4,id,&fields)?;
+    frame(w,0,1,id,data)?;
+    frame(w,7,0,0,&[id.to_be_bytes(),[0;4]].concat())
 }
 
 fn event(stream: &mut impl Write, delta: Value, finish: Option<&str>) -> std::io::Result<()> {
@@ -401,6 +504,18 @@ mod tests {
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         stream
+    }
+
+    #[test]
+    fn the_marker_must_appear_only_in_authorization() {
+        for (query, extra, expected) in [("", "", true), ("?key=kit-marker-14", "", false),
+            ("", "Other: kit-marker-14\r\n", false), ("", "Authorization: other\r\n", false)] {
+            let provider = Provider::start();
+            let mut stream = connect(&provider);
+            write!(stream, "POST /v1/chat/completions{query} HTTP/1.1\r\n{extra}Authorization: Bearer kit-marker-14\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+            assert!(provider.wait(2.0, |r| !r.is_empty()));
+            assert_eq!(provider.log()[0].marker_header, expected);
+        }
     }
 
     fn request(stream: &mut impl Write) {

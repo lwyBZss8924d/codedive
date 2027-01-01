@@ -10,7 +10,25 @@ pub const PRODUCT: &str = "prime-agent v0.10.10";
 pub const ECHOES_PROMPT_IN_NEW_LINES: bool = true;
 /// On screen once a new chat is attached to its session: the token count of the status line.
 pub const READY: &str = "0 (0%)";
+/// Prime inserts a separator before the untouched suffix, even when it starts with a space.
+pub fn inserted_path(prefix: &str, path: &str, suffix: &str) -> String {
+    format!("{prefix}@{path} {suffix}").trim_end().to_string()
+}
+
+pub fn input_visible(screen: &str) -> bool {
+    screen.lines().any(|line| line.trim() == ">")
+}
+
+// A carriage return before raw mode becomes LF (Shift+Enter under Kitty).
+pub const EARLY_ENTER: &str = "\x1b[13u";
+pub const ARCHIVE_NAME: &str = "prime-agent";
+pub const PROJECT_CONFIG: &str = ".prime/agent";
+pub const PAGE_UP: &[u8] = b"\x1b[5~";
+pub const PICKER: &[u8] = b"\x1b[D";
+pub const PICKER_READY: &str = "Enter/→ open";
+pub const ALLOWS_SIDE_SCHEMA: bool = true;
 pub const ENTER: &[u8] = b"\r";
+pub const SIDE_FOLLOW_UP: &str = "more11"; // the side pane owns the input
 pub const FOLLOW_UP: &[u8] = b"\x1b[13;3u"; // alt+enter
 pub const STOP: &[u8] = b"\x1b[27u"; // escape
 pub const QUIT: &[u8] = b"\x1b[100;5u"; // ctrl+d on an empty input box
@@ -18,6 +36,7 @@ pub const QUIT: &[u8] = b"\x1b[100;5u"; // ctrl+d on an empty input box
 /// One installation with its own state folder, project folder and background service.
 pub struct Product {
     pub root: PathBuf,
+    pub extra_env: Vec<(&'static str, std::ffi::OsString)>,
     pub agent: PathBuf,
     pub project: PathBuf,
     package: PathBuf,
@@ -29,25 +48,29 @@ impl Product {
         let catalog = std::env::var_os("SAVED_CATALOG").map(|_|
             std::fs::read_to_string(package.join("models.bundled.json")).expect("packaged list of models"));
         let (root, agent, project) = installation(name, provider, settings, catalog);
-        Self { root, agent, project, package }
+        Self { root, agent, project, extra_env: vec![], package }
     }
 
     pub fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(self.package.join("prime-agent"));
         command.args(arguments).current_dir(&self.project).env_clear();
-        for name in ["PATH", "HOME", "TMPDIR", "PI_PACKAGE_DIR", "PRIME_AGENT_KERNEL_VENV", "NODE_EXTRA_CA_CERTS"] {
+        for name in ["PATH", "PI_PACKAGE_DIR", "PRIME_AGENT_KERNEL_VENV", "NODE_EXTRA_CA_CERTS"] {
             if let Some(value) = std::env::var_os(name) {
                 command.envs([(name, value)]);
             }
         }
+        command.envs([("HOME", &self.root), ("TMPDIR", &self.root)]);
         command.envs([("PRIME_AGENT_CODING_AGENT_DIR", &self.agent), ("PRIME_AGENT_DAEMON_SOCKET", &self.root.join("door.sock"))]);
         command.envs([("DO_NOT_TRACK", "1"), ("PI_OFFLINE", "1"), ("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "ghostty")]);
+        for (key, value) in &self.extra_env { command.env(key,value); }
         command
     }
 
     pub fn chat(&self, arguments: &[&str]) -> Result<Term, String> {
         Term::spawn(self.command(arguments))
     }
+
+    pub fn cold_chat(&self) -> Result<Term, String> { self.chat(&[]) }
 
     pub fn new_chat(&self) -> Result<Term, String> {
         let term = self.chat(&[])?;
@@ -101,9 +124,20 @@ impl Drop for Product {
     }
 }
 
+pub fn joined_busy(screen: &str) -> bool {
+    screen.contains("ask39") && (screen.contains("first-39 half-39") || screen.contains("Waiting ·"))
+}
+
 pub fn interrupted(_: &str) -> bool { false }
 pub fn status_row(before: &str, screen: &str) -> Option<usize> {
-    before.lines().zip(screen.lines()).position(|(a, b)| [a, b].iter().all(|s| s.trim().starts_with("← manage") && s.trim().ends_with("%)")))
+    fn status(line: &str) -> Option<&str> {
+        let (left, percent) = line.trim().strip_prefix("← manage ")?.strip_suffix("%)")?.rsplit_once(" (")?;
+        percent.parse::<u64>().ok()?;
+        let (model, tokens) = left.trim().rsplit_once(' ').unwrap_or(("", left.trim()));
+        tokens.parse::<u64>().ok()?;
+        Some(model)
+    }
+    before.lines().zip(screen.lines()).position(|(a, b)| status(a).is_some() && status(a) == status(b))
 }
 
 pub fn role(words: &[std::borrow::Cow<'_, str>]) -> Role {

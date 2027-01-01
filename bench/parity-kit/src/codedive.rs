@@ -10,13 +10,30 @@ use std::time::Instant;
 pub const PRODUCT: &str = "codedive";
 pub const ECHOES_PROMPT_IN_NEW_LINES: bool = true;
 pub const READY: &str = "ready>";
+pub fn inserted_path(prefix: &str, path: &str, suffix: &str) -> String {
+    format!("{prefix}@{path}{suffix}")
+}
+
+pub fn input_visible(screen: &str) -> bool {
+    screen.lines().any(|line| matches!(line.trim(), "opening>" | READY))
+}
+
+pub const EARLY_ENTER: &str = "\r";
+pub const ARCHIVE_NAME: &str = "codedive";
+pub const PROJECT_CONFIG: &str = ".codedive";
+pub const PAGE_UP: &[u8] = b"\x1b[5~";
+pub const PICKER: &[u8] = b"\x1b[D";
+pub const PICKER_READY: &str = "Sessions";
+pub const ALLOWS_SIDE_SCHEMA: bool = false;
 pub const ENTER: &[u8] = b"\r";
+pub const SIDE_FOLLOW_UP: &str = "/btw more11"; // repeat the command on the same connection
 pub const FOLLOW_UP: &[u8] = b"\x1b[13;3u"; // Alt+Enter
 pub const STOP: &[u8] = b"\x1b";
 pub const QUIT: &[u8] = b"\x04";
 
 pub struct Product {
     pub root: PathBuf,
+    pub extra_env: Vec<(&'static str, std::ffi::OsString)>,
     pub agent: PathBuf,
     pub project: PathBuf,
     binary: PathBuf,
@@ -95,12 +112,12 @@ impl Product {
         }
         let port = provider.strip_prefix("http://127.0.0.1:").and_then(|s| s.strip_suffix("/v1"))
             .and_then(|s| s.parse::<u16>().ok()).unwrap_or(0).to_string();
-        Self { root, agent, project, binary: binary(), port, daemon: Mutex::new(None) }
+        Self { root, agent, project, extra_env: vec![], binary: binary(), port, daemon: Mutex::new(None) }
     }
 
     fn socket(&self) -> PathBuf { self.root.join("door.sock") }
 
-    pub fn command(&self, args: &[&str]) -> Command {
+    fn base_command(&self) -> Command {
         let mut cmd = Command::new(&self.binary);
         cmd.current_dir(&self.project).env_clear();
         for name in ["PATH", "NODE_EXTRA_CA_CERTS"] {
@@ -108,8 +125,14 @@ impl Product {
         }
         cmd.envs([("HOME", &self.root), ("TMPDIR", &self.root), ("CODEDIVE_STATE_DIR", &self.agent), ("CODEDIVE_HOME", &self.agent)])
             .envs([("DO_NOT_TRACK", "1"), ("PI_OFFLINE", "1"), ("TERM", "xterm-ghostty")]);
+        for (key, value) in &self.extra_env { cmd.env(key,value); }
+        cmd
+    }
+
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.base_command();
         match args {
-            ["-p", ..] | ["--version" | "--help" | "help", ..] => { cmd.args(args); }
+            ["-p" | "--mode" | "prompt" | "mcp" | "factory" | "session" | "update" | "package" | "skills", ..] | ["--version" | "-v" | "--help" | "-h" | "help" | "--no-session", ..] | [_, "--help"] => { cmd.args(args); }
             _ => {
                 cmd.arg("--socket").arg(self.socket());
                 match args {
@@ -138,6 +161,11 @@ impl Product {
         *door = Some(child);
         if !ready || !self.socket().exists() { return Err("service did not open its socket".into()); }
         Ok(())
+    }
+
+    /// Start without pre-launching a manager. The startup rows must observe cold input.
+    pub fn cold_chat(&self) -> Result<Term, String> {
+        Term::spawn(self.base_command())
     }
 
     pub fn chat(&self, arguments: &[&str]) -> Result<Term, String> {
@@ -323,6 +351,10 @@ impl Drop for Product {
     }
 }
 
+pub fn joined_busy(screen: &str) -> bool {
+    screen.contains("ask39") && screen.contains("first-39 half-39")
+}
+
 pub fn interrupted(text: &str) -> bool {
     text.lines().any(|line| line.starts_with("interrupted: "))
 }
@@ -342,11 +374,7 @@ pub fn frame(raw: String) -> String {
     let status = format!("{}\t{}", lines[0], lines[34]);
     lines[0] = &status;
     lines[34] = "";
-    // The first transcript line is the echoed user turn. Keep the prompt
-    // text in the equality check. Never rewrite a following answer line.
-    if let Some(prompt) = lines[1].strip_prefix("› ") {
-        if !prompt.trim().is_empty() { lines[1] = prompt; }
-    }
+    // Keep the user marker. An answer printed in the question slot must fail.
     lines.join("\n")
 }
 
@@ -433,7 +461,7 @@ mod tests {
             let screen = frame(rows.join("\n"));
             assert_eq!(status_row(&before, &screen), Some(0));
             assert_eq!(screen.lines().skip(1).take(3).collect::<Vec<_>>(),
-                ["original question", "original answer", extra]);
+                ["› original question", "original answer", extra]);
         }
         rows[1] = "original question";
         assert_eq!(status_row(&before, &frame(rows.join("\n"))), None);

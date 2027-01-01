@@ -2,6 +2,8 @@
 //! Usage: parity-kit check [ROW...] | parity-kit measure REPEATS [SESSIONS_PER_CLIENT]
 mod checks;
 mod common;
+#[cfg(feature = "codedive")]
+mod direct;
 mod measure;
 #[cfg_attr(feature = "codedive", path = "codedive.rs")]
 mod prime;
@@ -21,6 +23,8 @@ fn main() {
             let rows: Vec<u32> = arguments[1..].iter().map(|row| row.parse().unwrap_or_else(|_| usage())).collect();
             checks::run(&rows);
         }
+        #[cfg(feature = "codedive")]
+        Some("direct") => direct::run(&arguments[1..]),
         Some("measure") if arguments.len() > 1 => {
             let number = |at: usize| arguments.get(at).map(|word| word.parse().unwrap_or_else(|_| usage()));
             measure::run(number(1).unwrap_or(1), number(2).unwrap_or(25));
