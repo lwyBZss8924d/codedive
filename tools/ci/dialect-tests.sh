@@ -61,6 +61,9 @@ for unit in json subagents jobs message session compact edit tui files http tls 
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
         elif [[ $unit/$module == compact/session.rt || $unit/$module == json/lib.rt ]]; then
             filter+=(-e '/^ *#\[total\]$/d' -e '/^ *ensures { .* }$/d')
+        elif [[ $unit == http ]]; then
+            filter+=(-e '/^ *#\[total\]$/d' -e '/^ *#\[never_panics\]$/d'
+                     -e '/^ *requires { .* }$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
         fi
         sed -e "${filter[@]}" "$path" > "$scratch/$unit/${module%.rt}.rs"
     done < <(find "$src" -type f -name '*.rt' -print0)
@@ -138,7 +141,7 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         cli_library images codedive-images lib json message images_policy
         cli_core core json
         cli_core render_core compact json message session tui
-        cli_core session_core compact files http json message session tui
+        cli_core session_core compact files http images json message session tui
         cli_core state_core json session tui
         cli_core ui_core tui
     fi
