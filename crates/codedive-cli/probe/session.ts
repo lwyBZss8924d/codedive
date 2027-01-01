@@ -225,10 +225,13 @@ try {
   const message = (message: unknown, parentId: string | null = last, id = "extra") => JSON.stringify({ type: "message", id, parentId, message });
   const half = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "half written" }, { type: "text" }] };
   const reply = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "later" }] };
-  // A cut record, a prompt instead of an answer, and messages that a resume would skip or only read in part.
+  const shell = { role: "bashExecution", command: "pwd", output: "here", exitCode: "1", content: "x" };
+  const note = JSON.stringify({ type: "custom_message", id: "extra", parentId: last, role: "bashExecution" });
+  // A cut record, a prompt instead of an answer, and records that a resume would skip or only read in part.
   for (const rows of [[others[0].slice(0, -9), ...others.slice(1)], [message(prompt, null), ""],
-    ...[null, prompt, half, { role: "other", content: "x" }].map(bad => [...others.slice(0, -1), message(bad), ""]),
-    ...[half, { role: "other", content: "x" }].map(bad => [...others.slice(0, -1), message(bad), message(reply, "extra", "later"), ""])]) {
+    ...[null, prompt].map(bad => [...others.slice(0, -1), message(bad), ""]),
+    ...[message(half), message({ role: "other", content: "x" }), message(shell), note].flatMap(bad =>
+      [[bad, ""], [bad, message(reply, "extra", "later"), ""]].map(more => [...others.slice(0, -1), ...more]))]) {
     writeFileSync(damaged, [top, ...rows].join("\n"), { mode: 0o600 });
     await verify("damaged.jsonl");
   }

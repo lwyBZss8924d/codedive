@@ -27,7 +27,8 @@ codedive resume --state-dir ~/.codedive --task ID --verify
 
 The command prints the last answer and its digest. It uses no model or tool and
 writes nothing, so the chat can stay open. It fails if a record is damaged, if a
-resume would skip a message, or if the last turn has no finished answer.
+resume could not read a record or one of its fields, or if the last turn has no
+finished answer.
 
 ## Try a local model
 

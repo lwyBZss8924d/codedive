@@ -6,6 +6,7 @@ use crate::{broken, millis, nonce, time};
 use crate::log::Pending;
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_message::{Content, Message, Role, SessionRow, StopReason};
+use session_policy::Part;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
@@ -374,39 +375,62 @@ pub(super) fn committed(path: &Path, data: &[u8]) -> io::Result<Vec<SessionRow>>
     }).collect()
 }
 
-/// Whether a resume takes all of this content. It goes on without a block that it cannot read.
-fn intact(message: Message<'_>) -> bool {
-    let (answer, stopped) = (message.role() == Some(Role::Assistant), message.stop_reason() == Some(StopReason::Stop));
-    match message.content() {
-        Some(Content::Text(_)) => true,
-        Some(Content::Blocks(blocks)) => blocks.iter().all(|block| {
-            let fields = block.text().or_else(|| block.thinking()).is_some()
-                || block.tool_call().is_some_and(|c| c.id().is_some() && c.name().is_some() && c.arguments().is_some())
-                || block.image().or_else(|| block.video()).is_some_and(|m| m.data().is_some() && m.mime_type().is_some());
-            session_policy::block(&block.type_tag().unwrap_or_default(), fields, answer, stopped)
-        }),
-        // A shell command keeps its parts beside each other. Without its status the model would take it for a success.
-        None => message.role() == Some(Role::BashExecution) && message.value().get("exitCode")
-            .is_none_or(|code| code.kind() == Kind::Null || code.raw().parse::<i32>().is_ok()),
-    }
+/// The fields that a resume reads as they stand, with their type. The policy says which record or block has them.
+const FIELDS: [(&str, Kind); 27] = [
+    ("api", Kind::String), ("provider", Kind::String), ("model", Kind::String), ("fullOutputPath", Kind::String), ("harnessDigest", Kind::String),
+    ("command", Kind::String), ("output", Kind::String), ("cancelled", Kind::Bool), ("truncated", Kind::Bool),
+    ("excludeFromContext", Kind::Bool), ("toolCallId", Kind::String), ("toolName", Kind::String), ("isError", Kind::Bool),
+    ("customType", Kind::String), ("summary", Kind::String), ("text", Kind::String), ("textSignature", Kind::String),
+    ("thinking", Kind::String), ("thinkingSignature", Kind::String), ("redacted", Kind::Bool), ("id", Kind::String),
+    ("name", Kind::String), ("arguments", Kind::Object), ("rawArguments", Kind::String), ("thoughtSignature", Kind::String),
+    ("data", Kind::String), ("mimeType", Kind::String),
+];
+
+/// What one field holds: nothing, something that a reader would drop, or a value that it takes.
+fn found(object: Value<'_>, key: &str, takes: impl Fn(Value<'_>) -> bool) -> Option<bool> {
+    let value = object.get(key)?;
+    if object.members().filter(|(name, _)| name == key).count() > 1 { return Some(false); }
+    if value.kind() == Kind::Null { None } else { Some(takes(value)) }
+}
+
+fn intact(object: Value<'_>, part: Part) -> bool {
+    FIELDS.iter().all(|(key, kind)| session_policy::field(part, key, found(object, key, |value| value.kind() == *kind)))
+}
+
+/// A name that decides how the rest is read. Empty if the object does not say it exactly once.
+fn word(object: Value<'_>, key: &str) -> String {
+    let once = found(object, key, |value| value.kind() == Kind::String) == Some(true);
+    object.get(key).filter(|_| once).and_then(Value::text).unwrap_or_default()
 }
 
 /// The answer that ends the selected branch. A screen can skip a record and go on. This check
 /// needs every record, and a last turn that the model ended itself.
 pub(super) fn finished(path: &Path, data: &[u8]) -> io::Result<String> {
-    let (mut lost, mut replay, mut last) = (0, History::default(), None);
+    let (mut lost, mut replay, mut last, mut ids) = (0, History::default(), None, BTreeSet::new());
     for (start, end) in ancestry(path, 0, data, &mut BTreeSet::new(), &mut lost) {
         let row = SessionRow::parse_bytes(&data[start..end]).map_err(|_| broken())?;
-        let text = |value: Value<'_>, key: &str| value.get(key).and_then(Value::text);
-        let content = row.body().is_some_and(intact);
-        let content = row.message().map_or(content, |message| {
-            // The reader of a resume, which reports what it cannot read and goes on.
-            let replayed = replay.message(&row, message).is_ok();
-            let reason = !matches!(message.stop_reason(), None | Some(StopReason::Other(_)));
-            session_policy::message(&text(message.value(), "role").unwrap_or_default(), replayed, content, reason)
-        });
-        let (summary, kept) = (text(row.value(), "summary").is_some(), text(row.value(), "firstKeptEntryId").is_some());
-        if !session_policy::readable(&row.kind().unwrap_or_default(), content, summary, kept) {
+        ids.insert(row.id().unwrap_or_default());
+        let message = row.message().filter(|_| found(row.value(), "message", |_| true) == Some(true));
+        let (body, reason) = (message.map_or(row.value(), Message::value), message.and_then(Message::stop_reason));
+        let part = session_policy::part(&word(row.value(), "type"), &message.map(|m| word(m.value(), "role")).unwrap_or_default());
+        // The reader of a resume, which reports what it cannot read and goes on.
+        let replayed = message.is_none_or(|message| replay.message(&row, message).is_ok());
+        let takes = |key: &str, takes: &dyn Fn(Value<'_>) -> bool| session_policy::field(part, key, found(body, key, takes));
+        let fields = intact(body, part)
+            && takes("content", &|content| match content.kind() {
+                Kind::String => session_policy::plain(part),
+                Kind::Array => content.items().all(|block| {
+                    let part = session_policy::block(part, reason == Some(StopReason::Stop), &word(block, "type"));
+                    session_policy::readable(part, true, intact(block, part))
+                }),
+                _ => false,
+            })
+            && takes("stopReason", &|_| !matches!(reason, None | Some(StopReason::Other(_))))
+            // Without its status the model would take a failed command for a success.
+            && takes("exitCode", &|code| code.raw().parse::<i32>().is_ok())
+            // A summary may name itself. Then it keeps no record.
+            && takes("firstKeptEntryId", &|first| first.text().is_some_and(|id| ids.contains(&id)));
+        if !session_policy::readable(part, replayed, fields) {
             damaged(path, start as u64);
             lost += 1;
         }
