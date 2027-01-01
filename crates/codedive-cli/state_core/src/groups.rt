@@ -1,0 +1,361 @@
+//! Child group requests and replies. The caller owns the pool, observes
+//! workers, reads receipts and supplies a fresh cursor at each page break.
+use crate::config_core::single;
+use codedive_json::{Kind, Value, quote};
+use std::collections::BTreeSet;
+use std::io;
+use std::time::Duration;
+
+fn bad() -> io::Error { io::Error::other("invalid child session or task") }
+
+fn fields(value: Value<'_>, allowed: &[&str]) -> io::Result<()> {
+    if value.kind() != Kind::Object || value.members().any(|(k, _)| !allowed.contains(&k.as_str())) {
+        return Err(bad());
+    }
+    for key in allowed { single(value, key)?.ok_or_else(bad)?; }
+    Ok(())
+}
+
+/// Check the entire batch before admission. Keep prompt validation shared
+/// with the single-child command. A group must name every child explicitly.
+pub fn batch(payload: Value<'_>, parse: impl Fn(Value<'_>) -> io::Result<(String, String)>)
+    -> io::Result<Vec<(String, String)>>
+{
+    fields(payload, &["type", "specs", "max_concurrency"])?;
+    // A client-side limit cannot increase the shared pool's eight live slots.
+    payload.get("max_concurrency").and_then(Value::unsigned).filter(|&n| n > 0).ok_or_else(bad)?;
+    let specs = payload.get("specs").filter(|v| v.kind() == Kind::Array).ok_or_else(bad)?;
+    specs.items().map(|spec| {
+        fields(spec, &["name", "prompt"])?;
+        parse(spec)
+    }).collect()
+}
+
+pub fn reserve(names: &mut BTreeSet<String>, name: &str) -> io::Result<()> {
+    if names.insert(name.to_string()) { return Ok(()); }
+    if name.chars().count() > 64 || name.chars().any(char::is_control) { return Err(bad()); }
+    Err(io::Error::other(format!("A child named {} already exists. Choose another name.", quote(name))))
+}
+
+pub fn task(prompt: &str, token: &str, anchor: &str, route: &str, boot: &str, cwd: &str) -> String {
+    format!(r#"{{"prompt":{},"token":{},"anchor":{},"route":{},"boot":{},"cwd":{}}}"#,
+        quote(prompt), quote(token), quote(anchor), quote(route), quote(boot), quote(cwd))
+}
+
+pub fn handle(token: &str, name: &str, dir: &str, model: &str) -> String {
+    format!(r#"{{"rlm_child_id":{},"name":{},"session_dir":{},"model":{}}}"#,
+        quote(token), quote(name), quote(dir), quote(model))
+}
+
+pub struct Request {
+    pub targets: Vec<String>,
+    pub timeout: Duration,
+    pub any: bool,
+}
+
+impl Request {
+    pub fn parse(args: Value<'_>, list: bool) -> io::Result<Self> {
+        if list {
+            fields(args, &["type"])?;
+            return Ok(Self { targets: Vec::new(), timeout: Duration::ZERO, any: false });
+        }
+        fields(args, &["type", "targets", "wait_any", "timeout_ms"])?;
+        let values = args.get("targets").filter(|v| v.kind() == Kind::Array).ok_or_else(bad)?;
+        let mut targets = Vec::new();
+        for selector in values.items() {
+            let value = selector.text().ok_or_else(bad)?;
+            if value.trim().is_empty() { return Err(bad()); }
+            targets.push(value.trim().to_string());
+        }
+        let timeout = args.get("timeout_ms").and_then(Value::unsigned).ok_or_else(bad)?;
+        let any = args.get("wait_any").and_then(Value::boolean).ok_or_else(bad)?;
+        Ok(Self { targets, timeout: Duration::from_millis(timeout), any })
+    }
+}
+
+/// A selector can name a token, a child or a session. Repeated selectors
+/// preserve their positions. Two different children may not claim one alias.
+pub struct Child<'a> {
+    pub id: usize,
+    pub name: &'a str,
+    pub token: String,
+    pub session: Option<String>,
+}
+
+pub fn select<'a>(targets: &[String], children: impl Iterator<Item = io::Result<Child<'a>>>) -> io::Result<Vec<usize>> {
+    let mut matches = vec![None; targets.len()];
+    for child in children {
+        let child = child?;
+        for (index, selector) in targets.iter().enumerate() {
+            if selector == &child.token || selector == child.name || child.session.as_ref() == Some(selector) {
+                if matches[index].replace(child.id).is_some() {
+                    return Err(io::Error::other("ambiguous child selector"));
+                }
+            }
+        }
+    }
+    matches.into_iter().map(|id| id.ok_or_else(|| io::Error::other("unknown child selector"))).collect()
+}
+
+#[total]
+pub fn ready(settled: usize, count: usize, any: bool, expired: bool) -> bool
+    ensures complete { (result ≡ true) ↔ specs.CollectReady settled count any expired }
+{
+    (settled == count) | (any & (settled > 0)) | expired
+}
+
+#[total]
+fn can_split(list: bool, sealed: usize) -> bool
+    ensures bounded { (result ≡ true) ↔ specs.MorePages list sealed }
+{
+    !list & (sealed < MAX_PAGES - 1)
+}
+
+// Keep the result of one observation, including the selector order and
+// aliases. Subsequent reads never reacquire the pool or release permits.
+pub const PAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PAGES: usize = 16;
+
+pub struct Snapshot {
+    pages: std::collections::VecDeque<(String, String)>,
+}
+
+impl Snapshot {
+    pub fn handles(handles: &[String]) -> Self {
+        let text = format!(r#"{{"handles":[{}]}}"#, handles.join(","));
+        Self { pages: [(String::new(), text)].into() }
+    }
+
+    pub fn rows(list: bool, rows: impl Iterator<Item = io::Result<String>>, limit: usize,
+                mut next_cursor: impl FnMut() -> io::Result<String>) -> io::Result<Self> {
+        let mut out = Self { pages: std::collections::VecDeque::new() };
+        let mut body = String::new();
+        let mut cursor = String::new();
+        for row in rows {
+            let row = row?;
+            if row.len() > limit { return Err(io::Error::other("child result exceeds one page")); }
+            if !body.is_empty() && body.len() + 1 + row.len() > limit {
+                if !can_split(list, out.pages.len()) {
+                    return Err(io::Error::other("collect fewer children in one request"));
+                }
+                let next = next_cursor()?;
+                // Never send a partial results array to older extensions.
+                let page = format!(r#"{{"page":[{body}],"cursor":{}}}"#, quote(&next));
+                out.pages.push_back((cursor, page));
+                cursor = next;
+                body.clear();
+            }
+            if !body.is_empty() { body.push(','); }
+            body.push_str(&row);
+        }
+        let field = if list { "subagents" } else { "results" };
+        out.pages.push_back((cursor, format!(r#"{{"{field}":[{body}]}}"#)));
+        Ok(out)
+    }
+
+    pub fn next(mut self, cursor: &str) -> io::Result<(String, Option<Self>)> {
+        let (expected, text) = self.pages.pop_front().ok_or_else(bad)?;
+        if cursor != expected { return Err(bad()); }
+        let more = (!self.pages.is_empty()).then_some(self);
+        Ok((text, more))
+    }
+
+    pub fn contains(&self, secret: &str) -> bool {
+        if secret.is_empty() { return false; }
+        let escaped = quote(secret);
+        self.pages.iter().any(|(_, text)| text.contains(secret) || text.contains(&escaped[1..escaped.len()-1]))
+    }
+}
+
+fn preview(s: &str) -> String {
+    let mut it = s.chars();
+    let mut part: String = it.by_ref().take(320).collect();
+    if it.next().is_some() { part.push('…'); }
+    part
+}
+
+pub enum Outcome<'a> {
+    Queued,
+    Running,
+    Done(&'a str),
+    Crashed(&'a str),
+    Cancelled(&'a str),
+}
+
+pub struct Report<'a> {
+    pub token: &'a str,
+    pub name: &'a str,
+    pub directory: &'a str,
+    pub session: Option<&'a str>,
+    pub active: bool,
+    pub outcome: Outcome<'a>,
+    pub started_ms: u64,
+    pub ended_ms: u64,
+    pub usage: Option<Value<'a>>,
+}
+
+impl Report<'_> {
+    pub fn encode(&self, list: bool, now_ms: u64) -> String {
+        let status = match self.outcome {
+            Outcome::Done(_) => if list { "completed" } else { "done" },
+            Outcome::Crashed(_) => "error",
+            Outcome::Cancelled(_) => "cancelled",
+            Outcome::Queued if !list => "queued",
+            _ => "running",
+        };
+        let end = if self.ended_ms == 0 { now_ms } else { self.ended_ms };
+        let duration = if self.started_ms == 0 { 0 } else { end.saturating_sub(self.started_ms) };
+        let short = match self.outcome {
+            Outcome::Done(value) => quote(&preview(value)),
+            _ => String::from("null"),
+        };
+        let count = |key: &str| self.usage.and_then(|value| value.get(key))
+            .and_then(Value::unsigned).map_or_else(|| String::from("null"), |n| n.to_string());
+        let identity = format!(
+            "\"rlm_child_id\":{},\"session_name\":{},\"session_dir\":{},\"status\":{},\"duration_ms\":{duration},\"answer_preview\":{short}",
+            quote(self.token), quote(self.name), quote(self.directory), quote(status));
+        let uses = count("tool_uses");
+        if list {
+            let session = self.session.map_or_else(|| "null".into(), quote);
+            let active = if self.active { session.as_str() } else { "null" };
+            return format!(
+                "{{{identity},\"active_session_id\":{active},\"session_id\":{session},\"tool_use_count\":{uses}}}");
+        }
+        let (settled, answer, error) = match self.outcome {
+            Outcome::Done(value) => (true, quote(value), String::from("null")),
+            Outcome::Crashed(value) | Outcome::Cancelled(value) => (true, String::from("null"), quote(value)),
+            _ => (false, String::from("null"), String::from("null")),
+        };
+        format!(
+            "{{{identity},\"settled\":{settled},\"answer_text\":{answer},\"error\":{error},\"tool_uses\":{uses},\"input_tokens\":{},\"output_tokens\":{},\"cost_usd\":null}}",
+            count("input"), count("output"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codedive_json::Document;
+
+    #[test]
+    fn admission_requires_exact_fields_and_a_positive_limit() {
+        let parse = |spec: Value<'_>| Ok((spec.get("name").unwrap().text().unwrap(),
+                                          spec.get("prompt").unwrap().text().unwrap()));
+        let good = r#"{"type":"rlm.spawn_many","max_concurrency":2,"specs":[{"name":"a","prompt":"hi"}]}"#;
+        assert_eq!(batch(Document::parse(good).unwrap().root(), parse).unwrap(),
+                   vec![("a".to_string(), "hi".to_string())]);
+        for changed in [
+            good.replace(":2", ":0"),
+            good.replace(":2", ":2,\"max_concurrency\":1"),
+            good.replace("\"name\":\"a\",", ""),
+            good.replace("\"name\":", "\"extra\":0,\"name\":"),
+            good.replace("\"name\":", "\"name\":\"b\",\"name\":"),
+        ] {
+            assert!(batch(Document::parse(&changed).unwrap().root(), parse).is_err());
+        }
+        let mut names = BTreeSet::new();
+        reserve(&mut names, "a").unwrap();
+        assert_eq!(reserve(&mut names, "a").unwrap_err().to_string(),
+                   "A child named \"a\" already exists. Choose another name.");
+    }
+
+    #[test]
+    fn task_and_handle_keep_exact_escaping_and_field_order() {
+        let task = task("say \"hi\"\n", "t", "a", "r", "b", "/雪");
+        assert_eq!(task, r#"{"prompt":"say \"hi\"\n","token":"t","anchor":"a","route":"r","boot":"b","cwd":"/雪"}"#);
+        let handle = handle("t", "a\"b", "/雪", "m\\n");
+        let (reply, more) = Snapshot::handles(&[handle]).next("").unwrap();
+        assert_eq!(reply, r#"{"handles":[{"rlm_child_id":"t","name":"a\"b","session_dir":"/雪","model":"m\\n"}]}"#);
+        assert!(more.is_none());
+        assert_eq!(Snapshot::handles(&[]).next("").unwrap().0, r#"{"handles":[]}"#);
+    }
+
+    #[test]
+    fn requests_preserve_order_and_resolve_aliases_once_per_child() {
+        let doc = Document::parse(r#"{"type":"rlm.collect","targets":[" b ","t","a","a"],"timeout_ms":9,"wait_any":true}"#).unwrap();
+        let request = Request::parse(doc.root(), false).unwrap();
+        assert_eq!(request.timeout, Duration::from_millis(9));
+        assert!(request.any);
+        let child = |id, name, token: &str, session| Ok(Child { id, name, token: token.to_string(), session });
+        let a = || child(1, "a", "a", Some("t".into()));
+        let b = || child(2, "b", "two", None);
+        assert_eq!(select(&request.targets, [a(), b()].into_iter()).unwrap(), [2, 1, 1, 1]);
+        assert_eq!(select(&request.targets, [a()].into_iter()).unwrap_err().to_string(), "unknown child selector");
+        assert_eq!(select(&request.targets, [a(), child(2, "b", "t", None)].into_iter())
+            .unwrap_err().to_string(), "ambiguous child selector");
+        assert!(Request::parse(doc.root(), true).is_err());
+        let blank = Document::parse(r#"{"type":"rlm.collect","targets":[" "],"timeout_ms":0,"wait_any":false}"#).unwrap();
+        assert!(Request::parse(blank.root(), false).is_err());
+        let list = Document::parse(r#"{"type":"rlm.list_subagents"}"#).unwrap();
+        let request = Request::parse(list.root(), true).unwrap();
+        assert!(request.targets.is_empty() && request.timeout.is_zero() && !request.any);
+    }
+
+    #[test]
+    fn a_partial_result_requires_any_or_expiry() {
+        assert!(ready(0, 0, false, false));
+        assert!(!ready(0, 2, true, false));
+        assert!(!ready(1, 2, false, false));
+        assert!(ready(1, 2, true, false));
+        assert!(ready(2, 2, false, false));
+        assert!(ready(0, 2, false, true));
+    }
+
+    #[test]
+    fn only_collections_can_split_and_the_last_slot_is_reserved() {
+        assert!(!can_split(true, 0));
+        assert!(can_split(false, 14));
+        assert!(!can_split(false, 15));
+        let mut calls = 0;
+        let rows = ["1", "2", "3"].into_iter().map(|s| Ok(s.to_string()));
+        let pages = Snapshot::rows(false, rows, 3, || { calls += 1; Ok("key".into()) }).unwrap();
+        assert_eq!(calls, 1);
+        let (first, rest) = pages.next("").unwrap();
+        assert_eq!(first, r#"{"page":[1,2],"cursor":"key"}"#);
+        let (last, rest) = rest.unwrap().next("key").unwrap();
+        assert_eq!(last, r#"{"results":[3]}"#);
+        assert!(rest.is_none());
+        let rows = ["1", "2"].into_iter().map(|s| Ok(s.to_string()));
+        assert!(Snapshot::rows(false, rows, 1, || Err(io::Error::other("no cursor"))).is_err());
+        let pages = Snapshot::handles(&[quote("secret\"line\n")]);
+        assert!(pages.contains("secret\"line\n"));
+        assert!(!pages.contains(""));
+    }
+
+    #[test]
+    fn list_and_collect_preserve_distinct_wire_shapes() {
+        let usage = Document::parse(r#"{"tool_uses":0,"input":42,"output":null}"#).unwrap();
+        let mut row = Report {
+            token: "id", name: "a", directory: "/d", session: Some("s"), active: false,
+            outcome: Outcome::Done("hi"), started_ms: 8, ended_ms: 15, usage: Some(usage.root()),
+        };
+        assert_eq!(row.encode(true, 90),
+            r#"{"rlm_child_id":"id","session_name":"a","session_dir":"/d","status":"completed","duration_ms":7,"answer_preview":"hi","active_session_id":null,"session_id":"s","tool_use_count":0}"#);
+        assert_eq!(row.encode(false, 90),
+            r#"{"rlm_child_id":"id","session_name":"a","session_dir":"/d","status":"done","duration_ms":7,"answer_preview":"hi","settled":true,"answer_text":"hi","error":null,"tool_uses":0,"input_tokens":42,"output_tokens":null,"cost_usd":null}"#);
+        row.ended_ms = 0;
+        row.active = true;
+        row.usage = None;
+        for (outcome, list, collect, settled) in [
+            (Outcome::Queued, "running", "queued", false),
+            (Outcome::Running, "running", "running", false),
+            (Outcome::Cancelled("bye"), "cancelled", "cancelled", true),
+            (Outcome::Crashed("bye"), "error", "error", true),
+        ] {
+            row.outcome = outcome;
+            let listing = Document::parse(&row.encode(true, 5)).unwrap();
+            assert_eq!(listing.root().get("status").unwrap().text().unwrap(), list);
+            assert_eq!(listing.root().get("duration_ms").unwrap().unsigned(), Some(0));
+            assert_eq!(listing.root().get("active_session_id").unwrap().text().unwrap(), "s");
+            let result = Document::parse(&row.encode(false, 28)).unwrap();
+            assert_eq!(result.root().get("status").unwrap().text().unwrap(), collect);
+            assert_eq!(result.root().get("duration_ms").unwrap().unsigned(), Some(20));
+            assert_eq!(result.root().get("settled").unwrap().boolean(), Some(settled));
+            assert_eq!(result.root().get("error").unwrap().text().as_deref(), settled.then_some("bye"));
+            assert_eq!(result.root().get("tool_uses").unwrap().kind(), Kind::Null);
+        }
+        let exact = "雪".repeat(320);
+        assert_eq!(preview(&exact), exact);
+        assert_eq!(preview(&(exact.clone() + "🙂")), exact + "…");
+    }
+}
