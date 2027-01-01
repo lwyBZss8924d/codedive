@@ -1,0 +1,681 @@
+//! Decisions on supplied values only. The caller owns the clock, storage and transport.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Step { Continue, Wrap, Retry, Success, Failure }
+
+/// Called after billing an answer. Zero denotes an absent limit, never an explicit zero.
+#[total]
+pub fn goal_step(complete: bool, wrapped: bool, used: u64, budget: u64) -> Step
+    ensures exact { result ≡ specs.goal complete wrapped used budget }
+    ensures terminal { wrapped ≡ true → result ≡ types.Success }
+{
+    if complete | wrapped { Step::Success }
+    else if (budget != 0) & (used >= budget) { Step::Wrap }
+    else { Step::Continue }
+}
+
+/// The initial answer counts as turn one. A passing gate wins even on the last turn.
+#[total]
+pub fn gate_step(passed: bool, turns: u64, retries: u64, max_turns: u64) -> Step
+    ensures exact { result ≡ specs.gate passed turns retries max_turns }
+    ensures bound { result ≡ types.Retry → (0 < turns) × (turns ≤ retries) × (turns < max_turns) }
+{
+    if passed { Step::Success }
+    else if (turns > 0) & (turns <= retries) & (turns < max_turns) { Step::Retry }
+    else { Step::Failure }
+}
+
+/// None means send the next prompt. A terminal result carries an exit code and diagnostic.
+#[total]
+pub fn render_step(step: Step, objective: &str) -> (Option<u8>, String)
+    ensures output { result ≡ specs.render step objective.now }
+{
+    let mut text = String::new();
+    match step {
+        Step::Continue => {
+            text.push_str("[goal: continuation]\n");
+            text.push_str(objective);
+        }
+        Step::Wrap => text.push_str("[goal: budget-limit] budget_limited\nSummarize progress."),
+        Step::Retry => text.push_str("gate-failed\nAddress the failing gate."),
+        Step::Failure => {
+            text.push_str("gate failed");
+            return (Some(1), text);
+        }
+        Step::Success => return (Some(0), text),
+    }
+    (None, text)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State { Pending, Cancelled, Dispatched }
+
+/// Persist the returned state with the dispatch claim. Cancellation wins a tie.
+#[total]
+pub fn job_step(state: State, cancel: bool, now_ms: u64, due_ms: u64) -> (State, bool)
+    ensures next { result ≡ specs.transition state cancel now_ms due_ms }
+    ensures once { result.1 ≡ true → specs.transition result.0 false now_ms due_ms ≡ (types.Dispatched, false) }
+{
+    match state {
+        State::Pending => {
+            if cancel { (State::Cancelled, false) }
+            else if now_ms >= due_ms { (State::Dispatched, true) }
+            else { (State::Pending, false) }
+        }
+        State::Cancelled => (State::Cancelled, false),
+        State::Dispatched => (State::Dispatched, false),
+    }
+}
+
+#[total]
+fn decimal(text: &str) -> Option<u64>
+    ensures digits { result ≡ specs.number text.now }
+{
+    if text.is_empty() { return None; }
+    let mut value = 0_u64;
+    for &b in text.as_bytes() {
+        if (b < 48) | (b > 57) { return None; }
+        let next = value as u128 * 10 + (b - 48) as u128;
+        if next > u64::MAX as u128 { return None; }
+        value = next as u64;
+    }
+    Some(value)
+}
+
+/// A malformed pair is outside every accepted field range, including the two year halves.
+#[total]
+fn pair(a: u8, b: u8) -> u64
+    ensures value { result ≡ specs.pair a b }
+    ensures range { result ≤ 100 }
+{
+    if (a < 48) | (a > 57) | (b < 48) | (b > 57) { 100 }
+    else { ((a - 48) * 10 + (b - 48)) as u64 }
+}
+
+#[total]
+fn leap(year: u64) -> bool
+    ensures gregorian { result ≡ specs.leap year }
+{
+    (year % 4 == 0) & ((year % 100 != 0) | (year % 400 == 0))
+}
+
+#[total]
+fn month_days(year: u64, month: u64) -> u64
+    ensures days { result ≡ specs.month_days year month }
+    ensures max { result ≤ 31 }
+{
+    if month == 2 { if leap(year) { 29 } else { 28 } }
+    else if (month == 4) | (month == 6) | (month == 9) | (month == 11) { 30 }
+    else { 31 }
+}
+
+#[total]
+fn epoch(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<u64>
+    ensures exact { result ≡ specs.epoch year month day hour minute second }
+{
+    if (year < 1970) | (year > 9999) | (month < 1) | (month > 12) | (day < 1)
+        | (day > month_days(year, month)) | (hour > 23) | (minute > 59) | (second > 59) {
+        return None;
+    }
+    let y = year - 1;
+    let prior = y * 365 + y / 4 - y / 100 + y / 400;
+    // The linear month offset counts two extra February days in a common year.
+    let correction = if month <= 2 { 0 } else if leap(year) { 1 } else { 2 };
+    let days = prior + (367 * month - 362) / 12 + day - 1 - correction - 719162;
+    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000)
+}
+
+/// Exactly "at YYYY-MM-DDTHH:MM:SSZ", with a nonnegative Unix time.
+#[total]
+pub fn at_ms(text: &str) -> Option<u64>
+    ensures utc { result ≡ specs.at_ms text.now }
+{
+    let b = text.as_bytes();
+    if b.len() != 23 { return None; }
+    if (b[0] != b'a') | (b[1] != b't') | (b[2] != b' ') | (b[7] != b'-') | (b[10] != b'-')
+        | (b[13] != b'T') | (b[16] != b':') | (b[19] != b':') | (b[22] != b'Z') { return None; }
+    let low = pair(b[5], b[6]);
+    if low == 100 { return None; }
+    epoch(pair(b[3], b[4]) * 100 + low, pair(b[8], b[9]), pair(b[11], b[12]),
+        pair(b[14], b[15]), pair(b[17], b[18]), pair(b[20], b[21]))
+}
+
+#[derive(Clone, Copy)]
+pub struct Options<'a> {
+    pub preview: bool,
+    pub model: &'a str,
+    pub cwd: &'a str,
+    pub no_context_files: bool,
+    pub goal: &'a str,
+    pub budget: u64,
+    pub autonomous: bool,
+    pub gate: &'a str,
+    pub retries: u64,
+    pub max_turns: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Field { Flag, Model, Cwd, Goal, Budget, Gate, Retries, Turns }
+
+#[total]
+fn mode_valid(preview: bool, json: bool, model: bool, goal: bool, budget: bool,
+    auto: bool, gate: bool, retries: bool, turns: bool) -> bool
+    ensures modes { result ≡ specs.modes preview json model goal budget auto gate retries turns }
+{
+    (preview == json) & (!preview | model) & (!preview | !(goal | auto))
+        & (!goal | !auto) & (!budget | goal) & (!gate | auto) & (!retries | gate) & (!turns | auto)
+}
+
+/// Pass "prompt" and its options, or just the automation flags extracted from print argv.
+#[total]
+pub fn parse_options<'a>(args: &[&'a str]) -> Option<Options<'a>>
+    ensures modes { (o : _) → result ≡ Some o → specs.valid o ≡ true }
+    ensures optout { (o : _) → result ≡ Some o → o.no_context_files ≡ specs.optout args.now }
+    ensures limit { (o : _) → result ≡ Some o → 0 < o.max_turns }
+{
+    let mut o = Options { preview: false, model: "", cwd: "", no_context_files: false,
+        goal: "", budget: 0, autonomous: false, gate: "", retries: 0, max_turns: 0 };
+    let mut expect = Field::Flag;
+    let mut first = true;
+    let mut json = false;
+    let mut retries = false;
+    for &word in args {
+        if word == "--no-context-files" {
+            if !matches!(expect, Field::Flag) || o.no_context_files { return None; }
+            o.no_context_files = true;
+        } else if matches!(expect, Field::Flag) {
+            if first & (word == "prompt") { o.preview = true; }
+            else if (word == "--json") & !json { json = true; }
+            else if (word == "--autonomous") & !o.autonomous { o.autonomous = true; }
+            else if (word == "--model") & o.model.is_empty() { expect = Field::Model; }
+            else if (word == "--cwd") & o.cwd.is_empty() { expect = Field::Cwd; }
+            else if (word == "--goal") & o.goal.is_empty() { expect = Field::Goal; }
+            else if (word == "--goal-token-budget") & (o.budget == 0) { expect = Field::Budget; }
+            else if (word == "--autonomous-gate") & o.gate.is_empty() { expect = Field::Gate; }
+            else if (word == "--autonomous-gate-retries") & !retries { expect = Field::Retries; }
+            else if (word == "--autonomous-max-turns") & (o.max_turns == 0) { expect = Field::Turns; }
+            else { return None; }
+        } else {
+            if word.trim().is_empty() || word.starts_with("--") || word.contains('\0') { return None; }
+            match expect {
+                Field::Flag => return None,
+                Field::Goal => {
+                    o.goal = word.trim();
+                    if o.goal.chars().count() > 4000 { return None; }
+                }
+                Field::Gate => o.gate = word,
+                Field::Model => o.model = word,
+                Field::Cwd => o.cwd = word,
+                Field::Retries => { o.retries = decimal(word)?; retries = true; }
+                Field::Budget => {
+                    if word.starts_with('0') { return None; }
+                    o.budget = decimal(word)?;
+                }
+                Field::Turns => { o.max_turns = decimal(word)?; if o.max_turns == 0 { return None; } }
+            }
+            expect = Field::Flag;
+        }
+        first = false;
+    }
+    if !matches!(expect, Field::Flag) { return None; }
+    if !mode_valid(o.preview, json, !o.model.is_empty(), !o.goal.is_empty(), o.budget != 0,
+        o.autonomous, !o.gate.is_empty(), retries, o.max_turns != 0) { return None; }
+    if o.max_turns == 0 { o.max_turns = 12; }
+    Some(o)
+}
+
+#[derive(Clone, Copy)]
+pub enum Schedule<'a> {
+    Add { session: &'a str, at: &'a str, due_ms: u64, prompt: &'a str },
+    List(&'a str),
+    Cancel(&'a str),
+}
+
+#[total]
+pub fn parse_schedule<'a>(args: &[&'a str]) -> Option<Schedule<'a>>
+    ensures command { (cmd : _) → result ≡ Some cmd → specs.command args.now cmd }
+{
+    if args.len() < 3 { return None; }
+    if args[0] != "schedule" { return None; }
+    let id = args[2];
+    if id.trim().is_empty() || id.starts_with("--") { return None; }
+    if (args.len() == 3) & (args[1] == "cancel") { return Some(Schedule::Cancel(id)); }
+    if (args.len() == 4) & (args[1] == "list") {
+        if args[3] == "--json" { return Some(Schedule::List(id)); }
+        return None;
+    }
+    if (args.len() != 6) | (args[1] != "add") { return None; }
+    if args[4] != "--" || args[5].trim().is_empty() { return None; }
+    let at = args[3];
+    Some(Schedule::Add { session: id, at, due_ms: at_ms(at)?, prompt: args[5] })
+}
+
+#[total]
+fn hex_digit(n: u8) -> u8
+    requires nibble { n < 16 }
+    ensures hex { result ≡ specs.hex n }
+{
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+#[total]
+fn escape(out: &mut Vec<u8>, b: u8)
+    ensures encoded { out.new ≡ out.old ++ specs.escape b }
+{
+    if b < 32 {
+        out.extend_from_slice(b"\\u00");
+        out.push(hex_digit(b / 16));
+        out.push(hex_digit(b % 16));
+    } else {
+        if (b == 34) | (b == 92) { out.push(92); }
+        out.push(b);
+    }
+}
+
+#[total]
+fn quote(out: &mut Vec<u8>, text: &str)
+    ensures json { out.new ≡ out.old ++ specs.quoted text.now }
+{
+    out.push(34);
+    for &b in text.as_bytes() { escape(out, b); }
+    out.push(34);
+}
+
+#[total]
+fn field(out: &mut Vec<u8>, prefix: &[u8], value: &str)
+    ensures json { out.new ≡ out.old ++ prefix.now ++ specs.quoted value.now }
+{
+    out.extend_from_slice(prefix);
+    quote(out, value);
+}
+
+#[derive(Clone, Copy)]
+pub struct Job<'a> {
+    pub id: &'a str,
+    pub session: &'a str,
+    pub at: &'a str,
+    pub prompt: &'a str,
+    pub state: State,
+}
+
+#[total]
+fn job_json(out: &mut Vec<u8>, job: Job<'_>)
+    ensures fields { out.new ≡ out.old ++ specs.row job }
+{
+    field(out, b"{\"id\":", job.id);
+    field(out, b",\"sessionId\":", job.session);
+    field(out, b",\"at\":", job.at);
+    field(out, b",\"prompt\":", job.prompt);
+    out.push(b'}');
+}
+
+/// Pending jobs for one session, in input order. Write the bytes directly to stdout.
+#[total]
+pub fn list_json(session: &str, jobs: &[Job<'_>]) -> Vec<u8>
+    ensures array { result ≡ [ 91 ] ++ specs.rows false session.now jobs.now ++ [ 93 ] }
+{
+    let mut out = Vec::new();
+    out.push(91);
+    let mut comma = false;
+    for &job in jobs {
+        if matches!(job.state, State::Pending) & (job.session == session) {
+            if comma { out.push(44); }
+            job_json(&mut out, job);
+            comma = true;
+        }
+    }
+    out.push(93);
+    out
+}
+
+#[derive(Clone, Copy)]
+pub struct Layer<'a> { pub source: &'a str, pub body: &'a str }
+
+/// Discovery supplies entries in precedence order and marks malformed files invalid.
+#[derive(Clone, Copy)]
+pub struct Skill<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub body: &'a str,
+    pub valid: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Segment<'a> { pub name: &'static str, pub source: &'a str }
+
+#[total]
+fn context<'a>(system: &mut String, segments: &mut Vec<Segment<'a>>, layers: &[Layer<'a>])
+    ensures text { system.new ≡ system.old ++ specs.files true layers.now }
+    ensures sources { segments.new ≡ segments.old ++ specs.sources layers.now }
+    ensures count { length segments.new ≡ length segments.old + length layers.now }
+{
+    let mut first = true;
+    for &layer in layers {
+        if first {
+            system.push_str("\n\n# Project Context\n\nProject-specific instructions and guidelines:\n\n");
+        } else { system.push_str("\n"); }
+        system.push_str("## ");
+        system.push_str(layer.source);
+        system.push_str("\n\n");
+        system.push_str(layer.body);
+        segments.push(Segment { name: "context-file", source: layer.source });
+        first = false;
+    }
+}
+
+#[total]
+fn catalog<'a>(system: &mut String, segments: &mut Vec<Segment<'a>>, skills: &[Skill<'a>])
+    ensures text { system.new ≡ system.old ++ specs.catalog skills.now }
+    ensures names { segments.new ≡ segments.old ++ specs.names skills.now }
+    ensures count { length segments.new ≡ length segments.old + specs.count skills.now }
+{
+    for &skill in skills {
+        if skill.valid {
+            system.push_str("\n\n/skill:");
+            system.push_str(skill.name);
+            system.push_str(" - ");
+            system.push_str(skill.description);
+            segments.push(Segment { name: "skill", source: skill.name });
+        }
+    }
+}
+
+/// Both preview and live calls consume this same text. No path or session lookup occurs here.
+#[total]
+pub fn assemble<'a>(base: &str, layers: &[Layer<'a>], skills: &[Skill<'a>], no_context_files: bool)
+    -> (String, Vec<Segment<'a>>)
+    ensures prompt { result.0 ≡ specs.system base.now layers.now skills.now no_context_files }
+    ensures metadata { result.1 ≡ [ specs.core ] ++ cond no_context_files [] (specs.sources layers.now) ++ specs.names skills.now }
+    ensures segments { length result.1 ≡ 1 + cond no_context_files 0 (length layers.now) + specs.count skills.now }
+    ensures nonempty { 0 < length result.0 }
+    ensures hidden { no_context_files ≡ true → result.0 ≡ specs.base base.now ++ specs.catalog skills.now }
+{
+    let mut system = if base.is_empty() { String::from("You are Codedive.") } else { String::from(base) };
+    let mut segments = Vec::new();
+    segments.push(Segment { name: "core", source: "system" });
+    if !no_context_files { context(&mut system, &mut segments, layers); }
+    catalog(&mut system, &mut segments, skills);
+    (system, segments)
+}
+
+#[total]
+pub fn preview_json(system: &str, segments: &[Segment<'_>]) -> Vec<u8>
+    ensures preview { result ≡ specs.preview system.now segments.now }
+{
+    let mut out = Vec::new();
+    field(&mut out, b"{\"prompt\":", system);
+    out.extend_from_slice(b",\"segments\":[");
+    let mut comma = false;
+    for &part in segments {
+        if comma { out.push(44); }
+        field(&mut out, b"{\"name\":", part.name);
+        field(&mut out, b",\"source\":", part.source);
+        out.push(125);
+        comma = true;
+    }
+    out.extend_from_slice(b"]}");
+    out
+}
+
+/// Pass the first word and the remaining user text. Unknown commands stay with the caller.
+#[total]
+pub fn expand_skill(word: &str, extra: &str, skills: &[Skill<'_>]) -> Option<String>
+    ensures first { result ≡ specs.expand word.now extra.now skills.now }
+{
+    for &skill in skills {
+        let mut trigger = String::from("/skill:");
+        trigger.push_str(skill.name);
+        if skill.valid & (word == trigger.as_str()) {
+            let mut text = String::from(skill.body);
+            if !extra.is_empty() {
+                text.push_str("\n\n");
+                text.push_str(extra);
+            }
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// Port zero selects Serper. The only plaintext destination is an explicit loopback fixture.
+#[total]
+pub fn search_url(port: u16) -> String
+    ensures endpoint { result ≡ specs.endpoint port }
+{
+    if port == 0 { return String::from("https://google.serper.dev/search"); }
+    let mut url = String::from("http://127.0.0.1:");
+    url.push_str(port.to_string().as_str());
+    url.push_str("/search");
+    url
+}
+
+#[total]
+pub fn query_allowed(bytes: usize, blank: bool) -> bool
+    ensures admitted { (result ≡ true) ↔ ((0 < bytes) × (bytes ≤ 8192) × (blank ≡ false)) }
+{
+    (bytes > 0) & (bytes <= 8192) & !blank
+}
+
+/// The transport owns the header. This function takes only the user query.
+#[total]
+pub fn search_body(query: &str) -> Option<Vec<u8>>
+    ensures request { (b : _) → result ≡ Some b → (b ≡ specs.request query.now) × (0 < length query.now) × (length query.now ≤ 8192) }
+    ensures limit { 8192 < length query.now → result ≡ None }
+    ensures exact { (trimmed : List ℕ) × specs.Trim query.now trimmed × (result ≡ specs.envelope query.now trimmed) }
+{
+    let trimmed = query.trim();
+    if query_allowed(query.len(), trimmed.is_empty()) {
+        let mut out = Vec::new();
+        field(&mut out, b"{\"q\":", query);
+        out.push(125);
+        Some(out)
+    } else { None }
+}
+
+#[derive(Clone, Copy)]
+pub struct Hit<'a> { pub title: &'a str, pub link: &'a str, pub snippet: &'a str }
+
+/// Inspect at most five decoded hits. Skip oversized fields whole, preserving UTF-8.
+#[total]
+pub fn search_result(status: u16, hits: &[Hit<'_>]) -> String
+    ensures response { result ≡ specs.response status hits.now }
+    ensures bound { 200 ≤ status → status < 300 → length result ≤ 30735 }
+{
+    if (status < 200) | (status >= 300) {
+        let mut error = String::from("Search failed (HTTP ");
+        error.push_str(status.to_string().as_str());
+        error.push_str(")");
+        return error;
+    }
+    let mut out = String::new();
+    let mut left = 5_u8;
+    for &hit in hits {
+        if left == 0 { break; }
+        left -= 1;
+        if (hit.title.len() <= 2048) & (hit.link.len() <= 2048) & (hit.snippet.len() <= 2048) {
+            out.push_str(hit.title);
+            out.push_str("\n");
+            out.push_str(hit.link);
+            out.push_str("\n");
+            out.push_str(hit.snippet);
+            out.push_str("\n");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn goal_wraps_after_crossing_once() {
+    let o = parse_options(&["--goal", "ship it", "--goal-token-budget", "150"]).unwrap();
+    assert!(o.budget == 150);
+    let second = goal_step(false, false, 110, o.budget);
+    assert!(second == Step::Continue);
+    let (exit, text) = render_step(second, o.goal);
+    assert!(exit.is_none());
+    assert!(text.as_str() == "[goal: continuation]\nship it");
+    for &used in &[150_u64, 220, u64::MAX] {
+        let last = goal_step(false, false, used, o.budget);
+        assert!(last == Step::Wrap);
+        let (exit, text) = render_step(last, o.goal);
+        assert!(exit.is_none());
+        assert!(text.as_str().contains("[goal: budget-limit]"));
+        assert!(text.as_str().contains("budget_limited"));
+        assert!(render_step(goal_step(false, true, used, o.budget), o.goal).0 == Some(0));
+    }
+    assert!(goal_step(true, false, 150, 150) == Step::Success);
+    assert!(goal_step(false, false, 150, 0) == Step::Continue);
+}
+
+#[cfg(test)]
+#[test]
+fn gate_obeys_both_limits() {
+    let o = parse_options(&["--autonomous", "--autonomous-gate", "check project",
+        "--autonomous-gate-retries", "1", "--autonomous-max-turns", "3"]).unwrap();
+    assert!(o.autonomous && o.gate == "check project");
+    let retry = gate_step(false, 1, o.retries, o.max_turns);
+    assert!(render_step(retry, "").1.as_str().contains("gate-failed"));
+    let (exit, error) = render_step(gate_step(false, 2, o.retries, o.max_turns), "");
+    assert!(exit == Some(1) && error.as_str().contains("gate"));
+    assert!(gate_step(false, 1, 0, 3) == Step::Failure);
+    assert!(gate_step(false, 1, 3, 1) == Step::Failure);
+    assert!(gate_step(false, 2, 8, 3) == Step::Retry);
+    assert!(gate_step(false, 3, 8, 3) == Step::Failure);
+    assert!(gate_step(true, 3, 0, 3) == Step::Success);
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_or_incomplete_flags_stop_before_io() {
+    assert!(parse_options(&["--goal", " "]).is_none());
+    assert!(parse_options(&["--goal", "--autonomous"]).is_none());
+    assert!(parse_options(&["--goal", "x", "--goal", "y"]).is_none());
+    assert!(parse_options(&["--goal", "x", "--goal-token-budget", "0"]).is_none());
+    assert!(parse_options(&["--goal", "x", "--goal-token-budget", "01"]).is_none());
+    assert!(parse_options(&["--goal", " x "]).unwrap().goal == "x");
+    assert!(parse_options(&["--goal", "--no-context-files"]).is_none());
+    assert!(parse_options(&["--goal-token-budget", "2"]).is_none());
+    assert!(parse_options(&["--autonomous-gate", "true"]).is_none());
+    assert!(parse_options(&["--autonomous", "--autonomous-gate", ""]).is_none());
+    assert!(parse_options(&["--autonomous", "--autonomous-max-turns", "0"]).is_none());
+    assert!(parse_options(&["--autonomous", "--autonomous-gate-retries", "1"]).is_none());
+    assert!(parse_options(&["prompt", "--json", "--model"]).is_none());
+    assert!(parse_options(&["prompt", "--model", "m"]).is_none());
+    assert!(parse_options(&["--no-context-files", "--no-context-files"]).is_none());
+    assert!(decimal("18446744073709551615") == Some(u64::MAX));
+    assert!(decimal("18446744073709551616").is_none());
+    assert!(decimal("-1").is_none() && decimal("").is_none() && decimal("1x").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn strict_calendar() {
+    assert!(at_ms("at 1970-01-01T00:00:00Z") == Some(0));
+    assert!(at_ms("at 2000-02-29T12:34:56Z") == Some(951827696000));
+    assert!(at_ms("at 2024-03-01T00:00:00Z") == Some(1709251200000));
+    assert!(at_ms("at 9999-12-31T23:59:59Z") == Some(253402300799000));
+    for &bad in &["at 1969-12-31T23:59:59Z", "at 2100-02-29T00:00:00Z", "at 2024-04-31T00:00:00Z",
+        "at 2000-01-01T24:00:00Z", "at 2024-01-01T00:60:00Z", "at 2024-01-01T00:00:60Z",
+        "at 19xx-01-01T00:00:00Z", "at 2024-13-01T00:00:00Z", "at 2024-02-29T00:00:00+00:00",
+        "at 2024-02-29 00:00:00Z", "at 2024-02-29T00:00:00", ""] {
+        assert!(at_ms(bad).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_argv_selection_and_escaping() {
+    let date = "at 2030-01-01T00:00:00Z";
+    let add = parse_schedule(&["schedule", "add", "s", date, "--", "go"]).unwrap();
+    match add {
+        Schedule::Add { session, at, due_ms, prompt } => {
+            assert!(session == "s" && at == date && due_ms == 1893456000000 && prompt == "go");
+        }
+        _ => panic!(),
+    }
+    assert!(parse_schedule(&["schedule", "add", "s", date, "go"]).is_none());
+    assert!(parse_schedule(&["schedule", "add", "s", date, "--", " "]).is_none());
+    assert!(parse_schedule(&["schedule", "list", "s", "--json"]).is_some());
+    assert!(parse_schedule(&["schedule", "list", "s"]).is_none());
+    assert!(parse_schedule(&["schedule", "cancel", "j"]).is_some());
+    let job = Job { id: "j", session: "s", at: date, prompt: "a\"雪\n\\", state: State::Pending };
+    let mut other = job;
+    other.session = "t";
+    let mut gone = job;
+    gone.state = State::Cancelled;
+    let json = list_json("s", &[other, job, gone]);
+    assert!(json.as_slice() == "[{\"id\":\"j\",\"sessionId\":\"s\",\"at\":\"at 2030-01-01T00:00:00Z\",\"prompt\":\"a\\\"雪\\u000a\\\\\"}]".as_bytes());
+    assert!(list_json("s", &[gone]).as_slice() == "[]".as_bytes());
+    assert!(String::from_utf8(list_json("s", &[job, job])).unwrap().as_str().contains("},{"));
+}
+
+#[cfg(test)]
+#[test]
+fn pending_is_consumed_once() {
+    let (pending, early) = job_step(State::Pending, false, 99, 100);
+    assert!(!early && pending == State::Pending);
+    let (gone, fired) = job_step(pending, true, 100, 100);
+    assert!(!fired && gone == State::Cancelled);
+    assert!(!job_step(gone, false, 101, 100).1);
+    let (sent, due) = job_step(pending, false, 100, 100);
+    assert!(due && sent == State::Dispatched);
+    assert!(!job_step(sent, false, 101, 100).1);
+    assert!(job_step(sent, true, 101, 100).0 == State::Dispatched);
+}
+
+#[cfg(test)]
+#[test]
+fn live_and_preview_share_order_and_text() {
+    let flags = parse_options(&["prompt", "--json", "--model", "local/test", "--cwd", "project"]).unwrap();
+    assert!(flags.preview && flags.cwd == "project" && flags.model == "local/test");
+    let layers = [Layer { source: "AGENTS.md", body: "parent" },
+        Layer { source: "project/AGENTS.md", body: "local" }];
+    let (preview, parts) = assemble("base", &layers, &[], flags.no_context_files);
+    let (actual, _) = assemble("base", &layers, &[], false);
+    assert!(actual.as_str() == preview.as_str());
+    assert!(actual.as_str().contains("parent\n## project/AGENTS.md\n\nlocal"));
+    assert!(parts.len() == 3 && parts[2].source == "project/AGENTS.md");
+    let json = String::from_utf8(preview_json(preview.as_str(), parts.as_slice())).unwrap();
+    assert!(json.as_str().contains("\"prompt\":\"base\\u000a"));
+    assert!(json.as_str().contains("\"segments\":[{\"name\":\"core\""));
+    let hide = parse_options(&["--no-context-files"]).unwrap();
+    let (clean, segments) = assemble("base", &layers, &[], hide.no_context_files);
+    assert!(clean.as_str() == "base" && segments.len() == 1);
+    let options = parse_options(&["prompt", "--no-context-files", "--model", "m", "--json"]).unwrap();
+    assert!(options.no_context_files);
+    assert!(!assemble("", &layers, &[], true).0.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_is_lazy_and_invocation_is_exact() {
+    let skills = [
+        Skill { name: "broken", description: "invalid", body: "bad", valid: false },
+        Skill { name: "build", description: "compile", body: "build the project", valid: true },
+        Skill { name: "build", description: "fallback", body: "later", valid: true },
+    ];
+    let (system, parts) = assemble("base", &[], &skills, false);
+    assert!(parts.len() == 3 && system.as_str().contains("build - compile"));
+    assert!(!system.as_str().contains("build the project") && !system.as_str().contains("broken"));
+    assert!(expand_skill("/skill:broken", "", &skills).is_none());
+    assert!(expand_skill("/skill:builder", "", &skills).is_none());
+    assert!(expand_skill("build", "", &skills).is_none());
+    let text = expand_skill("/skill:build", "extra", &skills).unwrap();
+    assert!(text.as_str() == "build the project\n\nextra");
+}
+
+#[cfg(test)]
+#[test]
+fn search_envelopes_are_bounded() {
+    assert!(search_url(0).as_str() == "https://google.serper.dev/search");
+    assert!(search_url(8080).as_str() == "http://127.0.0.1:8080/search");
+    assert!(query_allowed(8192, false) && !query_allowed(8193, false));
+    assert!(search_body(" \t\n").is_none());
+    assert!(search_body("abc\"").unwrap().as_slice() == "{\"q\":\"abc\\\"\"}".as_bytes());
+    let item = Hit { title: "T", link: "L", snippet: "S" };
+    let hits = [item; 6];
+    let good = search_result(200, &hits);
+    assert!(good.len() == 30 && good.as_str().starts_with("T\nL\nS\n"));
+    assert!(search_result(500, &hits).as_str() == "Search failed (HTTP 500)");
+    assert!(search_result(204, &[]).is_empty());
+}
