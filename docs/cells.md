@@ -146,11 +146,32 @@ h = await rlm.spawn("Read the project notes and summarize the next action.", nam
 print(h.name, h.rlm_child_id)
 ```
 
-The handle also gives the inherited model and the path to a private directory for this child. A handle acknowledges admission. The task waits until the parent saves its final answer. An interrupted or cancelled parent does not release a waiting task. The parent receives the child's answer or failure as a follow-up after its queue drains. A parked queue remains parked. A follow-up holds at most 128 KiB, including its heading and any truncation notice. The full saved answer stays in the child transcript.
+The handle also gives the inherited model and the path to a private directory for this child. A handle acknowledges admission. The task waits until the parent saves its final answer or explicitly waits for the task. An interrupted or cancelled parent does not release a task that is still on hold. The parent receives the child's answer or failure as a follow-up after its queue drains. A parked queue remains parked. A follow-up holds at most 128 KiB, including its heading and any truncation notice. The full saved answer stays in the child transcript.
 
 The root is depth zero. The default allows a child and a grandchild. Setting `rlmMaxDepth` to zero prevents new children. Sibling names must be unique. Denying either `spawn` or `rlm.run` blocks both entry points. This first interface inherits the parent's route and rejects overrides. A standalone print request cannot start a child.
 
 Use `/context all` to see reported child tokens separately from the parent's main conversation. A missing usage receipt stays visible. If the first turn is cancelled and a queued follow-up succeeds, its reported tokens count once. The original failure notice and incomplete usage remain visible. The first result stays fixed when a descendant triggers a later follow-up. Reported tokens from the follow-up, saved side questions and compaction advance the child's own count. Each ancestor receives only the increase. The client does not infer cost from tokens. Each child can make its own provider requests and incur charges. A depth limit does not cap cost. Use a separately budgeted provider or an offline fixture.
+
+### Start and collect a group
+
+A cell can admit several tasks together. All names and prompts are checked before any child starts. The returned handles follow input order. The tree admits eight active tasks at a time and queues overflow in arrival order. The Python argument `max_concurrency` limits concurrent admission calls. Codedive uses a single batch call, so this value cannot increase the tree limit. A settled session can stay resident after its task frees a slot.
+
+```python
+handles = await rlm.spawn_many([
+    {"name": "cli", "prompt": "Inspect the CLI help."},
+    {"name": "docs", "prompt": "Read the installation guide."},
+])
+now = await rlm.collect(handles)
+first = await rlm.collect(handles, wait_any=True, timeout_ms=5000)
+for row in first:
+    print(row.session_name, row.status, row.answer_text)
+```
+
+With no timeout, `collect` returns a snapshot and leaves unstarted tasks on hold. A positive timeout releases selected tasks from the current turn or a successfully completed turn. It cannot start a pending task from a failed or cancelled turn. A result is published as soon as the original task has been saved, even if the child has another prompt queued. The entire wait shares one deadline. A timeout returns the current results, including any unfinished rows. Interrupting a waiter leaves child work intact.
+
+Use `await rlm.list_subagents()` to see direct children. Select by handle, roster row, child ID, session ID or exact name. An empty list selects all direct children. Unknown or ambiguous selectors fail before releasing any task. Results follow selector order. If two selectors identify the same child, count its usage once by child ID. Calling `collect` again reads the same completed result. The normal completion notice is delivered separately. A missing usage breakdown or price is `None`. The reported input and output include recorded summary and side requests.
+
+For a long answer, process `row.answer_text` in the cell and print just the part you need. The completion notice is clipped separately at 128 KiB. If the combined response exceeds 8 MiB, collect smaller groups by handle. Run the group probe with `--large` to check the full contents of two answers against their original digests.
 
 ## Test the native runner
 
@@ -165,6 +186,7 @@ bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$libra
 bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library" --boundary
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/spawn.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/groups.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-cli/probe/children.ts "$bin"
 bun crates/codedive-cli/probe/descendants.ts "$bin"
 bun crates/codedive-cli/probe/child-queued.ts "$bin"
@@ -179,7 +201,7 @@ bun crates/codedive-sys/cpython/probe/variable-resume.ts "$bin" "$python_bin" "$
 
 Run each Bun probe directly under the container init. The background probe checks two cells exchanging a value through an async event, a completion with no terminal, invalid requests, cleanup before a cooperative stop returns and state loss after a forced stop.
 
-The child probes run directly under a disposable Linux init with pidfd support and no external network. They check delayed kickoff, one complete follow-up after detaching, separate usage, refusal of a duplicate name, cancellation before release and worker loss during a streamed response. The direct probe uses no interpreter.
+The child probes run directly under a disposable Linux init with pidfd support and no external network. They check delayed kickoff, one complete follow-up after detaching, separate usage, refusal of a duplicate name, cancellation before release and worker loss during a streamed response. The direct probe uses no interpreter. The group probe holds eight concurrent requests, checks both overflow admissions, then completes nine siblings while keeping the first task pending. It checks all ten notices and the parent and child token counts. Allow enough memory for eleven resident workers. Inspect the guest's memory events as well as the reported result.
 
 The variable probe checks a clean shutdown, a failed interpreter startup, named omissions, corrupt state and no replay. Its extended run kills eight session processes immediately after their durable tool result. Use `--trusted-dill` with the supported package to check object recovery, revocation and file preservation. Use `--missing-dill` in a clean environment without it. The direct variable test checks writer exclusion, delayed changes, folder binding and data limits. Its extended run needs 550 MiB of free scratch space.
 

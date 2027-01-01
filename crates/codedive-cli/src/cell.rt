@@ -178,6 +178,7 @@ struct Runtime {
     overlap: bool,
     retiring: Option<(String, Instant)>,
     shell: Option<(String, String, jobs::Wait)>,
+    collection: Option<(String, String, crate::children::group::Wait)>,
 }
 
 impl Cells {
@@ -242,7 +243,8 @@ impl Cells {
         if state.retiring.is_some() { return Some(Instant::now() + Duration::from_millis(5)); }
         [state.pending.as_ref().map(|job| job.deadline),
          state.detached.as_ref().map(|job| job.deadline),
-         state.shell.as_ref().and_then(|(_, _, w)| w.deadline())].into_iter().flatten().min()
+         state.shell.as_ref().and_then(|(_, _, w)| w.deadline()),
+         state.collection.as_ref().map(|(_, _, w)| w.deadline())].into_iter().flatten().min()
     }
 
     pub fn watch(&self, fds: &mut Vec<(i32, bool, bool)>) {
@@ -361,7 +363,7 @@ impl Cells {
         if timed { wire.pop(); wire.push_str(",\"background\":true}"); }
         if self.runtime.is_none() {
             self.runtime = Some(Runtime {
-                wire: self.launch(options)?, ready: false, pending: None, shell: None,
+                wire: self.launch(options)?, ready: false, pending: None, shell: None, collection: None,
                 detached: None, overlap: false, retiring: None,
             });
         }
@@ -438,8 +440,22 @@ impl Runtime {
         if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
         let data = obj.get("data").ok_or_else(invalid)?;
         let name = string(data, "type")?;
-        if self.shell.is_some() { return Err(invalid()); }
-        let result = if options.native && name == "rlm.run" {
+        if self.shell.is_some() || self.collection.is_some() { return Err(invalid()); }
+        let result = if options.native && matches!(name.as_str(), "rlm.spawn_many" | "rlm.collect" | "rlm.list_subagents") {
+            use crate::children::group::{self, Reply};
+            if jobs.turn == 0 || options.deny.contains(&name) {
+                Err(io::Error::other("child operation disabled for this request"))
+            } else {
+                match group::call(children, &name, data, secret) {
+                    Ok(Reply::Now(reply)) => Ok(reply),
+                    Ok(Reply::Later(wait)) => {
+                        self.collection = Some((owner.to_string(), key, wait));
+                        return Ok(());
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        } else if options.native && name == "rlm.run" {
             if jobs.turn == 0 { Err(io::Error::other("child sessions require an active model turn")) }
             else { crate::children::spawn(children, data, true, secret) }
         } else if options.native && name == "codedive.read_open" {
@@ -489,6 +505,17 @@ impl Runtime {
     fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>,
                jobs: &mut jobs::Jobs, files: &mut crate::files::Files,
                children: &mut Option<crate::children::Tree>, secret: &str) -> io::Result<()> {
+        // Interrupting a collector retires only its waiter. It never
+        // cancels selected children or resends a consumed operation.
+        if let Some((owner, id, mut wait)) = self.collection.take() {
+            if self.owner(&owner).is_some_and(|job| !job.interrupted) {
+                match wait.poll(children) {
+                    Ok(None) => self.collection = Some((owner, id, wait)),
+                    Ok(Some(reply)) => self.respond(&id, Ok(reply), secret)?,
+                    Err(e) => self.respond(&id, Err(e), secret)?,
+                }
+            }
+        }
         if let Some((owner, id, mut wait)) = self.shell.take() {
             if self.owner(&owner).is_none_or(|job| job.interrupted) {
                 jobs.stop(&mut wait)?;
@@ -573,7 +600,10 @@ impl Runtime {
                 }
                 "error" => { string(obj, "ename")?; string(obj, "evalue")?; }
                 "done" => {
-                    if self.shell.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) { return Err(invalid()); }
+                    if self.shell.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) ||
+                        self.collection.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) {
+                        return Err(invalid());
+                    }
                     let status = string(obj, "status")?;
                     if !matches!(status.as_str(), "ok" | "error") { return Err(invalid()); }
                     if !job.admitted && status == "ok" { return Err(invalid()); }
