@@ -33,7 +33,7 @@ const routes = [
   { api: "bedrock-converse-stream", family: "bedrock", base: "", path: "/model/unit/converse-stream", body: "messages" },
 ] as const;
 type Route = typeof routes[number];
-type Variant = "before" | "inside" | "after" | "unlabelled";
+type Variant = "before" | "inside" | "after" | "unlabelled" | "short-http" | "sse-eof" | "ambiguous";
 type Scenario = { route: Route; retry: boolean; variant: Variant };
 const pair = (route: Route, variant: Variant): Scenario[] => [
   { route, variant, retry: false }, { route, variant, retry: true },
@@ -41,6 +41,8 @@ const pair = (route: Route, variant: Variant): Scenario[] => [
 const cases = [
   ...routes.flatMap(route => (["before", "inside", "after"] as const).flatMap(at => pair(route, at))),
   ...pair(routes[0], "unlabelled"),
+  ...routes.filter(route => route.family === "responses").flatMap(route =>
+    [...pair(route, "short-http"), ...pair(route, "sse-eof"), ...pair(route, "ambiguous")]),
 ];
 
 function sse(body: object | "[DONE]", label?: string): Buffer {
@@ -134,11 +136,22 @@ function failures(scenario: Scenario, message: string): Buffer[] {
     }
     case "responses": {
       const error = event("error", { code: "server_error", message });
-      if (variant === "before") return [event("response.in_progress", {
+      const progress = event("response.in_progress", {
         response: { id: "fixture-response", status: "in_progress", usage: bill },
-      }), error, sse("[DONE]")];
+      });
+      if (variant === "before") return [progress, error, sse("[DONE]")];
+      // Stop in HTTP framing after a complete bill, before a terminal event.
+      if (variant === "short-http") return [progress];
+      if (variant === "ambiguous") {
+        // Neither duplicate is allowed to replace the last unambiguous report.
+        const bad = '{"usage":{"total_tokens":701},"usage":{"total_tokens":702}}';
+        const frame = 'data: {"type":"response.in_progress","response":' + bad + '}\n\n';
+        return [progress, Buffer.from(frame), error, sse("[DONE]")];
+      }
       const failed = event("response.failed", { response: { id: "fixture-response", status: "failed",
         error: { code: "server_error", message }, usage: bill } });
+      // HTTP is complete here, but the final SSE line has no newline.
+      if (variant === "sse-eof") return [error, failed.subarray(0, -2)];
       return inside ? [failed] : [error, failed];
     }
     case "google":
@@ -239,7 +252,7 @@ function loopback(scenario: Scenario, prompt: string, message: string) {
         socket.end(Buffer.concat([
           Buffer.from("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: " + media +
             "\r\nTransfer-Encoding: chunked\r\n\r\n"),
-          ...chunks, Buffer.from("0\r\n\r\n"),
+          ...chunks, Buffer.from(scenario.variant === "short-http" ? "" : "0\r\n\r\n"),
         ]));
       } catch (error) {
         problems.push(String(error));
@@ -373,7 +386,7 @@ try {
     const name = [route.api, variant, retry ? "billed-429" : "fresh"].join("/");
     const home = join(root, "s" + index);
     const prompt = "native usage check " + name;
-    const error = "fixture terminal failure " + index;
+    const error = variant === "short-http" ? "incomplete HTTP response" : "fixture terminal failure " + index;
     const deadline = Math.min(overall, performance.now() + 5_100);
     const peer = loopback(scenario, prompt, error);
     const sendCount = retry ? 2 : 1;
