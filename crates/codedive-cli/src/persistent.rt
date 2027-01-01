@@ -1,0 +1,366 @@
+//! Detached shell supervision. A session owns the opaque handle. Only the
+//! worker with the original monitor channel can stop the process group.
+use crate::{capture::Capture, jobs, serve::Endpoint, transport};
+use codedive_jobs::{Job, Ledger, Process, now_ms};
+use codedive_json::quote;
+use codedive_sys::{Child, State, service, terminal};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const START: Duration = Duration::from_secs(7);
+const SCRIPT: usize = 16 * 1024;
+const OUTPUT: usize = 2 * 1024 * 1024;
+const TRUNCATED: &str = "\n[... persistent shell output limit reached ...]\n";
+const COUNTED: &str = " counted";
+
+fn bad() -> io::Error { io::Error::other("invalid persistent shell identity or protocol") }
+fn unknown() -> io::Error { io::Error::other("persistent shell supervision lost, outcome unknown. Check before retrying") }
+fn remaining(until: Instant) -> io::Result<Duration> {
+    let time = until.saturating_duration_since(Instant::now());
+    if time.is_zero() { Err(io::Error::new(ErrorKind::TimedOut, "persistent shell startup timed out")) }
+    else { Ok(time) }
+}
+
+fn receive(stream: &mut UnixStream, mut bytes: &mut [u8], until: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_read_timeout(Some(remaining(until)?))?;
+        let count = stream.read(bytes)?;
+        if count == 0 { return Err(bad()); }
+        bytes = &mut bytes[count..];
+    }
+    Ok(())
+}
+
+fn boot() -> io::Result<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let id = id.trim();
+    if id.len() != 36 || !id.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()) { return Err(bad()); }
+    Ok(id.into())
+}
+
+fn valid(name: &str) -> bool {
+    name.strip_prefix("ps-").is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("ps-{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn started(job: &Job, boot_id: &str) -> io::Result<u64> {
+    let (id, stamp) = job.command.split_once(' ').ok_or_else(bad)?;
+    if !job.persistent || !valid(&job.name) || id != boot_id { return Err(unknown()); }
+    stamp.strip_suffix(COUNTED).unwrap_or(stamp).parse().map_err(|_| bad())
+}
+
+// A short write must never turn a mixture of old and new bytes into
+// an apparently precise count. The second word checks the first.
+fn encoded_count(bytes: u64) -> [u8; 16] {
+    let mut data = [0; 16];
+    data[..8].copy_from_slice(&bytes.to_le_bytes());
+    data[8..].copy_from_slice(&(!bytes).to_le_bytes());
+    data
+}
+
+fn decoded_count(data: [u8; 16]) -> io::Result<u64> {
+    let bytes = u64::from_le_bytes(data[..8].try_into().map_err(|_| bad())?);
+    if data != encoded_count(bytes) { return Err(bad()); }
+    Ok(bytes)
+}
+
+// The single writer publishes this fixed-size counter after writing the
+// corresponding prefix. A poll reads the counter first so a concurrent
+// append cannot change the length or contents of the selected prefix.
+fn count(book: &Ledger, job: &Job, owner: u32) -> io::Result<Option<u64>> {
+    if !job.command.ends_with(COUNTED) { return Ok(None); }
+    let file = OpenOptions::new().read(true).custom_flags(0o404000)
+        .open(book.root().join(format!("{}.bytes", job.name)))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner ||
+        meta.mode() & 0o7777 != 0o600 || meta.len() != 16 { return Err(bad()); }
+    let mut data = [0; 16];
+    if file.read_at(&mut data, 0)? != data.len() { return Err(bad()); }
+    decoded_count(data).map(Some)
+}
+
+fn render(data: &[u8], observed: Option<u64>, model: bool) -> io::Result<(String, u64, bool)> {
+    let (bytes, exact) = match observed {
+        Some(bytes) if data.len() <= OUTPUT => (bytes, true),
+        Some(_) => return Err(bad()),
+        None if data.len() <= OUTPUT => (data.len() as u64, true),
+        // Older supervisors appended the marker to the file. It proves
+        // overflow, but cannot recover the exact number of discarded bytes.
+        None if TRUNCATED.as_bytes().starts_with(&data[OUTPUT..]) => (OUTPUT as u64 + 1, false),
+        None => return Err(bad()),
+    };
+    let retained = bytes.min(OUTPUT as u64) as usize;
+    let prefix = data.get(..retained).ok_or_else(bad)?;
+    let mut view = if model {
+        let mut capture = Capture::new();
+        capture.push(prefix);
+        capture.model()
+    } else { String::from_utf8_lossy(prefix).into_owned() };
+    if bytes > OUTPUT as u64 { view.push_str(TRUNCATED); }
+    Ok((view, bytes, exact))
+}
+
+#[test]
+fn old_snapshots_separate_only_the_suffix_beyond_the_cap() {
+    let marker = TRUNCATED.as_bytes();
+    let mut data = vec![b'A'; OUTPUT];
+    data[OUTPUT - marker.len()..].copy_from_slice(marker);
+    let (text, bytes, exact) = render(&data, None, false).unwrap();
+    assert!(exact && bytes == OUTPUT as u64 && text.as_bytes() == data);
+    for length in [1, marker.len()] {
+        data.truncate(OUTPUT);
+        data.extend_from_slice(&marker[..length]);
+        let (text, bytes, exact) = render(&data, None, false).unwrap();
+        assert!(!exact && bytes == OUTPUT as u64 + 1);
+        assert_eq!(&text.as_bytes()[..OUTPUT], &data[..OUTPUT]);
+        assert_eq!(&text[OUTPUT..], TRUNCATED);
+        assert!(render(&data, Some(bytes), false).is_err());
+    }
+    data.push(b'X');
+    assert!(render(&data, None, false).is_err());
+    data.truncate(OUTPUT);
+    data.push(b'X');
+    assert!(render(&data, None, true).is_err());
+}
+
+#[test]
+fn counter_selects_a_prefix_even_when_the_writer_is_ahead() {
+    let mut torn = encoded_count(255);
+    torn[0] = 0;
+    assert!(decoded_count(torn).is_err());
+    assert_eq!(decoded_count(encoded_count(u64::MAX)).unwrap(), u64::MAX);
+    let (text, bytes, exact) = render(b"beforeafter", Some(6), false).unwrap();
+    assert!(exact && bytes == 6 && text == "before");
+    assert!(render(b"before", Some(7), false).is_err());
+    let total = OUTPUT as u64 + 129_001;
+    let data = vec![b'x'; OUTPUT];
+    let (text, bytes, exact) = render(&data, Some(total), true).unwrap();
+    assert!(exact && bytes == total);
+    assert!(text.ends_with(TRUNCATED));
+    assert_eq!(text.matches(TRUNCATED).count(), 1);
+    assert!(text.contains("[2031616 bytes dropped]"));
+}
+
+pub struct Shells {
+    root: PathBuf,
+    session: PathBuf,
+    owner: u32,
+    identity: (u64, u64),
+}
+
+impl Shells {
+    pub fn bind(root: &Path, session: &Path, name: &str) -> io::Result<Self> {
+        let m = fs::symlink_metadata(session)?;
+        if !m.is_file() || m.nlink() != 1 || m.uid() != fs::symlink_metadata(root)?.uid() { return Err(bad()); }
+        let label = format!("persistent-{}-{}-{}", m.dev(), m.ino(), codedive_session::checksum(name));
+        Ok(Self { root: root.join(label), session: session.into(), owner: m.uid(), identity: (m.dev(), m.ino()) })
+    }
+
+    fn open(&self) -> io::Result<Ledger> {
+        let m = fs::symlink_metadata(&self.session)?;
+        if !m.is_file() || m.nlink() != 1 || m.uid() != self.owner || (m.dev(), m.ino()) != self.identity {
+            return Err(bad());
+        }
+        if self.root.try_exists()? && fs::symlink_metadata(&self.root)?.uid() != self.owner { return Err(bad()); }
+        Ledger::open(&self.root)
+    }
+
+    pub fn handles(&self) -> io::Result<String> {
+        let book = self.open()?;
+        let epoch = boot()?;
+        let mut handles = Vec::new();
+        for job in book.list()?.iter().filter(|job| job.exit.is_none()) {
+            if started(job, &epoch).is_ok() && book.attach(&job.name).is_ok() {
+                handles.push(format!(r#"{{"handle":{},"pid":{}}}"#, quote(&job.name), job.shell.pid));
+            }
+        }
+        Ok(format!("[{}]", handles.join(",")))
+    }
+
+    pub fn snapshot(&self, name: &str, stop: bool, key: &str, model: bool) -> io::Result<(bool, String)> {
+        if !valid(name) { return Err(bad()); }
+        let book = self.open()?;
+        let job = book.list()?.into_iter().find(|j| j.name == name)
+            .ok_or_else(|| io::Error::other("unknown persistent shell in this session"))?;
+        let start = started(&job, &boot()?)?;
+        if stop && job.exit.is_none() { book.request_stop(job.id, true)?; }
+        let code = match job.exit {
+            None => String::from("null"),
+            Some(e) if e.code == -256 => return Err(unknown()),
+            Some(e) => if e.code < 0 { 128 - e.code } else { e.code }.to_string(),
+        };
+        let ms = job.exit.map_or(now_ms()?, |e| e.at_ms).saturating_sub(start);
+        let observed = count(&book, &job, self.owner)?;
+        let data = book.output(job.id, (OUTPUT + TRUNCATED.len() + 1) as u64)?;
+        let (view, bytes, exact) = render(&data, observed, model)?;
+        let running = job.exit.is_none();
+        Ok((running, format!(concat!("{{\"handle\":{},\"pid\":{},\"running\":{},",
+            "\"exit_code\":{},\"output\":{},\"duration\":{}.{:03},\"bytes\":{},\"bytes_exact\":{},\"persistent\":true}}"),
+            quote(name), job.shell.pid, running, code, quote(&transport::redact(&view, key)),
+            ms / 1000, ms % 1000, bytes, exact)))
+    }
+
+    pub fn start(&self, command: String, key: &str, offline: bool) -> io::Result<String> {
+        if command.len() > SCRIPT { return Err(io::Error::other("persistent script exceeds 16 KiB")); }
+        let book = self.open()?;
+        if book.list()?.iter().filter(|j| j.exit.is_none()).count() >= 16 {
+            return Err(io::Error::other("too many persistent shells"));
+        }
+        let name = nonce()?;
+        let spec = jobs::program(String::new(), key, offline)?;
+        let endpoint = Endpoint::bind(book.root(), &format!("{}.sock", name))?;
+        let root = book.root().to_str().ok_or_else(bad)?.to_owned();
+        let until = Instant::now() + START;
+        let args = ["__persistent".into(), endpoint.address.clone(), root, name.clone(), offline.to_string()];
+        let mut child = service::start(&args, &spec.cwd, &spec.env)?;
+        let worker = Process::observe(child.pid() as u32)?;
+        let mut stream = loop {
+            match endpoint.listener.accept() {
+                Ok((stream, _)) if service::peer_pid(&stream)? == child.pid() => break stream,
+                Ok(_) => return Err(bad()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if child.read()?.is_some() { return Err(bad()); }
+                    terminal::wait(&[endpoint.listener.as_raw_fd(), child.fd()], remaining(until)?)?;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        drop(endpoint);
+        stream.set_nonblocking(false)?;
+        stream.set_write_timeout(Some(remaining(until)?))?;
+        stream.write_all(&(command.len() as u32).to_be_bytes())?;
+        stream.write_all(command.as_bytes())?;
+        let id: u64 = loop {
+            if let Some(record) = child.read()? { break record.parse().map_err(|_| bad())?; }
+            terminal::wait(&[child.fd()], remaining(until)?)?;
+        };
+        let job = book.get(id)?;
+        started(&job, &boot()?)?;
+        if job.name != name || job.worker != worker || job.exit.is_some() || job.stop.is_some()
+            || job.shell != Process::observe(job.shell.pid)? { return Err(bad()); }
+        let _service = child.finish()?;
+        // Before this byte, every failure leaves Bash gated. After it, never
+        // resend the command. The handle identifies the single attempt.
+        stream.set_write_timeout(Some(remaining(until)?))?;
+        stream.write_all(b"C")?;
+        let mut ack = [0];
+        if receive(&mut stream, &mut ack, until).is_err() || ack != *b"R" {
+            return Err(io::Error::other(format!("{} release unconfirmed. Poll before retrying", name)));
+        }
+        Ok(format!(concat!("{{\"handle\":{},\"pid\":{},\"running\":true,\"persistent\":true,",
+            "\"exit_code\":null,\"output\":\"\",\"duration\":0,\"bytes\":0}}"), quote(&name), job.shell.pid))
+    }
+}
+
+fn parent(stream: &UnixStream) -> io::Result<()> {
+    let pid = service::peer_pid(stream)?;
+    let bytes = fs::read("/proc/self/stat")?;
+    let at = bytes.iter().rposition(|b| *b == b')').ok_or_else(bad)?;
+    let parent = std::str::from_utf8(&bytes[at + 1..]).map_err(|_| bad())?.split_whitespace().nth(1);
+    if parent.and_then(|s| s.parse::<i32>().ok()) != Some(pid) { return Err(bad()); }
+    // Inspect the open executables. A path-only statx can describe the
+    // translator instead of the guest image on a translated kernel.
+    let a = File::open("/proc/self/exe")?.metadata()?;
+    let b = File::open(format!("/proc/{}/exe", pid))?.metadata()?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Err(io::Error::other("persistent shell launcher image differs"));
+    }
+    Ok(())
+}
+
+pub fn run(args: &[String]) -> io::Result<()> {
+    let [address, root, name, offline] = args else { return Err(bad()); };
+    if !valid(name) || !Path::new(root).is_absolute() { return Err(bad()); }
+    let offline: bool = offline.parse().map_err(|_| bad())?;
+    let until = Instant::now() + START;
+    let mut stream = UnixStream::connect(address)?;
+    parent(&stream)?;
+    let mut length = [0u8; 4];
+    receive(&mut stream, &mut length, until)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if length == 0 || length > SCRIPT { return Err(bad()); }
+    let mut script = vec![0; length];
+    receive(&mut stream, &mut script, until)?;
+    if script.contains(&0) { return Err(bad()); }
+    script.push(b'\n');
+
+    let book = Ledger::open(Path::new(root))?;
+    let stamp = format!("{} {}{COUNTED}", boot()?, now_ms()?);
+    let worker = Process::observe(std::process::id())?;
+    let mut spec = jobs::program(String::new(), "", offline)?;
+    spec.path = "/bin/bash".into();
+    spec.args = vec!["--noprofile".into(), "--norc".into(), "-s".into()];
+    let receipt = book.root().join(format!("{}.monitor", name));
+    let record = OpenOptions::new().write(true).create_new(true).mode(0o600).open(receipt)?;
+    record.sync_all()?;
+    let mut counter = OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(book.root().join(format!("{name}.bytes")))?;
+    counter.write_all(&encoded_count(0))?;
+    counter.sync_all()?;
+    File::open(book.root())?.sync_all()?;
+    let mut pending = None;
+    let child = Child::start_job_with_input(&spec, record, offline, |pid| {
+        let job = book.register(name, &stamp, true, Process::observe(pid as u32)?, worker)?;
+        let output = book.writer(&job)?;
+        let (snapshot, version) = book.watch(job.id)?;
+        if job != snapshot { return Err(bad()); }
+        writeln!(io::stdout(), "{}", job.id)?;
+        io::stdout().flush()?;
+        let mut ack = [0];
+        receive(&mut stream, &mut ack, until)?;
+        if ack != *b"C" || book.get(job.id)? != job { return Err(bad()); }
+        remaining(until)?;
+        pending = Some((job, version, output));
+        Ok(script)
+    })?;
+    let _ = stream.write_all(b"R");
+    drop(stream);
+    let (job, version, output) = pending.ok_or_else(bad)?;
+    supervise(&book, job, version, output, counter, child)
+}
+
+fn supervise(book: &Ledger, job: Job, mut version: File, mut output: File, counter: File, mut child: Child) -> io::Result<()> {
+    let mut stopping = false;
+    let mut bytes = 0u64;
+    loop {
+        let before = bytes;
+        let state = child.poll(|_, data| {
+            let space = (OUTPUT as u64).saturating_sub(bytes) as usize;
+            output.write_all(&data[..data.len().min(space)])?;
+            bytes = bytes.checked_add(data.len() as u64).ok_or_else(bad)?;
+            Ok(())
+        })?;
+        if bytes != before {
+            let record = encoded_count(bytes);
+            if counter.write_at(&record, 0)? != record.len() { return Err(bad()); }
+        }
+        if let State::Complete(exit) = state {
+            let code = exit.code.or_else(|| exit.signal.map(|s| -s)).ok_or_else(unknown)?;
+            output.sync_all()?;
+            counter.sync_all()?;
+            return book.finish(job.id, job.worker, code);
+        }
+        if !stopping && version.metadata()?.nlink() == 0 {
+            let (current, next) = book.watch(job.id)?;
+            version = next;
+            if current.name != job.name || current.worker != job.worker || current.command != job.command
+                || current.shell != job.shell || current.exit.is_some() { return Err(bad()); }
+            if current.stop == Some(true) && Process::observe(job.shell.pid)
+                .is_ok_and(|live| current.can_stop(job.shell, live)) {
+                child.stop()?;
+                stopping = true;
+            }
+        }
+        terminal::wait(&child.readers(), Duration::from_millis(25))?;
+    }
+}

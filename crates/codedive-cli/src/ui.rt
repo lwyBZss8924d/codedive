@@ -392,12 +392,54 @@ impl Selection {
     }
 }
 
+// A saved preview can be the exact prefix the live worker then confirms.
+// Keep a bounded, one-use copy in this screen only. Reuse presentation
+// rows after byte comparison, never for model context or writer selection.
+struct Opening {
+    file: (u64, u64),
+    bytes: Vec<u8>,
+}
+
+impl Opening {
+    fn open(path: &Path) -> Option<(File, (u64, u64), u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let info = std::fs::symlink_metadata(path).ok()?;
+        if !info.is_file() || info.nlink() != 1 { return None; }
+        let file = OpenOptions::new().read(true).custom_flags(0o404000).open(path).ok()?;
+        let observed = file.metadata().ok()?;
+        let id = (observed.dev(), observed.ino());
+        if observed.nlink() != 1 || (info.dev(), info.ino()) != id { return None; }
+        Some((file, id, observed.len()))
+    }
+
+    fn capture(path: &Path) -> Option<Self> {
+        let (mut input, file, len) = Self::open(path)?;
+        if !(1..=4 * 1024 * 1024).contains(&len) { return None; }
+        let mut bytes = vec![0; len as usize];
+        input.read_exact(&mut bytes).ok()?;
+        if !bytes.ends_with(b"\n") { return None; }
+        Some(Self { file, bytes })
+    }
+
+    fn matches(&self, path: &Path, end: u64) -> bool {
+        if self.bytes.len() as u64 != end { return false; }
+        let Some((mut input, file, len)) = Self::open(path) else { return false; };
+        if file != self.file || len != end { return false; }
+        let mut buf = [0; 16384];
+        for part in self.bytes.chunks(buf.len()) {
+            if input.read_exact(&mut buf[..part.len()]).is_err() || &buf[..part.len()] != part { return false; }
+        }
+        true
+    }
+}
+
 struct Ui {
     root: PathBuf,
     report: bool,
     route: Option<Document>,
     view: View,
     saved: Option<codedive_session::Saved>,
+    opening: Option<Opening>,
     through: Option<u64>,
     draft: Editor,
     edit: Option<QueueEdit>,
@@ -428,7 +470,7 @@ struct Ui {
 impl Ui {
     fn new(root: PathBuf, report: bool) -> Self {
         Self {
-            root, report, route: None, view: View::default(), saved: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
+            root, report, route: None, view: View::default(), saved: None, opening: None, through: None, draft: Editor::new(), edit: None, pending: None, interrupted: None,
             switching: None, switch_sent: false, clipboard: None,
             picker: roster::Picker::default(), reading: None, selecting: None,
             parked: std::collections::BTreeMap::new(), initial_picker: false, current: None, draft_key: None,
@@ -473,6 +515,7 @@ impl Ui {
             // reconstructs the saved prefix and starts a new event sequence.
             self.lost(String::from("session restarted"));
             self.saved = Some(saved);
+            self.opening = None;
             self.through = None;
             self.sequence = None;
             self.view.ready = false;
@@ -509,7 +552,15 @@ impl Ui {
     fn history(&mut self, through: Option<u64>) -> io::Result<()> {
         let Some(saved) = &self.saved else { return Ok(()); };
         if through.is_some() && through == self.through { return Ok(()); }
+        if let (Some(end), Some(preview)) = (through, self.opening.take()) {
+            if preview.matches(&saved.path, end) {
+                self.through = through;
+                return Ok(());
+            }
+        }
+        let before = if through.is_none() { Opening::capture(&saved.path) } else { None };
         let entries = saved.screen(through)?;
+        self.opening = before.filter(|p| p.matches(&saved.path, p.bytes.len() as u64));
         self.view.has_history = !entries.is_empty();
         self.view.scroll.restore(entries);
         self.through = through;
@@ -1522,6 +1573,30 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn only_the_same_complete_preview_can_supply_the_first_live_prefix() {
+        let root = std::env::temp_dir().join(format!("codedive-preview-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("log");
+        let row = b"abc\n";
+        std::fs::write(&file, row).unwrap();
+        let opening = Opening::capture(&file).unwrap();
+        assert!(opening.matches(&file, 4));
+        assert!(!opening.matches(&file, 3));
+        std::fs::write(&file, b"xyz\n").unwrap();
+        assert!(!opening.matches(&file, 4));
+        std::fs::write(&file, b"abc").unwrap();
+        assert!(Opening::capture(&file).is_none());
+        std::fs::write(&file, b"abc\nmore\n").unwrap();
+        assert!(!opening.matches(&file, 4));
+        std::fs::rename(&file, root.join("old")).unwrap();
+        std::fs::write(&file, row).unwrap();
+        assert!(!opening.matches(&file, 4));
+        std::fs::hard_link(&file, root.join("alias")).unwrap();
+        assert!(Opening::capture(&file).is_none());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -157,7 +157,7 @@ impl Child {
     /// Spawn the same executable in monitor mode. It uses posix_spawn to
     /// start the trusted workload after reading the exact bounded request.
     pub fn start(command: &Program) -> io::Result<Self> {
-        Self::start_inner(command, None, None)
+        Self::start_inner(command, None, None, false)
     }
 
     /// Start with a private application stream on the target's fd 3.
@@ -166,7 +166,7 @@ impl Child {
     /// inherited endpoint before launching another executable.
     pub fn start_channel(command: &Program) -> io::Result<(Child, UnixStream)> {
         let (owner, application) = UnixStream::pair()?;
-        let child = Self::start_inner(command, Some(application), None)?;
+        let child = Self::start_inner(command, Some(application), None, false)?;
         Ok((child, owner))
     }
 
@@ -174,13 +174,32 @@ impl Child {
     /// five seconds for a graceful stop. The caller has already synced the
     /// parent of the new private record. Only the monitor appends to it.
     pub fn start_job(command: &Program, record: std::fs::File, offline: bool) -> io::Result<Self> {
-        let mut child = Self::start_inner(command, None, Some((record, offline)))?;
+        let mut child = Self::start_inner(command, None, Some((record, offline)), false)?;
         child.close_input();
         Ok(child)
     }
 
+    /// Arm the existing monitored job without releasing its executable.
+    /// Registration receives the PID of the gate that will become the
+    /// target. Only a complete, bounded input and successful registration
+    /// allow the monitor to release it. On failure the monitor owns cleanup.
+    pub fn start_job_with_input(command: &Program, record: std::fs::File, offline: bool,
+                                register: impl FnOnce(i32) -> io::Result<Vec<u8>>) -> io::Result<Self> {
+        let mut child = Self::start_inner(command, None, Some((record, offline)), true)?;
+        let script = register(child.pid())?;
+        if script.is_empty() || script.len() > 64 * 1024 { return Err(invalid()); }
+        // The gate cannot drain this socket yet. Backpressure is a
+        // pre-release failure, never permission to run a script prefix.
+        child.input.as_mut().ok_or_else(invalid)?.write_all(&script)?;
+        child.close_input();
+        child.control.channel.set_nonblocking(true)?;
+        child.control.channel.write_all(&[job::RELEASE])?;
+        child.control.starting = false;
+        Ok(child)
+    }
+
     fn start_inner(command: &Program, application: Option<UnixStream>,
-                   job: Option<(std::fs::File, bool)>) -> io::Result<Self> {
+                   job: Option<(std::fs::File, bool)>, staged: bool) -> io::Result<Self> {
         let request = monitor::encode(command)?;
         // Resolve our own executable at spawn even after a package update.
         let image = format!("/proc/{}/exe", std::process::id());
@@ -223,9 +242,11 @@ impl Child {
         let leader = i32::from_be_bytes(first);
         if leader < 0 { return Err(startup_error(command, leader.saturating_neg())); }
         if leader <= 1 { return Err(invalid()); }
-        if job.is_some() { control.channel.write_all(&[job::RELEASE])?; }
-        control.channel.set_nonblocking(true)?;
-        control.starting = false;
+        if !staged {
+            if job.is_some() { control.channel.write_all(&[job::RELEASE])?; }
+            control.channel.set_nonblocking(true)?;
+            control.starting = false;
+        }
         Ok(Self { control, leader, input: Some(input), out: Some(out), err: Some(err),
             final_out: None, final_err: None,
             partial: [0; 4], filled: 0, reason: Reason::Exited, sent: false,

@@ -2,7 +2,7 @@
 //! only a scoped job handle and snapshots of the merged output.
 
 use crate::bridge::{current, dispatch, future, unwrap};
-use crate::python::{Callback, Method, Py, Raw, Result, raise};
+use crate::python::{Callback, Method, Py, Raw, Result, keywords, raise};
 use std::ptr::null_mut;
 
 fn send(context: &Py, name: &str, data: &Py) -> Result<Py> {
@@ -10,20 +10,62 @@ fn send(context: &Py, name: &str, data: &Py) -> Result<Py> {
     unwrap(name, dispatch(&current(context.0)?, data)?)
 }
 
-fn start(owner: Raw, arg: Raw) -> Result<Py> {
-    let binding = Py::borrow(owner)?;
-    let command = Py::borrow(arg)?;
-    if !command.instance(&Py::builtin(b"str\0")?)? {
-        return raise(b"TypeError\0", "bash expects one command string");
-    }
-    let handle = binding.arg(1)?.call(&[])?;
-    let data = Py::builtin(b"dict\0")?.call(&[])?;
-    data.insert(b"command\0", &command)?;
-    data.insert(b"background\0", &Py::builtin(b"True\0")?)?;
-    let job = send(&binding.arg(0)?, "bash", &data)?;
-    handle.set(b"handle\0", &job.get(b"handle\0")?)?;
-    handle.set(b"pid\0", &job.get(b"pid\0")?)?;
+fn bind_job(handle: Py, job: &Py) -> Result<Py> {
+    let invalid = || raise(b"RuntimeError\0", "invalid shell job snapshot");
+    if job.object_type()?.0 != Py::builtin(b"dict\0")?.0 { return invalid(); }
+    let (Ok(key), Ok(pid)) = (job.get(b"handle\0"), job.get(b"pid\0")) else { return invalid(); };
+    if key.object_type()?.0 != Py::builtin(b"str\0")?.0 || key.unicode()?.is_empty() ||
+        pid.object_type()?.0 != Py::builtin(b"int\0")?.0 || pid.integer()? <= 0 { return invalid(); }
+    handle.set(b"handle\0", &key)?;
+    handle.set(b"pid\0", &pid)?;
     Ok(handle)
+}
+
+fn start(owner: Raw, args: Raw, kwargs: Raw) -> Result<Py> {
+    let args = Py::borrow(args)?;
+    if args.argc()? != 1 {
+        return raise(b"TypeError\0", "bash expects one positional command string");
+    }
+    let command = args.arg(0)?;
+    if !command.instance(&Py::builtin(b"str\0")?)? {
+        return raise(b"TypeError\0", "bash expects one positional command string");
+    }
+    let yes = Py::builtin(b"True\0")?;
+    let persistent = if kwargs.is_null() { false } else {
+        let fields = Py::borrow(kwargs)?;
+        let count = fields.dict_len()?;
+        if count == 0 { false } else {
+            let value = fields.get(b"persistent\0");
+            match value {
+                Ok(value) if count == 1 && value.0 == yes.0 => true,
+                Ok(value) if count == 1 && value.0 == Py::builtin(b"False\0")?.0 => false,
+                _ => return raise(b"TypeError\0", "bash accepts only the boolean keyword persistent"),
+            }
+        }
+    };
+
+    let binding = Py::borrow(owner)?;
+    let handle = binding.arg(1)?.call(&[])?;
+    let data = Py::dict()?;
+    data.insert(b"command\0", &command)?;
+    data.insert(b"background\0", &yes)?;
+    if persistent { data.insert(b"persistent\0", &yes)?; }
+    let job = send(&binding.arg(0)?, "bash", &data)?;
+    bind_job(handle, &job)
+}
+
+fn discover(owner: Raw) -> Result<Py> {
+    let binding = Py::borrow(owner)?;
+    let snapshots = send(&binding.arg(0)?, "persistent_shells", &Py::dict()?)?;
+    if snapshots.object_type()?.0 != Py::builtin(b"list\0")?.0 {
+        return raise(b"RuntimeError\0", "persistent_shells expected a list of shell job snapshots");
+    }
+    let class = binding.arg(1)?;
+    let handles = Py::list()?;
+    for index in 0..snapshots.count()? {
+        handles.push(&bind_job(class.call(&[])?, &snapshots.at(index)?)?)?;
+    }
+    Ok(handles)
 }
 
 fn action(owner: Raw, args: Raw, op: &str) -> Result<Py> {
@@ -61,8 +103,12 @@ fn action(owner: Raw, args: Raw, op: &str) -> Result<Py> {
     if op == "await" { future(result)?.invoke(b"__await__\0", &[]) } else { Ok(result) }
 }
 
-extern "C" fn bash(owner: Raw, command: Raw) -> Raw {
-    start(owner, command).map_or(null_mut(), Py::give)
+extern "C" fn bash(owner: Raw, args: Raw, kwargs: Raw) -> Raw {
+    start(owner, args, kwargs).map_or(null_mut(), Py::give)
+}
+
+extern "C" fn persistent_shells(owner: Raw, _: Raw) -> Raw {
+    discover(owner).map_or(null_mut(), Py::give)
 }
 
 extern "C" fn wait(context: Raw, args: Raw) -> Raw {
@@ -99,7 +145,10 @@ pub fn install(globals: &Py, rlm: &Py, context: &Py) -> Result<()> {
     fields.insert(b"running\0", &property)?;
     let cls = Py::builtin(b"type\0")?.call(&[&Py::string("BashHandle")?, &Py::tuple(&[])?, &fields])?;
     rlm.set(b"BashHandle\0", &cls)?;
-    let func = Method::permanent(b"bash\0", bash, 8).bind(&Py::tuple(&[context, &cls])?)?;
+    let binding = Py::tuple(&[context, &cls])?;
+    let func = keywords(b"bash\0", bash, &binding)?;
+    let discover = Method::permanent(b"persistent_shells\0", persistent_shells, 4).bind(&binding)?;
+    rlm.set(b"persistent_shells\0", &discover)?;
     rlm.set(b"bash\0", &func)?;
     globals.insert(b"bash\0", &func)
 }
