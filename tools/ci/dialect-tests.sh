@@ -119,6 +119,7 @@ for unit in json subagents jobs message session compact edit tui files http tls 
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib"
                --extern "codedive_tls=$scratch/libcodedive_tls.rlib" -L "dependency=$scratch")
         cli_core core json
+        cli_core jobs_core
         cli_core render_core compact json message session tui
         cli_core session_core compact files http json message session tui
         cli_core state_core json session tui

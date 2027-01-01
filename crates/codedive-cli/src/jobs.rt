@@ -3,6 +3,8 @@
 
 use crate::{capture::Capture, config, transport};
 use crate::job_notices::{NoticeStore, NoticeBatch, Delays};
+use codedive_cli_jobs_core::{self as core, Access, Action, Origin, Recovery, Tool, DEV_PATHS, access, jobs as policy, wire};
+pub use codedive_cli_jobs_core::NAMES;
 use codedive_json::{Kind, Value, quote};
 use codedive_session::{checksum, private_dir};
 use codedive_sys::{Child, Program, State};
@@ -15,81 +17,45 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
 
-const FOREGROUND: Duration = Duration::from_secs(30);
-const LIVE: usize = 16;
-const SAVED: usize = 16;
-pub const NAMES: [&str; 3] = ["bash", "bash_poll", "bash_kill"];
+const FOREGROUND: Duration = Duration::from_secs(policy::FOREGROUND_SECS);
 
 pub fn definitions(deny: &[String]) -> Vec<String> {
-    let mut result = Vec::new();
-    for name in NAMES {
-        if deny.iter().any(|s| s == name) { continue; }
-        let (description, schema) = match name {
-            "bash" => ("Run a fresh shell command in the project. Returns a handle after 30 seconds or immediately with background=true. A saved live chat accepts persistent=true with background=true for a supervised Bash script that survives shutdown.",
-                r#"{"properties":{"command":{"type":"string"},"background":{"type":"boolean"},"persistent":{"type":"boolean"}},"required":["command"],"type":"object","additionalProperties":false}"#),
-            "bash_poll" => ("Read the current merged output and exit status of a job in this session.",
-                r#"{"properties":{"handle":{"type":"string"}},"required":["handle"],"type":"object","additionalProperties":false}"#),
-            _ => ("Stop a live job and its process group, allowing five seconds for cleanup.",
-                r#"{"properties":{"handle":{"type":"string"}},"required":["handle"],"type":"object","additionalProperties":false}"#),
-        };
-        result.push(format!(concat!("{{\"type\":\"function\",\"function\":{{\"name\":{},",
-            "\"description\":{},\"parameters\":{}}}}}"), quote(name), quote(description), schema));
-    }
-    result
+    NAMES.into_iter().zip(core::DEFINITIONS).filter(|(name, _)| !deny.iter().any(|s| s == name))
+        .map(|(_, text)| text.to_owned()).collect()
 }
 
 pub fn display(name: &str, text: &str) -> Option<String> {
     if !NAMES.contains(&name) { return None; }
     let doc = codedive_json::Document::parse(text).ok()?;
-    let value = doc.root();
-    let handle = value.get("handle")?.text()?;
-    let status = if value.get("running")?.boolean()? { String::from("running") }
-        else { format!("exit {}", value.get("exit_code")?.unsigned()?) };
-    Some(format!("{} · {}\n{}", handle, status, value.get("output")?.text()?))
+    let v = doc.root();
+    wire::display(&v.get("handle")?.text()?, v.get("running")?.boolean()?,
+        v.get("exit_code").and_then(Value::unsigned), &v.get("output")?.text()?)
 }
 
 fn bad() -> io::Error { io::Error::other("invalid shell tool arguments") }
 fn invalid() -> io::Error { io::Error::other("invalid or incomplete shell job receipt") }
 
-fn validate(name: &str, value: Value<'_>, tagged: bool) -> io::Result<()> {
-    let mut keys = BTreeSet::new();
-    if value.kind() != Kind::Object { return Err(bad()); }
-    for (key, item) in value.members() {
-        let allowed = match key.as_str() {
-            "type" if tagged => item.text().as_deref() == Some(name),
-            "command" if name == "bash" => item.kind() == Kind::String,
-            "background" if name == "bash" => item.boolean().is_some(),
-            "persistent" if name == "bash" => item.boolean().is_some(),
-            "handle" if matches!(name, "bash_poll" | "bash_kill") => item.kind() == Kind::String,
-            "wait" if tagged && name == "bash_poll" => item.boolean().is_some(),
-            _ => false,
-        };
-        if !allowed || !keys.insert(key) { return Err(bad()); }
-    }
-    if value.get("persistent").and_then(Value::boolean) == Some(true) &&
-        value.get("background").and_then(Value::boolean) != Some(true) {
-        return Err(io::Error::other("invalid arguments: persistent shells require background=true"));
-    }
-    Ok(())
+fn accessible(decision: Access, name: &str) -> io::Result<()> {
+    access::diagnostic(decision, name).map_or(Ok(()), |s| Err(io::Error::other(s)))
 }
+
+fn flag(value: Value<'_>, key: &str) -> bool { value.get(key).and_then(Value::boolean) == Some(true) }
 
 pub enum Reply { Now(String), Later(Wait) }
 pub struct Wait { index: u64, due: Option<Instant>, model: bool, persistent: Option<String> }
 
 impl Wait {
     pub fn deadline(&self) -> Option<Instant> {
-        if self.persistent.is_some() {
-            return Some(self.due.unwrap().min(Instant::now() + Duration::from_millis(40)));
-        }
-        self.due
+        let due = self.due?;
+        Some(if self.persistent.is_some() { due.min(Instant::now() + Duration::from_millis(policy::POLL_MS)) }
+            else { due })
     }
     pub fn matches(&self, index: u64) -> bool { self.index == index }
 }
 
 struct Job {
     index: u64,
-    from_cell: bool,
-    terminal: bool,
+    origin: Origin,
     turn: u64,
     pid: i32,
     child: Option<Child>,
@@ -108,33 +74,33 @@ impl Job {
         let code = self.code.map_or_else(|| "null".to_string(), |x| x.to_string());
         let observation = if model { self.capture.model() } else { self.capture.render() };
         let text = transport::redact(&observation, key);
-        Ok(format!(concat!("{{\"handle\":\"job-{}\",\"pid\":{},\"running\":{},",
-                "\"exit_code\":{},\"output\":{},\"duration\":{}.{:03},\"bytes\":{}}}"),
-            self.index, self.pid, self.child.is_some(), code, quote(&text), ms / 1000, ms % 1000, self.capture.bytes()))
+        Ok(wire::snapshot(&format!(r#""job-{}""#, self.index), &self.pid.to_string(), self.child.is_some(),
+            &code, &quote(&text), ms, self.capture.bytes(), None))
     }
 
-    fn step(&mut self, key: &str, out: &mut Vec<(u64, u64, String)>) {
-        let Some(child) = self.child.as_mut() else { return; };
-        let state = child.poll(|_, bytes| {
+    fn step(&mut self, key: &str) -> Option<(u64, u64, String)> {
+        let state = self.child.as_mut()?.poll(|_, bytes| {
             self.capture.push(bytes);
             self.preview.extend_from_slice(bytes);
             Ok(())
         });
-        match state {
-            Ok(State::Running | State::Stopping) => {}
-            Ok(State::Complete(status)) => {
-                self.code = status.code.or_else(|| status.signal.map(|s| 128 + s));
-                self.finished = Some(Instant::now());
-                self.child = None;
+        let done = match state {
+            Ok(State::Complete(exit)) => {
+                self.code = exit.code.or_else(|| exit.signal.map(|s| 128 + s));
+                true
             }
             Err(e) => {
-                self.failure = Some(format!("job monitor failed, outcome unknown: {}", e));
-                self.finished = Some(Instant::now());
-                self.child = None;
+                self.failure = Some(format!("job monitor failed, outcome unknown: {e}"));
+                true
             }
+            Ok(State::Running | State::Stopping) => false,
+        };
+        if done {
+            self.finished = Some(Instant::now());
+            self.child = None;
         }
-        let text = preview(&mut self.preview, key, self.child.is_none());
-        if !text.is_empty() { out.push((self.index, self.turn, text)); }
+        let text = preview(&mut self.preview, key, done);
+        (!text.is_empty()).then_some((self.index, self.turn, text))
     }
 }
 
@@ -142,47 +108,34 @@ impl Job {
 // matches before retaining a suffix, including self-overlapping secrets.
 fn preview(bytes: &mut Vec<u8>, key: &str, done: bool) -> String {
     if bytes.is_empty() { return String::new(); }
-    let mut n = bytes.len();
-    if !done {
-        let mut at = 0;
-        while let Err(e) = std::str::from_utf8(&bytes[at..]) {
-            at += e.valid_up_to();
-            if let Some(skip) = e.error_len() { at += skip; }
-            else { n = at; break; }
-        }
-    }
+    let n = policy::prefix(bytes, done);
     let mut text = transport::redact(&String::from_utf8_lossy(&bytes[..n]), key);
     let carry = if done { 0 } else { transport::partial(&text, key) };
-    if carry != 0 {
-        let mut next = text.split_off(text.len() - carry).into_bytes();
-        next.extend_from_slice(&bytes[n..]);
-        *bytes = next;
-        return text;
-    }
-    bytes.drain(..n);
+    let end = policy::visible(text.len(), carry, done);
+    let mut next = text.split_off(end).into_bytes();
+    next.extend_from_slice(&bytes[n..]);
+    *bytes = next;
     text
 }
 
 fn number(name: &str) -> io::Result<u64> {
-    let n = name.strip_prefix("job-").and_then(|s| s.parse::<u64>().ok()).ok_or_else(bad)?;
-    if n == 0 || name != format!("job-{}", n) { return Err(bad()); }
-    Ok(n)
+    policy::number(name, name.strip_prefix("job-").and_then(|s| s.parse().ok())).ok_or_else(bad)
 }
 
 fn read_record(path: &Path) -> io::Result<(i32, Option<i32>)> {
     let file = OpenOptions::new().read(true).custom_flags(0o404000).open(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > 1024 { return Err(invalid()); }
+    if !policy::receipt(meta.is_file(), meta.nlink(), meta.mode() & 0o077 != 0, meta.len()) { return Err(invalid()); }
     let mut text = String::new();
     file.take(1024).read_to_string(&mut text)?;
     let mut lines = text.lines();
     let pid = lines.next().and_then(|s| s.strip_prefix("group ")).and_then(|s| s.split_whitespace().next())
         .and_then(|s| s.parse::<i32>().ok()).filter(|n| *n > 1).ok_or_else(invalid)?;
-    let code = lines.next().filter(|s| s.ends_with(" false") && text.ends_with('\n'))
-        .and_then(|s| s.strip_prefix("reaped ")).and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.parse::<i32>().ok()).filter(|n| *n >= 0)
-        .map(|status| if status & 127 != 0 { 128 + (status & 127) } else { (status >> 8) & 255 });
-    Ok((pid, code))
+    let row = lines.next().unwrap_or("");
+    let status = row.strip_prefix("reaped ").and_then(|s| s.split_whitespace().next())
+        .and_then(|s| s.parse::<i32>().ok()).and_then(|x| u32::try_from(x).ok());
+    let code = policy::reaped(row.ends_with(" false") && text.ends_with('\n'), status);
+    Ok((pid, code.map(|n| n as i32)))
 }
 
 pub struct Jobs {
@@ -200,66 +153,57 @@ pub struct Jobs {
 }
 
 fn terminal_access(command: &str, enabled: bool, deny: &[String], key: &str) -> io::Result<()> {
-    if !enabled { return Err(io::Error::other("shell disabled by tools.allowShell")); }
-    if deny.iter().any(|name| name == "bash") { return Err(io::Error::other("shell denied by policy")); }
-    if command.contains('\0') || command.trim().is_empty() || !key.is_empty() && command.contains(key) {
-        return Err(bad());
-    }
-    Ok(())
+    accessible(access::command(enabled, deny.iter().any(|n| n == "bash"), command.contains('\0'),
+        command.trim().is_empty(), !key.is_empty() && command.contains(key)), "")
+}
+
+pub(super) fn random_id() -> io::Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 impl Jobs {
     pub fn new(id: &str, enabled: bool, offline: bool) -> io::Result<Self> {
         let mut jobs = Self { active: Vec::new(), turn: 0, dir: None, next: 1, offline,
             detached: None, notices: None, delays: Delays::default(), observed: BTreeSet::new(), recover: None,
-            settle_by: Instant::now() + Duration::from_secs(10) };
-        if enabled {
-            let name = if id.is_empty() {
-                let mut bytes = [0u8; 16];
-                File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-                checksum(&format!("{:?}", bytes))
-            } else { checksum(id) };
-            let dir = config::session_dir()?.join(format!("jobs-{}", name));
-            if dir.try_exists()? {
-                private_dir(&dir)?;
-                for entry in fs::read_dir(&dir)? {
-                    let entry = entry?;
-                    let index = number(entry.file_name().to_str().ok_or_else(invalid)?)?;
-                    jobs.next = jobs.next.max(index.checked_add(1).ok_or_else(invalid)?);
-                    if !matches!(read_record(&entry.path()), Ok((_, Some(_)))) {
-                        let _ = writeln!(io::stderr(), "codedive: job-{} has no confirmed completion. Check before retrying.", index);
-                    }
+            settle_by: Instant::now() + Duration::from_secs(policy::SETTLE_SECS) };
+        if !enabled { return Ok(jobs); }
+        let name = if id.is_empty() { checksum(&format!("{:?}", random_id()?)) } else { checksum(id) };
+        let dir = config::session_dir()?.join(format!("jobs-{}", name));
+        if dir.try_exists()? {
+            private_dir(&dir)?;
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let index = number(entry.file_name().to_str().ok_or_else(invalid)?)?;
+                jobs.next = jobs.next.max(index.checked_add(1).ok_or_else(invalid)?);
+                if !matches!(read_record(&entry.path()), Ok((_, Some(_)))) {
+                    let _ = writeln!(io::stderr(), "codedive: job-{} has no confirmed completion. Check before retrying.", index);
                 }
             }
-            jobs.dir = Some(dir);
         }
+        jobs.dir = Some(dir);
         Ok(jobs)
     }
 
     pub fn notifications(&mut self, log: &codedive_session::Transcript, route: &str, delays: Delays) -> io::Result<()> {
-        if self.dir.is_none() { return Ok(()); }
-        let Some(session) = log.path() else { return Ok(()) };
-        self.detached = Some(crate::persistent::Shells::bind(&config::session_dir()?, session,
-            session.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?)?);
-        if delays.enabled {
-            let store = NoticeStore::open(&config::session_dir()?, session, route)?;
-            let recover_reads = store.pending();
-            self.notices = Some(store);
-            // A direct result may have synced just before the worker lost
-            // its read acknowledgement. Reconcile before preparing any batch.
-            if recover_reads {
-                for row in log.committed()? {
-                    let Some(message) = row.message() else { continue };
-                    let Some(result) = message.tool_result() else { continue };
-                    let Some(name) = result.tool_name() else { continue };
-                    if NAMES.contains(&name.as_str()) && result.is_error() == Some(false) {
-                        if let Some(text) = message.text() { self.observed(&name, &text); }
-                    }
-                }
+        let (Some(_), Some(session)) = (&self.dir, log.path()) else { return Ok(()) };
+        let root = config::session_dir()?;
+        let name = session.file_name().and_then(|s| s.to_str()).ok_or_else(bad)?;
+        self.detached = Some(crate::persistent::Shells::bind(&root, session, name)?);
+        if !delays.enabled { return Ok(()); }
+        self.notices = Some(NoticeStore::open(&root, session, route)?);
+        // Recover committed reads whose worker acknowledgement was lost.
+        if self.notices.as_ref().is_some_and(NoticeStore::pending) {
+            for row in log.committed()? {
+                let Some(message) = row.message() else { continue };
+                let Some(result) = message.tool_result().filter(|r| r.is_error() == Some(false)) else { continue };
+                let Some(name) = result.tool_name().filter(|s| NAMES.contains(&s.as_str())) else { continue };
+                if let Some(text) = message.text() { self.observed(&name, &text); }
             }
-            self.delays = delays;
-            self.recover = Some(Instant::now());
         }
+        self.delays = delays;
+        self.recover = Some(Instant::now());
         Ok(())
     }
 
@@ -269,22 +213,20 @@ impl Jobs {
         if !self.observed.is_empty() { return Some(now); }
         let at = now_ms();
         let ready = store.deadline_ms(at, self.delays)
-            .map(|due| now + Duration::from_millis(due.saturating_sub(at).min(60_000)));
+            .map(|due| now + Duration::from_millis(policy::notice_delay(at, due)));
         self.recover.into_iter().chain(ready).min()
     }
 
     // Only terminal observations retire a notice. A partial read of a live
     // handle keeps the eventual completion eligible for delivery.
     pub fn observed(&mut self, name: &str, response: &str) {
-        if self.notices.is_none() || !NAMES.contains(&name) { return; }
+        let Some(store) = &self.notices else { return };
+        if !NAMES.contains(&name) { return; }
         let Ok(data) = codedive_json::Document::parse(response) else { return };
-        if data.root().get("running").and_then(Value::boolean) != Some(false) { return; }
-        let Some(handle) = data.root().get("handle").and_then(Value::text) else { return };
-        if let Ok(id) = number(&handle) {
-            if self.notices.as_ref().is_some_and(|store| store.contains(id)) {
-                self.observed.insert(id);
-            }
-        }
+        let root = data.root();
+        if root.get("running").and_then(Value::boolean) != Some(false) { return; }
+        let id = root.get("handle").and_then(Value::text).and_then(|h| number(&h).ok());
+        if let Some(id) = id.filter(|&id| store.contains(id)) { self.observed.insert(id); }
     }
 
     pub fn reconcile(&mut self) -> io::Result<()> {
@@ -293,18 +235,19 @@ impl Jobs {
         self.recover = None;
         for id in store.unsettled() {
             let job = self.active.iter().find(|j| j.index == id);
-            if job.is_some_and(|j| j.child.is_some()) { continue; }
-            let file = dir.join(format!("job-{}", id));
-            let outcome = if let Some(job) = job { job.code }
-                else { read_record(&file).ok().and_then(|(_, status)| status) };
-            // Reopening may find an old monitor still reaping. Defer the
-            // decision, never signal a recorded PID or rerun the command.
+            let file = dir.join(format!("job-{id}"));
+            let outcome = job.map(|j| j.code).unwrap_or_else(|| read_record(&file).ok().and_then(|(_, status)| status));
+            match policy::recovery(job.is_some(), job.is_some_and(|j| j.child.is_some()), outcome.is_some(),
+                                   self.observed.contains(&id), Instant::now() < self.settle_by) {
+                Recovery::Skip => continue,
+                Recovery::Defer => {
+                    self.recover = Some(Instant::now() + Duration::from_millis(policy::RETRY_MS));
+                    continue;
+                }
+                Recovery::Complete => {}
+            }
             let modified = fs::symlink_metadata(&file).ok().and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64);
-            if job.is_none() && outcome.is_none() && !self.observed.contains(&id) && Instant::now() < self.settle_by {
-                self.recover = Some(Instant::now() + Duration::from_millis(250));
-                continue;
-            }
             store.complete(id, modified.unwrap_or_else(now_ms), outcome)?;
         }
         while let Some(id) = self.observed.iter().next().copied() {
@@ -319,10 +262,7 @@ impl Jobs {
     }
 
     pub fn notice(&mut self) -> io::Result<Option<NoticeBatch>> {
-        match &mut self.notices {
-            Some(store) => store.prepare(now_ms(), self.delays),
-            None => Ok(None),
-        }
+        self.notices.as_mut().map_or(Ok(None), |store| store.prepare(now_ms(), self.delays))
     }
 
     pub fn delivered(&mut self, ticket: &str) -> io::Result<()> {
@@ -330,17 +270,12 @@ impl Jobs {
     }
 
     pub fn watch(&self, fds: &mut Vec<(i32,bool,bool)>) {
-        for job in &self.active {
-            if let Some(child) = &job.child {
-                for fd in child.readers() { fds.push((fd, true, false)); }
-            }
-        }
+        fds.extend(self.active.iter().filter_map(|j| j.child.as_ref()).flat_map(Child::readers)
+            .map(|fd| (fd, true, false)));
     }
 
     pub fn step(&mut self, key: &str) -> Vec<(u64, u64, String)> {
-        let mut out = Vec::new();
-        for job in &mut self.active { job.step(key, &mut out); }
-        out
+        self.active.iter_mut().filter_map(|job| job.step(key)).collect()
     }
 
     fn lookup(&mut self, index: u64) -> io::Result<&mut Job> {
@@ -358,43 +293,30 @@ impl Jobs {
     // The interpreter owned these handles. Its successor must not
     // silently inherit a running command. Direct shell jobs stay live.
     pub fn retire_cell(&mut self) -> io::Result<()> {
-        let mut failure = None;
-        for job in &mut self.active {
-            if job.from_cell {
-                if let Some(child) = job.child.as_mut() {
-                    if let Err(error) = child.stop() { failure = Some(error); }
-                }
-            }
-        }
-        failure.map_or(Ok(()), Err)
+        // Consume every stop attempt, returning the last error.
+        self.active.iter_mut().filter(|j| j.origin == Origin::Cell).filter_map(|j| j.child.as_mut())
+            .filter_map(|child| child.stop().err()).last().map_or(Ok(()), Err)
     }
 
     pub fn result(&mut self, wait: &Wait, key: &str) -> io::Result<Option<String>> {
+        let pending = |live| policy::pending(live, wait.persistent.is_some(), wait.due.map(|due| Instant::now() < due));
         if let Some(name) = &wait.persistent {
-            let (running, view) = self.shells()?.snapshot(name, false, key, wait.model)?;
-            if running && wait.due.is_some_and(|due| Instant::now() < due) { return Ok(None); }
-            return Ok(Some(view));
+            let (live, view) = self.shells()?.snapshot(name, false, key, wait.model)?;
+            return Ok((!pending(live)).then_some(view));
         }
         let job = self.lookup(wait.index)?;
-        if job.child.is_none() || wait.due.is_some_and(|time| time <= Instant::now()) {
-            return job.describe(key, wait.model).map(Some);
-        }
-        Ok(None)
+        (!pending(job.child.is_some())).then(|| job.describe(key, wait.model)).transpose()
     }
 
     pub fn terminal(&mut self, command: &str, deny: &[String], key: &str) -> io::Result<Wait> {
         terminal_access(command, self.dir.is_some(), deny, key)?;
-        let Reply::Later(mut wait) = self.start(command.to_string(), false, key, true, false)? else { return Err(invalid()); };
-        self.lookup(wait.index)?.terminal = true;
-        // A terminal command remains attached until it exits or is stopped.
-        wait.due = None;
-        Ok(wait)
+        self.start(command.to_owned(), key, Origin::Terminal)
     }
 
     pub fn terminal_result(&mut self, wait: &Wait, result: &mut codedive_session::Bash, key: &str)
         -> io::Result<bool> {
         let job = self.lookup(wait.index)?;
-        if !job.terminal { return Err(invalid()); }
+        if job.origin != Origin::Terminal { return Err(invalid()); }
         if job.child.is_some() { return Ok(false); }
         let (mut output, truncated) = job.capture.observation();
         if let Some(failure) = &job.failure {
@@ -412,85 +334,76 @@ impl Jobs {
     }
 
     fn authorize<'a>(dir: Option<&'a Path>, name: &str, args: Value<'_>, tagged: bool, deny: &[String]) -> io::Result<&'a Path> {
-        let discover = tagged && name == "persistent_shells";
-        if !NAMES.contains(&name) && !discover { return Err(bad()); }
-        if deny.iter().any(|rule| rule == name) {
-            return Err(io::Error::other(format!("tool denied by policy deny:{}", name)));
-        }
-        let dir = dir.ok_or_else(|| io::Error::other("shell disabled by tools.allowShell"))?;
-        validate(name, args, tagged)?;
-        if discover || (name == "bash" && args.get("persistent").and_then(Value::boolean) == Some(true)) {
-            if deny.iter().any(|rule| NAMES.contains(&rule.as_str())) {
-                return Err(io::Error::other("persistent shells require shell, poll and stop permissions"));
-            }
-        }
-        Ok(dir)
+        let op = access::tool(name, tagged);
+        let mut seen = BTreeSet::new();
+        let valid = args.kind() == Kind::Object && args.members().all(|(key, v)| {
+            let matching = key == "type" && v.text().as_deref() == Some(name);
+            access::field(op, tagged, &key, seen.insert(key.clone()), v.kind() == Kind::String,
+                          v.boolean().is_some(), matching)
+        });
+        accessible(access::authorize(op, deny.iter().any(|r| r == name), dir.is_some(), valid,
+            flag(args, "persistent"), flag(args, "background"), deny.iter().any(|s| NAMES.contains(&s.as_str()))), name)?;
+        dir.ok_or_else(bad)
     }
 
     pub fn request(&mut self, name: &str, args: Value<'_>, tagged: bool,
                    deny: &[String], key: &str) -> io::Result<Reply> {
         let dir = Self::authorize(self.dir.as_deref(), name, args, tagged, deny)?;
-        if name == "persistent_shells" { return Ok(Reply::Now(self.shells()?.handles()?)); }
-        if name == "bash" {
-            let command = args.get("command").and_then(Value::text)
-                .filter(|s| !s.contains('\0') && !s.trim().is_empty()).ok_or_else(bad)?;
-            if !key.is_empty() && command.contains(key) { return Err(bad()); }
-            let background = args.get("background").and_then(Value::boolean).unwrap_or(false);
-            if args.get("persistent").and_then(Value::boolean) == Some(true) {
-                return Ok(Reply::Now(self.shells()?.start(command, key, self.offline)?));
+        let op = access::tool(name, tagged);
+        if op == Tool::Discover { return Ok(Reply::Now(self.shells()?.handles()?)); }
+        if op == Tool::Shell {
+            let command = args.get("command").and_then(Value::text).ok_or_else(bad)?;
+            terminal_access(&command, true, &[], key)?;
+            if flag(args, "persistent") {
+                return self.shells()?.start(command, key, self.offline).map(Reply::Now);
             }
-            return self.start(command, background, key, !tagged, self.turn != 0);
+            let wait = self.start(command, key, if tagged { Origin::Cell } else { Origin::Model })?;
+            if !flag(args, "background") { return Ok(Reply::Later(wait)); }
+            return self.lookup(wait.index)?.describe(key, wait.model).map(Reply::Now);
         }
         let handle = args.get("handle").and_then(Value::text).ok_or_else(bad)?;
+        let kill = op == Tool::Kill;
+        let wait = tagged && flag(args, "wait");
         if handle.starts_with("ps-") {
-            let kill = name == "bash_kill";
             let (running, result) = self.shells()?.snapshot(&handle, kill, key, !tagged)?;
-            if running && (kill || (tagged && args.get("wait").and_then(Value::boolean) == Some(true))) {
-                let duration = if kill { Duration::from_secs(8) } else { FOREGROUND };
-                return Ok(Reply::Later(Wait { index: 0, due: Some(Instant::now() + duration),
-                    model: !tagged, persistent: Some(handle) }));
-            }
-            return Ok(Reply::Now(result));
+            let Some(seconds) = policy::detached_wait(running, kill, wait) else { return Ok(Reply::Now(result)); };
+            return Ok(Reply::Later(Wait { index: 0, due: Some(Instant::now() + Duration::from_secs(seconds)),
+                model: !tagged, persistent: Some(handle) }));
         }
         let index = number(&handle)?;
-        // In particular a model or cell must not poll the output of !!.
-        if self.active.iter().any(|j| j.index == index && j.terminal) {
-            return Err(io::Error::other("terminal job is unavailable to tools"));
-        }
-        if !self.active.iter().any(|j| j.index == index) {
-            // A held reference never grants authority over a recycled PID.
-            if name == "bash_kill" {
-                return Err(io::Error::other("no live job monitor owns this handle"));
+        let job = self.active.iter_mut().find(|j| j.index == index);
+        let route = policy::action(job.as_ref().is_some_and(|j| j.origin == Origin::Terminal), job.is_some(),
+            job.as_ref().is_some_and(|j| j.child.is_some()), kill, wait);
+        let later = |due| Ok(Reply::Later(Wait { index, due, model: !tagged, persistent: None }));
+        match route {
+            Action::Hidden => Err(io::Error::other("terminal job is unavailable to tools")),
+            Action::Lost => Err(io::Error::other("no live job monitor owns this handle")),
+            Action::Receipt => {
+                let (pid, status) = read_record(&dir.join(&handle))?;
+                let code = status.ok_or_else(|| io::Error::other("job completion unknown, check before retrying"))?;
+                Ok(Reply::Now(wire::initial(&quote(&handle), &pid.to_string(), Some(&code.to_string()))))
             }
-            let (pid, status) = read_record(&dir.join(&handle))?;
-            let code = status.ok_or_else(|| io::Error::other("job completion unknown, check before retrying"))?;
-            return Ok(Reply::Now(format!(concat!("{{\"handle\":{},\"pid\":{},\"running\":false,",
-                "\"exit_code\":{},\"output\":\"\",\"duration\":null,\"output_available\":false}}"),
-                quote(&handle), pid, code)));
-        }
-        let job = self.lookup(index)?;
-        if name == "bash_poll" && tagged && args.get("wait").and_then(Value::boolean) == Some(true) &&
-            job.child.is_some() {
-            // Reuse the normal foreground deadline and cancellation path.
-            return Ok(Reply::Later(Wait { index, due: Some(Instant::now() + FOREGROUND), model: false, persistent: None }));
-        }
-        if name == "bash_kill" {
-            if let Some(child) = job.child.as_mut() {
-                child.stop()?;
-                return Ok(Reply::Later(Wait { index, due: None, model: !tagged, persistent: None }));
+            Action::Wait => later(Some(Instant::now() + FOREGROUND)),
+            Action::Stop => {
+                job.and_then(|j| j.child.as_mut()).ok_or_else(invalid)?.stop()?;
+                later(None)
             }
+            Action::Describe => job.ok_or_else(invalid)?.describe(key, !tagged).map(Reply::Now),
         }
-        Ok(Reply::Now(job.describe(key, !tagged)?))
     }
 
-    fn start(&mut self, command: String, background: bool, key: &str, model: bool, notify: bool) -> io::Result<Reply> {
-        if self.active.iter().filter(|j| j.child.is_some()).count() >= LIVE {
-            return Err(io::Error::other("too many running shell jobs"));
-        }
-        while self.active.iter().filter(|j| j.child.is_none()).count() >= SAVED {
-            let at = self.active.iter().position(|j| j.child.is_none()).ok_or_else(invalid)?;
-            self.active.remove(at);
-        }
+    fn start(&mut self, command: String, key: &str, origin: Origin) -> io::Result<Wait> {
+        let (model, notify, timeout) = policy::launch(origin, self.turn);
+        let live = self.active.iter().filter(|j| j.child.is_some()).count();
+        let evict = policy::admission(live, self.active.len() - live)
+            .ok_or_else(|| io::Error::other("too many running shell jobs"))?;
+        let mut saved = 0;
+        self.active.retain(|j| {
+            if j.child.is_some() { return true; }
+            saved += 1;
+            saved > evict
+        });
+
         let dir = self.dir.as_ref().ok_or_else(bad)?;
         private_dir(dir)?;
         let index = self.next;
@@ -502,37 +415,25 @@ impl Jobs {
         file.sync_all()?;
         File::open(dir)?.sync_all()?;
         let start = Instant::now();
-        if let Some(store) = self.notices.as_mut().filter(|_| notify) {
-            store.register(index, &transport::redact(&command, key))?;
-        }
-        let child = match Child::start_job(&spec, file, self.offline) {
-            Ok(child) => child,
-            Err(error) => {
-                if let Some(store) = self.notices.as_mut().filter(|_| notify) {
-                    if fs::metadata(&path).is_ok_and(|m| m.len() == 0) { store.discard_unstarted(index)?; }
-                }
-                return Err(error);
+        let mut notices = self.notices.as_mut().filter(|_| notify);
+        if let Some(store) = notices.as_deref_mut() { store.register(index, &transport::redact(&command, key))?; }
+        let child = Child::start_job(&spec, file, self.offline).or_else(|error| {
+            if let Some(store) = notices.filter(|_| fs::metadata(&path).is_ok_and(|m| m.len() == 0)) {
+                store.discard_unstarted(index)?;
             }
-        };
+            Err(error)
+        })?;
         let pid = child.pid();
-        self.active.push(Job { index, from_cell: !model, terminal: false, turn: self.turn, pid, child: Some(child), start, finished: None,
+        self.active.push(Job { index, origin, turn: self.turn, pid, child: Some(child), start, finished: None,
             code: None, failure: None, capture: Capture::new(), preview: Vec::new() });
-        if background { return Ok(Reply::Now(self.lookup(index)?.describe(key, model)?)); }
-        Ok(Reply::Later(Wait { index, due: Some(start + FOREGROUND), model, persistent: None }))
+        let due = timeout.map(|seconds| start + Duration::from_secs(seconds));
+        Ok(Wait { index, due, model, persistent: None })
     }
 }
 
-const DEV_PATHS: &[&str] = &["VIRTUAL_ENV", "CONDA_PREFIX", "JAVA_HOME", "CARGO_HOME",
-    "RUSTUP_HOME", "GOPATH", "GOROOT"];
-const MAX_PATHS: usize = 32 * 1024;
-
 fn allowed_path(name: &str, value: &str) -> bool {
-    if value.len() > 8192 || value.chars().any(char::is_control) { return false; }
-    if matches!(name, "PATH" | "GOPATH") {
-        return value.split(':').all(|entry| Path::new(entry).is_absolute());
-    }
-    (matches!(name, "SHELL" | "TMPDIR") || DEV_PATHS.contains(&name)) &&
-        Path::new(value).is_absolute()
+    access::path(name, value.len(), value.chars().any(char::is_control), Path::new(value).is_absolute(),
+        value.split(':').all(|entry| Path::new(entry).is_absolute()))
 }
 
 // Allow only the opening client's explicit toolchain paths. The manager
@@ -540,18 +441,16 @@ fn allowed_path(name: &str, value: &str) -> bool {
 pub fn client_paths(root: &Path) -> Option<String> {
     let settings = crate::cell::trusted(root, true).ok()?;
     if !settings.root().get("tools")?.get("allowShell")?.boolean()? { return None; }
-    let mut pairs = Vec::new();
-    for name in DEV_PATHS.iter().chain(["SHELL", "PATH", "TMPDIR"].iter()) {
-        if let Ok(value) = std::env::var(name) {
-            if allowed_path(name, &value) { pairs.push(format!("{}:{}", quote(name), quote(&value))); }
-        }
-    }
+    let pairs = DEV_PATHS.iter().chain(["SHELL", "PATH", "TMPDIR"].iter()).filter_map(|&name| {
+        let value = std::env::var(name).ok()?;
+        allowed_path(name, &value).then(|| format!("{}:{}", quote(name), quote(&value)))
+    }).collect::<Vec<_>>();
     let text = format!("{{{}}}", pairs.join(","));
-    (text.len() <= MAX_PATHS).then_some(text)
+    access::path_frame(true, text.len()).then_some(text)
 }
 
 pub fn apply_paths(vars: &mut Vec<(String, String)>, paths: Value<'_>) -> io::Result<()> {
-    if paths.kind() != Kind::Object || paths.raw().len() > MAX_PATHS { return Err(bad()); }
+    if !access::path_frame(paths.kind() == Kind::Object, paths.raw().len()) { return Err(bad()); }
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
     for (name, raw) in paths.members() {
@@ -571,21 +470,13 @@ pub(crate) fn program(command: String, key: &str, offline: bool) -> io::Result<P
     if !path.is_absolute() || !path.is_file() { return Err(io::Error::other("SHELL must name an absolute executable")); }
     let mut env = vec![("SHELL".into(), shell),
         ("PATH".into(), allow("PATH").unwrap_or_else(|| "/usr/bin:/bin".to_string()))];
-    for name in ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TZ"] {
-        if let Some(value) = allow(name) { env.push((name.to_string(), value)); }
-    }
-    for &name in DEV_PATHS {
-        if let Some(path) = allow(name).filter(|p| allowed_path(name, p)) {
-            env.push((name.into(), path));
+    for &name in core::INHERIT.iter().chain(DEV_PATHS) {
+        if let Some(value) = allow(name).filter(|s| !DEV_PATHS.contains(&name) || allowed_path(name, s)) {
+            env.push((name.to_string(), value));
         }
     }
-    for (name, value) in [("TERM", "dumb"), ("NO_COLOR", "1"), ("CLICOLOR", "0"),
-        ("FORCE_COLOR", "0"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_TERMINAL_PROMPTS", "0"),
-        ("GIT_ASKPASS", "false"), ("SSH_ASKPASS_REQUIRE", "never"), ("EDITOR", "true"),
-        ("VISUAL", "true"), ("GIT_EDITOR", "true"), ("GIT_SEQUENCE_EDITOR", "true"),
-        ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("DEBIAN_FRONTEND", "noninteractive")] {
-        env.push((name.into(), value.into()));
-    }
+    env.extend(core::FIXED.iter().map(|&(k, v)| (k.into(), v.into())));
+
     if offline { env.push(("PI_OFFLINE".into(), "1".into())); }
     Ok(Program { path, args: vec!["-c".into(), command], env, cwd: std::env::current_dir()?,
                  timeout: Duration::from_secs(24 * 60 * 60) })
@@ -594,6 +485,39 @@ pub(crate) fn program(command: String, key: &str, offline: bool) -> io::Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn validate(name: &str, args: Value<'_>, tagged: bool) -> io::Result<()> {
+        Jobs::authorize(Some(Path::new("fixture")), name, args, tagged, &[]).map(|_| ())
+    }
+
+    #[test]
+    fn local_requests_never_signal_a_receipt_or_reveal_a_terminal_job() {
+        let mut jobs = Jobs::new("", false, false).unwrap();
+        jobs.dir = Some(PathBuf::from("unused"));
+        let args = codedive_json::Document::parse(r#"{"handle":"job-7"}"#).unwrap();
+        let denied = jobs.request("bash_kill", args.root(), false, &[], "").err().unwrap();
+        assert_eq!(denied.to_string(), "no live job monitor owns this handle");
+
+        let now = Instant::now();
+        jobs.active.push(Job { index: 7, origin: Origin::Terminal, turn: 0, pid: 9, child: None,
+            start: now, finished: Some(now), code: Some(0), failure: None, capture: Capture::new(), preview: Vec::new() });
+        for op in ["bash_poll", "bash_kill"] {
+            let error = jobs.request(op, args.root(), false, &[], "").err().unwrap();
+            assert_eq!(error.to_string(), "terminal job is unavailable to tools");
+        }
+        jobs.active[0].origin = Origin::Cell;
+        let Reply::Now(text) = jobs.request("bash_poll", args.root(), true, &[], "").unwrap() else { panic!() };
+        assert_eq!(display("bash_poll", &text).as_deref(), Some("job-7 · exit 0\n"));
+    }
+
+    #[test]
+    fn cancelling_a_detached_wait_does_not_touch_a_local_child() {
+        let mut jobs = Jobs::new("", false, false).unwrap();
+        let mut wait = Wait { index: 0, due: Some(Instant::now() + FOREGROUND),
+            model: false, persistent: Some("ps-test".into()) };
+        jobs.stop(&mut wait).unwrap();
+        assert!(wait.deadline().unwrap() <= Instant::now());
+    }
 
     #[test]
     fn interactive_commands_require_the_shell_grant_and_safe_text() {

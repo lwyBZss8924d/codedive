@@ -1,0 +1,214 @@
+//! A durable record can prove an observation, never ownership of a live PID.
+pub const START_SECS: u64 = 7;
+pub const OUTPUT: usize = 2 * 1024 * 1024;
+pub const TRUNCATED: &str = "\n[... persistent shell output limit reached ...]\n";
+pub const COUNTED: &str = " counted";
+
+#[total]
+pub fn valid(name: &str) -> bool
+    ensures identity { result ≡ specs.identity name.now }
+{
+    let b = name.as_bytes();
+    if b.len() != 35 { return false; }
+    if (b[0] != b'p') | (b[1] != b's') | (b[2] != b'-') { return false; }
+    for &c in &b[3..] {
+        if !(((c >= 48) & (c <= 57)) | ((c >= 97) & (c <= 102))) { return false; }
+    }
+    true
+}
+
+/// Accept the kernel's 36-byte boot identifier before comparing it to the
+/// recorded one. Keep the legacy syntax, including upper-case hex.
+#[total]
+pub fn boot_id(id: &str) -> bool
+    ensures token { result ≡ specs.bootId id.now }
+{
+    let b = id.as_bytes();
+    if b.len() != 36 { return false; }
+    for &c in b {
+        if (c != 45) & !((c >= 48) & (c <= 57)) & !((c >= 65) & (c <= 70)) & !((c >= 97) & (c <= 102)) {
+            return false;
+        }
+    }
+    true
+}
+
+#[total]
+pub fn started(persistent: bool, name: &str, boot: &str, recorded: &str) -> bool
+    ensures bound { result ≡ specs.bound persistent name.now boot.now recorded.now }
+{
+    persistent & valid(name) & boot.cmp(recorded).is_eq()
+}
+
+#[total]
+pub fn script(size: usize) -> bool
+    ensures frame { (result ≡ true) ↔ ((0 < size) × (size ≤ 16384)) }
+{
+    (size > 0) & (size <= 16 * 1024)
+}
+
+/// The counter is stored as two little-endian words, low word first.
+#[total]
+pub fn encoded_count(bytes: u64) -> [u8; 16]
+    ensures words { result ≡ specs.encoded bytes }
+{
+    ((bytes as u128) | (((!bytes) as u128) << 64)).to_le_bytes()
+}
+
+#[total]
+pub fn decoded_count(data: [u8; 16]) -> Option<u64>
+    ensures intact { result ≡ specs.counter data }
+{
+    let word = u128::from_le_bytes(data);
+    let bytes = word as u64;
+    if bytes == !((word >> 64) as u64) { Some(bytes) } else { None }
+}
+
+#[total]
+pub fn owned(regular: bool, links: u64, uid: u32, owner: u32, same: bool) -> bool
+    ensures file { (result ≡ true) ↔ ((regular ≡ true) × (links ≡ 1) × (uid ≡ owner) × (same ≡ true)) }
+{
+    regular & (links == 1) & (uid == owner) & same
+}
+
+#[total]
+pub fn counter_file(bound: bool, mode: u32, size: u64) -> bool
+    ensures private { (result ≡ true) ↔ ((bound ≡ true) × (mode % 4096 ≡ 384) × (size ≡ 16)) }
+{
+    bound & (mode % 4096 == 0o600) & (size == 16)
+}
+
+/// The writer may be ahead of an observed count. A legacy marker beyond
+/// the cap is only a lower bound, even when the whole marker is present.
+#[total]
+pub fn view(size: usize, observed: Option<u64>, marker: bool) -> Option<(usize, u64, bool)>
+    ensures prefix { result ≡ specs.view size observed marker }
+    ensures retained { (n : ℕ) (total : ℕ) (exact : Bool) → result ≡ Some (n, total, exact) → (n ≤ size) × (n ≤ 2097152) }
+{
+    match observed {
+        Some(bytes) => {
+            let retained = if bytes > OUTPUT as u64 { OUTPUT } else { bytes as usize };
+            if (size > OUTPUT) | (size < retained) { None } else { Some((retained, bytes, true)) }
+        }
+        None if size <= OUTPUT => Some((size, size as u64, true)),
+        None if marker => Some((OUTPUT, OUTPUT as u64 + 1, false)),
+        None => None,
+    }
+}
+
+/// Negative ledger codes encode signals. Magnitude 256 with a negative
+/// sign means the supervisor was lost before an exit could be confirmed.
+#[total]
+pub fn exit_code(negative: bool, magnitude: u32) -> Option<u64>
+    ensures signal { result ≡ specs.exitStatus negative magnitude }
+{
+    if negative & (magnitude == 256) { None }
+    else if negative { Some(128 + magnitude as u64) }
+    else { Some(magnitude as u64) }
+}
+
+#[total]
+pub fn release(name: bool, worker: bool, exited: bool, requested: bool) -> bool
+    ensures owned { (result ≡ true) ↔ ((name ≡ true) × (worker ≡ true) × (exited ≡ false) × (requested ≡ false)) }
+{
+    name & worker & !exited & !requested
+}
+
+/// A stop request may change. Every identity component stays fixed.
+#[total]
+pub fn watch(name: bool, worker: bool, command: bool, shell: bool, exited: bool) -> bool
+    ensures active { (result ≡ true) ↔ ((name ≡ true) × (worker ≡ true) × (command ≡ true) × (shell ≡ true) × (exited ≡ false)) }
+{
+    name & worker & command & shell & !exited
+}
+
+/// The command byte and the acknowledgement are directional.
+#[total]
+pub fn confirmed(reply: bool, byte: u8) -> bool
+    ensures accepted { result ≡ specs.confirmed reply byte }
+{
+    byte == if reply { b'R' } else { b'C' }
+}
+
+/// An output chunk may span the cap. Charge every byte even when none
+/// can still be written. No new count is published on integer overflow.
+#[total]
+pub fn append(bytes: u64, chunk: usize) -> Option<(usize, u64)>
+    ensures write { result ≡ specs.append bytes chunk }
+{
+    let next = bytes as u128 + chunk as u128;
+    if next > u64::MAX as u128 { return None; }
+    let room = if bytes >= OUTPUT as u64 { 0 } else { OUTPUT - bytes as usize };
+    Some((if chunk < room { chunk } else { room }, next as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonce_and_boot_are_both_required() {
+        let boot = "abcdeF01-0023-4567-89ab-cDEF01234567";
+        assert!(boot_id(boot));
+        assert!(!boot_id(&boot[..35]) && !boot_id(&boot.replace('F',"G")));
+        assert!(!boot_id(&boot.replace('-',"x")));
+        let name = "ps-0123456789abcdef0123456789abcdef";
+        assert!(valid(name) && started(true,name,"a","a"));
+        assert!(!started(false,name,"a","a") && !started(true,name,"a","b"));
+        for bad in [&name[..34], &name.to_uppercase(), &name.replace('e',"E"),
+                    &name.replace('9',":"), &name.replace('a',"/"), &name.replace('f',"g")] {
+            assert!(!valid(bad));
+        }
+        assert!(!script(0) && script(1) && script(16384) && !script(16385));
+    }
+
+    #[test]
+    fn torn_words_and_inexact_counts() {
+        for n in [0,1,255,256,u64::MAX] {
+            let mut data = encoded_count(n);
+            assert_eq!(&data[..8], &n.to_le_bytes());
+            assert_eq!(&data[8..], &(!n).to_le_bytes());
+            assert_eq!(decoded_count(data),Some(n));
+            for i in 0..16 {
+                data[i] ^= 1;
+                assert_eq!(decoded_count(data),None);
+                data[i] ^= 1;
+            }
+        }
+        assert_eq!(view(5,Some(4),false),Some((4,4,true)));
+        assert_eq!(view(3,Some(4),true),None);
+        assert_eq!(view(OUTPUT,Some(u64::MAX),false),Some((OUTPUT,u64::MAX,true)));
+        assert_eq!(view(OUTPUT+1,Some(8),true),None);
+        assert_eq!(view(OUTPUT,None,true),Some((OUTPUT,OUTPUT as u64,true)));
+        assert_eq!(view(OUTPUT+1,None,true),Some((OUTPUT,OUTPUT as u64+1,false)));
+        assert_eq!(view(OUTPUT+1,None,false),None);
+        assert_eq!(append(0,5),Some((5,5)));
+        assert_eq!(append(2097151,3),Some((1,2097154)));
+        assert_eq!(append(u64::MAX,1),None);
+        assert_eq!(append(u64::MAX,0),Some((0,u64::MAX)));
+    }
+
+    #[test]
+    fn release_and_exit_are_unambiguous() {
+        assert!(owned(true,1,7,7,true));
+        assert!(!owned(true,2,7,7,true) && !owned(true,1,7,6,true) && !owned(true,1,7,7,false));
+        assert!(counter_file(true,0o100600,16));
+        assert!(!counter_file(false,0o600,16) && !counter_file(true,0o601,16) && !counter_file(true,0o600,15));
+        assert_eq!(exit_code(true,256),None);
+        assert_eq!(exit_code(false,256),Some(256));
+        assert_eq!(exit_code(true,9),Some(137));
+        assert_eq!(exit_code(false,9),Some(9));
+        for bits in 0..16 {
+            let [a,b,c,d] = [1,2,4,8].map(|m| bits & m != 0);
+            assert_eq!(release(a,b,c,d), bits == 3);
+        }
+        for bits in 0..32 {
+            let [a,b,c,d,e] = [1,2,4,8,16].map(|m| bits & m != 0);
+            assert_eq!(watch(a,b,c,d,e), bits == 15);
+        }
+        for byte in 0..=255 {
+            assert_eq!(confirmed(true,byte),byte == b'R');
+            assert_eq!(confirmed(false,byte),byte == b'C');
+        }
+    }
+}

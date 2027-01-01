@@ -1,0 +1,250 @@
+//! Local receipts confer read access only. Stopping always needs a live owner.
+use crate::{Action, Origin, Recovery};
+
+pub const POLL_MS: u64 = 40;
+pub const FOREGROUND_SECS: u64 = 30;
+pub const SETTLE_SECS: u64 = 10;
+pub const RETRY_MS: u64 = 250;
+
+#[total]
+pub fn number(name: &str, parsed: Option<u64>) -> Option<u64>
+    ensures canonical { result ≡ specs.number name.now parsed }
+{
+    if let Some(n) = parsed {
+        let mut handle = String::from("job-");
+        handle.push_str(n.to_string().as_str());
+        if (n > 0) & name.cmp(handle.as_str()).is_eq() { return Some(n); }
+    }
+    None
+}
+
+#[total]
+pub fn receipt(regular: bool, links: u64, shared: bool, bytes: u64) -> bool
+    ensures private { (result ≡ true) ↔ ((regular ≡ true) × (links ≡ 1) × (shared ≡ false) × (bytes ≤ 1024)) }
+{
+    regular & (links == 1) & !shared & (bytes <= 1024)
+}
+
+#[total]
+pub fn reaped(complete: bool, status: Option<u32>) -> Option<u32>
+    ensures statuscode { result ≡ specs.exitCode complete status }
+{
+    match status {
+        Some(word) if complete => {
+            let signal = word % 128;
+            Some(if signal == 0 { (word / 256) % 256 } else { 128 + signal })
+        }
+        _ => None,
+    }
+}
+
+/// Terminal input is never detached, echoed into a cell or registered
+/// for completion notices. A tool call needs a live turn for notices.
+#[total]
+pub fn launch(origin: Origin, turn: u64) -> (bool, bool, Option<u64>)
+    ensures plan { result ≡ specs.launch origin turn }
+{
+    match origin {
+        Origin::Terminal => (true, false, None),
+        Origin::Cell => (false, turn != 0, Some(FOREGROUND_SECS)),
+        Origin::Model => (true, turn != 0, Some(FOREGROUND_SECS)),
+    }
+}
+
+#[total]
+pub fn action(terminal: bool, known: bool, running: bool, kill: bool, wait: bool) -> Action
+    ensures route { result ≡ specs.action terminal known running kill wait }
+    ensures owner { result ≡ types.Stop → (known ≡ true) × (running ≡ true) × (terminal ≡ false) }
+{
+    if terminal { return Action::Hidden; }
+    if !known { return if kill { Action::Lost } else { Action::Receipt }; }
+    if running & kill { Action::Stop }
+    else if running & wait { Action::Wait }
+    else { Action::Describe }
+}
+
+/// Only local terminal commands and an explicit local stop can wait without
+/// a deadline. A detached waiter never inherits that behavior.
+#[total]
+pub fn pending(running: bool, detached: bool, before: Option<bool>) -> bool
+    ensures wait { result ≡ specs.pending running detached before }
+{
+    running & match before { Some(future) => future, None => !detached }
+}
+
+#[total]
+pub fn detached_wait(running: bool, kill: bool, wait: bool) -> Option<u64>
+    ensures timeout { result ≡ specs.timeout running kill wait }
+{
+    if !running { None }
+    else if kill { Some(8) }
+    else if wait { Some(FOREGROUND_SECS) }
+    else { None }
+}
+
+/// Reserve a live slot and evict the minimum number of oldest settled jobs.
+#[total]
+pub fn admission(live: usize, saved: usize) -> Option<usize>
+    ensures capacity { result ≡ specs.admission live saved }
+{
+    if live >= 16 { None }
+    else if saved >= 16 { Some(saved - 15) }
+    else { Some(0) }
+}
+
+#[total]
+pub fn recovery(known: bool, running: bool, reported: bool, read: bool, grace: bool) -> Recovery
+    ensures settle { result ≡ specs.recovery known running reported read grace }
+{
+    if known & running { Recovery::Skip }
+    else if !known & !reported & !read & grace { Recovery::Defer }
+    else { Recovery::Complete }
+}
+
+#[total]
+pub fn notice_delay(now: u64, due: u64) -> u64
+    ensures delay { result ≡ min (due - now) 60000 }
+{
+    if now >= due { 0 }
+    else if due - now > 60_000 { 60_000 }
+    else { due - now }
+}
+
+/// Legal second byte of a UTF-8 sequence that still needs at least
+/// three bytes in total. Reject overlongs, surrogates and values above U+10FFFF.
+#[total]
+fn second(lead: u8, next: u8) -> bool
+    ensures continuation { result ≡ specs.second lead next }
+{
+    if (lead < 224) | (lead > 244) | (next < 128) | (next > 191) { return false; }
+    if lead == 224 { return next >= 160; }
+    if lead == 237 { return next < 160; }
+    if lead == 240 { return next >= 144; }
+    if lead == 244 { return next < 144; }
+    true
+}
+
+/// An incomplete UTF-8 suffix has at most three bytes. Invalid bytes
+/// earlier in the chunk are emitted lossily, never held for the next poll.
+#[total]
+pub fn prefix(bytes: &[u8], done: bool) -> usize
+    ensures available { result ≡ specs.prefix bytes.now done }
+    ensures bounded { result ≤ length bytes.now }
+{
+    let n = bytes.len();
+    if done | (n == 0) { return n; }
+    let last = bytes[n - 1];
+    if (last >= 194) & (last <= 244) { return n - 1; }
+    if (n < 2) | (last < 128) | (last > 191) { return n; }
+    let prev = bytes[n - 2];
+    if second(prev, last) { return n - 2; }
+    if n >= 3 {
+        let lead = bytes[n - 3];
+        if (lead >= 240) & second(lead, prev) { return n - 3; }
+    }
+    n
+}
+
+/// A live preview must retain the possible prefix of a split credential.
+#[total]
+pub fn visible(size: usize, carry: usize, done: bool) -> usize
+    ensures prefix { result ≡ cond done size (size - carry) }
+{
+    if done { size } else if carry > size { 0 } else { size - carry }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipts_distinguish_unconfirmed_and_signalled_exits() {
+        for name in ["job-00","job-0","job-+1","job-01","/job-1","job-2"] {
+            assert_eq!(number(name,Some(1)),None);
+        }
+        assert_eq!(number("job-0",Some(0)),None);
+        assert_eq!(number("job-1",Some(1)),Some(1));
+        assert_eq!(number("job-18446744073709551615",Some(u64::MAX)),Some(u64::MAX));
+        assert_eq!(number("job-1",None),None);
+        assert!(receipt(true,1,false,1024));
+        assert!(!receipt(true,1,false,1025) && !receipt(true,2,false,1) && !receipt(true,1,true,1));
+        assert_eq!(reaped(false,Some(0)),None);
+        assert_eq!(reaped(true,None),None);
+        for word in 0..65536 {
+            let signal = word & 127;
+            let expected = if signal == 0 { (word >> 8) & 255 } else { 128 + signal };
+            assert_eq!(reaped(true,Some(word)),Some(expected));
+        }
+    }
+
+    #[test]
+    fn terminal_and_stale_handles_never_authorize_a_stop() {
+        use crate::Action::*;
+        for turn in [0,1,u64::MAX] {
+            assert_eq!(launch(Origin::Terminal,turn),(true,false,None));
+            assert_eq!(launch(Origin::Model,turn),(true,turn != 0,Some(30)));
+            assert_eq!(launch(Origin::Cell,turn),(false,turn != 0,Some(30)));
+        }
+        for bits in 0..32 {
+            let [terminal,known,live,kill,wait] = [1,2,4,8,16].map(|b| bits & b != 0);
+            assert_eq!(action(terminal,known,live,kill,wait),match (terminal,known,live,kill,wait) {
+                (true,_,_,_,_) => Hidden,
+                (_,false,_,true,_) => Lost,
+                (_,false,_,false,_) => Receipt,
+                (_,_,true,true,_) => Stop,
+                (_,_,true,_,true) => Wait,
+                _ => Describe,
+            });
+            assert_eq!(detached_wait(live,kill,wait), (live && (kill || wait)).then_some(if kill { 8 } else { 30 }));
+            for before in [None,Some(true),Some(false)] {
+                assert_eq!(pending(live,terminal,before), live && before.unwrap_or(!terminal));
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_utf8_is_the_only_pending_suffix() {
+        let check = |bytes: &[u8]| {
+            let mut n = 0;
+            while let Err(e) = std::str::from_utf8(&bytes[n..]) {
+                n += e.valid_up_to();
+                let Some(skip) = e.error_len() else { break };
+                n += skip;
+            }
+            if std::str::from_utf8(&bytes[n..]).is_ok() { n = bytes.len(); }
+            assert_eq!(prefix(bytes, false), n, "{bytes:?}");
+            assert_eq!(prefix(bytes, true), bytes.len());
+        };
+        check(&[]);
+        for a in 0..=255 {
+            check(&[a]);
+            for b in 0..=255 {
+                check(&[a,b]);
+                if (240..=245).contains(&a) {
+                    for tail in [0,127,128,191,192,255] { check(&[255,a,b,tail]); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limits_and_recovery_are_half_open() {
+        assert_eq!(admission(15,15),Some(0));
+        assert_eq!(admission(16,0),None);
+        assert_eq!(admission(0,16),Some(1));
+        assert_eq!(admission(1,usize::MAX),Some(usize::MAX-15));
+        for bits in 0..32 {
+            let [known,live,reported,read,grace] = [1,2,4,8,16].map(|b| bits & b != 0);
+            let result = recovery(known,live,reported,read,grace);
+            assert_eq!(result == Recovery::Skip, known && live);
+            assert_eq!(result == Recovery::Defer, !(known || reported || read) && grace);
+        }
+        assert_eq!(notice_delay(7,0),0);
+        assert_eq!(notice_delay(4,5),1);
+        assert_eq!(notice_delay(0,60001),60000);
+        assert_eq!(notice_delay(0,u64::MAX),60000);
+        assert_eq!(visible(3,2,true),3);
+        assert_eq!(visible(3,2,false),1);
+        assert_eq!(visible(3,4,false),0);
+    }
+}
