@@ -49,14 +49,29 @@ sha256sum "$bin"
 bun bench/protocol-parity/live-daemon-probe.ts --codedive-bin "$bin"
 ```
 
-The native control runs first. Each of the 128 v7 commands then gets a fresh
-manager, worker, private directory and loopback provider. Cases run serially
+The native control runs first. The 128 command cases and 11 additional
+refusal cases each get a fresh manager, worker, private directory and
+loopback provider. Cases run serially
 and check process cleanup before continuing. A prompt can receive an immediate
 stream without touching the native control. Stopping a worker or manager
-affects only that command. Each process image must match the requested binary.
+affects only that case. Each process image must match the requested binary.
+
+The 139 measured envelopes have distinct IDs. Each exchange must have one
+terminal reply. A negative case can earn only its expected error code,
+with a matching request ID and command. An uncertain result must also echo
+the client and command IDs inside its error payload. A successful negative
+case cannot replace a missing command success. Setup exchanges are unscored.
+
+The probe uses a missing directory, an absent import, a held session file,
+overlapping recovery and shutdown reads, a prepared update and a competing
+update ID, a repeated pending read, an unauthenticated model, a busy worker
+and an invalid mode. Races may miss a transient state. An absent or different
+refusal leaves that code missing. A disconnected or ambiguous exchange fails
+the run. The controlled sweep in the tests establishes that all three counts
+can be complete together. Only the binary probe supplies live evidence.
 
 Each v7 envelope goes to the manager's Unix socket. Only a definitive
-native rejection permits a second attempt for one of the 78 session commands
+native rejection permits a second attempt for a session command
 over the worker socket. A timeout, malformed frame or ambiguous reply fails
 the run. The separate native control drops a split, exactly 128 KiB prompt's
 reply, reconnects mid-turn and checks four readers against the saved tail.
@@ -73,7 +88,7 @@ Read the single JSON receipt on stdout, preserving the exit code.
   its dedicated connection. Any supplied request ID must agree. A list success must carry sessions.
   The outbound and error counts require decoded frames from the binary.
   Missing means this run has no qualifying evidence for that name.
-* `observations` reports requests on each socket, provider POSTs, duplicate
+* `observations` reports measured requests on each socket, provider POSTs, duplicate
   POSTs, stream delivery, process exit, panic diagnostics, leaked PIDs and
   OOM kills. Check `failures` before interpreting any partial observations.
 * Exit 0 means complete wire coverage and clean controls. Exit 1 means

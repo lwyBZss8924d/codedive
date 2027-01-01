@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkWire, digest } from "../protocol-conformance/conformance";
@@ -26,7 +26,7 @@ export function contract(repo?: string) {
   return checkWire(repo);
 }
 
-type Request = { id: string; command: ObjectValue };
+type Request = { id: string; clientId?: string; command: ObjectValue };
 
 // Attach events carry a session identity but need not carry a request id.
 // Each exchange has one outstanding command on its own connection.
@@ -44,6 +44,12 @@ function completion(frame: Request, row: ObjectValue) {
 const terminal = (frame: Request, row: ObjectValue) =>
   row.type === "response" || row.type === "error" || completion(frame, row);
 
+function terminalReply(frame: Request, rows: ObjectValue[]) {
+  const replies = rows.filter(row => terminal(frame, row));
+  assert.equal(replies.length, 1, "expected one terminal reply");
+  return replies[0];
+}
+
 function count(names: string[], seen: Set<string>) {
   const missing = names.filter(name => !seen.has(name));
   return { covered: names.length - missing.length, total: names.length, MISSING: missing };
@@ -56,14 +62,14 @@ export class Coverage {
   private outbound = new Set<string>();
   private refusals = new Set<string>();
 
-  observe(row: ObjectValue, request?: Request) {
+  observe(row: ObjectValue, request?: Request, expectedError?: string) {
     if (row.type === "error" && typeof row.message === "string") return;
     const event = readEvent(stringify(row));
     if (event.variant === "DaemonHello") {
       assert.deepEqual(row.protocol, protocol);
       assert.equal(row.schemaRevision, schemaRevision);
     }
-    if (request && completion(request, row)) this.inbound.add(String(request.command.type));
+    if (!expectedError && request && completion(request, row)) this.inbound.add(String(request.command.type));
     if (event.variant === "Response") {
       assert(request && row.id === request.id && row.command === request.command.type, "uncorrelated reply");
       const name = String(row.command);
@@ -72,12 +78,18 @@ export class Coverage {
         assert(row.error == null && row.errorInfo == null, "contradictory response");
       } else {
         assert(typeof row.error === "string" && row.error.length, "missing refusal");
-        if (event.error) this.refusals.add(tag(event.error.variant));
+        if (event.error && tag(event.error.variant) === expectedError) {
+          if (expectedError === "command_result_uncertain") {
+            assert(event.error.fields.commandId === request.id && event.error.fields.clientId === request.clientId,
+              "uncorrelated uncertainty");
+          }
+          this.refusals.add(expectedError);
+        }
       }
       // Only two fixtures have exact reference refusals. An arbitrary error
       // with a matching id cannot establish that the command is implemented.
-      if (["list", "factory_activity", "worker_idle_passivation"].includes(name)
-        ? matchesProbeReply(request, row) : row.success === true) this.inbound.add(name);
+      if (!expectedError && (["list", "factory_activity", "worker_idle_passivation"].includes(name)
+        ? matchesProbeReply(request, row) : row.success === true)) this.inbound.add(name);
     }
     this.outbound.add(tag(event.variant));
   }
@@ -89,36 +101,59 @@ export class Coverage {
 }
 
 type Exchange = (frame: Request & ObjectValue, direct: boolean) => Promise<ObjectValue[]>;
-type Exercise = (session: string, exchange: Exchange) => Promise<void>;
+type Exercise = (session: string, exchange: Exchange, root?: string) => Promise<void>;
 
-export async function sweep(run: (name: string, exercise: Exercise) => Promise<void>, coverage: Coverage) {
+// Expectations stay on the observer side. Only ordinary v7 commands go on the socket.
+const negative: Record<string, ObjectValue> = {
+  missing_session_cwd: { type: "import_jsonl", activeSessionId: "", inputPath: "gone.jsonl" },
+  session_import_file_not_found: { type: "import_jsonl", activeSessionId: "", inputPath: "absent.jsonl" },
+  session_already_active: { type: "create", sessionPath: "held.jsonl" },
+  session_recovering: { type: "get_state", activeSessionId: "" },
+  update_restarting: { type: "rename", activeSessionId: "", name: "during update" },
+  supervisor_shutting_down: { type: "list", all: true },
+  command_result_uncertain: { type: "wait_for_idle", activeSessionId: "", timeoutMs: 500 },
+  update_prepare_refused: { type: "prepare_update_restart", updateId: "second" },
+  model_provider_unauthenticated: { type: "set_model", activeSessionId: "", provider: "openai", modelId: "gpt-4o" },
+  worker_overloaded: { type: "prompt", activeSessionId: "", message: "while busy", queueIfBusy: false },
+  unknown: { type: "set_steering_mode", activeSessionId: "", mode: "invalid" },
+};
+
+export async function sweep(run: (name: string, exercise: Exercise, expectedError?: string) => Promise<void>, coverage: Coverage) {
   const stats = { manager: 0, direct: 0, manager_rejected: 0, direct_rejected: 0 };
-  for (const [i, example] of fixtures.commands.entries()) {
-    await run(example.type, async (activeSessionId, exchange) => {
+  assert.deepEqual(Object.keys(negative), errors);
+  const cases: [ObjectValue, string?][] = fixtures.commands.map(c => [c]);
+  for (const code of errors) cases.push([negative[code], code]);
+  for (const [i, [example, expectedError]] of cases.entries()) {
+    const name = String(example.type);
+    await run(name, async (activeSessionId, exchange, root = ".") => {
       const command: ObjectValue = { ...example };
       if ("activeSessionId" in command || example.type === "detach") command.activeSessionId = activeSessionId;
+      if (expectedError) {
+        for (const key of ["sessionPath", "inputPath"]) {
+          if (typeof command[key] === "string") command[key] = join(root, command[key]);
+        }
+      }
       if (example.type === "execute_bash" || example.type === "execute_bash_and_wait") command.command = "true";
       const frame = { type: "command", protocol, clientId: "reader", id: "v7-" + i, command };
       readCommand(stringify(frame));
       async function send(direct: boolean) {
         const rows = await exchange(frame, direct);
-        const replies = rows.filter(row => terminal(frame, row));
-        assert.equal(replies.length, 1, "expected one terminal reply");
-        for (const row of rows) coverage.observe(row, frame);
-        return replies[0];
+        const reply = terminalReply(frame, rows);
+        for (const row of rows) coverage.observe(row, frame, expectedError);
+        return reply;
       }
       const reply = await send(false);
       stats.manager++;
       // Never retry a lost or uncertain mutation.
       if (reply.type === "error" && reply.message === "unknown door command") {
         stats.manager_rejected++;
-        if (manifest.commands[i].plane === "session") {
+        if (manifest.commands.some(c => c.type === name && c.plane === "session")) {
           const worker = await send(true);
           stats.direct++;
           if (worker.type === "error") stats.direct_rejected++;
         }
       }
-    });
+    }, expectedError);
   }
   return stats;
 }
@@ -180,7 +215,7 @@ async function probe(bin: string, binary: string) {
     requests: undefined as Awaited<ReturnType<typeof sweep>> | undefined };
 
   // No state, sockets, pending work or provider traffic survive into the next case.
-  async function run(name: string, exercise?: Exercise) {
+  async function run(name: string, exercise?: Exercise, expectedError?: string) {
     const baseline = new Set(pids());
     const root = realpathSync(mkdtempSync(join(tmpdir(), "wire-")));
     const door = join(root, "door.sock");
@@ -188,6 +223,7 @@ async function probe(bin: string, binary: string) {
     let manager: ReturnType<typeof monitor> | undefined;
     let phase = "startup", closing = false;
     let posts = 0, invalid = 0;
+    const busy = expectedError === "worker_overloaded" || expectedError === "command_result_uncertain";
     const release = Promise.withResolvers<void>();
     const provider = Bun.serve({
       hostname: "127.0.0.1", port: 0,
@@ -197,7 +233,7 @@ async function probe(bin: string, binary: string) {
           assert(req.method === "POST" && new URL(req.url).pathname === "/v1/chat/completions");
           const body = await req.json();
           assert(body.model === "wire" && body.stream === true);
-          if (!exercise) {
+          if (!exercise || busy) {
             assert.equal(body.messages.at(-1).content, "only once");
             await release.promise;
           }
@@ -244,15 +280,50 @@ async function probe(bin: string, binary: string) {
         assert(alive(worker));
       } else {
         phase = "v7";
+        if (expectedError === "missing_session_cwd" || expectedError === "session_already_active") {
+          const gone = expectedError === "missing_session_cwd";
+          const header = { type: "session", version: 3, id: "saved", timestamp: "2026-09-24T00:00:00Z",
+            cwd: gone ? join(root, "gone") : root };
+          writeFileSync(join(root, gone ? "gone.jsonl" : "held.jsonl"), stringify(header) + "\n", { flag: "wx" });
+        }
+        if (busy) {
+          (await attach()).send({ type: "prompt", text: "only once" });
+          await until(() => posts === 1, "busy worker");
+        }
+        // Setup uses its own connection and cannot contribute to the measured sets.
+        async function prepare(frame: Request & ObjectValue) {
+          readCommand(stringify(frame));
+          const peer = new Peer(door);
+          try {
+            const row = terminalReply(frame, await request(peer, frame));
+            new Coverage().observe(row, frame);
+            if (frame.command.type === "shutdown") closing = completion(frame, row) || row.success === true;
+          } finally { peer.socket.destroy(); }
+        }
         await exercise(activeSessionId, async (frame, direct) => {
           const peer = direct ? await attach() : new Peer(door);
           try {
+            if (!direct && expectedError) {
+              const setup = (command: ObjectValue) => prepare({ ...frame, id: "setup-" + frame.id, command });
+              if (expectedError === "session_already_active") await setup(frame.command);
+              if (expectedError === "update_restarting" || expectedError === "update_prepare_refused")
+                await setup({ type: "prepare_update_restart", updateId: "first" });
+              // Overlap a read with a transition or an identical pending read, never a repeated mutation.
+              let pending: Promise<void> | undefined;
+              if (expectedError === "command_result_uncertain") pending = prepare(frame);
+              if (expectedError === "session_recovering") pending = setup({ type: "retry_worker", activeSessionId });
+              if (expectedError === "supervisor_shutting_down") pending = setup({ type: "shutdown" });
+              if (pending) {
+                const [, rows] = await Promise.all([pending, request(peer, frame)]);
+                return rows;
+              }
+            }
             const rows = await request(peer, frame);
             closing = ["shutdown", "restart", "commit_update_restart"].includes(name) &&
               rows.some(r => completion(frame, r) || (r.type === "response" && r.id === frame.id && r.success === true));
             return rows;
           } finally { peer.socket.destroy(); }
-        });
+        }, root);
         for (const client of clients) {
           for (const row of client.rows) {
             if (row.type !== "response" && events.includes(String(row.type))) coverage.observe(row);
@@ -294,8 +365,8 @@ async function probe(bin: string, binary: string) {
 
   await run("native");
   if (!failures.length) {
-    observations.requests = await sweep(async (name, exercise) => {
-      if (!failures.length) await run(name, exercise);
+    observations.requests = await sweep(async (name, exercise, expectedError) => {
+      if (!failures.length) await run(expectedError ?? name, exercise, expectedError);
     }, coverage);
   }
   const memory = readFileSync("/sys/fs/cgroup/memory.events", "utf8");
