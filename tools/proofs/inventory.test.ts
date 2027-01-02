@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { discover, glueBudget, inputs, physicalLoc, root, validate, type Inventory, type Sources } from "./inventory";
+import { discover, glueBudget, inputs, physicalLoc, production, root, validate, type Inventory, type Sources } from "./inventory";
 
 const files = inputs();
 const inventory: Inventory = JSON.parse(readFileSync(root + "/docs/PROOF_INVENTORY.json", "utf8"));
+const baseline = validate(files, inventory);
 const build = "crates/codedive-http/BUILD.bazel";
 const source = "crates/codedive-http/src/lib.rt";
 
@@ -28,10 +29,7 @@ function count(text: string, modules: Record<string, string> = {}) {
     ["crates/example/src/lib.rt", text],
   ]);
   for (const [name, code] of Object.entries(modules)) sources.set("crates/example/src/" + name, code);
-  return validate(sources, {
-    ...inventory, adapters: [], testHarnesses: [], support: {}, missingProved: [],
-    proved: { "//crates/example": ["example"] }, glueRatchet: { glueLoc: 0, nonTestLoc: 1 },
-  }).nonTestLoc;
+  return production(sources, [...discover(sources).values()]).nonTestLoc;
 }
 
 test("multiline tests skip contracts, nested bodies and braces in literals, then resume on the same line", () => {
@@ -404,7 +402,7 @@ function measureFixture(path: string, code: string, base = files) {
 
 test("safe TLS methods remain glue between bindings, even on a shared line", () => {
   const path = "crates/codedive-tls/src/lib.rt";
-  const measure = (code: string) => measureFixture(path, code + "#[cfg(test)]\nmod tests;\n");
+  const measure = (code: string) => measureFixture(path, code + "mod origin;\n#[cfg(test)]\nmod tests;\n");
   const declaration = 'unsafe extern "C" { fn ready(fd: i32) -> bool; }\n';
   const before = measure(declaration);
   const mixed = measure(declaration + [
@@ -438,7 +436,7 @@ test("the TLS loader excludes only its direct declarations and charges safe help
   // Isolate the loader. Removing its symbol table would also change which
   // functions in the real TLS library qualify as foreign callers.
   const isolated = new Map(files).set("crates/codedive-tls/src/lib.rt",
-    'unsafe extern "C" { fn poll(); }\n#[cfg(test)] mod tests;');
+    'mod origin;\nunsafe extern "C" { fn poll(); }\n#[cfg(test)] mod tests;');
   const declarations = measureFixture(path, foreign, isolated);
   const live = measureFixture(path, loader, isolated);
   expect(live.ffiLoc).toBe(declarations.ffiLoc);
@@ -448,7 +446,7 @@ test("the TLS loader excludes only its direct declarations and charges safe help
 
 test("a dynamic TLS call needs an entry in the native symbol table", () => {
   const path = "crates/codedive-tls/src/lib.rt";
-  const base = 'mod native;\nuse native::*;\nunsafe extern "C" { fn poll(); }\n#[cfg(test)] mod tests;\n';
+  const base = 'mod origin;\nmod native;\nuse native::*;\nunsafe extern "C" { fn poll(); }\n#[cfg(test)] mod tests;\n';
   const before = measureFixture(path, base);
   const mixed = measureFixture(path, base +
     "fn actual() { unsafe { ERR_clear_error() } }\nfn guess() { unsafe { ERR_unknown() } }");
@@ -539,6 +537,116 @@ test("test harnesses cannot hide shells from the count", () => {
   const data = structuredClone(inventory);
   data.testHarnesses.push(data.adapters.pop()!);
   expect(() => validate(files, data)).toThrow("invalid harness");
+});
+
+test("every shell and harness has both a policy path and an executable oracle path", () => {
+  const links = baseline.kernelLinks;
+  expect(links).toHaveLength(inventory.adapters.length + inventory.testHarnesses.length);
+  for (const link of links) {
+    expect(link.path[0]).toBe(link.target);
+    expect(link.oraclePath[0]).toBe(link.oracle);
+    expect(link.path.at(-1)).toBe(link.kernel);
+    expect(link.oraclePath.at(-1)).toBe(link.kernel);
+  }
+  const sys = "//crates/codedive-sys:codedive_sys", tls = "//crates/codedive-tls:codedive_tls";
+  const jobs = "//crates/codedive-jobs:codedive_jobs", agents = "//crates/codedive-subagents:subagents_policy";
+  const auth = "//crates/codedive-mcp-auth:mcp_auth_policy";
+  for (const [name, consumer, old] of [["gated_job_probe", sys, jobs], ["codedive_sys", sys, agents],
+      ["sys_probe", sys, agents], ["codedive_tls", tls, auth], ["handshake_test", tls, auth]]) {
+    const link = links.find(t => t.target.endsWith(":" + name))!;
+    const kernel = consumer.replace(":", "/policy:") + "_policy";
+    expect(link.path.slice(-2)).toEqual([consumer, kernel]);
+    expect(link.oraclePath.slice(-2)).toEqual([consumer, kernel]);
+    expect(link.mandatoryKernels).toContain(kernel);
+    const stale = structuredClone(inventory);
+    [...stale.adapters, ...stale.testHarnesses].find(a => a.target === link.target)!.kernel = old;
+    expect(() => validate(files, stale)).toThrow("unreachable kernel");
+  }
+});
+
+test("test-only edges, orphaned calls and unrelated oracles cannot establish a production link", () => {
+  const tls = "crates/codedive-tls/";
+  const edge = '"//crates/codedive-tls/policy:codedive_tls_policy",';
+  const swapped = changed(tls + "BUILD.bazel", edge, "");
+  swapped.set(tls + "BUILD.bazel", swapped.get(tls + "BUILD.bazel")!.replace("test_deps = [", "test_deps = [" + edge));
+  expect(() => validate(swapped, inventory)).toThrow("invalid consumer");
+  const comment = changed(tls + "src/origin.rt", "policy::pin(", "/* policy::pin( */ bypass(");
+  expect(() => validate(comment, inventory)).toThrow("missing production call");
+  const spoof = changed(tls + "src/origin.rt", "policy::pin(", "stringify!(policy::pin()); bypass(");
+  expect(() => validate(spoof, inventory)).toThrow("missing production call");
+  const rebind = changed(tls + "src/origin.rt", "use codedive_tls_policy", "use mcp_auth_policy");
+  expect(() => validate(rebind, inventory)).toThrow("missing production call");
+  const orphan = changed(tls + "src/lib.rt", "mod origin;", "");
+  expect(() => validate(orphan, inventory)).toThrow("invalid production source");
+  const path = "crates/codedive-cli/probe/gated.rt";
+  const probe = new Map(files).set(path, files.get(path)!.replaceAll("Child::start_job_with_input(", "bypass("));
+  expect(() => validate(probe, inventory)).toThrow("missing K6 oracle check");
+  const unrelated = structuredClone(inventory);
+  unrelated.adapters.find(a => a.target.endsWith(":codedive"))!.oracle = "//crates/codedive-cli:gated_job_probe";
+  expect(() => validate(files, unrelated)).toThrow("unreachable kernel");
+});
+
+test("both startup record boundaries and the separate offline route guard have evidence", () => {
+  const service = "crates/codedive-sys/src/service.rt";
+  for (const size of ["end", "self.pending.len()"]) {
+    const bypass = changed(service, "policy::record_size(" + size + ", true)", "true");
+    expect(() => validate(bypass, inventory)).toThrow("missing production call");
+  }
+  const https = files.get("crates/codedive-cli/src/https.rt")!;
+  expect(https).toContain("!offline || ip.is_loopback()");
+  expect(https).toContain("fn offline_rejects_before_dns()");
+  expect(files.get("crates/codedive-tls/src/origin.rt")).toContain("offline.identity(peer), Err(ConnectError::Unsupported)");
+});
+
+test("critical families use the mutation plan, distinguish CLI linkage and cover both halves of K6 and K7", () => {
+  const traces = baseline.kernelTraces;
+  expect([...new Set(traces.map(t => t.family))].sort()).toEqual(["K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"]);
+  expect(traces.flatMap(t => t.contracts)).toHaveLength(baseline.mandatoryContracts);
+  expect(baseline.mandatoryContracts).toBeGreaterThanOrEqual(81);
+  expect(traces.find(t => t.family === "K1")).toMatchObject({ consumer: null, cliPath: null });
+  expect(traces.find(t => t.kernel.endsWith(":mcp_auth_policy"))!.contracts).not.toContain("callback");
+  for (const name of ["codedive_sys_policy", "codedive_tls_policy", "codedive_json", "tui_policy"]) {
+    const trace = traces.find(t => t.kernel.endsWith(":" + name))!;
+    expect(trace.cliPath?.at(-1)).toBe(trace.kernel);
+    const missing = structuredClone(inventory);
+    missing.kernelTraces = missing.kernelTraces.filter(t => t.kernel !== trace.kernel);
+    expect(() => validate(files, missing)).toThrow("incomplete mandatory kernels");
+  }
+  const wrong = structuredClone(inventory);
+  wrong.kernelTraces.find(t => t.kernel.endsWith(":codedive_json"))!.family = "K6";
+  expect(() => validate(files, wrong)).toThrow("invalid mandatory kernel");
+});
+
+test("lossless JSON and CLI tool dispatch retain their separate refusal boundaries", () => {
+  const json = "crates/codedive-json/src/lib.rt";
+  for (const branch of ["arguments(raw, root.kind()", "arguments(raw, false, false)"]) {
+    expect(() => validate(changed(json, branch, branch.replace("arguments", "bypass")), inventory))
+      .toThrow("missing production call");
+  }
+  const withoutTotal = changed(json, "#[total]\nfn arguments", "fn arguments");
+  expect(() => validate(withoutTotal, inventory)).toThrow("missing total contract");
+  expect(files.get("crates/codedive-json/src/tests.rt")).toContain("fn argument_refusals_preserve_every_input_byte()");
+  const cli = files.get("crates/codedive-cli/src/actions.rt")!;
+  expect(cli).toContain("Document::parse(&call.arguments)");
+  expect(cli).toMatch(/params\.get\("INVALID_JSON"\)\.is_some\(\) \|\|\s+params\.get\("type"\)\.is_some\(\)/);
+});
+
+test("the unproved CPython extension is visible without padding or discounting the BUILD budget", () => {
+  const bridge = "crates/codedive-sys/cpython/src/";
+  const paths = [...files.keys()].filter(f => f.startsWith(bridge) && f.endsWith(".rt")).sort();
+  expect(baseline.separateRuntime.sources).toEqual(paths);
+  expect(baseline.separateRuntime.physicalLoc).toBe(physicalLoc(files, paths));
+  expect(baseline.separateRuntime).toMatchObject({ proved: false, includedInBuildBudget: false, ffiDeductions: 0 });
+  const missing = new Map(files);
+  missing.delete(bridge + "bridge.rt");
+  expect(() => validate(missing, inventory)).toThrow("missing bridge module");
+  const more = new Map(files).set(bridge + "extra.rt", "// comment\nfn callback() {}\n#[test] fn check() {}\n");
+  const report = validate(more, atLimit(baseline));
+  expect(report.separateRuntime.nonTestLoc).toBe(baseline.separateRuntime.nonTestLoc + 1);
+  expect(report.separateRuntime.physicalLoc).toBe(baseline.separateRuntime.physicalLoc + 3);
+  expect({ ...report, separateRuntime: baseline.separateRuntime }).toEqual(baseline);
+  expect(() => validate(new Map(files).set("crates/unclaimed.rt", "fn extra() {}"), inventory))
+    .toThrow("unclassified Rattle source");
 });
 
 test("the aggregate limit is independent of adapter ceilings and cannot be diluted with tests", () => {

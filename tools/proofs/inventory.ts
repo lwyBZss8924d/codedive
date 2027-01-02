@@ -1,26 +1,35 @@
 // This checks source attribution and budgets. Only a Stage-5 build checks theorems.
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { plan } from "./mutation-gate";
+import mutations from "./mutants.v1.json";
 
 export type Sources = Map<string, string>;
 type Rule = {
   kind: string; pkg: string; label: string; proved?: boolean; defaulted?: boolean;
-  files: string[]; crate?: string; root?: string;
+  files: string[]; deps: string[]; crate?: string; root?: string;
 };
 type Adapter = {
   target: string; effect: "os" | "ffi" | "probe" | "test"; reason: string;
-  kernel: string; oracle: string; maxLoc: number; ffiModules?: string[];
+  kernel: string; oracle: string; oracleCheck?: string; maxLoc: number; ffiModules?: string[];
+};
+type KernelTrace = {
+  family: string; kernel: string; consumer: string | null; oracle: string;
+  calls: Record<string, string[]>; scope?: string;
 };
 type GlueCounts = { glueLoc: number; nonTestLoc: number };
 export type Inventory = {
   version: number; glueRatchet: GlueCounts; proved: Record<string, string[]>; adapters: Adapter[];
   testHarnesses: Adapter[]; support: Record<string, string>;
+  kernelTraces: KernelTrace[];
+  separateRuntime: { build: string; scope: string };
   missingProved: string[];
   initialBaseline: GlueCounts & { dev: string; hostedLoc: number; ffiLoc: number;
     allowance_lines: number; outstanding_excess_lines: number; milestone_15pct_gate_met: boolean };
 };
 
 export const root = resolve(import.meta.dir, "../..");
+const bridge = "crates/codedive-sys/cpython";
 export function inputs(base = root): Sources {
   const files: Sources = new Map();
   function walk(dir: string) {
@@ -28,7 +37,8 @@ export function inputs(base = root): Sources {
       const file = dir + "/" + entry.name;
       if (entry.isSymbolicLink()) throw Error("symlink in crate tree");
       if (entry.isDirectory()) walk(file);
-      else if (/\.(rt|antt)$|\/BUILD\.bazel$/.test(file)) files.set(file, readFileSync(join(base, file), "utf8"));
+      else if (/\.(rt|antt)$|\/BUILD\.bazel$/.test(file) || file === bridge + "/build.sh")
+        files.set(file, readFileSync(join(base, file), "utf8"));
       else if (entry.name === "BUILD") throw Error("use BUILD.bazel");
     }
   }
@@ -100,8 +110,16 @@ function parse(file: string, text: string, paths: string[], defaults: ReadonlySe
     take(")");
     if (typeof attrs.name !== "string" || !/^\w+$/.test(attrs.name)) fail("invalid name");
     const label = "//" + pkg + ":" + attrs.name;
-    const rule: Rule = { kind, pkg, label, files: [] };
+    const rule: Rule = { kind, pkg, label, files: [], deps: [] };
     if (kind.startsWith("rattle_")) {
+      // A test can reach its crate. A library cannot reach a policy via test_deps.
+      const deps = attrs.deps ?? [];
+      if (!Array.isArray(deps)) fail("expected literal deps " + label);
+      for (const dep of deps as string[]) {
+        if (dep.startsWith("@")) continue;
+        if (!/^(?:\/\/crates\/[\w/-]+)?:\w+$/.test(dep)) fail("invalid dependency " + dep);
+        rule.deps.push(dep.startsWith(":") ? "//" + pkg + dep : dep);
+      }
       // The pinned Rattle rules default proved to True (bazel/proofs.bzl).
       // Track inherited values separately. Never accept a malformed attribute.
       if (typeof attrs.proved === "boolean") rule.proved = attrs.proved;
@@ -112,6 +130,7 @@ function parse(file: string, text: string, paths: string[], defaults: ReadonlySe
       if (kind === "rattle_test") {
         if (typeof attrs.crate !== "string" || !attrs.crate.startsWith(":") || "srcs" in attrs) fail("test crate");
         rule.crate = "//" + pkg + attrs.crate;
+        rule.deps.push(rule.crate);
       } else {
         const sources = attrs.srcs ?? paths.filter(p => p.startsWith(pkg + "/src/")).map(p => p.slice(pkg.length + 1));
         if (!Array.isArray(sources)) fail("expected literal srcs");
@@ -331,8 +350,9 @@ function stripTests(path: string, code: string, dir: string, testOnly: boolean,
 
 // Resolve modules per target, starting at its actual crate root. A production
 // path wins over a test path, including when two targets share a source file.
-function production(files: Sources, targets: Rule[]) {
+export function production(files: Sources, targets: Pick<Rule, "root" | "files">[]) {
   const code: Sources = new Map();
+  const linked = new Set<string>();
   for (const target of targets) {
     const owned = new Set(target.files);
     const seen = new Map<string, boolean>();
@@ -346,10 +366,12 @@ function production(files: Sources, targets: Rule[]) {
       if (lines.length) code.set(path, lines.join("\n"));
     }
     visit(target.root!, false);
+    for (const [path, testOnly] of seen) if (!testOnly) linked.add(path);
     // BUILD-owned sources without a module edge still count as production.
     for (const path of target.files) if (!seen.has(path)) visit(path, false);
   }
-  return code;
+  const nonTestLoc = [...code.values()].reduce((n, text) => n + text.split("\n").length, 0);
+  return { code, linked, nonTestLoc };
 }
 
 // Audited libc and OpenSSL numbers and masks, scoped to their defining module.
@@ -548,9 +570,126 @@ export function physicalLoc(files: Sources, paths: string[]) {
   return paths.reduce((n, f) => n + files.get(f)!.split(/\n(?!$)/).length, 0);
 }
 
+// Use the mutation gate's critical/adjacent distinction, once per contract.
+// This is source attribution. A plan is not a Stage-5 refusal receipt.
+const mandatory = plan(mutations).cases.filter(c => c.critical && c.polarity === "guard_relaxation")
+  .map(c => ({ family: c.family, kernel: "//crates/" + c.t.crate + ":" + c.t.target, fn: c.fn }));
+
+// Check literal call sites, not function declarations or unexpanded macro arguments.
+function callSites(text: string, file: string) {
+  const { tokens, close, offsets } = tokenize(text, file);
+  const sites = new Set<string>();
+  for (let i = 0; i < tokens.length; i++) {
+    const end = macroEnd(tokens, close, i);
+    if (end !== undefined) { i = end; continue; }
+    if (tokens[i + 1] !== "(" || tokens[i - 1] === "fn" || !/^\w+$/.test(tokens[i])) continue;
+    const start = tokens[i - 1] === ":" && tokens[i - 2] === ":" ? i - 3 : i;
+    sites.add(tokens.slice(start, i + 1).join(""));
+    sites.add(text.slice(offsets[start], offsets[close[i + 1]] + 1));
+  }
+  return sites;
+}
+
+function traceKernels(files: Sources, inventory: Inventory, targets: Map<string, Rule>,
+                      { code, linked }: ReturnType<typeof production>) {
+  function paths(start: string) {
+    const found = new Map([[start, [start]]]);
+    for (const [label, path] of found) {
+      const rule = targets.get(label);
+      if (!rule) throw Error("unknown dependency " + label);
+      for (const dep of rule.deps) if (!found.has(dep)) found.set(dep, [...path, dep]);
+    }
+    return found;
+  }
+  const cli = paths("//crates/codedive-cli:codedive");
+  const expected = new Set(mandatory.map(c => c.kernel));
+  const kernelTraces = inventory.kernelTraces.map(trace => {
+    const { family, kernel, consumer, oracle, calls } = trace;
+    const policy = targets.get(kernel), caller = consumer ? targets.get(consumer) : undefined;
+    const contracts = mandatory.filter(c => c.kernel === kernel && c.family === family).map(c => c.fn);
+    if (!expected.delete(kernel) || !contracts.length || !policy?.proved || policy.defaulted ||
+        policy.kind !== "rattle_library") throw Error("invalid mandatory kernel " + kernel);
+    const source = code.get(policy.root!)!;
+    const total = /^#!\[total\]$/m.test(source) ? "" : "#\\[total\\]\\s+";
+    for (const fn of contracts) {
+      if (!new RegExp("^" + total + "(?:pub )?fn " + fn + "(?:<'[a-z]+>)?\\(", "m").test(source))
+        throw Error("missing total contract " + kernel + "::" + fn);
+    }
+    const test = targets.get(oracle), oraclePath = paths(oracle).get(consumer ?? kernel);
+    if (!test || !(test.crate || isProbe(test)) || !oraclePath)
+      throw Error("unrelated kernel oracle " + oracle);
+    if (consumer === null) {
+      if (cli.has(kernel) || Object.keys(calls).length || !trace.scope ||
+          [...targets.values()].some(t => t.root && !isProbe(t) && t.deps.includes(kernel)))
+        throw Error("invalid detached policy " + kernel);
+    } else {
+      if (!caller || !caller.root || isProbe(caller) || !Object.keys(calls).length ||
+          (consumer !== kernel && !caller.deps.includes(kernel))) throw Error("invalid consumer " + kernel);
+      for (const [path, names] of Object.entries(calls)) {
+        const file = caller.pkg + "/" + path, text = code.get(file);
+        if (!caller.files.includes(file) || !linked.has(file) || !text || !Array.isArray(names) || !names.length)
+          throw Error("invalid production source " + file);
+        const sites = callSites(text, file), library = kernel.split(":")[1];
+        for (const name of names) {
+          const parts = name.split("(")[0].split("::"), fn = parts.at(-1)!;
+          const bound = consumer === kernel || parts[0] === library ||
+            (parts[0] === "policy" && new RegExp("\\buse " + library + "(?:::\\{self)? as policy\\b").test(text)) ||
+            (parts.length === 1 && /^\w+$/.test(fn) && new RegExp("\\buse " + library + "::\\{[^}]*\\b" + fn + "\\b").test(text));
+          if (!bound || !sites.has(name) || !/^\w+$/.test(fn) || !new RegExp("\\bfn " + fn + "(?:<'[a-z]+>)?\\(").test(source))
+            throw Error("missing production call " + file + " " + name);
+        }
+      }
+    }
+    if (consumer && consumer !== kernel) oraclePath.push(kernel);
+    return { ...trace, contracts, cliPath: cli.get(kernel) ?? null, oraclePath };
+  });
+  if (expected.size || new Set(kernelTraces.map(t => t.family)).size !== 8)
+    throw Error("incomplete mandatory kernels " + [...expected].join(", "));
+  const kernelLinks = [...inventory.adapters, ...inventory.testHarnesses].map(a => {
+    const { target, kernel, oracle, oracleCheck } = a;
+    const path = paths(target).get(kernel), oraclePath = paths(oracle).get(kernel);
+    if (!path || !oraclePath) throw Error("unreachable kernel " + target + " -> " + kernel);
+    const trace = kernelTraces.find(t => t.kernel === kernel);
+    if (trace?.family === "K6") {
+      const test = targets.get(oracle)!;
+      if (!path.includes(trace.consumer!) || !oraclePath.includes(trace.consumer!) ||
+          !oracleCheck || !/^\w+(?:::\w+)?$/.test(oracleCheck) ||
+          !test.files.some(f => codeOnly(files.get(f)!).includes(
+            (test.crate ? "#[test]\nfn " : "") + oracleCheck + "(")))
+        throw Error("missing K6 oracle check " + target);
+    }
+    const reachable = paths(kernel);
+    return { target, kernel, oracle, path, oraclePath, ...(oracleCheck && { oracleCheck }),
+      mandatoryKernels: kernelTraces.filter(t => reachable.has(t.kernel)).map(t => t.kernel) };
+  });
+  return { kernelLinks, kernelTraces, mandatoryContracts: mandatory.length };
+}
+
+function runtimeScope(files: Sources, targets: Map<string, Rule>, runtime: Inventory["separateRuntime"]) {
+  const owned = new Set([...targets.values()].flatMap(t => t.files));
+  const sources = [...files.keys()].filter(f => f.endsWith(".rt") && !owned.has(f)).sort();
+  const root = bridge + "/src/lib.rt";
+  const build = files.get(runtime.build);
+  if (runtime.build !== bridge + "/build.sh" || !runtime.scope?.trim() ||
+      !build?.includes('\ncp -- "$src"/src/*.rt codedive-python/src/\n') ||
+      !build.includes('\nsource_step link codedive_python "$lib" --unproved ') || !sources.includes(root))
+    throw Error("missing CPython runtime");
+  for (const path of sources) {
+    if (dirname(path) !== bridge + "/src") throw Error("unclassified Rattle source " + path);
+  }
+  for (const [, mod] of codeOnly(files.get(root)!).matchAll(/^mod (\w+);/gm)) {
+    const path = mod === "digest" ? "crates/codedive-edit/src/digest.rt" : bridge + "/src/" + mod + ".rt";
+    if (mod === "digest" ? !owned.has(path) : !sources.includes(path)) throw Error("missing bridge module " + path);
+  }
+  const { nonTestLoc } = production(files, [{ root, files: sources }]);
+  return { ...runtime, sources, physicalLoc: physicalLoc(files, sources), nonTestLoc,
+    proved: false, includedInBuildBudget: false, ffiDeductions: 0 };
+}
+
 export function validate(files: Sources, inventory: Inventory) {
   if (inventory.version !== 1 || !Array.isArray(inventory.adapters) || !Array.isArray(inventory.testHarnesses) ||
-      !Array.isArray(inventory.missingProved)) throw Error("inventory schema");
+      !Array.isArray(inventory.missingProved) || !Array.isArray(inventory.kernelTraces) ||
+      !inventory.separateRuntime) throw Error("inventory schema");
   const targets = discover(files, inventory.missingProved);
   const remaining = new Set(targets.keys());
   const listedPackages = new Set<string>();
@@ -628,12 +767,12 @@ export function validate(files: Sources, inventory: Inventory) {
     for (const file of t.files) addedFiles.add(file);
   }
   const products = [...targets.values()].filter(t => t.root && !isProbe(t));
-  const productionCode = production(files, products);
-  let nonTestLoc = 0, hostedLoc = 0, ffiLoc = 0, addedProvedLoc = 0;
+  const product = production(files, products);
+  const { code: productionCode, nonTestLoc } = product;
+  let hostedLoc = 0, ffiLoc = 0, addedProvedLoc = 0;
   for (const file of ffiModules) ffiLoc += ffiLines(file, productionCode, ffiModules);
   for (const [f, code] of productionCode) {
     const loc = code.split("\n").length;
-    nonTestLoc += loc;
     if (addedFiles.has(f)) addedProvedLoc += loc;
     if (hosted.has(f)) hostedLoc += loc;
   }
@@ -644,7 +783,9 @@ export function validate(files: Sources, inventory: Inventory) {
     addedProvedTargets: [...remaining].sort(), addedProvedLoc,
     rattleTargets, explicitProved: rattleTargets - missingProved.length, missingProved: missingProved.sort(),
     explicit_proved_gate_met: missingProved.length === 0,
-    nonTestLoc, hostedLoc, ffiLoc, glueLoc, ...glueBudget({ glueLoc, nonTestLoc }, inventory.glueRatchet) };
+    nonTestLoc, hostedLoc, ffiLoc, glueLoc, ...glueBudget({ glueLoc, nonTestLoc }, inventory.glueRatchet),
+    ...traceKernels(files, inventory, targets, product),
+    separateRuntime: runtimeScope(files, targets, inventory.separateRuntime) };
 }
 
 if (import.meta.main) {
