@@ -152,7 +152,7 @@ async function scroll(t: Trial) {
   display.send("/compact\r");
   const compacted = await t.client.until("compacted", start);
   const requests = t.provider.posts.slice(rows.length);
-  check(compacted.manual && [1, 2].includes(requests.length) && requests.every(r => r.tools.length === 0) &&
+  check(compacted.manual && [1, 2].includes(requests.length) && requests.every(r => !r.tools?.length) &&
     JSON.stringify(requests[0].messages).includes(marker(1)), "wrong compaction request");
   if (requests.length === 2)
     check(requests[1].messages.at(-1).content.includes("beginning of one turn"), "unexpected second summary");

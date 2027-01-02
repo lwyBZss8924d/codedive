@@ -141,7 +141,7 @@ try {
       const body = await request.json();
       if (index === 5) {
         assert(body.model === model && body.stream === true && body.messages[0].content.includes("You write summaries."));
-        assert.deepEqual(body.tools, []);
+        assert.equal(body.tools, undefined);
         assert(body.messages[1].content.includes(expected[index]) && body.messages[1].content.includes(expected[2]));
         assert(!/question one|question two|private response/.test(JSON.stringify(body)));
         posted.push(expected[index]);
@@ -152,7 +152,7 @@ try {
       if (index <= 2) {
         assert.deepEqual(body.messages.slice(1), [{ role: "user", content: expected[index] }], "wrong raw prompt or inherited chat history");
       } else {
-        assert.deepEqual(body.tools, []);
+        assert.equal(body.tools, undefined);
         const history = body.messages.slice(1).map((m: any) => [m.role,
           typeof m.content === "string" ? m.content : m.content.map((b: any) => b.text).join("")]);
         assert.deepEqual(history[0], ["user", expected[2]]);

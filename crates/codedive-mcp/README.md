@@ -127,7 +127,8 @@ bazel run //crates/codedive-mcp:mcp_cli -- mcp list --json
 
 Use the pinned Linux x86-64 Stage-5 compiler and the checked core from the
 same build. In Bash, `stage` is the compiler's `build/stage5` directory,
-`core` is the path to `core.contracts`, and `logic` is the directory produced
+`core` is the path to `core.contracts` in Bazel's output, with the folders of
+the other libraries beside its own, and `logic` is the directory produced
 by the compiler's `logic` step. Pass that step's original `--logic-hashes FILE`
 and ordered `--logic NAME=FOLDER` pairs in the `logic_flags` array. Use
 absolute paths. The runner also needs GNU coreutils and rustup with

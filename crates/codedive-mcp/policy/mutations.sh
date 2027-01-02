@@ -12,23 +12,35 @@ logic=$(realpath -e "$4")
 mkdir "$5"
 out=$(realpath -e "$5")
 shift 5
+contracts=("$core")
+libs=core
 name=$(sed -n 's/^    name = "\(codedive_[a-z]*_policy\)",$/\1/p' "$policy/BUILD.bazel")
 case $name in
     codedive_mcp_policy) expected=20 ;;
-    codedive_settings_policy) expected=14 ;;
+    codedive_settings_policy)
+        expected=42
+        # It builds texts. Bazel keeps each library in its own folder beside core.
+        for lib in os access global alloc heap std; do
+            contracts+=("$(dirname "$core")/../$lib/$lib.contracts")
+            libs+=,$lib
+        done ;;
     *) exit 2 ;;
 esac
 compiler=$stage/rattle
 source_rt=$policy/src/lib.rt
 spec=$policy/specs/Lib.antt
-proof=$policy/proofs/Lib.antt
+proof=("$policy"/proofs/*.antt)
 matrix=$policy/mutations.tsv
-check=(--checked-logic "$logic" --untracked --contracts "$core")
+check=(--checked-logic "$logic" --untracked)
+for file in "${contracts[@]}"; do check+=(--contracts "$file"); done
 while (( $# )); do
     case $1 in --logic-hashes|--logic) check+=("$1" "$2");; *) exit 2;; esac
     shift 2
 done
 inputs=(--interface "$stage/core.interface" --codegen-interface "$stage/core.codegen-interface")
+if [[ $libs == *,std ]]; then
+    inputs+=(--interface "$stage/std.interface" --codegen-interface "$stage/std.codegen-interface")
+fi
 run() {
     local step=$1 output=$2
     shift 2
@@ -41,11 +53,12 @@ dialect() {
     run bodies "$2/lib.rtb" "${inputs[@]}" "$1"
     test -s "$2/lib.rtb"
 }
-sha256sum "$compiler" "$core" "$logic/libraries" "$source_rt" "$spec" "$proof" "$matrix" "$0" > "$out/inputs.sha256"
+sha256sum "$compiler" "${contracts[@]}" "$logic/libraries" "$source_rt" "$spec" "${proof[@]}" "$matrix" "$0" > "$out/inputs.sha256"
 dialect "$source_rt" "$out"
-args=("${check[@]}" --library-crates core "${inputs[@]}")
+args=("${check[@]}" --library-crates "$libs" "${inputs[@]}")
 run contracts "$out/lib.contracts" "${args[@]}" --antt "Lib.antt=$spec" "$source_rt"
-args+=(--contracts "$out/lib.contracts" --antt "Lib.antt=$proof")
+args+=(--contracts "$out/lib.contracts")
+for file in "${proof[@]}"; do args+=(--antt "${file##*/}=$file"); done
 run theorem "$out/lib.theorem" "${args[@]}" "$source_rt"
 run typing "$out/lib.typing" "${check[@]}" "$out/lib.theorem"
 test -s "$out/lib.typing"

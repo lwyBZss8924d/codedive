@@ -13,6 +13,53 @@ pub const APIS: [&str; 9] = [
 ];
 const EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/// A field of "compat" is absent, null or a value. A value that nobody knows is a mistake.
+fn said<'a, T>(fields: Value<'a>, name: &str, read: impl Fn(Value<'a>) -> Option<T>) -> io::Result<Option<Option<T>>> {
+    match fields.get(name) {
+        None => Ok(None),
+        Some(v) if v.kind() == Kind::Null => Ok(Some(None)),
+        Some(v) => read(v).map(|value| Some(Some(value))).ok_or_else(invalid),
+    }
+}
+
+fn compat(fields: Value<'_>) -> io::Result<policy::Compat> {
+    if fields.kind() != Kind::Object { return Err(invalid()); }
+    Ok(policy::Compat {
+        usage: said(fields, "supportsUsageInStreaming", Value::boolean)?,
+        store: said(fields, "supportsStore", Value::boolean)?,
+        developer: said(fields, "supportsDeveloperRole", Value::boolean)?,
+        levels: said(fields, "supportsReasoningEffort", Value::boolean)?,
+        old_limit: said(fields, "maxTokensField", |v| policy::old_limit(&v.text()?))?,
+        format: said(fields, "thinkingFormat", |v| policy::format(&v.text()?))?,
+    })
+}
+
+/// How one model and its server want a request to be written.
+#[derive(Clone)]
+pub struct Wire {
+    server: policy::Server,
+    turn: String,
+    summary: String,
+    /// Who gives the instructions.
+    pub role: &'static str,
+}
+
+impl Wire {
+    /// The other formats are converted from the old names of the level and the limit.
+    pub fn native(level: Option<&str>) -> Self {
+        let server = policy::Server { usage: false, store: false, developer: false, levels: true, old_limit: true,
+            format: policy::Format::OpenAi };
+        let word = level.map(quote).unwrap_or_default();
+        Self { server, turn: policy::thinking(server, true, 1, false, &word), summary: String::new(), role: policy::role(false, false) }
+    }
+
+    fn fields(&self, limit: u64, thinking: &str) -> String { policy::head(self.server, limit, &limit.to_string(), thinking) }
+
+    pub fn turn(&self, limit: u64) -> String { self.fields(limit, &self.turn) }
+
+    pub fn summary(&self, limit: u64) -> String { self.fields(limit, &self.summary) }
+}
+
 #[derive(Clone)]
 pub struct Model {
     pub provider: String,
@@ -26,6 +73,8 @@ pub struct Model {
     pub images: bool,
     pub video: bool,
     pub thinking_level_map: BTreeMap<String, Option<String>>,
+    /// Of the provider, of the model and of "modelOverrides", in this order.
+    compat: [policy::Compat; 3],
 }
 
 fn label(s: &str) -> bool {
@@ -52,36 +101,69 @@ impl Model {
         if !identity_valid(provider, id, api) {
             return Err(invalid());
         }
-        Ok(Self {
+        Ok(Self::plain(provider, id, api))
+    }
+
+    fn plain(provider: &str, id: &str, api: &str) -> Self {
+        let (context, max_tokens) = policy::limits(true);
+        Self {
             provider: provider.to_string(), id: id.to_string(), name: id.to_string(),
-            api: api.to_string(), base_url: String::new(), context: 128_000,
-            max_tokens: 16_384, reasoning: false, images: false, video: false,
-            thinking_level_map: BTreeMap::new(),
-        })
+            api: api.to_string(), base_url: String::new(), context, max_tokens,
+            reasoning: false, images: false, video: false,
+            thinking_level_map: BTreeMap::new(), compat: [policy::Compat::default(); 3],
+        }
+    }
+
+    /// What the requests of the chosen model depend on. Nothing else is read, so a mistake in another
+    /// entry cannot stop a start. A model without a description is taken to have the level that was asked for.
+    pub fn chosen(provider: &str, id: &str, base: &str, profile: Option<Value<'_>>, item: Option<Value<'_>>,
+                  asked: Option<&str>) -> io::Result<Self> {
+        let mut model = Self::plain(provider, id, APIS[0]);
+        model.base_url = base.to_string();
+        if let Some(fields) = profile.and_then(|entry| optional(entry, "compat")) { model.compat[0] = compat(fields)?; }
+        let changes = profile.and_then(|entry| optional(optional(entry, "modelOverrides")?, id));
+        let described = item.or(changes).is_some();
+        (model.context, model.max_tokens) = policy::limits(item.is_some());
+        if let Some(level) = asked.filter(|level| policy::admits(described, level)) {
+            model.thinking_level_map.insert(level.to_string(), Some(level.to_string()));
+        }
+        if let Some(fields) = item { model.describe(fields, false)?; }
+        if let Some(fields) = changes { model.describe(fields, true)?; }
+        Ok(model)
     }
 
     pub fn reference(&self) -> String { format!("{}/{}", self.provider, self.id) }
 
-    fn supports_thinking(&self) -> bool {
-        self.reasoning || self.thinking_level_map.values().any(Option::is_some)
+    /// For each level whether the model has nothing to say, null or a name of its own.
+    fn named(&self) -> [Option<bool>; 7] { EFFORTS.map(|level| self.thinking_level_map.get(level).map(Option::is_some)) }
+
+    pub fn thinks(&self) -> bool { policy::thinks(self.reasoning, &self.named()) }
+
+    fn level(&self, wanted: &str) -> usize { policy::level(self.reasoning, &self.named(), wanted) }
+
+    /// A chat completions request for this model, as Prime writes it. A summary thinks as little as possible.
+    pub fn wire(&self, asked: &str) -> Wire {
+        let [provider, model, change] = self.compat;
+        let server = policy::server(&self.provider, policy::address(&self.base_url), provider, model, change);
+        let say = |wanted: &str, summary: bool| {
+            let level = self.level(wanted);
+            let own = self.thinking_level_map.get(EFFORTS[level]);
+            let name = own.and_then(|name| name.as_deref().map(quote)).unwrap_or_default();
+            policy::thinking(server, self.thinks(), level, summary, policy::word(level, own.is_some(), &name, &quote(EFFORTS[level])))
+        };
+        Wire { server, turn: say(asked, false), summary: say("off", true), role: policy::role(self.reasoning, server.developer) }
     }
 
-    pub fn clamp_effort(&self, requested: &str) -> &'static str {
-        if !self.supports_thinking() { return "off"; }
-        let start = policy::effort(requested).unwrap_or(3);
-        for i in (start..EFFORTS.len()).chain((0..start).rev()) {
-            let level = EFFORTS[i];
-            let mapping = self.thinking_level_map.get(level);
-            if policy::supported(i, mapping.is_some(), mapping.is_some_and(Option::is_some)) {
-                return level;
+    pub fn clamp_effort(&self, requested: &str) -> &'static str { EFFORTS[self.level(requested)] }
+
+    fn describe(&mut self, fields: Value<'_>, patch: bool) -> io::Result<()> {
+        if fields.kind() != Kind::Object { return Err(invalid()); }
+        if let Some(v) = optional(fields, "compat") { self.compat[if patch { 2 } else { 1 }] = compat(v)?; }
+        for (field, out) in [("contextWindow", &mut self.context), ("maxTokens", &mut self.max_tokens)] {
+            if let Some(v) = optional(fields, field) {
+                *out = v.unsigned().filter(|n| (1..=u32::MAX as u64).contains(n)).ok_or_else(invalid)?;
             }
         }
-        "off"
-    }
-
-    fn configure(&mut self, fields: Value<'_>, patch: bool) -> io::Result<()> {
-        if fields.kind() != Kind::Object { return Err(invalid()); }
-        string(fields, "name", &mut self.name)?;
         if let Some(v) = optional(fields, "reasoning") {
             self.reasoning = v.boolean().ok_or_else(invalid)?;
         }
@@ -94,6 +176,12 @@ impl Model {
                 self.thinking_level_map.insert(level, value);
             }
         }
+        Ok(())
+    }
+
+    fn configure(&mut self, fields: Value<'_>, patch: bool) -> io::Result<()> {
+        self.describe(fields, patch)?;
+        string(fields, "name", &mut self.name)?;
         if let Some(v) = optional(fields, "input") {
             if v.kind() != Kind::Array || v.is_empty() { return Err(invalid()); }
             self.images = false;
@@ -105,11 +193,6 @@ impl Model {
                     Some("text") => {}
                     _ => return Err(invalid()),
                 }
-            }
-        }
-        for (field, out) in [("contextWindow", &mut self.context), ("maxTokens", &mut self.max_tokens)] {
-            if let Some(v) = optional(fields, field) {
-                *out = v.unsigned().filter(|n| *n > 0).ok_or_else(invalid)?;
             }
         }
         Ok(())
@@ -172,6 +255,7 @@ impl Catalog {
             for m in next.entries.values_mut() {
                 if m.provider != provider { continue; }
                 if !url.is_empty() { m.base_url = url.clone(); }
+                if let Some(v) = optional(config, "compat") { m.compat[0] = compat(v)?; }
             }
             if let Some(models) = optional(config, "models") {
                 if models.kind() != Kind::Array { return Err(invalid()); }
@@ -195,6 +279,7 @@ impl Catalog {
                     } else {
                         next.order.push(identity.clone());
                     }
+                    if let Some(v) = optional(config, "compat") { model.compat[0] = compat(v)?; }
                     model.configure(item, false)?;
                     next.entries.insert(identity, model);
                 }
@@ -241,7 +326,7 @@ impl Catalog {
             .map(|s| s.to_string())];
         for m in sorted {
             rows.push([m.provider.clone(), m.id.clone(), count(m.context), count(m.max_tokens),
-                yes(m.supports_thinking()), yes(m.images)]);
+                yes(m.thinks()), yes(m.images)]);
         }
         let mut widths = [0; 6];
         for row in &rows {
