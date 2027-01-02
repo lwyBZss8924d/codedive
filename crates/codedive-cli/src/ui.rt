@@ -467,6 +467,7 @@ struct Ui {
     clipboard: Option<String>,
     interrupted: Option<String>,
     replies: VecDeque<Reply>,
+    retry_notice: Option<(String, String)>,
     side_active: bool,
     deadline: Option<Instant>,
     keys: VecDeque<Action>,
@@ -487,7 +488,8 @@ impl Ui {
             switching: None, switch_sent: false, clipboard: None,
             picker: roster::Picker::default(), reading: None, selecting: None,
             parked: std::collections::BTreeMap::new(), initial_picker: false, current: None, draft_key: None,
-            replies: VecDeque::new(), side_active: false, deadline: None, keys: VecDeque::new(), sequence: None,
+            replies: VecDeque::new(), retry_notice: None, side_active: false,
+            deadline: None, keys: VecDeque::new(), sequence: None,
             turn: 0, stop: None, abort_requested: None, quit: false, dirty: true,
         }
     }
@@ -539,6 +541,7 @@ impl Ui {
     }
 
     fn lost(&mut self, reason: String) {
+        self.clear_retry_notice();
         self.current = None;
         self.view.notice = reason;
         self.view.running = false;
@@ -595,6 +598,22 @@ impl Ui {
         true
     }
 
+    fn show_retry(&mut self, value: Value<'_>) -> io::Result<()> {
+        let attempt = value.get("attempt").and_then(Value::unsigned).filter(|n| *n != 0).ok_or_else(bad)?;
+        let delay = value.get("delayMs").and_then(Value::unsigned).ok_or_else(bad)?;
+        self.clear_retry_notice();
+        let text = format!("Provider retry {} in {} ms", attempt, delay);
+        let previous = std::mem::replace(&mut self.view.notice, text.clone());
+        self.retry_notice = Some((text, previous));
+        Ok(())
+    }
+
+    fn clear_retry_notice(&mut self) {
+        if let Some((text, previous)) = self.retry_notice.take() {
+            if self.view.notice == text { self.view.notice = previous; }
+        }
+    }
+
     fn event(&mut self, event: Value<'_>) -> io::Result<()> {
         let kind = string(event, "type");
         let sequence = event.get("seq").and_then(Value::unsigned);
@@ -612,6 +631,7 @@ impl Ui {
         self.dirty = true;
         match kind.as_deref() {
             Some("snapshot") => {
+                self.clear_retry_notice();
                 self.preferences.check_snapshot(self.route.as_ref(), event)?;
                 self.view.preview.clear();
                 let note = if self.view.ready { None } else { string(event, "note") };
@@ -651,9 +671,18 @@ impl Ui {
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
                 self.view.scroll.begin(&self.view.prompt, note.is_none());
                 self.view.tokens = event.get("tokens").and_then(Value::unsigned);
-                self.view.scroll.append("thinking", &string(event, "thinking").unwrap_or_default());
-                self.view.scroll.append("answer", &string(event, "text").unwrap_or_default());
-                self.view.scroll.append("tool", &string(event, "tools").unwrap_or_default());
+                let thinking = string(event, "thinking").unwrap_or_default();
+                let answer = string(event, "text").unwrap_or_default();
+                let tools = string(event, "tools").unwrap_or_default();
+                if event.get("providerDraft").and_then(Value::boolean) == Some(true) {
+                    self.view.scroll.append("tool", &tools);
+                    self.view.scroll.append_attempt("thinking", &thinking);
+                    self.view.scroll.append_attempt("answer", &answer);
+                } else {
+                    self.view.scroll.append("thinking", &thinking);
+                    self.view.scroll.append("answer", &answer);
+                    self.view.scroll.append("tool", &tools);
+                }
                 if event.get("truncated").and_then(Value::boolean) == Some(true) {
                     self.view.notice = String::from("cut at token limit");
                 }
@@ -662,6 +691,11 @@ impl Ui {
                 } else if let Some(error) = string(event, "lastError") {
                     self.view.notice = format!("incomplete: {}", error);
                     self.view.scroll.append("notice", "[incomplete]\n");
+                }
+                if self.view.running {
+                    if let Some(retry) = event.get("retry").filter(|v| v.kind() != Kind::Null) {
+                        self.show_retry(retry)?;
+                    }
                 }
             }
             Some("compactStarted") if sequence.is_none() && self.take_reply(Reply::Info("compact")) => {
@@ -756,6 +790,7 @@ impl Ui {
                 }
             }
             Some("start") => {
+                self.clear_retry_notice();
                 self.view.preview.clear();
                 self.turn = turn;
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
@@ -766,13 +801,20 @@ impl Ui {
                 self.view.running = true;
                 self.abort_requested = None;
             }
+            Some("retry") if sequence.is_some() && turn == self.turn && self.view.running =>
+                self.show_retry(event)?,
+            Some("retry_reset") if sequence.is_some() && turn == self.turn && self.view.running => {
+                self.clear_retry_notice();
+                self.view.scroll.discard_attempt();
+            }
             Some("delta") => {
-                if let Some(piece) = string(event, "text") { self.view.scroll.append("answer", &piece); }
+                if let Some(piece) = string(event, "text") { self.view.scroll.append_attempt("answer", &piece); }
             }
             Some("thinking") => {
-                if let Some(piece) = string(event, "text") { self.view.scroll.append("thinking", &piece); }
+                if let Some(piece) = string(event, "text") { self.view.scroll.append_attempt("thinking", &piece); }
             }
             Some("tool") => {
+                self.view.scroll.commit_attempt();
                 if let Some(piece) = string(event, "text") { self.view.scroll.append("tool", &piece); }
             }
             Some("toolOutput") if turn == self.turn && self.view.running => {
@@ -801,6 +843,8 @@ impl Ui {
                 self.view.scroll.append("result", &format!("{} · {}\n", label, message));
             }
             Some("done") if turn == self.turn => {
+                self.clear_retry_notice();
+                self.view.scroll.commit_attempt();
                 self.view.preview.clear();
                 self.view.running = false;
                 self.view.tokens = event.get("tokens").and_then(Value::unsigned);
@@ -1630,6 +1674,68 @@ mod tests {
             r#""followUp":[{"turn":12,"text":"after"}],"parked":false}}"#,
         ));
         ui
+    }
+
+    #[test]
+    fn retry_reset_keeps_completed_output_and_queued_input() {
+        let mut ui = running();
+        ui.draft.complete("unsent text".into(), 5);
+        event(&mut ui, r#"{"type":"delta","seq":6,"turn":9,"text":"earlier answer"}"#);
+        event(&mut ui, r#"{"type":"tool","seq":7,"turn":9,"text":"completed tool"}"#);
+        event(&mut ui, r#"{"type":"toolResult","seq":8,"turn":9,"text":"recorded result"}"#);
+        event(&mut ui, r#"{"type":"thinking","seq":9,"turn":9,"text":"failed reasoning"}"#);
+        event(&mut ui, r#"{"type":"delta","seq":10,"turn":9,"text":"failed answer"}"#);
+        event(&mut ui, r#"{"type":"fileDiff","seq":11,"turn":9,"text":"preserved background diff"}"#);
+        ui.view.notice = String::from("saved notice");
+        event(&mut ui, r#"{"type":"retry","seq":12,"turn":9,"attempt":1,"delayMs":5000}"#);
+        assert_eq!(ui.view.notice, "Provider retry 1 in 5000 ms");
+        assert!(ui.view.scroll.visible(72, 30).0.join(" ").contains("failed answer"));
+        event(&mut ui, r#"{"type":"retry_reset","seq":13,"turn":8}"#);
+        assert!(ui.view.scroll.visible(72, 30).0.join(" ").contains("failed answer"));
+
+        event(&mut ui, r#"{"type":"retry_reset","seq":14,"turn":9}"#);
+        assert_eq!(ui.view.notice, "saved notice");
+        event(&mut ui, r#"{"type":"delta","seq":15,"turn":9,"text":"final answer"}"#);
+        event(&mut ui, r#"{"type":"retry_reset","seq":14,"turn":9}"#);
+        event(&mut ui, r#"{"type":"done","seq":16,"turn":9}"#);
+        let screen = ui.view.scroll.visible(72, 30).0.join(" ");
+        for text in ["held", "earlier answer", "completed tool", "recorded result", "preserved background diff"] {
+            assert!(screen.contains(text), "{}", text);
+        }
+        assert!(!screen.contains("failed"));
+        assert_eq!(screen.matches("final answer").count(), 1);
+        assert!(!ui.view.running);
+        assert_eq!(ui.draft.text(), "unsent text");
+        assert_eq!(ui.draft.cursor_byte(), 5);
+        assert_eq!(ui.view.queued, 3);
+    }
+
+    #[test]
+    fn reconnect_during_retry_marks_only_the_active_preview() {
+        let mut ui = Ui::new(PathBuf::new(), PathBuf::new(), false);
+        ui.view.ready = true;
+        ui.view.scroll.append("answer", "previous turn");
+        ui.view.scroll.begin("preview", false);
+        ui.view.scroll.append_attempt("answer", "superseded preview");
+        ui.draft.complete("other draft".into(), 3);
+        event(&mut ui, concat!(
+            r#"{"type":"snapshot","seq":20,"turn":9,"state":"running","prompt":"current prompt","#,
+            r#""thinking":"failed thinking","text":"failed answer","tools":"completed tool and its result","#,
+            r#""providerDraft":true,"retry":{"attempt":2,"delayMs":731},"queue":{"steering":[],"#,
+            r#""followUp":[{"turn":11,"text":"next queued prompt"}],"parked":false}}"#,
+        ));
+        assert_eq!(ui.view.notice, "Provider retry 2 in 731 ms");
+        event(&mut ui, r#"{"type":"retry_reset","seq":21,"turn":9}"#);
+        event(&mut ui, r#"{"type":"delta","seq":22,"turn":9,"text":"fresh answer"}"#);
+        let screen = ui.view.scroll.visible(72, 30).0.join(" ");
+        for text in ["previous turn", "current prompt", "completed tool and its result", "fresh answer"] {
+            assert!(screen.contains(text), "{}", text);
+        }
+        assert!(!screen.contains("superseded"));
+        assert!(!screen.contains("failed"));
+        assert_eq!(ui.draft.text(), "other draft");
+        assert_eq!(ui.draft.cursor_byte(), 3);
+        assert_eq!(ui.view.queue.len(), 1);
     }
 
     fn sent(ui: &mut Ui) -> Document {

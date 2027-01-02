@@ -57,6 +57,30 @@ pub fn variables(provider: Value<'_>) -> Vec<&'static str> {
     all
 }
 
+/// Normalize Responses counters at the wire boundary. Keep an explicit
+/// total-only receipt and existing chat counters when no native pair is present.
+pub fn rejection_usage(codec: Option<&Codec>, response: Value<'_>) -> Option<String> {
+    if let Some(codec) = codec {
+        if !matches!(&codec.wire, Wire::Items(_)) {
+            return super::billing::Counts::default().update(codec.api(), response);
+        }
+    }
+    if response.members().filter(|(key, _)| key == "usage").count() != 1 { return None; }
+    let usage = response.get("usage").filter(|v| v.kind() == codedive_json::Kind::Object)?;
+    if ["input_tokens", "output_tokens", "total_tokens"].iter().any(|key|
+        usage.members().filter(|(name, _)| name == key).count() > 1) { return None; }
+    if codec.is_some_and(|c| matches!(&c.wire, Wire::Items(_))) &&
+        (usage.get("input_tokens").is_some() || usage.get("output_tokens").is_some()) {
+        let Some(u) = responses::Usage::reported(response) else {
+            // Preserve an explicit aggregate even when the split is unavailable.
+            return usage.get("total_tokens")?.unsigned().map(|n| format!(r#"{{"total_tokens":{}}}"#, n));
+        };
+        return Some(format!(r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}"#,
+            u.input_tokens, u.output_tokens, u.total_tokens));
+    }
+    Some(usage.raw().to_string())
+}
+
 fn plain(error: impl std::fmt::Display) -> String {
     let text = error.to_string();
     if text.ends_with("Truncated") { "incomplete provider response".to_string() } else { text }
@@ -297,7 +321,7 @@ impl Codec {
                 Stream::Converse(match self.signer("") { Ok(auth) => decoder.with_auth(auth), Err(_) => decoder }.stream())
             }
         };
-        Reader { stream, text: String::new(), thinking: String::new() }
+        Reader { stream, meter: super::billing::Meter::new(self), failure: None, text: String::new(), thinking: String::new() }
     }
 }
 
@@ -352,6 +376,8 @@ enum Stream<'a> {
 /// The answer so far, for display while it arrives.
 pub struct Reader<'a> {
     stream: Stream<'a>,
+    meter: super::billing::Meter<'a>,
+    failure: Option<String>,
     pub text: String,
     pub thinking: String,
 }
@@ -371,6 +397,23 @@ pub struct Turn {
 impl Reader<'_> {
     /// Returns true after the last event of the answer.
     pub fn push(&mut self, bytes: &[u8]) -> Result<bool> {
+        self.meter.push(bytes);
+        if self.failure.is_some() { return Ok(self.meter.ended); }
+        match self.decode(bytes) {
+            Err(reason) => {
+                let Some(ended) = super::metering::on_fault(self.meter.failed, self.meter.ended) else { return Err(reason); };
+                // Keep the decoder failure sticky. Only the accounting
+                // observer sees subsequent bytes up to the stream boundary.
+                self.failure = Some(reason);
+                Ok(ended)
+            }
+            other => other,
+        }
+    }
+
+    pub fn reported_usage(&self) -> Option<&str> { self.meter.reported.as_deref() }
+
+    fn decode(&mut self, bytes: &[u8]) -> Result<bool> {
         let mut done = false;
         match &mut self.stream {
             Stream::Messages(stream) => for delta in stream.push(bytes).map_err(plain)? {
@@ -385,7 +428,8 @@ impl Reader<'_> {
                 match delta {
                     responses::Delta::Text(_, piece) => self.text.push_str(&piece),
                     responses::Delta::Thinking(_, piece) => self.thinking.push_str(&piece),
-                    responses::Delta::Done | responses::Delta::Error => done = true,
+                    // An error can be followed by response.failed and its usage.
+                    responses::Delta::Done => done = true,
                     _ => {}
                 }
             },
@@ -397,19 +441,32 @@ impl Reader<'_> {
                     _ => {}
                 }
             },
-            Stream::Converse(stream) => for delta in stream.push(bytes).map_err(plain)? {
-                match delta {
-                    bedrock::Delta::Text(_, piece) => self.text.push_str(&piece),
-                    bedrock::Delta::Thinking(_, piece) => self.thinking.push_str(&piece),
-                    bedrock::Delta::Error => done = true,
-                    _ => {}
+            Stream::Converse(stream) => {
+                let deltas = stream.push(bytes);
+                // The strict decoder rejects additional frames after an
+                // exception. Keep its original, redacted diagnostic even
+                // when metadata arrived in the same transport chunk.
+                if let Some(error) = stream.failure() {
+                    return Err(format!("{}: {}", error.code, error.detail));
                 }
-            },
+                for delta in deltas.map_err(plain)? {
+                    match delta {
+                        bedrock::Delta::Text(_, piece) => self.text.push_str(&piece),
+                        bedrock::Delta::Thinking(_, piece) => self.thinking.push_str(&piece),
+                        _ => {}
+                    }
+                }
+            }
         }
         Ok(done)
     }
 
-    pub fn finish(self) -> Result<Turn> {
+    pub fn finish(self) -> Result<Turn> { self.finish_with_usage(&mut None) }
+
+    pub fn finish_with_usage(mut self, reported: &mut Option<String>) -> Result<Turn> {
+        self.meter.finish();
+        *reported = self.meter.reported.take();
+        if let Some(reason) = self.failure { return Err(reason); }
         let row = match self.stream {
             Stream::Messages(stream) => stream.finish().map_err(plain)?,
             Stream::Items(stream) => stream.finish().map_err(plain)?.row,
@@ -417,6 +474,15 @@ impl Reader<'_> {
             Stream::Converse(stream) => stream.finish().map_err(plain)?.into_row(),
         };
         let message = row.message().ok_or("invalid provider answer")?;
+        let known = message.value().get("usageKnown").and_then(|v| v.boolean()) == Some(true);
+        let usage = message.usage().filter(|_| known).map(|usage| {
+            let input = [usage.input(), usage.cache_read(), usage.cache_write()].into_iter().flatten()
+                .fold(0u64, u64::saturating_add);
+            format!(r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}"#, input,
+                usage.output().unwrap_or(0), usage.total_tokens().unwrap_or(0))
+        });
+        // A terminal error can still include a complete billable report.
+        if reported.is_none() { *reported = usage.clone(); }
         let stop = match message.stop_reason() {
             Some(StopReason::Stop) => "stop",
             Some(StopReason::Length) => "length",
@@ -436,15 +502,9 @@ impl Reader<'_> {
                     broken.unwrap_or_else(|| arguments.raw().to_string())]);
             }
         }
-        let known = message.value().get("usageKnown").and_then(|v| v.boolean()) == Some(true);
-        let usage = message.usage().filter(|_| known).map(|usage| {
-            let input = [usage.input(), usage.cache_read(), usage.cache_write()].into_iter().flatten()
-                .fold(0u64, u64::saturating_add);
-            format!(r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}"#, input,
-                usage.output().unwrap_or(0), usage.total_tokens().unwrap_or(0))
-        });
         let members: Vec<_> = message.value().members().filter(|(name, _)| name != "timestamp")
             .map(|(name, value)| format!("{}:{}", quote(&name), value.raw())).collect();
+        *reported = None;
         Ok(Turn { text: message.text().unwrap_or_default(), thinking, stop, calls, usage,
             row: members.join(",").replace(['\n', '\r'], " ") })
     }
