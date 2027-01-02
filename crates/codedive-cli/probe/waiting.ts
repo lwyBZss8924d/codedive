@@ -2,7 +2,7 @@
 // prompt does not run a second time when that session is opened.
 import assert from "node:assert/strict";
 import { createConnection } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
@@ -47,8 +47,9 @@ const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   } catch (e) { failure = e; return new Response(null, { status: 400 }); }
 } });
 const project = ["--offline", "--base-url", provider.url.origin + "/v1"];
+let keys: Record<string, string> = {};
 const start = (...args: string[]) => Bun.spawn([binary, ...args],
-  {cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 35000});
+  {cwd, env: { ...env, ...keys }, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 35000});
 const owned = new Set<ReturnType<typeof start>>();
 const peers = new Set<ReturnType<typeof createConnection>>();
 async function until(label: string, read: () => any) {
@@ -61,8 +62,8 @@ async function until(label: string, read: () => any) {
     await Bun.sleep(5);
   }
 }
-async function serve(id?: string) {
-  const proc = start("session", "serve", ...project, "--model", "a", ...(id ? ["--resume", id] : []));
+async function serve(id?: string, args = project) {
+  const proc = start("session", "serve", ...args, "--model", "a", ...(id ? ["--resume", id] : []));
   owned.add(proc);
   let text = "";
   const reader = proc.stdout.getReader();
@@ -96,13 +97,13 @@ async function attach(path: string) {
   return {peer, send, frames};
 }
 async function refuse(...args: string[]) {
-  const child = start(...args);
+  const before = posts.length, child = start(...args);
   owned.add(child);
   const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   assert.equal(code, 1);
   assert.equal(out, "");
   assert.match(err, /waiting prompts/);
-  assert.equal(posts.length, 1);
+  assert.equal(posts.length, before);
 }
 // An ordinary submission cannot release work parked by another client,
 // even after a new worker takes over the lease. Compare the full transcript
@@ -162,6 +163,59 @@ async function parkedAdmission(restart: boolean) {
   assert.equal(await owner.proc.exited, 0);
   return check.parked && check.unchanged && !check.started.length && !check.posted.length;
 }
+// Waiting work runs only with the web search that Python had: the same service, and a key only if there was one.
+// No cell runs here, so the interpreter and its extension just have to exist.
+async function sameSearch() {
+  const online = project.slice(1), settings = join(home, "settings.json");
+  const python = join(root, "python3.11"), library = join(root, "cells"), image = ".cpython-311-x86_64-linux-gnu.so";
+  mkdirSync(join(library, "child"), { recursive: true });
+  for (const path of [python, join(library, "sitecustomize" + image)]) writeFileSync(path, "", { mode: 0o700 });
+  linkSync(join(library, "sitecustomize" + image), join(library, "child/rlm" + image));
+  const cell = { cell: { python, library } }, yes = { bundledSkills: { websearch: true } }, no = { bundledSkills: { websearch: false } };
+  const serper = { SERPER_API_KEY: "fixture-serper" }, both = { ...serper, YOU_API_KEY: "fixture-eco" };
+  type State = [settings: object, keys: Record<string, string>, project?: object];
+  // The state in which a prompt waits, those that refuse it, and one that runs it.
+  const cases: [State, State[], State][] = [
+    [[cell, both], [[{ ...cell, webSearchProvider: "eco" }, both], [cell, {}], [{ ...cell, enableBuiltinSkills: false }, both], [{ ...cell, skills: ["!{other,websearch}"] }, both]],
+      [cell, { ...both, SERPER_API_KEY: "a newer key" }]],
+    [[cell, {}], [[cell, serper], [{ ...cell, ...yes }, {}]], [{ ...cell, ...no }, serper]],
+    [[{ ...cell, ...yes }, {}], [[{ ...cell, ...yes }, serper]], [{ ...cell, ...yes }, {}]],
+    [[cell, both, no], [[cell, both]], [cell, both, no]],
+    // Without Python nothing can search.
+    [[{}, {}], [], [yes, both]],
+  ];
+  const own = join(cwd, ".codedive");
+  const apply = ([rules, next, local]: State) => {
+    writeFileSync(settings, JSON.stringify(rules));
+    keys = next;
+    rmSync(own, { recursive: true, force: true });
+    if (local) { mkdirSync(own); writeFileSync(join(own, "settings.json"), JSON.stringify(local)); }
+  };
+  for (const [saved, changed, same] of cases) {
+    apply(saved);
+    const owner = await serve(undefined, online), begin = posts.length, release = Promise.withResolvers<void>();
+    holding = release.promise;
+    await owner.send({ type: "prompt", text: "hold" }, "accepted");
+    await until("held request", () => posts.length === begin + 1);
+    await owner.send({ type: "follow_up", message: "search later" }, "queued");
+    owner.peer.destroy();
+    owner.proc.kill("SIGKILL");
+    await owner.proc.exited;
+    release.resolve();
+    for (const state of changed) {
+      apply(state);
+      await refuse("session", "serve", ...online, "--model", "a", "--resume", owner.id);
+    }
+    apply(same);
+    const next = await serve(owner.id, online);
+    await until("waiting prompt", () => next.frames.find(row => row.type === "done" && row.saved && !row.error));
+    assert.deepEqual(posts.slice(begin + 1).map(row => row.at(-1)), ["search later"]);
+    await next.send({ type: "shutdown" }, "closing");
+    assert.equal(await next.proc.exited, 0);
+  }
+  rmSync(settings);
+  keys = {};
+}
 try {
   const first = await serve();
   const ask = (text: string, kind: string) => first.send({ type: "prompt", text }, kind);
@@ -188,6 +242,8 @@ try {
   assert.equal(first.proc.signalCode, "SIGKILL");
   held.resolve();
   await refuse("session", "serve", ...project, "--model", "b", "--resume", first.id);
+  // What an offline session left waiting never runs with fewer limits.
+  await refuse("session", "serve", ...project.slice(1), "--model", "a", "--resume", first.id);
   await refuse("-p", ...project, "--model", "a", "--resume", first.id, "jump the queue");
   const resumed = await serve(first.id);
   const rows = () => readFileSync(journal, "utf8").trimEnd().split("\n").slice(1).map(s => JSON.parse(s));
@@ -263,7 +319,8 @@ try {
   const restarted = await parkedAdmission(true);
   const live = await parkedAdmission(false);
   assert(restarted && live, "ordinary input released parked work");
-  console.log("PASS private durable queue, cancellation, route check, equal prompts, stale ticket cleanup, edit, swap, park, SIGKILL, resume and a tool boundary");
+  await sameSearch();
+  console.log("PASS private durable queue, cancellation, route and search check, equal prompts, stale ticket cleanup, edit, swap, park, SIGKILL, resume and a tool boundary");
 } finally {
   held.resolve();
   park.resolve();

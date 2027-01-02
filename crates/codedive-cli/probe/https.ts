@@ -97,10 +97,11 @@ try {
   assert(requests[0]!.startsWith(`POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n`));
 
   // A tunnel through the proxy. The provider does not see the login of the proxy.
+  // PI_OFFLINE stops requests at startup, as in Prime. Only --offline keeps the program on this machine.
   const far = `https://provider.example:${port}/v1`, proxied = { ...trusting, HTTPS_PROXY: relay };
   const ask = (env: Record<string, string>, base: string, ...more: string[]) => client(env, "--no-session", ...more,
     "--base-url", base, "--model", "unit", "-p", "probe");
-  assert.deepEqual(await ask(proxied, far), { code: 0, out: "first second\n", err: "" });
+  assert.deepEqual(await ask({ ...proxied, PI_OFFLINE: "1" }, far), { code: 0, out: "first second\n", err: "" });
   assert.deepEqual(seen.splice(0), [`CONNECT provider.example:${port} HTTP/1.1\r\nHost: provider.example:${port}\r\n${login}\r\n`]);
   assert(requests[1]!.startsWith(`POST /v1/chat/completions HTTP/1.1\r\nHost: provider.example:${port}\r\n`));
   assert(!requests[1]!.includes("Proxy-Authorization"));

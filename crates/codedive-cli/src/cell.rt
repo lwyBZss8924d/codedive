@@ -4,11 +4,13 @@
 use crate::{cell_wire::Wire, config, host, jobs};
 use codedive_cli_state_core::config_core::{LIMIT, single};
 use codedive_json::{Document, Kind, Value, quote};
+use codedive_skills::search::Search;
 use codedive_sys::Program;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const STARTUP: Duration = Duration::from_secs(10);
@@ -193,6 +195,7 @@ impl Options {
 
 pub struct Cells {
     pub files: crate::files::Files,
+    pub search: Option<Arc<Search>>,
     pub children: Option<crate::children::Tree>,
     base: PathBuf,
     options: Option<Options>,
@@ -247,12 +250,21 @@ struct Runtime {
     overlap: bool,
     retiring: Option<(String, Instant)>,
     shell: Option<(String, String, jobs::Wait)>,
-    collection: Option<(String, String, crate::children::group::Wait)>,
+    slow: Option<(String, String, Pending)>,
+}
+
+/// A call that the host answers later. Only one waits at a time.
+enum Pending { Collect(crate::children::group::Wait), Search(crate::search::Wait) }
+
+impl Pending {
+    fn deadline(&self) -> Instant {
+        match self { Self::Collect(wait) => wait.deadline(), Self::Search(wait) => wait.deadline() }
+    }
 }
 
 impl Cells {
     pub fn new(journal: &Path) -> Self {
-        Self { files: crate::files::Files::default(), children: None, base: journal.to_path_buf(), options: None, runtime: None, sequence: 0, reset: false, fenced: false, persistent: false }
+        Self { files: crate::files::Files::default(), search: None, children: None, base: journal.to_path_buf(), options: None, runtime: None, sequence: 0, reset: false, fenced: false, persistent: false }
     }
 
     // Pin the same program and permission set across the tool loop.
@@ -269,6 +281,7 @@ impl Cells {
         if selected.native {
             let mut names = vec!["echo", "read_file", "list_files"];
             if self.files.enabled() { names.extend(crate::files::NAMES); }
+            if self.search.is_some() { names.push("websearch"); }
             names.retain(|name| !denied.iter().any(|d| d == name));
             selected.program.args.push("-X".into());
             selected.program.args.push(format!("codedive-functions={}", names.join(",")));
@@ -313,7 +326,7 @@ impl Cells {
         [state.pending.as_ref().map(|job| job.deadline),
          state.detached.as_ref().map(|job| job.deadline),
          state.shell.as_ref().and_then(|(_, _, w)| w.deadline()),
-         state.collection.as_ref().map(|(_, _, w)| w.deadline())].into_iter().flatten().min()
+         state.slow.as_ref().map(|(_, _, w)| w.deadline())].into_iter().flatten().min()
     }
 
     pub fn watch(&self, fds: &mut Vec<(i32, bool, bool)>) {
@@ -433,7 +446,7 @@ impl Cells {
         if timed { wire.pop(); wire.push_str(",\"background\":true}"); }
         if self.runtime.is_none() {
             self.runtime = Some(Runtime {
-                wire: self.launch(options)?, ready: false, pending: None, shell: None, collection: None,
+                wire: self.launch(options)?, ready: false, pending: None, shell: None, slow: None,
                 detached: None, overlap: false, retiring: None,
             });
         }
@@ -453,7 +466,7 @@ impl Cells {
         let mut emitted = Vec::new();
         let (Some(options), Some(state)) = (&self.options, &mut self.runtime) else { return emitted; };
         if state.retiring.is_none() {
-            let Err(e) = state.advance(options, &mut emitted, jobs, &mut self.files, &mut self.children, key) else { return emitted; };
+            let Err(e) = state.advance(options, &mut emitted, jobs, &mut self.files, &mut self.children, &self.search, key) else { return emitted; };
             if let Some((_, _, mut wait)) = state.shell.take() { let _ = jobs.stop(&mut wait); }
             let uncertain = options.native && jobs.retire_cell().is_err();
             let suffix = if uncertain { " Shell cleanup is unconfirmed." } else { "" };
@@ -529,12 +542,12 @@ impl Runtime {
 
     fn callback(&mut self, obj: Value<'_>, owner: &str, options: &Options, jobs: &mut jobs::Jobs,
                 files: &mut crate::files::Files, children: &mut Option<crate::children::Tree>,
-                secret: &str) -> io::Result<()> {
+                search: &Option<Arc<Search>>, secret: &str) -> io::Result<()> {
         let key = string(obj, "id")?;
         if key.is_empty() || key.len() > 1024 { return Err(invalid()); }
         let data = obj.get("data").ok_or_else(invalid)?;
         let name = string(data, "type")?;
-        if self.shell.is_some() || self.collection.is_some() { return Err(invalid()); }
+        if self.shell.is_some() || self.slow.is_some() { return Err(invalid()); }
         let result = if options.native && matches!(name.as_str(), "rlm.spawn_many" | "rlm.collect" | "rlm.list_subagents") {
             use crate::children::group::{self, Reply};
             if jobs.turn == 0 || options.deny.contains(&name) {
@@ -546,11 +559,17 @@ impl Runtime {
                 match group::call(children, &name, data, secret) {
                     Ok(Reply::Now(reply)) => self.first_page(owner, reply, secret),
                     Ok(Reply::Later(wait)) => {
-                        self.collection = Some((owner.to_string(), key, wait));
+                        self.slow = Some((owner.to_string(), key, Pending::Collect(wait)));
                         return Ok(());
                     }
                     Err(e) => Err(e),
                 }
+            }
+        } else if options.native && name == "websearch" {
+            let end = self.owner(owner).map_or_else(Instant::now, |job| job.deadline);
+            match crate::search::Wait::start(search.clone(), data, secret, end) {
+                Ok(wait) => { self.slow = Some((owner.to_string(), key, Pending::Search(wait))); return Ok(()); }
+                Err(e) => Err(e),
             }
         } else if options.native && name == "rlm.run" {
             if jobs.turn == 0 { Err(io::Error::other("child sessions require an active model turn")) }
@@ -601,18 +620,20 @@ impl Runtime {
 
     fn advance(&mut self, options: &Options, out: &mut Vec<(String, String)>,
                jobs: &mut jobs::Jobs, files: &mut crate::files::Files,
-               children: &mut Option<crate::children::Tree>, secret: &str) -> io::Result<()> {
+               children: &mut Option<crate::children::Tree>, search: &Option<Arc<Search>>, secret: &str) -> io::Result<()> {
         // Interrupting a collector retires only its waiter. It never
         // cancels selected children or resends a consumed operation.
-        if let Some((owner, id, mut wait)) = self.collection.take() {
+        // Dropping a search closes its connection.
+        if let Some((owner, id, mut wait)) = self.slow.take() {
             if self.owner(&owner).is_some_and(|job| !job.interrupted) {
-                match wait.poll(children) {
-                    Ok(None) => self.collection = Some((owner, id, wait)),
-                    Ok(Some(reply)) => {
-                        let result = self.first_page(&owner, reply, secret);
-                        self.respond(&id, result, secret)?;
-                    }
-                    Err(e) => self.respond(&id, Err(e), secret)?,
+                let ready = match &mut wait {
+                    Pending::Search(wait) => wait.poll().map(Ok),
+                    Pending::Collect(wait) => wait.poll(children).transpose()
+                        .map(|reply| reply.and_then(|all| self.first_page(&owner, all, secret))),
+                };
+                match ready {
+                    None => self.slow = Some((owner, id, wait)),
+                    Some(result) => self.respond(&id, result, secret)?,
                 }
             }
         }
@@ -675,7 +696,7 @@ impl Runtime {
                 };
                 let job = self.owner(&owner).ok_or_else(invalid)?;
                 if !job.accept_callback(options.native)? { continue; }
-                self.callback(obj, &owner, options, jobs, files, children, secret)?;
+                self.callback(obj, &owner, options, jobs, files, children, search, secret)?;
                 continue;
             }
             let incoming = string(obj, "id")?;
@@ -701,7 +722,7 @@ impl Runtime {
                 "error" => { string(obj, "ename")?; string(obj, "evalue")?; }
                 "done" => {
                     if self.shell.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) ||
-                        self.collection.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) {
+                        self.slow.as_ref().is_some_and(|(owner, _, _)| *owner == incoming) {
                         return Err(invalid());
                     }
                     let status = string(obj, "status")?;

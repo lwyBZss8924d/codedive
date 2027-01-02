@@ -144,7 +144,7 @@ impl Chat {
             }
             None => (String::new(), Cells::new(std::path::Path::new(""))),
         };
-        let policy = Policy::load(&mut cells, persistent)?;
+        let policy = Policy::load(&mut cells, persistent, settings.offline)?;
         let job_key = log.as_ref().and_then(|s| s.path().file_stem()).and_then(|s| s.to_str()).unwrap_or(&id);
         let mut jobs = crate::jobs::Jobs::new(job_key, policy.shell, settings.offline)?;
         let log = codedive_session::Transcript::new(log);
@@ -162,7 +162,7 @@ impl Chat {
                 if let Some(next) = settings.active().restore(&catalog, &user, last) { settings.apply(next); }
             }
         }
-        let route = Self::route(&settings, &policy, &settings.model, &settings.thinking);
+        let route = Self::queue_route(&cells, Self::route(&settings, &policy, &settings.model, &settings.thinking));
         if persistent && policy.shell {
             jobs.notifications(&log, &route, policy.inbox)?;
         }
@@ -190,7 +190,7 @@ impl Chat {
 
     // Once per session. Later edits of project files cannot break the provider's prefix cache.
     fn compose(&mut self, live: bool) -> io::Result<()> {
-        let prompt = crate::system::build(&self.settings.prompt, &self.policy, self.cells.native(), live, &self.skills)?;
+        let prompt = crate::system::build(&self.settings.prompt, &self.policy, &self.cells, live, &self.skills)?;
         self.note = codedive_prompt::left_out(&self.skills.diagnostics, &prompt);
         let settings = Arc::get_mut(&mut self.settings).ok_or_else(|| io::Error::other("session has started"))?;
         settings.system = prompt.text().to_string();
@@ -202,11 +202,12 @@ impl Chat {
             if !origin.is_empty() { return Err(io::Error::other("child sessions are disabled")); }
             return Ok(());
         };
-        let mut tree = crate::children::Tree::new(door, origin, &self.log, &self.id, &self.route,
+        let route = Self::route(&self.settings, &self.policy, &self.settings.model, &self.settings.thinking);
+        let mut tree = crate::children::Tree::new(door, origin, &self.log, &self.id, &route,
                                                    &self.settings.model, depth)?;
         // Another chat can change the saved default, so children get the choice of this one.
-        let choice = config::preference_source().ok().and_then(|(_, catalog, _)| self.settings.active().choice(&catalog, &self.route));
-        tree.follow(&self.route, &self.settings.model, choice);
+        let choice = config::preference_source().ok().and_then(|(_, catalog, _)| self.settings.active().choice(&catalog, &route));
+        tree.follow(&route, &self.settings.model, choice);
         self.policy.offer_children()?;
         self.cells.manage(tree);
         self.compose(true)
@@ -410,6 +411,11 @@ impl Chat {
         codedive_session::checksum(&settings.active().route_key(&codedive_prompt::pin(&settings.prompt), &policy.profile, model, inference))
     }
 
+    // Waiting work never gets a web search that it did not have, also not when the project changed its mind.
+    fn queue_route(cells: &Cells, route: String) -> String {
+        match &cells.search { Some(search) => codedive_session::checksum(&format!("{}:{}", route, search.pin())), None => route }
+    }
+
     fn preference(&mut self, arg: &str) -> io::Result<Line> {
         if !prefs::can_switch(self.quiescent() && self.summary.is_none(), self.queue.is_empty(), self.closing,
             self.cells.children.as_ref().is_some_and(crate::children::Tree::waiting),
@@ -421,7 +427,8 @@ impl Chat {
         let store = codedive_settings::Store::new(&dir, &std::env::current_dir()?);
         let (write, next) = settings.active().plan(&catalog, &user, arg)?;
         let route = Self::route(settings, &self.policy, &next.model, &next.inference);
-        let notices = self.jobs.notices.as_ref().map(|store| store.rebind(&route)).transpose()?;
+        let queue_route = Self::queue_route(&self.cells, route.clone());
+        let notices = self.jobs.notices.as_ref().map(|store| store.rebind(&queue_route)).transpose()?;
         if notices.as_ref().is_some_and(|store| store.pending()) { return Err(io::Error::other("pending job notices")); }
         self.log.save_preferences(&next.checkpoint(&route), || match write {
             prefs::Write::Select(id) => store.select(&catalog, &id),
@@ -429,9 +436,9 @@ impl Chat {
         })?;
         settings.apply(next);
         self.jobs.notices = notices;
-        self.route = route;
+        self.route = queue_route;
         if let Some(tree) = &mut self.cells.children {
-            tree.follow(&self.route, &settings.model, settings.active().choice(&catalog, &self.route));
+            tree.follow(&route, &settings.model, settings.active().choice(&catalog, &route));
         }
         let model = quote(&settings.model);
         let window = settings.window;

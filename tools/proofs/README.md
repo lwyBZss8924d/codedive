@@ -1,6 +1,6 @@
 # Stage-5 mutation gate
 
-Wave 3B checks 95 proved functions with a guard relaxation and a state or
+Wave 3B checks 96 proved functions with a guard relaxation and a state or
 witness corruption for each. The [manifest](mutants.v1.json) binds each edit
 to an input, the original and changed results, and an exact proof goal.
 
@@ -12,14 +12,14 @@ to an input, the original and changed results, and an exact proof goal.
 | K4 | OAuth and PKCE alphabet selection | 7 |
 | K5 | Settings | 6 |
 | K6 | TLS origin and DNS labels | 2 |
-| K6 | Process startup, supervision and service environment | 16 |
+| K6 | Process startup, supervision and service environment | 17 |
 | K7a | Lossless JSON refusal | 4 |
 | K7b | TUI UTF-8 cuts, clamping, movement and selections | 4 |
 | K8 | Swarm | 7 |
 
 The default `wave_3b_passed` floor requires these minimum counts, the 28
 adjacent refusals from earlier waves and zero survivors. The current plan
-has 162 mandatory and 28 adjacent mutations. K7a and K7b count as one
+has 164 mandatory and 28 adjacent mutations. K7a and K7b count as one
 family. TLS, system policy, JSON and TUI each have a separate minimum.
 
 Follow the [offline setup and compiler pins](../../docs/PROOF_MUTATION_GATE.md#run-offline).
