@@ -1,0 +1,216 @@
+//! Typed replies and event serialization. Borrow JSON values only from a
+//! parsed document. Never splice a caller's string into a JSON record.
+use super::*;
+
+fn protocol() -> String {
+    format!("{{\"name\":{},\"version\":{}}}", quote(PROTOCOL), VERSION)
+}
+
+fn checked(line: String) -> Option<String> {
+    read_event(line.as_bytes())?;
+    Some(line)
+}
+
+pub fn hello(socket: &str, client: &str, capabilities: &[&str]) -> Option<String> {
+    let caps = capabilities.iter().map(|s| quote(s)).collect::<Vec<_>>();
+    checked(format!(concat!("{{\"type\":\"daemon_hello\",\"socketPath\":{},\"protocol\":{},",
+        "\"schemaId\":{},\"schemaRevision\":{},\"clientId\":{},\"serverCapabilities\":[{}]}}\n"),
+        quote(socket), protocol(), quote(SCHEMA_ID), SCHEMA, quote(client), caps.join(",")))
+}
+
+pub enum Failure<'a> {
+    MissingCwd(Value<'a>),
+    ImportNotFound(&'a str),
+    AlreadyActive { path: &'a str, session: Option<&'a str> },
+    Recovering(&'a str),
+    Restarting,
+    Stopping,
+    Uncertain { client: &'a str, command: &'a str },
+    PrepareRefused(&'a str),
+    Unauthenticated(&'a str),
+    Overloaded,
+    Other(&'a str),
+}
+
+impl Failure<'_> {
+    fn details(&self) -> (Reason, String) {
+        match self {
+            Self::MissingCwd(issue) => (Reason::MissingSessionCwd, format!(",\"issue\":{}", raw(*issue))),
+            Self::ImportNotFound(path) => (Reason::SessionImportFileNotFound, format!(",\"filePath\":{}", quote(path))),
+            Self::AlreadyActive { path, session } => {
+                let mut s = format!(",\"sessionPath\":{}", quote(path));
+                if let Some(id) = session { s.push_str(&format!(",\"activeSessionId\":{}", quote(id))); }
+                (Reason::SessionAlreadyActive, s)
+            }
+            Self::Recovering(id) => (Reason::SessionRecovering, format!(",\"activeSessionId\":{}", quote(id))),
+            Self::Restarting => (Reason::UpdateRestarting, String::new()),
+            Self::Stopping => (Reason::SupervisorShuttingDown, String::new()),
+            Self::Uncertain { client, command } => (Reason::CommandResultUncertain,
+                format!(",\"clientId\":{},\"commandId\":{}", quote(client), quote(command))),
+            Self::PrepareRefused(update) => (Reason::UpdatePrepareRefused, format!(",\"activeUpdateId\":{}", quote(update))),
+            Self::Unauthenticated(provider) => (Reason::ModelProviderUnauthenticated, format!(",\"provider\":{}", quote(provider))),
+            Self::Overloaded => (Reason::WorkerOverloaded, String::new()),
+            Self::Other(reason) => (Reason::Unknown, format!(",\"reason\":{}", quote(reason))),
+        }
+    }
+}
+
+fn header(id: Option<&str>, command: &str) -> String {
+    let mut s = String::from("{\"type\":\"response\"");
+    if let Some(id) = id { s.push_str(&format!(",\"id\":{}", quote(id))); }
+    s.push_str(&format!(",\"command\":{}", quote(command)));
+    s
+}
+
+pub(super) fn reject(id: Option<&str>, command: &str, message: &str, failure: Option<Failure<'_>>) -> Option<String> {
+    let msg = if message.is_empty() { "Command refused" } else { message };
+    let mut s = format!("{},\"success\":false,\"error\":{}", header(id, command), quote(msg));
+    if let Some(failure) = failure {
+        let (reason, payload) = failure.details();
+        let (slot, code) = error_name(reason, &ERRORS);
+        // Prime accepts extension fields. Retry advice never authorizes a replay.
+        s.push_str(&format!(",\"errorInfo\":{{\"code\":{},\"retryable\":{}{}}}",
+            quote(code), retryable(slot), payload));
+    }
+    s.push_str("}\n");
+    checked(s)
+}
+
+pub(super) fn success(id: Option<&str>, command: &str, data: Option<Value<'_>>) -> Option<String> {
+    let mut s = format!("{},\"success\":true", header(id, command));
+    if let Some(v) = data { s.push_str(&format!(",\"data\":{}", raw(v))); }
+    s.push_str("}\n");
+    checked(s)
+}
+
+fn consistent(kind: Event, v: Value<'_>) -> bool {
+    if !schema::outbound(kind, v) { return false; }
+    if let Some(id) = text(v, "activeSessionId") {
+        for key in ["meta", "snapshot"] {
+            if let Some(other) = v.get(key).and_then(|x| text(x, "activeSessionId")) {
+                if id != other { return false; }
+            }
+        }
+    }
+    match kind {
+        Event::Response => {
+            if v.get("success").and_then(Value::boolean) == Some(true) {
+                ["error", "errorInfo"].iter().all(|k| v.get(k).is_none_or(|x| x.kind() == Kind::Null))
+            } else {
+                text(v, "error").is_some_and(|msg| !msg.is_empty())
+            }
+        }
+        Event::DaemonHello => v.get("schemaRevision").and_then(Value::unsigned) == Some(SCHEMA) &&
+            text(v, "schemaId").is_none_or(|s| s == SCHEMA_ID),
+        Event::SessionSnapshotEnd => schema::agrees(v, "lastEventSequence", "lastEventCursor"),
+        _ => true,
+    }
+}
+
+/// Decode the complete record, preserving exact tokens for extension fields.
+pub fn read_event(line: &[u8]) -> Option<(Event, Document)> {
+    let doc = record(line)?;
+    let v = doc.root();
+    let (slot, _) = decode(&EVENTS, &text(v, "type")?);
+    let kind = outbound_kind(slot, true)?;
+    Some((outbound_kind(slot, consistent(kind, v))?, doc))
+}
+
+/// All twenty top-level variants share a flat tagged object. Accept the
+/// typed payload alone or a decoded record whose tag agrees with its kind.
+pub fn event(kind: Event, fields: Value<'_>) -> Option<String> {
+    if fields.kind() != Kind::Object || !clean(fields) || !consistent(kind, fields) { return None; }
+    let slot = event_slot(kind);
+    let tag = spelling(&EVENTS, slot)?;
+    let body = raw(fields);
+    let line = if fields.get("type").is_some() {
+        if text(fields, "type").as_deref() != Some(tag) { return None; }
+        format!("{}\n", body)
+    } else {
+        let rest = body.strip_prefix('{')?;
+        let comma = if fields.is_empty() { "" } else { "," };
+        format!("{{\"type\":{}{}{}\n", quote(tag), comma, rest)
+    };
+    if line.len() <= LIMIT { Some(line) } else { None }
+}
+
+/// One committed session generation per stream. A gap, duplicate, stale
+/// source or serialization failure leaves the cursor unchanged.
+pub struct Stream<'a> {
+    session: &'a str,
+    generation: &'a str,
+    last: u64,
+}
+
+impl<'a> Stream<'a> {
+    pub fn new(session: &'a str, generation: &'a str, last: u64) -> Self {
+        Self { session, generation, last }
+    }
+
+    pub fn sequence(&self) -> u64 { self.last }
+
+    /// Native Chat::emit records are the opaque session event payload.
+    /// A tool's id or a cell's id is independent of the envelope's id.
+    pub fn emit(&mut self, session: &str, generation: &str, id: &str, time: &str,
+                item: Value<'_>) -> Option<String> {
+        let bound = session == self.session && generation == self.generation;
+        if !clean(item) || text(item, "activeSessionId").is_some_and(|s| s != session) { return None; }
+        let tag = text(item, "type")?;
+        if matches!(tag.as_str(), "sideStarted" | "sideResult" | "sideClosed") && item.get("seq").is_none() {
+            if !bound { return None; }
+            let body = format!("{{\"activeSessionId\":{},\"event\":{}}}", quote(session), raw(item));
+            return event(Event::SideQuestionEvent, Document::parse(&body).ok()?.root());
+        }
+        let seq = item.get("seq")?.unsigned()?;
+        let next = advance(self.last, seq, bound)?;
+        let kind = match tag.as_str() {
+            "sideStarted" | "sideResult" | "sideClosed" => Event::SideQuestionEvent,
+            "start" | "waiting" | "delta" | "thinking" | "done" | "cancelled" | "retried" |
+            "warning" | "error" | "queue_update" | "compacting" | "compacted" | "compactFailed" |
+            "fileDiff" | "shell_result" | "shell_stopping" | "tool" | "toolOutput" | "toolResult" |
+            "cell" | "child" | "group" | "mailbox" | "collect" => Event::SessionEvent,
+            _ => return None,
+        };
+        let fields = format!(concat!("{{\"activeSessionId\":{},\"event\":{},\"meta\":{{",
+            "\"id\":{},\"protocol\":{},\"activeSessionId\":{},\"sequence\":{},",
+            "\"cursor\":{{\"generation\":{},\"sequence\":{}}},\"emittedAt\":{}}}}}"),
+            quote(session), raw(item), quote(id), protocol(), quote(session), next,
+            quote(generation), next, quote(time));
+        let doc = Document::parse(&fields).ok()?;
+        let line = event(kind, doc.root())?;
+        self.last = next;
+        Some(line)
+    }
+
+    /// Attach to a native snapshot. Never claim that a missing interval was replayed.
+    pub fn attach(&self, snapshot: Value<'_>, messages: Value<'_>, request: &Request) -> Option<String> {
+        if !matches!(request.command(), Command::Attach | Command::Reattach) ||
+            request.target().as_deref() != Some(self.session) ||
+            text(snapshot, "id").as_deref() != Some(self.session) ||
+            snapshot.get("seq")?.unsigned()? != self.last { return None; }
+        let mut replay = format!("\"toSequence\":{},\"toCursor\":{{\"generation\":{},\"sequence\":{}}}",
+            self.last, quote(self.generation), self.last);
+        let mut reason = None;
+        if let Some(cursor) = request.payload().get("resumeCursor").filter(|v| v.kind() != Kind::Null) {
+            if text(cursor, "activeSessionId").is_some_and(|s| s != self.session) { return None; }
+            let seq = cursor.get("sequence").and_then(Value::unsigned)
+                .or_else(|| cursor.get("eventSequence").and_then(Value::unsigned)).unwrap_or(0);
+            replay.push_str(&format!(",\"fromSequence\":{}", seq));
+            reason = if seq > self.last { Some("resume_cursor_ahead_of_session") }
+                else if seq < self.last { Some("event_replay_not_available") } else { None };
+            if let Some(g) = text(cursor, "generation") {
+                replay.push_str(&format!(",\"fromCursor\":{{\"generation\":{},\"sequence\":{}}}", quote(&g), seq));
+                if g != self.generation { reason = Some("event_generation_changed"); }
+            }
+        }
+        if let Some(msg) = reason {
+            replay.push_str(&format!(",\"status\":\"unavailable\",\"reason\":{}", quote(msg)));
+        } else {
+            replay.push_str(",\"status\":\"complete\"");
+        }
+        let fields = format!(concat!("{{\"activeSessionId\":{},\"state\":{},\"messages\":{},",
+            "\"lastEventSequence\":{},\"replay\":{{{}}}}}"),
+            quote(self.session), raw(snapshot), raw(messages), self.last, replay);
+        event(Event::SessionAttached, Document::parse(&fields).ok()?.root())
+    }
+}
