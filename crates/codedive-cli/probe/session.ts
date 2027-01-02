@@ -1,5 +1,6 @@
 // Step 5 print/session probe. All files and replies belong to this offline fixture.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 
@@ -203,6 +204,38 @@ try {
   assert.deepEqual(readSession(largePath, largeProject).messages, large);
 
   const snapshot = () => paths().map(path => ({ path, bytes: readFileSync(path) }));
+  // Checking a saved chat sends nothing and writes nothing.
+  async function verify(task: string, expected?: string) {
+    const before = snapshot(), requests = contacts;
+    const child = Bun.spawn([binary, "resume", "--state-dir", home, "--task", task, "--verify"],
+      { cwd: largeProject, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [code, stdout, stderr] = await bounded("verify", Promise.all(
+      [child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]));
+    assert.deepEqual([snapshot(), contacts], [before, requests], "verification changed the chat or sent a request");
+    if (expected === undefined) { assert(code === 1 && stdout === "", stdout); return stderr; }
+    assert.equal(code, 0, stderr);
+    const sha256 = createHash("sha256").update(expected).digest("hex");
+    assert.deepEqual(JSON.parse(stdout), { result: expected, sha256 });
+  }
+  await verify(largeId, "Resumed path.");
+  assert.match((await verify("00000000-0000-4000-8000-000000000000"))!, /no saved session with this ID/);
+  const damaged = join(sessions, "damaged.jsonl");
+  const [top, ...others] = readFileSync(largePath, "utf8").split("\n");
+  const last = JSON.parse(others.at(-2)!).id, prompt = { role: "user", content: "more", stopReason: "stop" };
+  const message = (message: unknown, parentId: string | null = last, id = "extra") => JSON.stringify({ type: "message", id, parentId, message });
+  const half = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "half written" }, { type: "text" }] };
+  const reply = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "later" }] };
+  const shell = { role: "bashExecution", command: "pwd", output: "here", exitCode: "1", content: "x" };
+  const note = JSON.stringify({ type: "custom_message", id: "extra", parentId: last, role: "bashExecution" });
+  // A cut record, a prompt instead of an answer, and records that a resume would skip or only read in part.
+  for (const rows of [[others[0].slice(0, -9), ...others.slice(1)], [message(prompt, null), ""],
+    ...[null, prompt].map(bad => [...others.slice(0, -1), message(bad), ""]),
+    ...[message(half), message({ role: "other", content: "x" }), message(shell), note].flatMap(bad =>
+      [[bad, ""], [bad, message(reply, "extra", "later"), ""]].map(more => [...others.slice(0, -1), ...more]))]) {
+    writeFileSync(damaged, [top, ...rows].join("\n"), { mode: 0o600 });
+    await verify("damaged.jsonl");
+  }
+  rmSync(damaged);
   const beforeEphemeral = snapshot();
   await turn(ephemeralProject, [], "Temporary print prompt.", "Temporary answer.", ["--no-session"]);
   assert.deepEqual(snapshot(), beforeEphemeral, "--no-session wrote session files");
@@ -244,6 +277,7 @@ try {
     const encoded = JSON.stringify(row);
     return encoded.includes("503") && encoded.includes(failText);
   }), "session did not record the provider failure");
+  assert.match((await verify(largeId))!, /the last turn has no finished answer/);
   const recovery = "Fresh prompt after a recorded error.";
   answerOnly(await print(largeProject, recovery, ["--continue"], {
     check(actual) {

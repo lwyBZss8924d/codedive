@@ -92,13 +92,15 @@ pub fn instruction(line: &str) -> Option<Effect> {
     })
 }
 
+/// `waiting` is a child before its parent releases its first task. That task belongs to the model it was given for.
 #[total]
-pub fn can_switch(idle: bool, empty: bool, closing: bool, children: bool, notices: bool) -> bool
-    ensures allowed { result ≡ specs.can_switch idle empty closing children notices }
+pub fn can_switch(idle: bool, empty: bool, closing: bool, waiting: bool, notices: bool) -> bool
+    ensures allowed { result ≡ specs.can_switch idle empty closing waiting notices }
     ensures queued { empty ≡ false → result ≡ false }
     ensures busy { idle ≡ false → result ≡ false }
+    ensures task { waiting ≡ true → result ≡ false }
 {
-    idle & empty & !closing & !children & !notices
+    idle & empty & !closing & !waiting & !notices
 }
 
 pub struct Panel {
@@ -246,6 +248,14 @@ fn compatible(proxy: bool, provider: bool, endpoint: bool, chat: bool) -> bool
     (proxy | provider) & endpoint & chat
 }
 
+/// Only the same model counts, and only where this chat sends its requests.
+#[total]
+fn same(one: &str, other: &str, compatible: bool) -> bool
+    ensures exact { (result ≡ true) ↔ ((one.now ≡ other.now) × (compatible ≡ true)) }
+{
+    one.cmp(other).is_eq() & compatible
+}
+
 pub struct Active<'a> {
     pub provider: &'a str,
     pub base: &'a str,
@@ -306,6 +316,28 @@ impl Active<'_> {
         Update { reference: m.reference(), model: fields.model.into(), window: m.context, max_tokens: m.max_tokens,
             inference: Inference { level: fields.reasoning_effort.map(str::to_owned),
                 service_tier: fields.service_tier.map(str::to_owned) } }
+    }
+
+    /// What a child needs to send its requests exactly as this chat does, if the catalog has the model.
+    /// A level or tier that nobody chose stays null. A checkpoint would fill it in.
+    pub fn choice(&self, catalog: &Catalog, route: &str) -> Option<String> {
+        let model = catalog.models().find(|m| same(&m.id, self.model, self.matches(m)))?;
+        let field = |text: &Option<String>| text.as_deref().map_or_else(|| String::from("null"), quote);
+        Some(format!("[{},{},{},{}]", quote(&model.reference()), field(&self.inference.level),
+            field(&self.inference.service_tier), quote(route)))
+    }
+
+    /// Start a child with the exact choice of its parent.
+    pub fn inherit(&self, catalog: &Catalog, choice: Value<'_>, route: impl FnOnce(&Update) -> String) -> io::Result<Update> {
+        let field = |i| {
+            let value = choice.at(i).ok_or_else(invalid)?;
+            if value.kind() == Kind::Null { Ok(None) } else { value.text().map(Some).ok_or_else(invalid) }
+        };
+        let (reference, parent) = (field(0)?.ok_or_else(invalid)?, field(3)?.ok_or_else(invalid)?);
+        let model = catalog.models().find(|m| same(&m.reference(), &reference, self.matches(m))).ok_or_else(invalid)?;
+        let mut next = self.update(model, "off", "default");
+        next.inference = Inference { level: field(1)?, service_tier: field(2)? };
+        if same(&route(&next), &parent, true) { Ok(next) } else { Err(invalid()) }
     }
 
     /// Reopen only this worker's committed selection. Global defaults can

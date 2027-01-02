@@ -86,7 +86,10 @@ try {
   assert.equal((await control("shutdown", "--force")).shutdown, true);
   assert.equal(await wait(door.exited, 4000), 0);
   assert.equal(readdirSync(logs).length, 3);
-  assert.deepEqual(readdirSync(join(state, "session-leases")), []);
+  // The manager does not wait until the workers it stopped have put their leases away.
+  const leases = () => readdirSync(join(state, "session-leases")), gone = Date.now() + 3000;
+  while (leases().length && Date.now() < gone) await Bun.sleep(5);
+  assert.deepEqual(leases(), []);
   console.log("PASS simultaneous print and daemon, both writer conflict directions, resume and clean shutdown");
 } finally {
   resume.resolve();
