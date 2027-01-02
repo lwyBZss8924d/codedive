@@ -1,0 +1,59 @@
+//! The first interactive start asks once what the model may do and saves the answer as ordinary settings.
+use crate::{cell, config};
+use codedive_cli_preferences::{Python, answer, asks, consent, grant, question, searched};
+use codedive_sys::terminal;
+use std::env;
+use std::fs::{self, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+/// A release puts this folder with the Python extension next to the program.
+const LIBRARY: &str = "cells-311";
+
+/// Whether an interactive start would ask.
+fn open(root: &Path) -> io::Result<bool> {
+    let answered = config::config(root, "settings.json")?.root().members().any(|(key, _)| grant(&key));
+    Ok(asks(root.join("settings.json").symlink_metadata().is_ok(), answered, cell::trusted(root, false).is_ok()))
+}
+
+fn python() -> io::Result<Python> {
+    let library = env::current_exe()?.with_file_name(LIBRARY);
+    if !library.is_dir() { return Ok(Err(format!("{} is missing", library.display()))); }
+    let here = env::current_dir()?;
+    let inside = |path: &Path| path.canonicalize().is_ok_and(|path| path.starts_with(&here));
+    let project = !env::var_os("HOME").is_some_and(|home| inside(Path::new(&home)));
+    let path = env::var_os("PATH").unwrap_or_default();
+    let found = env::split_paths(&path).filter(|dir| searched(dir.is_absolute(), project, inside(dir)))
+        .map(|dir| dir.join("python3.11")).find(|program| program.is_file());
+    let Some(program) = found else { return Ok(Err(String::from("python3.11 is not on your PATH"))); };
+    let usable = cell::python_present(&program, &library, &mut Vec::new()).unwrap_or(false);
+    Ok(match (program.to_str(), library.to_str()) {
+        (Some(program), Some(library)) if usable => Ok((program.to_string(), library.to_string())),
+        _ => Err(format!("{} or {} cannot be used", program.display(), library.display())),
+    })
+}
+
+pub fn first(root: &Path) -> io::Result<()> {
+    if !open(root)? { return Ok(()); }
+    codedive_session::private_dir(root)?;
+    let python = python()?;
+    let mut out = io::stdout();
+    let allow = loop {
+        write!(out, "{}", question(&python))?;
+        out.flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 { return Err(io::Error::other("no answer, so nothing was saved")); }
+        if let Some(allow) = consent(line.trim()) { break allow; }
+    };
+    let path = root.join("settings.json");
+    if path.try_exists()? { fs::set_permissions(&path, Permissions::from_mode(0o600))?; }
+    codedive_settings::Store::new(root, root).set_all(answer(allow, &python))?;
+    writeln!(out, "Saved in {}. To be asked again, remove tools and cell there.", path.display())
+}
+
+/// Before the answer the model can only read files. A script gets no hint, a person does.
+pub fn hint() -> io::Result<()> {
+    if !terminal::is_terminal(2) || !config::session_dir().and_then(|root| open(&root)).unwrap_or(false) { return Ok(()); }
+    writeln!(io::stderr(), "codedive: the model can only read files. Start codedive without a prompt to allow more.")
+}

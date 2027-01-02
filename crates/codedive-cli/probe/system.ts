@@ -27,7 +27,7 @@ const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 30, as
   await gates.shift();
   return Response.json({ choices: [{ message: { content: answer }, finish_reason: "stop" }] });
 } });
-writeFileSync(join(home, "settings.json"), '{"defaultProvider":"local","defaultModel":"unit"}');
+writeFileSync(join(home, "settings.json"), '{"defaultProvider":"local","defaultModel":"unit","tools":{}}');
 writeFileSync(join(home, "models.json"), JSON.stringify({ providers: { local: { baseUrl: provider.url.origin + "/v1",
   api: "openai-completions", apiKey: "fixture-key", models: [{ id: "unit" }] } } }));
 

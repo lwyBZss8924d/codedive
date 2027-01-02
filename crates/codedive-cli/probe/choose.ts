@@ -156,6 +156,7 @@ try {
     } catch (error) { faults.push(error); return new Response("fixture rejected request", { status: 400 }); }
   } });
   const port = server.port!;
+  writeFileSync(join(state, "settings.json"), '{"tools":{}}', { mode: 0o600 });
   door = Bun.spawn(cmd("serve", state, "--local", String(port), "--model", model), { ...options, stdout: "ignore" });
   for (let end = performance.now() + 7000; !existsSync(socket);) {
     assert(door.exitCode === null && !door.signalCode && performance.now() < end, "manager socket unavailable");

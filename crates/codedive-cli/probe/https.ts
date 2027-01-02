@@ -135,7 +135,7 @@ try {
 
   writeFileSync(join(root, "models.json"), JSON.stringify({ providers: { fixture: {
     baseUrl: far, api: "openai-completions", models: [{ id: "unit" }] } } }));
-  writeFileSync(join(root, "settings.json"), '{"defaultProvider":"fixture","defaultModel":"unit"}');
+  writeFileSync(join(root, "settings.json"), '{"defaultProvider":"fixture","defaultModel":"unit","tools":{}}');
   let screen = "";
   terminal = new Bun.Terminal({ cols: 100, rows: 30, data(_, bytes) { screen += Buffer.from(bytes).toString(); } });
   ui = Bun.spawn([binary], { cwd: root, env: proxied, terminal });

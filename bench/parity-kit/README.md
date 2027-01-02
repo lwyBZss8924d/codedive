@@ -130,7 +130,9 @@ loopback and never forwards the connection. No live accounts, successful release
 
 ### Select Codedive capabilities
 
-The Codedive adapter creates a new private settings file for each trial. By default it selects no Python runner and grants no shell, edit or child-agent access. To exercise optional features, build the CLI and the matching [native extension](../../docs/cells.md#use-stock-cpython-311) first. In the disposable Linux guest, use absolute paths and only the permissions you intend to test.
+The Codedive adapter creates a new private settings file for each trial. Without any `CODEDIVE_KIT_` variable it does what a user does. It starts the program once in an empty home, answers the first question with yes and uses the saved permissions for every trial. Prime Agent allows the same tools without a question, so both products run with what they offer by themselves. For Python, put the matching [native extension](../../docs/cells.md#use-stock-cpython-311) as `cells-311` next to the program and `python3.11` on your `PATH`.
+
+Any of the variables below replaces this choice. In the disposable Linux guest, use absolute paths and only the permissions you intend to test.
 
 ```sh
 export CODEDIVE_BIN=/opt/example/codedive
@@ -141,7 +143,7 @@ export CODEDIVE_KIT_EDIT=1
 target/debug/parity-kit check 4 15 16 19 21 23 26 33 43 44 45 46 47 57
 ```
 
-For a client that supports child sessions, set `CODEDIVE_KIT_CHILDREN=1` to enable `tools.allowSubagents` in the fixture. Child sessions can make additional model requests. Set the same limits for the entire session tree. Leave this variable unset for the ordinary controls above.
+For a client that supports child sessions, set `CODEDIVE_KIT_CHILDREN=1` to enable `tools.allowSubagents` in the fixture. Child sessions can make additional model requests. Set the same limits for the entire session tree. Leave this variable unset for the controls above.
 
 Supply the two interpreter paths together as absolute UTF-8 paths. Invalid input ends the run with status 2 before the adapter creates a trial directory or launches the client. The diagnostic names the variable or pairing rule and omits its value. Use the same settings throughout a comparison. A fixture that supplies its own cell program cannot also use the interpreter overrides. Each host permission is independent. The kit rejects conflicting grants. Shell and Python execution give the tested client real access to its account. Keep unrelated files and credentials outside the guest.
 

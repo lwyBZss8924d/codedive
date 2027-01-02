@@ -4,7 +4,7 @@ use crate::term::Term;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 pub const PRODUCT: &str = "codedive";
@@ -76,7 +76,42 @@ fn fixture_path(name: &'static str) -> Result<Option<String>, &'static str> {
     std::env::var_os(name).map(|value| value.into_string().map_err(|_| name)).transpose()
 }
 
+fn switches() -> bool {
+    std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("CODEDIVE_KIT_"))
+}
+
+static SAVED: OnceLock<Value> = OnceLock::new();
+
+/// Without switches the kit does what a user does: it says yes at the first start and uses what the product saves.
+fn first_start() -> &'static Value {
+    SAVED.get_or_init(|| {
+        let (root, agent, project) = installation("first", "http://127.0.0.1:1/v1", json!({}), None);
+        let product = Product { root, agent, project, extra_env: vec![], binary: binary(), daemon: Mutex::new(None) };
+        let Ok(mut term) = product.cold_chat() else { return json!({}); };
+        if term.see(5.0, "Allow this? [y/N]").is_err() { return json!({}); }
+        term.send(b"y\r");
+        let _ = term.see(10.0, READY);
+        term.send(QUIT);
+        term.exit(5.0);
+        let _ = product.base_command().args(["shutdown", "--force"]).output();
+        let saved = std::fs::read(product.agent.join("settings.json")).ok();
+        saved.and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default()
+    })
+}
+
+fn python() -> Option<String> {
+    if switches() { return std::env::var("CODEDIVE_KIT_PYTHON").ok(); }
+    // The first start lists processes itself when it cleans up, so this must not wait for it.
+    SAVED.get()?["cell"]["python"].as_str().map(String::from)
+}
+
 fn fixture_settings(settings: Value) -> Result<Value, &'static str> {
+    if !switches() {
+        let (tools, cell) = (&first_start()["tools"], &first_start()["cell"]);
+        let allowed = |name: &str| tools[name] == true;
+        return configure(settings, cell["python"].as_str(), cell["library"].as_str(),
+            allowed("allowShell"), allowed("allowEdit"), allowed("allowSubagents"));
+    }
     configure(settings, fixture_path("CODEDIVE_KIT_PYTHON")?.as_deref(),
         fixture_path("CODEDIVE_KIT_LIBRARY")?.as_deref(),
         std::env::var("CODEDIVE_KIT_SHELL").as_deref() == Ok("1"),
@@ -421,7 +456,7 @@ pub fn open_saved(term: &mut Term, name: &str, last_line: &str) -> Result<Instan
 
 pub fn role(words: &[std::borrow::Cow<'_, str>]) -> Role {
     if words.is_empty() { return Role::Other; }
-    if cell_process(words, std::env::var("CODEDIVE_KIT_PYTHON").ok().as_deref()) ||
+    if cell_process(words, python().as_deref()) ||
         (words.get(1).map(|s| s.as_ref()) == Some("-m") && words.get(2).map(|s| s.as_ref()) == Some("rlm.repl")) {
         return Role::Python;
     }
