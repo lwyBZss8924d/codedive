@@ -1,0 +1,130 @@
+#![dialect(Rust)]
+
+//! Tell a model what it can call inside the Python interpreter. The tool
+//! declarations describe only the calls that go directly to the host.
+
+use crate::{Error, Options, Prompt, build_prompt};
+use codedive_json::Value;
+
+const PYTHON: &str = "# Python\n\n`python_repl` runs code in one Python 3.11 interpreter. Variables and imports stay for the next call, \
+    and `await` works at the top level. Do steps that belong together in one cell. A result keeps the first 49,152 and the \
+    last 16,384 characters, so print only what you need.";
+const FILES: [(&str, &str); 3] = [
+    ("read", "`await read(path, offset=1, limit=200)` returns numbered lines of a project file."),
+    ("edit", "`await edit(path, old_str, new_str)` replaces the only place where `old_str` occurs. Read the file first."),
+    ("apply_patch", "`await apply_patch(patch)` changes several places or files. The text starts with `*** Begin Patch` and ends with `*** End Patch`."),
+];
+const SHELL: &str = "`job = bash(command)` starts a shell command in the project and returns at once. `r = await job` waits up to \
+    30 seconds and gives `r.output`, `r.exit_code`, `r.duration` and `r.running`. While `r.running` is true the command still \
+    works, so await the job again or use `job.output()`, `job.poll()` and `job.kill()`.";
+const LASTING: &str = "`bash(command, persistent=True)` keeps a command alive when Codedive stops. `rlm.persistent_shells()` returns \
+    these jobs in a later session.";
+const CHILD: &str = "`h = await rlm.spawn(task, name=\"reader\")` gives a task to a child session with the same project, model and tools. \
+    It starts after your turn ends, and its answer arrives as a new message. Give parallel children different files.";
+const NOTICES: &str = "\n\nWhen a command ends after your turn, a new message gives you its exit status. End the turn instead of \
+    waiting for long work.";
+
+/// What a session offers. The model learns only about these parts.
+pub struct Session<'a> {
+    pub tools: Value<'a>,
+    /// Python has the functions below. A custom cell program does not.
+    pub native: bool,
+    /// A saved chat can keep a command past its own end.
+    pub live: bool,
+    /// The end of a command starts a new turn.
+    pub notices: bool,
+    pub skills: &'a str,
+}
+
+/// The guide is about our own interpreter. A skill is a file, and only Python
+/// and the shell can open one outside the project.
+#[total]
+fn sections(cell: bool, native: bool, shell: bool) -> (bool, bool)
+    ensures guide { (result.0 ≡ true) ↔ ((cell ≡ true) × (native ≡ true)) }
+    ensures skills { (result.1 ≡ true) ↔ ((cell ≡ true) ⊎ (shell ≡ true)) }
+{
+    (cell & native, cell | shell)
+}
+
+/// What the guide says about commands: that they exist, that one can outlive
+/// the chat, and that its end starts a turn.
+#[total]
+fn commands(shell: bool, live: bool, notices: bool) -> (bool, bool, bool)
+    ensures start { result.0 ≡ shell }
+    ensures lasting { (result.1 ≡ true) ↔ ((shell ≡ true) × (live ≡ true)) }
+    ensures ending { (result.2 ≡ true) ↔ ((shell ≡ true) × (notices ≡ true)) }
+{
+    (shell, shell & live, shell & notices)
+}
+
+fn python(names: &[&str], live: bool, notices: bool) -> String {
+    // The interpreter offers its shell functions only as a complete set.
+    let set = ["bash", "bash_poll", "bash_kill"].iter().all(|name| names.contains(name));
+    let (shell, lasting, ending) = commands(set, live, notices);
+    let mut lines: Vec<&str> = FILES.iter().filter(|(name, _)| names.contains(name)).map(|(_, line)| *line).collect();
+    if shell { lines.push(SHELL); }
+    if lasting { lines.push(LASTING); }
+    if names.contains(&"spawn") { lines.push(CHILD); }
+    let mut text = PYTHON.to_string();
+    if !lines.is_empty() { text.push_str("\n\nThese functions are ready inside it:"); }
+    for line in lines {
+        text.push_str("\n- ");
+        text.push_str(line);
+    }
+    if ending { text.push_str(NOTICES); }
+    text
+}
+
+/// Build the message of a session from its tool declarations and skills.
+pub fn session_prompt(options: &Options, session: &Session<'_>) -> Result<Prompt, Error> {
+    let names: Vec<String> = session.tools.items().filter_map(|tool| tool.get("function")?.get("name")?.text()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (guide, skills) = sections(names.contains(&"python_repl"), session.native, names.contains(&"bash"));
+    let guide = if guide { python(&names, session.live, session.notices) } else { String::new() };
+    let skills = if skills { session.skills.trim() } else { "" };
+    build_prompt(options, &names, &[("python", &guide), ("skills", skills)])
+}
+
+/// Tell the user, never the model, which files of the skills and the prompt were skipped.
+pub fn left_out(skills: &[String], prompt: &Prompt) -> Option<String> {
+    let files = prompt.skipped.iter().map(|file| format!("{}: {}", file.path, file.reason));
+    let files: Vec<String> = skills.iter().cloned().chain(files).collect();
+    Some(match files.as_slice() {
+        [] => return None,
+        [file] => format!("not loaded: {file}"),
+        [file, rest @ ..] => format!("not loaded: {file} and {} more, see codedive skills and codedive prompt", rest.len()),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn the_guide_names_only_what_the_session_has() {
+    let options = Options::new(std::env::temp_dir(), None, "2026-12-30").flags(&["--no-context-files"]).unwrap();
+    let build = |names: &[&str], native, live| {
+        let tools: Vec<String> = names.iter().map(|name| format!(r#"{{"type":"function","function":{{"name":"{name}"}}}}"#)).collect();
+        let doc = codedive_json::Document::parse(&format!("[{}]", tools.join(","))).unwrap();
+        session_prompt(&options, &Session { tools: doc.root(), native, live, notices: live, skills: "\n\nSKILLS\n" }).unwrap()
+    };
+    let all = ["python_repl", "read", "edit", "apply_patch", "bash", "bash_poll", "bash_kill"];
+    let text = build(&all, true, true);
+    for part in ["await read(", "await edit(", "await apply_patch(", "job = bash(", "persistent=True", "new message", "\n\nSKILLS\n\n"] {
+        assert!(text.text().contains(part), "{part}");
+    }
+    let print = build(&all, true, false);
+    assert!(print.text().contains("job = bash(") && !print.text().contains("persistent=True"));
+    assert!(!text.text().contains("rlm.spawn") && build(&["python_repl", "spawn"], true, true).text().contains("rlm.spawn("));
+    let partial = build(&["python_repl", "edit", "bash"], true, true);
+    assert!(partial.text().contains("await edit(") && !partial.text().contains("await read(") && !partial.text().contains("job = bash("));
+    let custom = build(&all, false, true);
+    assert!(!custom.text().contains("# Python") && custom.text().contains("SKILLS"));
+    let plain = build(&["read_file"], true, true);
+    assert!(!plain.text().contains("# Python") && !plain.text().contains("SKILLS"));
+    assert!(build(&["python_repl"], true, true).text().contains("# Python") && !build(&["python_repl"], true, true).text().contains("ready inside"));
+    let bad = ["a: broken".to_string(), "b: broken".to_string()];
+    assert_eq!(left_out(&[], &plain), None);
+    assert_eq!(left_out(&bad[..1], &plain).unwrap(), "not loaded: a: broken");
+    assert!(left_out(&bad, &plain).unwrap().starts_with("not loaded: a: broken and 1 more"));
+    let words = ["--model", "m", "--json", "--cwd", "/"].map(String::from);
+    let (own, rest) = Options::new(std::env::temp_dir(), None, "").command(&words).unwrap();
+    assert!(own.json && own.cwd == std::path::Path::new("/") && rest == ["--model", "m"]);
+}

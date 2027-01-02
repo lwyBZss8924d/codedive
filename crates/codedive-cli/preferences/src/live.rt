@@ -1,0 +1,408 @@
+//! Live adapters over decoded values. Only the host reads files, commits a
+//! transaction, swaps the idle worker's settings or draws a terminal frame.
+use super::{Action, AppAction, Bindings, Picker, View, change, command, header, label,
+    move_cursor, open, project, resolve, row, step, tier_capable, visible, words};
+use codedive_json::{Document, Kind, Value, quote};
+use codedive_settings_core::{Catalog, Model, tier};
+use codedive_tui::keys::Action as Key;
+use std::io;
+
+// Preserve duplicate members in files, but do not make security decisions
+// about a key, provider or endpoint with two different interpretations.
+pub fn single<'a>(object: Value<'a>, key: &str) -> io::Result<Option<Value<'a>>> {
+    if object.kind() != Kind::Object { return Err(io::Error::other("invalid provider configuration")); }
+    let mut matches = object.members().filter(|(k, _)| k == key);
+    let found = matches.next().map(|(_, v)| v);
+    if matches.next().is_some() { return Err(io::Error::other("invalid provider configuration")); }
+    Ok(found)
+}
+
+/// Both sides use the same field names and digest function. Control records
+/// never include credentials, prompt text or raw endpoints.
+pub fn pins(fields: [Option<&str>; 5], offline: bool, digest: impl Fn(&str) -> String) -> String {
+    let mut pins = Vec::new();
+    let names = ["provider", "model", "base", "thinking", "system"];
+    for (name, field) in names.into_iter().zip(fields) {
+        if let Some(text) = field {
+            pins.push(format!("\"{}\":{}", name, quote(&digest(text))));
+        }
+    }
+    if offline { pins.push(String::from("\"offline\":\"required\"")); }
+    format!("{{{}}}", pins.join(","))
+}
+
+/// Only the manager can defer a missing non-offline pin to the first snapshot.
+#[total]
+fn accepts_pin(present: bool, matches: bool, offline: bool, final_check: bool) -> bool
+    ensures allowed { result ≡ specs.accepts_pin present matches offline final_check }
+    ensures snapshot { final_check ≡ true → present ≡ false → result ≡ false }
+    ensures conflict { present ≡ true → matches ≡ false → result ≡ false }
+{
+    if present { matches } else { !offline & !final_check }
+}
+
+pub fn require_route(request: Value<'_>, current: Value<'_>, final_check: bool) -> io::Result<()> {
+    if request.kind() != Kind::Object { return Err(io::Error::other("invalid provider configuration")); }
+    for (key, expected) in request.members() {
+        let value = single(current, &key)?;
+        if !accepts_pin(value.is_some(), value.is_some_and(|v| v.raw() == expected.raw()), key == "offline", final_check) {
+            return Err(io::Error::other("session settings conflict with this terminal, use a separate state directory"));
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn editable_pin(key: &str) -> bool
+    ensures editable { result ≡ specs.editable_pin key.now }
+{
+    key.cmp("model").is_eq() | key.cmp("thinking").is_eq()
+}
+
+/// A matched, private reply carries the worker's effective route. Never adopt
+/// new pins, or change a terminal's provider, endpoint, system or offline pin.
+fn acknowledged_route(pins: &Document, current: Value<'_>) -> io::Result<Document> {
+    let mut fields = Vec::new();
+    for (key, old) in pins.root().members() {
+        let pin = if editable_pin(&key) {
+            single(current, &key)?.filter(|v| v.kind() == Kind::String).ok_or_else(invalid)?
+        } else { old };
+        fields.push(format!("{}:{}", quote(&key), pin.raw()));
+    }
+    let next = Document::parse(&format!("{{{}}}", fields.join(","))).map_err(|_| invalid())?;
+    require_route(next.root(), current, true)?;
+    Ok(next)
+}
+
+pub enum Effect {
+    Open(Action), Reload, Send(String), Toggle(&'static str, String), Draw, Close, Invalid,
+}
+
+pub fn instruction(line: &str) -> Option<Effect> {
+    let (verb, arg) = words(line);
+    let verb = if verb == "/thinking" { "/effort" } else { verb };
+    Some(match command(verb, arg) {
+        a @ (Action::Pick | Action::Settings) => Effect::Open(a),
+        Action::Reload => Effect::Reload,
+        Action::Effort | Action::Tier => Effect::Send(format!("{} {}", verb, arg)),
+        _ if matches!(verb, "/model" | "/effort") && matches!(arg, "next" | "prev") =>
+            Effect::Send(format!("{} {}", verb, arg)),
+        _ if matches!(verb, "/effort" | "/tier" | "/reload" | "/model" | "/settings") => Effect::Invalid,
+        _ => return None,
+    })
+}
+
+/// `waiting` is a child before its parent releases its first task. That task belongs to the model it was given for.
+#[total]
+pub fn can_switch(idle: bool, empty: bool, closing: bool, waiting: bool, notices: bool) -> bool
+    ensures allowed { result ≡ specs.can_switch idle empty closing waiting notices }
+    ensures queued { empty ≡ false → result ≡ false }
+    ensures busy { idle ≡ false → result ≡ false }
+    ensures task { waiting ≡ true → result ≡ false }
+{
+    idle & empty & !closing & !waiting & !notices
+}
+
+pub struct Panel {
+    picker: Picker,
+    models: Vec<(String, String)>,
+    pub settings: Document,
+}
+
+impl Panel {
+    pub fn new(action: Action, catalog: &Catalog, settings: Document) -> Self {
+        let models = catalog.models().map(|m| (m.reference(), m.name.clone())).collect();
+        Self { picker: open(action), models, settings }
+    }
+
+    fn hits(&self) -> Vec<&str> {
+        let p = &self.picker;
+        if p.view != View::Models {
+            let text = label(p.view);
+            return if visible(text, &p.query) { vec![text] } else { Vec::new() };
+        }
+        self.models.iter().filter(|(id, name)| visible(id, &p.query) || visible(name, &p.query))
+            .map(|(id, _)| id.as_str()).collect()
+    }
+
+    fn shown(&self) -> bool {
+        let editor = self.picker.view == View::Editor;
+        let key = if editor { "emojiShortcodes" } else { "quietStartup" };
+        self.settings.root().get(key).and_then(Value::boolean).unwrap_or(editor)
+    }
+
+    pub fn draw(&self) -> (String, String) {
+        let p = &self.picker;
+        let title = format!("{}  {}", header(p.view), p.query);
+        let value = if p.view == View::Models { String::new() } else { self.shown().to_string() };
+        let mut lines = self.hits().iter().enumerate().skip(p.cursor.saturating_sub(5)).take(12)
+            .map(|(i, name)| row(i == p.cursor, name, &value)).collect::<Vec<_>>();
+        if lines.is_empty() { lines.push("No matches".into()); }
+        if p.view != View::Models { lines.push("1 General    4 Editor    Enter to toggle".into()); }
+        (title, lines.join("\n"))
+    }
+
+    pub fn key(&mut self, key: Key) -> Effect {
+        let ch = match key {
+            Key::Char(c) => c,
+            Key::Stop | Key::Interrupt => '\x1b',
+            Key::Up | Key::HistoryPrev => '\x10',
+            Key::Down | Key::HistoryNext => '\x0e',
+            Key::Backspace => '\x7f',
+            Key::Enter => '\r',
+            Key::Paste(text) => {
+                for c in text.chars().filter(|c| !c.is_control()) { step(&mut self.picker, c, 0); }
+                return Effect::Draw;
+            }
+            _ => return Effect::Draw,
+        };
+        let hits = self.hits();
+        let n = hits.len();
+        let selected = hits.get(self.picker.cursor).map(|id| id.to_string());
+        match step(&mut self.picker, ch, n) {
+            Action::Select => selected.map_or(Effect::Invalid, |id| Effect::Send(format!("/select {}", id))),
+            a @ (Action::Quiet | Action::Emoji) => {
+                let (key, raw) = change(a, "", self.shown());
+                Effect::Toggle(key, raw)
+            }
+            Action::Close => Effect::Close,
+            _ => Effect::Draw,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Controls {
+    // Controls live for one chat, including replacement workers. A new chat
+    // receives the terminal's original pins and starts without this override.
+    acknowledged: Option<Document>,
+    pub keys: Bindings,
+    pub panel: Option<Panel>,
+    pub repeated: bool,
+}
+
+pub enum Control { Exit, Select, Consumed, Pass }
+
+impl Controls {
+    pub fn acknowledge(&mut self, launch: &Document, current: Value<'_>) -> io::Result<()> {
+        self.acknowledged = Some(acknowledged_route(launch, current)?);
+        Ok(())
+    }
+
+    pub fn check_snapshot(&self, launch: Option<&Document>, event: Value<'_>) -> io::Result<()> {
+        let pins = self.acknowledged.as_ref().or(launch);
+        let Some(required) = pins.filter(|p| !p.root().is_empty()) else { return Ok(()); };
+        let observed = event.get("route").ok_or_else(||
+            io::Error::other("worker cannot confirm terminal settings, restart the session"))?;
+        require_route(required.root(), observed, true)
+    }
+
+    /// Only plain control bytes on an empty prompt reach this boundary.
+    pub fn control(&mut self, byte: u8) -> Control {
+        if !(1..=26).contains(&byte) { self.repeated = false; return Control::Pass; }
+        let result = resolve(byte, self.keys.keys("app.exit"), self.keys.keys("app.clear"), self.repeated);
+        self.repeated = result == AppAction::Interrupt;
+        match result {
+            AppAction::Exit => Control::Exit,
+            AppAction::Interrupt => Control::Consumed,
+            AppAction::Continue if matches!(byte, 3 | 4) => Control::Consumed,
+            AppAction::Continue => {
+                let chord = format!("ctrl+{}", (byte + 96) as char);
+                if self.keys.matches(&chord, "app.model.select") { Control::Select } else { Control::Pass }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Inference {
+    pub level: Option<String>,
+    pub service_tier: Option<String>,
+}
+
+impl Inference {
+    pub fn new(level: Option<String>, provider: Option<&str>, settings: Value<'_>, custom: bool) -> Self {
+        let service_tier = provider.filter(|p| !custom && tier_capable(p)).and_then(|p| {
+            let saved = settings.get("defaultServiceTier")?.text()?.trim().to_ascii_lowercase();
+            project(p, "", false, "", &saved, false).service_tier.map(str::to_owned)
+        });
+        Self { level, service_tier }
+    }
+
+    pub fn as_deref(&self) -> Option<&str> { self.level.as_deref() }
+
+    pub fn with_tier(&self, mut fields: String) -> String {
+        if let Some(t) = &self.service_tier { fields.push_str(&format!(",\"service_tier\":{}", quote(t))); }
+        fields
+    }
+}
+
+/// Only a local, keyless proxy may use a matching catalog provider as
+/// capability metadata. Never replace the endpoint or its credential.
+#[total]
+fn compatible(proxy: bool, provider: bool, endpoint: bool, chat: bool) -> bool
+    ensures allowed { result ≡ specs.compatible proxy provider endpoint chat }
+    ensures origin { endpoint ≡ false → result ≡ false }
+    ensures pinned { proxy ≡ false → provider ≡ false → result ≡ false }
+{
+    (proxy | provider) & endpoint & chat
+}
+
+/// Only the same model counts, and only where this chat sends its requests.
+#[total]
+fn same(one: &str, other: &str, compatible: bool) -> bool
+    ensures exact { (result ≡ true) ↔ ((one.now ≡ other.now) × (compatible ≡ true)) }
+{
+    one.cmp(other).is_eq() & compatible
+}
+
+pub struct Active<'a> {
+    pub provider: &'a str,
+    pub base: &'a str,
+    pub model: &'a str,
+    pub inference: &'a Inference,
+    pub offline: bool,
+    pub keyless: bool,
+}
+
+pub enum Write { Select(String), Set(&'static str, String) }
+
+pub struct Update {
+    pub reference: String,
+    pub model: String,
+    pub window: u64,
+    pub max_tokens: u64,
+    pub inference: Inference,
+}
+
+impl Update {
+    /// Record the effective projection, including any unchanged startup pin.
+    /// The route digest binds the fixed settings without storing their values.
+    pub fn checkpoint(&self, route: &str) -> String {
+        format!("[{},{},{},{}]", quote(&self.reference),
+            quote(self.inference.as_deref().unwrap_or("off")),
+            quote(self.inference.service_tier.as_deref().unwrap_or("default")), quote(route))
+    }
+}
+
+fn invalid() -> io::Error { io::Error::other("no compatible model or preference for this session") }
+
+impl Active<'_> {
+    pub fn worker_route(&self, system: &str, digest: impl Fn(&str) -> String) -> String {
+        pins([Some(self.provider), Some(self.model), Some(self.base),
+            Some(self.inference.as_deref().unwrap_or("off")), Some(system)], self.offline, digest)
+    }
+
+    /// Preserve the existing route identity when no service tier is set.
+    pub fn route_key(&self, system: &str, profile: &str, model: &str, inference: &Inference) -> String {
+        let mut key = format!("{:?}", (self.provider, self.base, model, system, self.offline, &inference.level, profile));
+        if let Some(tier) = &inference.service_tier { key.push_str(tier); }
+        key
+    }
+
+    fn local(&self) -> bool {
+        self.provider == "custom" && self.offline && self.keyless && self.base.starts_with("http://127.0.0.1:")
+    }
+
+    fn matches(&self, m: &Model) -> bool {
+        compatible(self.local(), self.provider != "custom" && m.provider == self.provider,
+            m.base_url == self.base, m.api == "openai-completions")
+    }
+
+    fn update(&self, m: &Model, level: &str, service: &str) -> Update {
+        let effort = m.clamp_effort(level);
+        let fields = project(&m.provider, &m.id, m.reasoning || m.thinking_level_map.values().any(Option::is_some),
+            effort, service, false);
+        Update { reference: m.reference(), model: fields.model.into(), window: m.context, max_tokens: m.max_tokens,
+            inference: Inference { level: fields.reasoning_effort.map(str::to_owned),
+                service_tier: fields.service_tier.map(str::to_owned) } }
+    }
+
+    /// What a child needs to send its requests exactly as this chat does, if the catalog has the model.
+    /// A level or tier that nobody chose stays null. A checkpoint would fill it in.
+    pub fn choice(&self, catalog: &Catalog, route: &str) -> Option<String> {
+        let model = catalog.models().find(|m| same(&m.id, self.model, self.matches(m)))?;
+        let field = |text: &Option<String>| text.as_deref().map_or_else(|| String::from("null"), quote);
+        Some(format!("[{},{},{},{}]", quote(&model.reference()), field(&self.inference.level),
+            field(&self.inference.service_tier), quote(route)))
+    }
+
+    /// Start a child with the exact choice of its parent.
+    pub fn inherit(&self, catalog: &Catalog, choice: Value<'_>, route: impl FnOnce(&Update) -> String) -> io::Result<Update> {
+        let field = |i| {
+            let value = choice.at(i).ok_or_else(invalid)?;
+            if value.kind() == Kind::Null { Ok(None) } else { value.text().map(Some).ok_or_else(invalid) }
+        };
+        let (reference, parent) = (field(0)?.ok_or_else(invalid)?, field(3)?.ok_or_else(invalid)?);
+        let model = catalog.models().find(|m| same(&m.reference(), &reference, self.matches(m))).ok_or_else(invalid)?;
+        let mut next = self.update(model, "off", "default");
+        next.inference = Inference { level: field(1)?, service_tier: field(2)? };
+        if same(&route(&next), &parent, true) { Ok(next) } else { Err(invalid()) }
+    }
+
+    /// Reopen only this worker's committed selection. Global defaults can
+    /// already belong to another chat, even before the first assistant row.
+    pub fn recover(&self, catalog: &Catalog, saved: Value<'_>,
+                   route: impl FnOnce(&Update) -> String) -> io::Result<Update> {
+        let field = |i| saved.at(i).and_then(Value::text).ok_or_else(invalid);
+        let reference = field(0)?;
+        let model = catalog.models().find(|m| m.reference() == reference && self.matches(m)).ok_or_else(invalid)?;
+        let next = self.update(model, &field(1)?, &field(2)?);
+        if next.checkpoint(&route(&next)) != saved.raw() { return Err(invalid()); }
+        Ok(next)
+    }
+
+    // A manager's explicit local model is a startup default. Only restore a
+    // recorded selection from this chat, never another chat's latest choice.
+    pub fn restore(&self, catalog: &Catalog, user: &Document, last: impl FnOnce() -> Option<String>) -> Option<Update> {
+        if !["recentModels", "defaultThinkingLevel", "defaultServiceTier"].iter().any(|k| user.root().get(k).is_some()) {
+            return None;
+        }
+        let selected = catalog.choice(user)?;
+        let m = &selected.model;
+        if !self.matches(m) || single(user.root(), "defaultModel").ok()??.text()? != m.id ||
+            single(user.root(), "defaultProvider").ok()??.text()? != m.provider { return None; }
+        if m.id != self.model && (!self.local() || user.root().get("recentModels")?.items().next()?.text()? != m.reference()) {
+            return None;
+        }
+        if last()? != m.id { return None; }
+        let saved = user.root().get("defaultThinkingLevel").and_then(Value::text);
+        let effort = self.inference.as_deref().or(saved.as_deref()).unwrap_or("off");
+        Some(self.update(m, effort, &selected.tier))
+    }
+
+    pub fn plan(&self, catalog: &Catalog, user: &Document, line: &str) -> io::Result<(Write, Update)> {
+        let (verb, arg) = words(line);
+        let provider = single(user.root(), "defaultProvider")?.and_then(Value::text);
+        let models = catalog.models().filter(|m| self.matches(m) &&
+            (!self.local() || provider.as_deref() == Some(&m.provider))).collect::<Vec<_>>();
+        let at = models.iter().position(|m| m.id == self.model).ok_or_else(invalid)?;
+        let mut model = models[at];
+        let mut level = self.inference.level.clone().or_else(|| user.root().get("defaultThinkingLevel").and_then(Value::text))
+            .unwrap_or_else(|| "off".to_owned());
+        let mut service = tier(user);
+        let direction = match arg { "next" => Action::Next, "prev" => Action::Previous, _ => Action::Ignore };
+        let write = if verb == "/select" || (verb == "/model" && direction != Action::Ignore) {
+            model = if verb == "/select" {
+                models.into_iter().find(|m| m.reference() == arg).ok_or_else(invalid)?
+            } else { models[move_cursor(at, models.len(), direction)] };
+            Write::Select(model.reference())
+        } else {
+            let levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+            let arg = if verb == "/effort" && direction != Action::Ignore {
+                let supported = levels.into_iter().filter(|s| model.clamp_effort(s) == *s).collect::<Vec<_>>();
+                let i = supported.iter().position(|s| *s == model.clamp_effort(&level)).ok_or_else(invalid)?;
+                supported[move_cursor(i, supported.len(), direction)]
+            } else { arg };
+            let action = command(verb, arg);
+            match action {
+                Action::Effort => level = arg.into(),
+                Action::Tier if tier_capable(&model.provider) => service = arg.into(),
+                _ => return Err(invalid()),
+            }
+            let (name, token) = change(action, arg, false);
+            Write::Set(name, token)
+        };
+        Ok((write, self.update(model, &level, &service)))
+    }
+}

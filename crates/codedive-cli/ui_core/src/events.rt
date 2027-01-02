@@ -1,0 +1,421 @@
+//! The terminal receives both replies and sequenced broadcasts on one link.
+//! Sequence checks run before the caller commits a cursor or consumes a reply.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inbound { BadEvent, StaleEvent, Direct, Broadcast }
+
+#[total]
+pub fn sequence(kind: &str, present: bool, seq: Option<u64>, last: Option<u64>, queue: bool) -> Inbound
+    ensures disposition { result ≡ specs.sequence kind.now present seq last queue }
+    ensures malformed { present ≡ true → seq ≡ None → result ≡ types.BadEvent }
+    ensures older { (n p : ℕ) → seq ≡ Some n → last ≡ Some p → n < p → result ≢ types.Broadcast }
+{
+    let update = kind.cmp("queue_update").is_eq();
+    if update & !queue { return Inbound::BadEvent; }
+    let Some(n) = seq else {
+        return if present | update { Inbound::BadEvent } else { Inbound::Direct };
+    };
+    if let Some(previous) = last {
+        if (n < previous) | ((n == previous) & !kind.cmp("snapshot").is_eq()) {
+            return Inbound::StaleEvent;
+        }
+    }
+    Inbound::Broadcast
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply { Prompt, Retry, Shell, Mutation, Abort(u64), Info(&'static str), NewName }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Receipt {
+    Unmatched, SentPrompt, SentRetry, SentShell, Edited, AbortAck, CompactAck,
+    SideOpened, SideClosed, SideCancelled, Refused, AbortRefused,
+}
+
+/// Classify the FIFO head without popping it. For an info response use
+/// info_reply after validating that both command and body are present.
+/// A side result can finish the thread without consuming a cancel receipt.
+#[total]
+pub fn receipt(kind: &str, sequenced: bool, front: Option<Reply>, turn: u64,
+               side_active: bool, cancelled: bool) -> Receipt
+    ensures ack { result ≡ specs.receipt kind.now sequenced front turn side_active cancelled }
+    ensures broadcast { sequenced ≡ true → result ≡ types.Unmatched }
+    ensures unsolicited { front ≡ None → result ≡ types.Unmatched }
+{
+    if sequenced { return Receipt::Unmatched; }
+    let Some(reply) = front else { return Receipt::Unmatched; };
+    if kind.cmp("error").is_eq() {
+        return match reply {
+            Reply::Abort(_) => Receipt::AbortRefused,
+            _ => Receipt::Refused,
+        };
+    }
+    match reply {
+        Reply::Prompt => {
+            if kind.cmp("accepted").is_eq() | kind.cmp("queued").is_eq() {
+                return Receipt::SentPrompt;
+            }
+        }
+        Reply::Retry => {
+            if kind.cmp("accepted").is_eq() | kind.cmp("queued").is_eq() {
+                return Receipt::SentRetry;
+            }
+        }
+        Reply::Shell => if kind.cmp("shell_started").is_eq() { return Receipt::SentShell; },
+        Reply::Mutation => if kind.cmp("mutation").is_eq() { return Receipt::Edited; },
+        Reply::Abort(expected) => {
+            if kind.cmp("cancelling").is_eq() & ((turn == 0) | (turn == expected)) {
+                return Receipt::AbortAck;
+            }
+        }
+        Reply::Info(name) => return side_receipt(kind, name, side_active, cancelled),
+        Reply::NewName => {}
+    }
+    Receipt::Unmatched
+}
+
+#[total]
+fn side_receipt(kind: &str, name: &str, active: bool, cancelled: bool) -> Receipt
+    ensures side { result ≡ specs.sideReceipt kind.now name.now active cancelled }
+{
+    if kind.cmp("compactStarted").is_eq() & name.cmp("compact").is_eq() { Receipt::CompactAck }
+    else if kind.cmp("sideStarted").is_eq() & name.cmp("btw").is_eq() { Receipt::SideOpened }
+    else if kind.cmp("sideClosed").is_eq() & name.cmp("btw_close").is_eq() { Receipt::SideClosed }
+    else if kind.cmp("sideResult").is_eq() & active & cancelled & name.cmp("btw_cancel").is_eq() {
+        Receipt::SideCancelled
+    } else { Receipt::Unmatched }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoReply { InvalidInfo, NamedNew, Clipboard, Renamed, Context, SessionPanel, SystemPrompt }
+
+/// The name and body alone never authorize a clipboard write. NewName
+/// has its own acknowledgment and must leave an optional new prompt intact.
+#[total]
+pub fn info_reply(front: Option<Reply>, name: &str, bytes: usize, blank: bool) -> InfoReply
+    ensures info { result ≡ specs.infoReply front name.now bytes blank }
+    ensures bounded { result ≡ types.Clipboard → (bytes ≤ 524288) × (blank ≡ false) }
+{
+    match front {
+        Some(Reply::NewName) => {
+            if name.cmp("name").is_eq() { return InfoReply::NamedNew; }
+            return InfoReply::InvalidInfo;
+        }
+        Some(Reply::Info(expected)) => {
+            if !expected.cmp(name).is_eq() { return InfoReply::InvalidInfo; }
+        }
+        _ => return InfoReply::InvalidInfo,
+    }
+    if name.cmp("copy").is_eq() & (bytes <= 512 * 1024) & !blank { InfoReply::Clipboard }
+    else if name.cmp("name").is_eq() { InfoReply::Renamed }
+    else if name.cmp("context").is_eq() { InfoReply::Context }
+    else if name.cmp("session").is_eq() { InfoReply::SessionPanel }
+    else if name.cmp("system-prompt").is_eq() { InfoReply::SystemPrompt }
+    else { InfoReply::InvalidInfo }
+}
+
+/// A refusal discards trailing pasted commands only for a prompt or shell.
+/// A late abort error must not clear an unrelated pending submission.
+#[total]
+pub fn clear_typeahead(pending: Option<Reply>) -> bool
+    ensures refused { (result ≡ true) ↔ ((pending ≡ Some types.Prompt) ⊎ (pending ≡ Some types.Shell)) }
+{
+    matches!(pending, Some(Reply::Prompt | Reply::Shell))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preparation { PreserveNotice, ReportOffline, TooLarge, Sending }
+
+#[total]
+pub fn prepare(detached: bool, empty_notice: bool, bytes: usize) -> Preparation
+    ensures quiet { detached ≡ true → empty_notice ≡ false → result ≡ types.PreserveNotice }
+    ensures offline { detached ≡ true → empty_notice ≡ true → result ≡ types.ReportOffline }
+    ensures oversize { detached ≡ false → 131072 ≤ bytes → result ≡ types.TooLarge }
+    ensures sending { detached ≡ false → bytes < 131072 → result ≡ types.Sending }
+{
+    if detached {
+        if empty_notice { Preparation::ReportOffline } else { Preparation::PreserveNotice }
+    } else if bytes >= 128 * 1024 { Preparation::TooLarge }
+    else { Preparation::Sending }
+}
+
+/// Check the outstanding buffer before appending the message and LF.
+#[total]
+pub fn sendable(bytes: usize, outgoing: usize) -> bool
+    ensures budget { (result ≡ true) ↔ ((bytes < 131072) × (outgoing ≤ 262144)) }
+{
+    (bytes < 128 * 1024) & (outgoing <= 256 * 1024)
+}
+
+#[total]
+pub fn send_pending(ready: bool, deadline: bool, pending: bool) -> bool
+    ensures once { (result ≡ true) ↔ ((ready ≡ true) × (deadline ≡ false) × (pending ≡ true)) }
+{
+    ready & !deadline & pending
+}
+
+#[total]
+pub fn abort(running: bool, turn: u64, requested: Option<u64>) -> bool
+    ensures once { (result ≡ true) ↔ ((running ≡ true) × (0 < turn) × (requested ≢ Some turn)) }
+{
+    if !running | (turn == 0) { return false; }
+    match requested {
+        Some(previous) => previous != turn,
+        None => true,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutation { Applied, Rejected, InvalidMutation }
+
+#[total]
+pub fn mutation_status(status: &str) -> Mutation
+    ensures change { result ≡ specs.mutation status.now }
+{
+    if status.cmp("applied").is_eq() { Mutation::Applied }
+    else if status.cmp("rejected").is_eq() { Mutation::Rejected }
+    else { Mutation::InvalidMutation }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotNotice { Warning, Incomplete, TokenCut, Stopping, Interrupted, KeepNotice }
+
+/// Snapshot priority is last-write-wins. The incomplete marker belongs
+/// only to a lastError without a warning, regardless of truncation.
+#[total]
+pub fn snapshot_notice(interrupted: bool, stopping: bool, truncated: bool,
+                       warning: bool, error: bool) -> SnapshotNotice
+    ensures priority { result ≡ cond warning types.Warning (cond error types.Incomplete (cond truncated types.TokenCut (cond stopping types.Stopping (cond interrupted types.Interrupted types.KeepNotice)))) }
+    ensures marker { (result ≡ types.Incomplete) ↔ ((warning ≡ false) × (error ≡ true)) }
+{
+    if warning { SnapshotNotice::Warning }
+    else if error { SnapshotNotice::Incomplete }
+    else if truncated { SnapshotNotice::TokenCut }
+    else if stopping { SnapshotNotice::Stopping }
+    else if interrupted { SnapshotNotice::Interrupted }
+    else { SnapshotNotice::KeepNotice }
+}
+
+/// Missing and unrecognized state strings have the same behavior as a
+/// non-idle snapshot. The second bit selects the shell stop notice.
+#[total]
+pub fn snapshot_state(state: &str) -> (bool, bool)
+    ensures running { result.0 ≡ not (specs.idle state.now) }
+    ensures stopping { result.1 ≡ specs.stopping state.now }
+{
+    (!state.cmp("idle").is_eq(), state.cmp("stopping").is_eq())
+}
+
+#[total]
+pub fn start_clears_notice(editing: bool, pending: bool, interrupted: bool) -> bool
+    ensures clear { (result ≡ true) ↔ ((editing ≡ false) × (pending ≡ false) × (interrupted ≡ false)) }
+{
+    !editing & !pending & !interrupted
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnUpdate { NoUpdate, StoppingShell, ShellResult, PreviewOutput, FinishTurn }
+
+/// Only the preview is suppressed for a completed turn. A final result
+/// or a repeated done for the current turn is still processed.
+#[total]
+pub fn turn_update(kind: &str, turn: u64, current: u64, running: bool) -> TurnUpdate
+    ensures update { result ≡ specs.turnUpdate kind.now turn current running }
+    ensures stale { turn ≢ current → result ≡ types.NoUpdate }
+{
+    if turn != current { return TurnUpdate::NoUpdate; }
+    if kind.cmp("shell_stopping").is_eq() { TurnUpdate::StoppingShell }
+    else if kind.cmp("shell_result").is_eq() { TurnUpdate::ShellResult }
+    else if kind.cmp("toolOutput").is_eq() & running { TurnUpdate::PreviewOutput }
+    else if kind.cmp("done").is_eq() { TurnUpdate::FinishTurn }
+    else { TurnUpdate::NoUpdate }
+}
+
+/// The caller commits these fields only for a sequenced compaction
+/// event. A manual compaction owns the turn, an automatic one borrows it.
+#[total]
+pub fn compacting(start: bool, manual: bool, turn: u64, current: u64,
+                  running: bool, requested: Option<u64>) -> (u64, bool, Option<u64>)
+    ensures owner { result.0 ≡ cond (start && manual) turn current }
+    ensures busy { result.1 ≡ (start || (running && not manual)) }
+    ensures cancel { result.2 ≡ cond manual None requested }
+{
+    let id = if start & manual { turn } else { current };
+    let busy = start | (!manual & running);
+    let abort_request = if manual { None } else { requested };
+    (id, busy, abort_request)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel { AnswerText, ThinkingText, ToolText, FileDiff, OtherEvent }
+
+#[total]
+pub fn channel(kind: &str) -> Channel
+    ensures stream { result ≡ specs.channel kind.now }
+{
+    if kind.cmp("delta").is_eq() { Channel::AnswerText }
+    else if kind.cmp("thinking").is_eq() { Channel::ThinkingText }
+    else if kind.cmp("tool").is_eq() { Channel::ToolText }
+    else if kind.cmp("fileDiff").is_eq() { Channel::FileDiff }
+    else { Channel::OtherEvent }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side { CancelSide, CloseSide, AskSide }
+
+#[total]
+pub fn side(argument: &str) -> Side
+    ensures command { result ≡ specs.side argument.now }
+{
+    if argument.cmp("--cancel").is_eq() { Side::CancelSide }
+    else if argument.cmp("--close").is_eq() { Side::CloseSide }
+    else { Side::AskSide }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Submission {
+    RejectShellEdit, DeleteQueued, ReplaceQueued, EmptyDraft, EmptyShell,
+    ShellCommand, PrivateShell, LocalCommand, SendPrompt,
+}
+
+/// shell and private refer to one or two leading exclamation marks after
+/// trimming. Parse local commands only for a nonempty ordinary draft.
+#[total]
+pub fn submission(editing: bool, blank: bool, shell: bool, private: bool,
+                  empty_command: bool, local: bool) -> Submission
+    ensures edit { editing ≡ true → result ≡ cond shell types.RejectShellEdit (cond blank types.DeleteQueued types.ReplaceQueued) }
+    ensures empty { editing ≡ false → blank ≡ true → result ≡ types.EmptyDraft }
+    ensures command { editing ≡ false → blank ≡ false → shell ≡ true → result ≡ cond empty_command types.EmptyShell (cond private types.PrivateShell types.ShellCommand) }
+    ensures ordinary { editing ≡ false → blank ≡ false → shell ≡ false → result ≡ cond local types.LocalCommand types.SendPrompt }
+{
+    if editing {
+        if shell { Submission::RejectShellEdit }
+        else if blank { Submission::DeleteQueued }
+        else { Submission::ReplaceQueued }
+    } else if blank { Submission::EmptyDraft }
+    else if shell {
+        if empty_command { Submission::EmptyShell }
+        else if private { Submission::PrivateShell }
+        else { Submission::ShellCommand }
+    } else if local { Submission::LocalCommand }
+    else { Submission::SendPrompt }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Parent { NewSession, SwitchError, Recovering, Connect }
+
+#[total]
+pub fn parent(new_session: bool, error: bool, recovering: bool) -> Parent
+    ensures priority { result ≡ cond new_session types.NewSession (cond error types.SwitchError (cond recovering types.Recovering types.Connect)) }
+{
+    if new_session { Parent::NewSession }
+    else if error { Parent::SwitchError }
+    else if recovering { Parent::Recovering }
+    else { Parent::Connect }
+}
+
+#[total]
+pub fn switch_due(notified: bool, switching: bool, selecting: bool, sent: bool) -> bool
+    ensures transition { (result ≡ true) ↔ ((notified ≡ true) × ((switching ≡ true) ⊎ (selecting ≡ true)) × (sent ≡ false)) }
+{
+    notified & (switching | selecting) & !sent
+}
+
+/// Apply once on losing an attachment, before entering the retry loop.
+#[total]
+pub fn retry_index(attempts: usize, attached_seconds: u64) -> usize
+    ensures stable { 30 ≤ attached_seconds → result ≡ 0 }
+    ensures short { attached_seconds < 30 → result ≡ attempts }
+{
+    if attached_seconds >= 30 { 0 } else { attempts }
+}
+
+/// The inner loop increments the counter after each sleep. Never reset
+/// it for a failed exchange, even if the old attachment was long lived.
+#[total]
+pub fn rejoin_delay(attempts: usize) -> Option<u64>
+    ensures first { attempts ≡ 0 → result ≡ Some 75 }
+    ensures second { attempts ≡ 1 → result ≡ Some 150 }
+    ensures third { attempts ≡ 2 → result ≡ Some 300 }
+    ensures fourth { attempts ≡ 3 → result ≡ Some 600 }
+    ensures fifth { attempts ≡ 4 → result ≡ Some 1200 }
+    ensures stop { 5 ≤ attempts → result ≡ None }
+{
+    match attempts {
+        0 => Some(75),
+        1 => Some(150),
+        2 => Some(300),
+        3 => Some(600),
+        4 => Some(1200),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagerNotice { Shutdown, ForwardRecovery, ReplaceRecord, RejectRecord }
+
+/// Interpret the guardian's observation stream before replacing the live
+/// record used for rejoin. A missing ID or socket is a failed comparison.
+/// Only the last component of the socket is compared on this stream.
+#[total]
+pub fn manager_notice(shutdown: bool, recovering: bool, same_id: bool, same_name: bool) -> ManagerNotice
+    ensures shutdown { shutdown ≡ true → result ≡ types.Shutdown }
+    ensures recovery { shutdown ≡ false → recovering ≡ true → result ≡ types.ForwardRecovery }
+    ensures replace { (result ≡ types.ReplaceRecord) ↔ ((shutdown ≡ false) × (recovering ≡ false) × (same_id ≡ true) × (same_name ≡ true)) }
+    ensures reject { shutdown ≡ false → recovering ≡ false → ((same_id ≡ false) ⊎ (same_name ≡ false)) → result ≡ types.RejectRecord }
+{
+    if shutdown { ManagerNotice::Shutdown }
+    else if recovering { ManagerNotice::ForwardRecovery }
+    else if same_id & same_name { ManagerNotice::ReplaceRecord }
+    else { ManagerNotice::RejectRecord }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagerFailure { ReadAgain, Rejoin, Propagate }
+
+/// An interrupted read consumes no restart attempt. A timeout or an
+/// invalid record cannot elect a new manager.
+#[total]
+pub fn manager_failure(kind: std::io::ErrorKind) -> ManagerFailure
+    ensures error { result ≡ specs.managerFailure kind }
+{
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::Interrupted => ManagerFailure::ReadAgain,
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => ManagerFailure::Rejoin,
+        _ => ManagerFailure::Propagate,
+    }
+}
+
+/// Apply after dispatching all complete lines in one read. A complete
+/// record at the limit may be followed by a newline in the next read.
+#[total]
+pub fn keep_partial(bytes: usize) -> bool
+    ensures limit { (result ≡ true) ↔ (bytes ≤ 134217728) }
+{
+    bytes <= 128 * 1024 * 1024
+}
+
+/// An error for an older abort must leave the current turn's request
+/// intact. A positive acknowledgment pops the receipt but keeps the latch.
+#[total]
+pub fn refused_abort(turn: u64, requested: Option<u64>) -> Option<u64>
+    ensures exact { requested ≡ Some turn → result ≡ None }
+    ensures other { requested ≢ Some turn → result ≡ requested }
+{
+    match requested {
+        Some(n) => if n == turn { None } else { Some(n) },
+        None => None,
+    }
+}
+
+/// A lost manager does not take a live worker link down with it. Return
+/// (fail switch, mark session lost, overwrite notice).
+#[total]
+pub fn disconnected(selecting: bool, switching: bool, connected: bool, detached: bool) -> (bool, bool, bool)
+    ensures switch { result.0 ≡ (selecting || switching) }
+    ensures lost { result.1 ≡ not connected }
+    ensures notice { result.2 ≡ (connected && not detached) }
+{
+    (selecting | switching, !connected, connected & !detached)
+}

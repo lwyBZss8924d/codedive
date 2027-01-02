@@ -478,6 +478,25 @@ pub(super) fn row49() -> Seen {
     )
 }
 
+// The worker may still be appending the answer after the provider finishes.
+fn wait_for_answer(
+    deadline: Instant,
+    answer: &str,
+    mut read: impl FnMut() -> Result<Vec<u8>, String>,
+) -> Result<bool, String> {
+    while Instant::now() < deadline {
+        let bytes = read()?;
+        if bytes.ends_with(b"\n") {
+            let n = count(&journal(&bytes)?, "assistant", answer);
+            if n != 0 {
+                return Ok(n == 1 && Instant::now() <= deadline);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    Ok(false)
+}
+
 pub(super) fn row50() -> Seen {
     let t = Trial::new("update", json!({}));
     let version = run(&t.product, &["--version"])?;
@@ -493,14 +512,39 @@ pub(super) fn row50() -> Seen {
     let refused = update.status.code().is_some_and(|n| n != 0 && n != 124)
         && ["gzip", "corrupt", "unpack", "extract", "invalid archive", "tar:"].iter().any(|s| reason.contains(s));
     let held = matches!(t.provider.log().as_slice(), [r] if r.ended.is_none());
-    t.provider.release("hold50");
     let answer = "first-50 half-50 second-50 end-50";
-    chat.see(10.0, answer)?;
-    let saved = count(&journal(&io(fs::read(one_file(&t)?))?)?, "assistant", answer) == 1;
+    // The last visible delta can precede both the end of the stream and the journal write.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let remaining = || deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+    t.provider.release("hold50");
+    chat.see(remaining(), answer)?;
+    let finished = t.provider.wait(remaining(), |log| !matches!(log, [r] if r.ended.is_none()))
+        && matches!(t.provider.log().as_slice(), [r]
+            if r.rule.as_deref() == Some("ask50") && matches!(r.ended, Some((_, false))));
+    let mut file = None;
+    let saved = finished && wait_for_answer(deadline, answer, || {
+        if let Some(path) = &file {
+            return io(fs::read(path));
+        }
+        match t.product.session_files().as_slice() {
+            [] => Ok(Vec::new()),
+            [path] => {
+                file = Some(path.clone());
+                io(fs::read(path))
+            }
+            _ => Err("multiple update journals".into()),
+        }
+    })?;
     let unchanged = run(&t.product, &["--version"])? == version && t.only(Role::Session)? == pid;
+    let saved_once = if saved {
+        let current = one_file(&t)?;
+        Some(&current) == file.as_ref() && count(&journal(&io(fs::read(current))?)?, "assistant", answer) == 1
+    } else {
+        false
+    };
     verdict(
-        refused && held && unchanged && saved && t.provider.log().len() == 1,
-        json!({"rejected_archive":refused,"during_turn":held,"unchanged":unchanged,"saved_once":saved,"exit":update.status.code()}),
+        refused && held && unchanged && saved_once && t.provider.log().len() == 1,
+        json!({"rejected_archive":refused,"during_turn":held,"unchanged":unchanged,"saved_once":saved_once,"exit":update.status.code()}),
     )
 }
 
@@ -1033,6 +1077,24 @@ pub(super) fn row67() -> Seen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ANSWER: &[u8] = b"{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}\n";
+
+    #[test]
+    fn update_waits_for_a_complete_answer_within_the_original_deadline() {
+        let mut snapshots = [b"".as_slice(), b"{}\n", &ANSWER[..ANSWER.len() - 1], ANSWER].into_iter();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(wait_for_answer(deadline, "done", || Ok(snapshots.next().unwrap().to_vec())).unwrap());
+        assert!(snapshots.next().is_none());
+        assert!(!wait_for_answer(Instant::now(), "done", || panic!("late read")).unwrap());
+    }
+
+    #[test]
+    fn update_rejects_duplicates_and_corrupt_complete_records() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(!wait_for_answer(deadline, "done", || Ok(ANSWER.repeat(2))).unwrap());
+        assert!(wait_for_answer(deadline, "done", || Ok(b"broken\n".to_vec())).is_err());
+    }
 
     #[test]
     fn html_must_carry_the_actual_encoded_transcript() {

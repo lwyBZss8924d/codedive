@@ -1,0 +1,329 @@
+use crate::service::*;
+use crate::{DoorPoll, EventQueue, RoomRoute, StartState, StopRoute};
+use std::io::ErrorKind;
+
+#[test]
+fn descriptor_aliases_do_not_replace_file_identity() {
+    for n in [0, 1, 107, 108, 109, usize::MAX] {
+        assert_eq!(direct_socket(n, true), (n < 108, n < 108));
+        assert_eq!(direct_socket(n, false), (n < 108, false));
+    }
+    for mask in 0..16 {
+        let direct = mask & 1 != 0;
+        let alias = mask & 2 != 0;
+        let socket = mask & 4 != 0;
+        let same = mask & 8 != 0;
+        let valid = if !direct && !alias { false } else { socket && same };
+        assert_eq!(live_socket(direct, alias, socket, same), valid);
+    }
+    for dev in [0, 9, u64::MAX] {
+        for ino in [0, 9, u64::MAX] {
+            assert_eq!(same_file(dev, ino, 9, u64::MAX), (dev, ino) == (9, u64::MAX));
+        }
+    }
+}
+
+#[test]
+fn only_the_shutdown_byte_stops_the_worker() {
+    for byte in 0..=u8::MAX {
+        assert_eq!(management(false, byte), (false, false));
+        let expected = match byte {
+            b'!' => (true, true),
+            b'?' => (true, false),
+            _ => (false, false),
+        };
+        assert_eq!(management(true, byte), expected);
+    }
+}
+
+#[test]
+fn never_turn_a_partial_control_reply_into_a_lost_connection() {
+    for mask in 0..8 {
+        let failed = mask & 1 != 0;
+        let lf = mask & 2 != 0;
+        let utf8 = mask & 4 != 0;
+        for bytes in [0, 1, 16384, 131072, usize::MAX] {
+            let expected = match (bytes, failed, lf, utf8) {
+                (0, _, _, _) => (true, false),
+                (_, false, true, true) => (false, true),
+                _ => (false, false),
+            };
+            assert_eq!(record_status(bytes, failed, lf, utf8), expected);
+        }
+    }
+}
+
+#[test]
+fn live_lookup_measures_the_original_name() {
+    for mask in 0..8 {
+        let a = mask & 1 != 0;
+        let b = mask & 2 != 0;
+        let c = mask & 4 != 0;
+        for len in [1, 511, 512, 513, usize::MAX] {
+            assert_eq!(live_id(len, a, b, c), len <= 512 && mask == 0);
+        }
+    }
+    for id in ["", "  ", "a/b", "x\ny", "空", "  user  "] {
+        let ok = live_id(id.len(), id.trim().is_empty(), id.contains('/'), id.chars().any(char::is_control));
+        assert_eq!(ok, matches!(id, "空" | "  user  "));
+    }
+}
+
+#[test]
+fn distinguish_launch_list_and_shutdown_errors() {
+    // Each row is (kind, idle door, lost list, stale entry, silent worker).
+    let errors = [
+        (ErrorKind::NotFound, true, false, true, false),
+        (ErrorKind::ConnectionRefused, true, false, true, false),
+        (ErrorKind::PermissionDenied, true, false, false, false),
+        (ErrorKind::ConnectionReset, false, true, false, true),
+        (ErrorKind::BrokenPipe, false, true, false, true),
+        (ErrorKind::UnexpectedEof, false, true, false, true),
+        (ErrorKind::ConnectionAborted, false, true, false, false),
+        (ErrorKind::WouldBlock, false, false, false, true),
+        (ErrorKind::TimedOut, false, false, false, true),
+        (ErrorKind::Interrupted, false, false, false, false),
+        (ErrorKind::NotConnected, false, false, false, false),
+        (ErrorKind::InvalidData, false, false, false, false),
+        (ErrorKind::Other, false, false, false, false),
+    ];
+    for (kind, idle, retry, stale, silent) in errors {
+        assert_eq!(idle_socket(kind), idle);
+        assert_eq!(retry_list("list", kind), retry);
+        for op in ["", "open", "attach", "join", "stop", "shutdown", "sessions", "list ", "LIST"] {
+            assert!(!retry_list(op, kind));
+        }
+        assert_eq!(scan_failure(false, kind), (stale || silent, false));
+        assert_eq!(scan_failure(true, kind), (stale, silent));
+    }
+}
+
+#[test]
+fn selected_and_live_sessions_must_agree_on_both_identifiers() {
+    for mask in 0..8 {
+        let expected = match mask {
+            0 | 4 => RoomRoute::UnrelatedRoom,
+            3 => RoomRoute::ReuseRoom,
+            7 => RoomRoute::ReselectRoom,
+            _ => RoomRoute::RoomConflict,
+        };
+        assert_eq!(room_route(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0), expected);
+    }
+    for mask in 0..32 {
+        let attach = mask & 1 != 0;
+        let selection = mask & 2 != 0;
+        let live = mask & 4 != 0;
+        let id = mask & 8 != 0;
+        let path = mask & 16 != 0;
+        let observe = matches!((attach, selection, live, path), (true, false, false, true));
+        let reserved = if live { false } else { id || path };
+        assert_eq!(recovery_route(attach, selection, live, id, path), (observe, reserved));
+    }
+}
+
+#[test]
+fn a_timed_out_startup_requires_reconciliation() {
+    for mask in 0..8 {
+        let first = mask & 1 != 0;
+        let second = mask & 2 != 0;
+        let third = mask & 4 != 0;
+        assert_eq!(launch_ready(first, second, third), matches!(mask, 3 | 5 | 7));
+        let state = match mask {
+            0 => StartState::AwaitWorker,
+            4 => StartState::CheckRoster,
+            2 | 6 => StartState::TakeWorker,
+            _ => StartState::RetryWorker,
+        };
+        assert_eq!(opening(first, second, third), state);
+        assert_eq!(notify(first, second, third), matches!(mask, 1 | 5 | 7));
+    }
+}
+
+#[test]
+fn a_stable_process_resets_the_five_delays() {
+    let pauses = [250, 1000, 2000, 4000, 8000];
+    for attempts in [0, 1, 2, 3, 4, 5, 6, usize::MAX] {
+        for seconds in [0, 29, 30, 31, u64::MAX] {
+            let retained = if seconds < 30 { attempts } else { 0 };
+            assert_eq!(live_worker(None, attempts, seconds), (false, None));
+            assert_eq!(live_worker(Some(None), attempts, seconds), (true, None));
+            assert_eq!(live_worker(Some(Some(0)), attempts, seconds), (false, None));
+            for status in [i32::MIN, -1, 1, 9, 256, i32::MAX] {
+                assert_eq!(live_worker(Some(Some(status)), attempts, seconds), (false, Some(retained)));
+            }
+            assert_eq!(retry_delay(retained), pauses.get(retained).copied());
+        }
+        assert_eq!(shutdown_busy(attempts, false), attempts != 0);
+        assert!(shutdown_busy(attempts, true));
+    }
+}
+
+#[test]
+fn stop_a_paused_worker_before_looking_up_live_owners() {
+    for owners in [None, Some(0), Some(1), Some(2), Some(usize::MAX)] {
+        for opening in [false, true] {
+            assert_eq!(stop_route(true, opening, owners), StopRoute::CancelPause);
+        }
+        assert_eq!(stop_route(false, true, owners), StopRoute::RejectOpening);
+        let route = match owners {
+            None => StopRoute::LookUpOwner,
+            Some(0) => StopRoute::MissingOwner,
+            Some(1) => StopRoute::StopOwner,
+            Some(_) => StopRoute::MultipleOwners,
+        };
+        assert_eq!(stop_route(false, false, owners), route);
+    }
+}
+
+#[test]
+fn startup_counter_follows_the_clients_retained_by_poll() {
+    for mask in 0..8 {
+        let previous = mask & 1 != 0;
+        let keep = mask & 2 != 0;
+        let launching = mask & 4 != 0;
+        for count in [0, 1, 2, 63, 64, usize::MAX - 1, usize::MAX] {
+            let expected = match (previous, keep && launching) {
+                (true, false) => count.checked_sub(1),
+                (false, true) => count.checked_add(1),
+                _ => Some(count),
+            };
+            assert_eq!(startup_count(count, previous, keep, launching), expected);
+        }
+    }
+    let first = startup_count(0, false, true, true).unwrap();
+    let both = startup_count(first, false, true, true).unwrap();
+    let one = startup_count(both, true, false, true).unwrap();
+    assert!(shutdown_busy(one, false));
+    let none = startup_count(one, true, true, false).unwrap();
+    assert!(!shutdown_busy(none, false));
+}
+
+#[test]
+fn poll_the_launch_descriptor_except_for_existing_observers() {
+    for mask in 0..16 {
+        let attached = mask & 1 != 0;
+        let sending = mask & 2 != 0;
+        let waiting = mask & 4 != 0;
+        let writing = mask & 8 != 0;
+        assert_eq!(watching(attached, sending, waiting, writing), mask == 3);
+    }
+    for mask in 0..8 {
+        let watcher = mask & 1 != 0;
+        let waiting = mask & 2 != 0;
+        let sending = mask & 4 != 0;
+        for launch in [None, Some(-1), Some(0), Some(23)] {
+            let expected = match (watcher, waiting, launch) {
+                (false, false, Some(fd)) => (fd, true, false),
+                (false, false, None) => (17, !sending, sending),
+                _ => (17, true, false),
+            };
+            assert_eq!(interest(17, launch, watcher, waiting, sending), expected);
+        }
+    }
+}
+
+#[test]
+fn notification_and_timeout_precedence_for_every_client_phase() {
+    for mask in 0..32 {
+        let watcher = mask & 1 != 0;
+        let awaiting = mask & 2 != 0;
+        let sending = mask & 4 != 0;
+        let active = mask & 8 != 0;
+        let expired = mask & 16 != 0;
+        let expected = match (watcher, awaiting, sending, active, expired) {
+            (true, _, _, false, _) => DoorPoll::KeepClient,
+            (true, _, _, true, _) => DoorPoll::DropClient,
+            (_, true, _, false, false) => DoorPoll::KeepClient,
+            (_, true, _, _, _) => DoorPoll::DropClient,
+            (_, _, true, _, true) => DoorPoll::DropClient,
+            (_, _, _, false, false) => DoorPoll::KeepClient,
+            (_, _, false, _, true) => DoorPoll::RequestTimeout,
+            (_, _, true, _, _) => DoorPoll::FlushReply,
+            _ => DoorPoll::ReadRequest,
+        };
+        assert_eq!(poll(watcher, awaiting, sending, active, expired), expected);
+    }
+}
+
+#[test]
+fn exact_read_chunk_and_record_limits() {
+    for budget in [0, 1, 4095, 4096, 4097, 32768, usize::MAX] {
+        for lines in [0, 31, 32, 33] {
+            assert_eq!(read_limit(true, budget, lines), 0);
+            let next = if budget == 0 || lines == 32 { 0 } else { budget.min(4096) };
+            assert_eq!(read_limit(false, budget, lines), next);
+        }
+    }
+    for bytes in 0..131072 {
+        assert_eq!(ingest(bytes, true), Some(0));
+        assert_eq!(ingest(bytes, false), if bytes + 1 < 131072 { Some(bytes + 1) } else { None });
+    }
+    assert_eq!(ingest(usize::MAX, false), None);
+}
+
+#[test]
+fn independent_reply_event_and_cell_backlogs() {
+    let limit = 128 * 1024usize;
+    let cell = (32 * 1024 * 1024) + limit;
+    let sizes = [0, 1, limit - 1, limit, limit + 1, limit * 33, limit * 33 + 1, cell - 1, cell, cell + 1, usize::MAX];
+    for frames in [0, 1, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097, usize::MAX] {
+        for used in sizes {
+            for size in sizes {
+                for count in [0, 64, 256, usize::MAX] {
+                    let overflow = frames >= count || size > limit.saturating_sub(used);
+                    assert_eq!(would_overflow(frames, used, size, count), overflow);
+                }
+                let ordinary = frames < 64 && size <= limit.saturating_sub(used);
+                assert_eq!(reply_fits(frames, used, size), (frames == 0 && size <= 33 * limit) || ordinary);
+                assert_eq!(event_queue(true, frames, used, size), EventQueue::SuppressEvent);
+                let event = if frames >= 256 || size > limit.saturating_sub(used) {
+                    EventQueue::ResetEvents
+                } else { EventQueue::EnqueueEvent };
+                assert_eq!(event_queue(false, frames, used, size), event);
+                let ok = frames < 4096 && used <= cell && size <= cell - used;
+                assert_eq!(cell_fits(frames, used, size), ok);
+            }
+        }
+    }
+}
+
+#[test]
+fn preserve_a_partly_written_event_until_the_next_snapshot() {
+    for offset in [0, 1, 32768, usize::MAX] {
+        for index in [0, 1, usize::MAX] {
+            assert!(!discard_event(false, index, offset));
+            assert_eq!(discard_event(true, index, offset), index != 0 || offset == 0);
+        }
+        for needed in [false, true] {
+            for pending in [false, true] {
+                assert_eq!(resync(needed, offset, pending), (needed, offset, pending) == (true, 0, false));
+            }
+        }
+        for size in [0, 1, 32768, 65536, usize::MAX] {
+            for budget in [0, 1, 32767, 32768, usize::MAX] {
+                assert_eq!(write_limit(offset, size, budget), size.min(offset.saturating_add(budget)));
+            }
+        }
+    }
+}
+
+#[test]
+fn buffered_frames_wake_without_io_and_expired_tails_win_over_input() {
+    for mask in 0..8 {
+        let buffered = mask & 1 != 0;
+        let closed = mask & 2 != 0;
+        let due = mask & 4 != 0;
+        assert_eq!(immediate(buffered, closed, due), matches!(mask, 1 | 3 | 4 | 5 | 7));
+    }
+    for mask in 0..4 {
+        for limit in [0, 1, 10000, 60000, u128::MAX] {
+            for age in [None, Some(0), Some(1), Some(9999), Some(10000), Some(10001), Some(60000), Some(u128::MAX)] {
+                let expected = match age {
+                    Some(ms) if ms >= limit => (true, false),
+                    _ => (false, mask != 0),
+                };
+                assert_eq!(requests(age, limit, mask & 1 != 0, mask & 2 != 0), expected);
+            }
+        }
+    }
+}

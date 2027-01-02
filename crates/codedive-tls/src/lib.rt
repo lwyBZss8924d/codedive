@@ -155,15 +155,27 @@ impl Context {
         self.open(route, origin, Instant::now(), limit, TLS12)
     }
 
+    /// The handshake over a connection that is open already, such as a tunnel through a proxy.
+    pub fn secure(&self, socket: TcpStream, origin: &Origin, limit: Duration) -> Result<Stream, ConnectError> {
+        let route = socket.peer_addr().map_err(|_| ConnectError::Transport)?;
+        self.wrap(socket, origin.identity(route.ip())?, Instant::now(), limit, TLS12)
+    }
+
     fn open(&self, route: SocketAddr, origin: &Origin, started: Instant, limit: Duration, min: c_long)
         -> Result<Stream, ConnectError> {
         if limit.is_zero() { return Err(ConnectError::InvalidBudget); }
-        let name = CString::new(origin.dns_name()).map_err(|_| ConnectError::InvalidName)?;
+        let identity = origin.identity(route.ip())?;
         let left = limit.saturating_sub(started.elapsed());
         if left.is_zero() { return Err(ConnectError::Timeout); }
         let socket = TcpStream::connect_timeout(&route, left).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut { ConnectError::Timeout } else { ConnectError::Transport }
         })?;
+        self.wrap(socket, identity, started, limit, min)
+    }
+
+    fn wrap(&self, socket: TcpStream, (name, send_sni): (&str, bool), started: Instant, limit: Duration, min: c_long)
+        -> Result<Stream, ConnectError> {
+        let name = CString::new(name).map_err(|_| ConnectError::InvalidName)?;
         socket.set_nonblocking(true).map_err(|_| ConnectError::Transport)?;
         // Avoid delaying the request until the peer acknowledges the handshake.
         socket.set_nodelay(true).map_err(|_| ConnectError::Transport)?;
@@ -173,7 +185,7 @@ impl Context {
         let mut stream = Stream { ssl, socket, started, limit, verified: false, eof: false, idle: false };
         unsafe {
             SSL_set_hostflags(ssl, ALWAYS_CHECK_SUBJECT | NO_PARTIAL_WILDCARDS);
-            let identity_set = if origin.is_address() {
+            let identity_set = if !send_sni {
                 let param = SSL_get0_param(ssl);
                 !param.is_null() && X509_VERIFY_PARAM_set1_ip_asc(param, name.as_ptr()) == 1
             } else {

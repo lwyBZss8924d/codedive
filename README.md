@@ -18,6 +18,18 @@ This check runs without a model, network or daemon. The directory holds one
 `init03-smoke.jsonl`. Use a new directory for a different input. See the
 [offline task contract](SPEC.md#first-public-interface) for recovery limits.
 
+To check a saved chat, pass its ID as the task and your state directory, which
+is `~/.codedive` by default. Run the command in the chat's project directory.
+
+```sh
+codedive resume --state-dir ~/.codedive --task ID --verify
+```
+
+The command prints the last answer and its digest. It uses no model or tool and
+writes nothing, so the chat can stay open. It fails if a record is damaged, if a
+resume could not read a record or one of its fields, or if the last turn has no
+finished answer.
+
 ## Try a local model
 
 Start a trusted chat completions server on your machine. Replace `example-model` with its model ID and change the port as needed. The CLI appends `/chat/completions` to the API root.
@@ -33,7 +45,9 @@ printf '%s\n' 'a = 6 * 7' | codedive --offline \
 
 `--offline` allows only loopback connections from the client. A server running on loopback can have its own network access. An `http://` connection is not encrypted. Keep credentials and private material off untrusted networks. The command sends your input to the server. The server can request visible files in the project directory. Use a trusted server and check the [tool permissions](#tool-permissions) before sharing a project.
 
-An `https://` server needs a certificate that matches its host name and that this system trusts. `NODE_EXTRA_CA_CERTS` can name a PEM file with a private CA. The first HTTPS request loads OpenSSL 3 (`libssl.so.3`) from the system. TLS 1.2 and 1.3 are accepted and a refused certificate never leads to an unencrypted retry. Proxy variables are not read yet.
+An `https://` server needs a certificate that matches its host name and that this system trusts. `NODE_EXTRA_CA_CERTS` can name a PEM file with a private CA. The first HTTPS request loads OpenSSL 3 (`libssl.so.3`) from the system. TLS 1.2 and 1.3 are accepted and a refused certificate never leads to an unencrypted retry.
+
+`HTTPS_PROXY` and `HTTP_PROXY` name the proxy for each kind of address and `ALL_PROXY` covers both. `NO_PROXY` lists hosts, addresses and networks that connect directly. Lowercase names work too. Write a proxy as `http://HOST:PORT` or `http://USER:PASSWORD@HOST:PORT`. An `https://` request goes through a tunnel, so the proxy learns only the name of the server. Loopback addresses and `--offline` never use a proxy. If a proxy fails or has another form, such as `socks5://`, the request ends with an error and never connects directly. A running manager keeps the variables it was started with. After a change, end it and its live chats with `codedive shutdown --force`.
 
 ### Chat in a terminal
 
@@ -217,6 +231,23 @@ codedive --offline --provider local --thinking high \
 * Use literal `test`, `dummy` or `unused` only as placeholder profile keys. These words stay visible in prompts and answers. Credentials read from the environment stay protected regardless of length.
 * A request and a response each have a 64 MiB limit. Response headers have a 32 KiB limit. The client waits up to five minutes of socket inactivity. It buffers streamed text until completion. A token-limited answer includes a warning. Filtered answers and provider failures exit nonzero without printing partial text. Use the exit status when piping the result to another command.
 
+### Give the model project rules and skills
+
+Codedive writes one system message when a session starts and keeps it until the session ends. It names the tools the model can call, then adds the `AGENTS.md` files of your own folder and of every folder from the filesystem root to the project. A folder without `AGENTS.md` can have a `CLAUDE.md`. Your own folder is `~/.codedive`, or `CODEDIVE_HOME`, once it holds rules, `skills` or `prompts`. Until then it is the folder of your provider settings. With Python enabled the message also explains the Python functions of this session. Skills appear when the model has Python or a shell, because it opens their files itself.
+
+| To do this | Use |
+| --- | --- |
+| See the message that a new chat would send | `codedive prompt`, or `/system-prompt` inside a chat |
+| See which skills are active, and why one is not | `codedive skills` |
+| Give the model a skill | `/skill:NAME your request`, in a chat or with `-p` |
+| Replace the base instructions | `--system-prompt` with text or the name of a file |
+| Add text at the end | `--append-system-prompt` with text or the name of a file, as often as you like |
+| Leave out the project files | `--no-context-files` or `-nc` |
+
+`codedive prompt` and `codedive skills` accept `--json` and `--cwd DIR`. They start no session and contact no provider. The output of `codedive prompt` contains your project files, so treat it as private.
+
+Codedive leaves out a file it cannot read or parse and names it above the chat. A change to a project file takes effect in the next session. See [prompt files](crates/codedive-prompt/README.md) and [skill folders](crates/codedive-skills/README.md) for the exact locations and limits.
+
 ## Tool permissions
 
 Print mode and live chats run the same tool loop. The model can call `echo`, `list_files` and `read_file`. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. Shell commands are off by default. See [running shell commands](docs/shell.md) for the private setting, job handles, output limits and crash behavior.
@@ -370,6 +401,7 @@ bun tests/cell/replay.ts "$bin"
 bun tests/cell/live-tools.ts "$bin" --extended
 bun crates/codedive-cli/probe/waiting.ts "$bin"
 bun crates/codedive-cli/probe/steer.ts "$bin"
+bun crates/codedive-cli/probe/system.ts "$bin"
 bun crates/codedive-cli/probe/steer-screen.ts "$bin"
 bun crates/codedive-cli/probe/saved-screen.ts "$bin"
 # Run directly under a reaping init with pidfds and a private Linux PID namespace

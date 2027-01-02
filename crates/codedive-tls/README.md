@@ -3,8 +3,18 @@
 Pass the configured ASCII DNS name or bare IP address to `Origin::new`.
 Resolve the socket address separately. Omit ports, IPv6 brackets and zone IDs
 from the certificate identity.
+
+For offline TLS, use `Origin::new(name)?.offline()` and supply a loopback
+socket address. The connector rejects a non-loopback route before opening a
+socket. The route never replaces the configured certificate name. Callers
+still own address selection and must avoid external DNS in offline mode.
+The [policy library](policy/src/lib.rt) proves the DNS scan, admission for
+IPv4 127/8 and IPv6 ::1, and the DNS versus IP choice for SNI.
+
 `SystemConnector::new(address).connect(&origin, limit)` and the `Connector::connect_https`
 trait method accept TLS 1.2 and 1.3. Use `connect_tls13` for a 1.3-only policy.
+`Context::secure(socket, &origin, limit)` does the handshake over a socket that is already
+open, such as a tunnel through a proxy.
 The connector offers HTTP/1.1, accepts peers that omit ALPN and rejects other selections.
 The returned `Stream` implements `Read` and `Write`. See [HTTP streaming](../codedive-http/README.md).
 

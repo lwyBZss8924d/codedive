@@ -79,3 +79,32 @@ bazel test //crates/codedive-cli/preferences:cli_preferences_test
 The contracts cover the transitions over decoded values. The tests also
 exercise real JSON parsing, replay from persisted values and all 256 byte
 values after rebinding. CLI wiring and end-to-end terminal parity are separate.
+
+## Interactive use
+
+Open the model picker with `/model` or Ctrl+L on an empty prompt. Search by
+name or reference, move with the arrows, and press Enter to select. Use
+`/model next` or `/model prev` to cycle compatible models. Set a level with
+`/effort high` or `/thinking high`, or use `/effort next` and `/effort prev`
+to cycle supported levels. Set a service tier with `/tier flex`.
+
+A live change requires an idle session with an empty queue and no pending shell
+notices on either route. Child sessions that start later use the new choice.
+Earlier ones keep theirs, and a child can change its own as soon as it has its first task. Selections keep the current
+provider, endpoint and chat completions format. An offline keyless local
+manager can use the configured provider's matching catalog entries. A
+replacement worker checks the chat's private preference checkpoint against
+the catalog and route before loading queued work. This preserves acknowledged
+changes even before the first answer and leaves other sessions' startup
+pins alone. The display keeps those edits for a worker replacement in the
+same chat. After `/new`, `/clear` or a switch to another chat, it checks the
+first snapshot against the original terminal flags before sending a prompt.
+An ordinary resume starts a new supervision lifetime. For the
+local proxy it restores a changed model only when the last assistant message
+and the saved user selection agree. Project settings never supply credentials.
+
+In `/settings`, press 1 for General or 4 for Editor. Filter by typing,
+toggle with Enter and use Escape to clear the filter or close the panel.
+`/reload` reads the user keybindings again. For example, setting
+`{"app.exit":["ctrl+e"]}` replaces Ctrl+D on an empty prompt. A nonempty
+editor retains its normal cursor shortcuts.

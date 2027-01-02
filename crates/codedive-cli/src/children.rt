@@ -117,6 +117,8 @@ struct Local {
     door: PathBuf,
     family: String,
     route: String,
+    /// The model of this chat in its saved form, for children to start with.
+    choice: Option<String>,
     boot: String,
 }
 
@@ -131,9 +133,7 @@ impl Local {
     fn task(&self, slot: usize) -> io::Result<Document> {
         let raw = required(&agents::task_path(&self.directory(), slot))?;
         let task = Document::parse(&raw).map_err(|_| bad())?;
-        if text(task.root(), "route")? != self.route || text(task.root(), "boot")? != self.boot {
-            return Err(io::Error::other("child route or boot changed"));
-        }
+        if text(task.root(), "boot")? != self.boot { return Err(io::Error::other("child boot changed")); }
         self.child_dir(&text(task.root(), "token")?)?;
         Ok(task)
     }
@@ -234,19 +234,29 @@ pub struct Entry {
 // an explicit wait may also release calls from the currently open turn.
 fn permitted(rows: &[codedive_message::SessionRow], mut open: bool) -> BTreeSet<String> {
     use codedive_message::{Role, StopReason};
+    use codedive_cli_state_core::child_permit::{after_assistant, after_user};
     let mut ids = BTreeSet::new();
-    for row in rows.iter().rev() {
+    for (index, row) in rows.iter().enumerate().rev() {
         let Some(message) = row.message() else { continue; };
         match message.role() {
-            Some(Role::Assistant) => match message.stop_reason() {
-                Some(StopReason::ToolUse) => {
-                    if open {
-                        if let Some(id) = row.id() { ids.insert(id); }
-                    }
+            Some(Role::Assistant) => {
+                let reason = message.stop_reason();
+                let call = reason == Some(StopReason::ToolUse);
+                open = after_assistant(open, call, matches!(reason, Some(StopReason::Stop | StopReason::Length)));
+                if call && open {
+                    if let Some(id) = row.id() { ids.insert(id); }
                 }
-                reason => open = matches!(reason, Some(StopReason::Stop | StopReason::Length)),
-            },
-            Some(Role::User) => open = false,
+            }
+            Some(Role::User) => {
+                // Only a host report directly linked to the preceding
+                // tool result can belong to the same turn. Never infer
+                // origin from the user-visible wording of the report.
+                let report = config::single(row.value(), "cellRestoreAfter").ok().flatten().and_then(Value::text);
+                let prior = index.checked_sub(1).and_then(|i| rows.get(i));
+                let bound = report.is_some() && report == row.parent_id() && report == prior.and_then(|p| p.id());
+                let tool = prior.and_then(|p| p.message()).and_then(|m| m.tool_result()).is_some();
+                open = after_user(open, bound, tool);
+            }
             _ => {}
         }
     }
@@ -270,6 +280,16 @@ fn wait_covers_all_batches_of_one_turn_but_does_not_reopen_an_aborted_turn() {
     assert!(normal.len() == 1 && normal.contains("a"));
     let waiting = permitted(&rows, true);
     assert!(waiting.len() == 3 && waiting.contains("a") && waiting.contains("g") && waiting.contains("h"));
+}
+
+/// The model its parent had chosen when it started this chat as a child.
+pub fn inherited(origin: &str) -> io::Result<Option<Document>> {
+    if origin.is_empty() { return Ok(None); }
+    let (family, node) = binding(origin)?;
+    let family = config::session_dir()?.join(format!("family-{family}"));
+    let Some(task) = read(&agents::task_path(&family, node))? else { return Ok(None); };
+    Document::parse(&task).map_err(|_| bad())?.root().get("choice")
+        .map(|choice| Document::parse(choice.raw()).map_err(|_| bad())).transpose()
 }
 
 pub struct Tree {
@@ -299,10 +319,13 @@ impl Tree {
         let saved = read(&path)?;
         let marker = if origin.is_empty() { saved.as_deref().unwrap_or("") } else { origin };
         let (family, node) = if marker.is_empty() { (key.as_str(), agents::ROOT) } else { binding(marker)? };
-        let local = Local { state, door: door.to_path_buf(), family: family.into(), route: route.into(), boot: boot()? };
+        let local = Local { state, door: door.to_path_buf(), family: family.into(), route: route.into(), choice: None, boot: boot()? };
         let mut launch = None;
         if node != agents::ROOT {
             let task = local.task(node)?;
+            if !agents::may_run(saved.is_some(), text(task.root(), "route")? == local.route) {
+                return Err(io::Error::other("child route changed"));
+            }
             if saved.is_none() {
                 launch = Some(local.directory().join(format!("go-{}", text(task.root(), "token")?)));
             }
@@ -313,6 +336,16 @@ impl Tree {
                   launch, running: None, result: None, session: session.into(), accounted: None, usage_retry: None,
                   collect_peak: std::cell::Cell::new(Duration::ZERO) })
     }
+
+    /// Children that start from now on use the model this chat uses. Earlier ones keep theirs.
+    pub fn follow(&mut self, route: &str, model: &str, choice: Option<String>) {
+        self.local.route = route.into();
+        self.local.choice = choice;
+        self.model = model.into();
+    }
+
+    /// The parent has not released the first task of this child yet.
+    pub fn waiting(&self) -> bool { self.launch.is_some() }
 
     pub fn deadline(&self) -> Option<Instant> { self.next }
 
@@ -636,4 +669,48 @@ fn parse(args: Value<'_>, native: bool, secret: &str) -> io::Result<(String, Str
         return Err(bad());
     }
     Ok((name, prompt))
+}
+
+#[cfg(test)]
+#[test]
+fn cell_reports_preserve_a_permit_without_releasing_a_failed_turn() -> io::Result<()> {
+    use codedive_session::{Assistant, ToolCall};
+    let note = "Restored 0 Python variables. Skipped h (unsupported-type).";
+    let turn = Assistant { provider: "test", model: "test", text: "", thinking: "", usage: None,
+                           truncated: false, error: None };
+    let call = ToolCall { id: "id".into(), name: "python_repl".into(), arguments: "{}".into() };
+    let mut log = Transcript::new(None);
+    log.admit(&quote("start"), None)?;
+    let second = ToolCall { id: "later".into(), name: "read".into(), arguments: "{}".into() };
+    log.push_calls(&turn, &[call, second])?;
+    assert!(log.admit_cell_report(note).is_err());
+    log.push_result("id", "python_repl", "ready", false)?;
+    assert!(log.admit_cell_report(note).is_err());
+    log.push_result("later", "read", "mixed", false)?;
+    log.admit_cell_report(note)?;
+    assert_eq!(log.context().matches(note).count(), 1);
+    assert!(!log.context().contains("cellRestoreAfter"));
+    let rows = log.committed()?;
+    let anchor = rows[1].id().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(permitted(&rows, false).is_empty());
+    assert!(permitted(&rows, true).contains(&anchor));
+    log.push_answer(&Assistant { text: "done", ..turn })?;
+    let mut rows = log.committed()?;
+    assert!(permitted(&rows, false).contains(&anchor));
+    let id = rows[4].id().unwrap();
+    let parent = rows[3].id().unwrap();
+    for fields in [String::new(), String::from(r#","cellRestoreAfter":"other""#),
+                   format!(",\"cellRestoreAfter\":{},\"cellRestoreAfter\":{}", quote(&parent), quote(&parent))] {
+        rows[4] = codedive_message::SessionRow::parse(&format!(
+            "{{\"type\":\"message\",\"id\":{},\"parentId\":{},\"message\":{{\"role\":\"user\",\"content\":{}}}{}}}",
+            quote(&id), quote(&parent), quote(note), fields)).unwrap();
+        assert!(permitted(&rows, false).is_empty());
+    }
+    let mut rows = log.committed()?;
+    rows[5] = codedive_message::SessionRow::parse(&format!(
+        "{{\"type\":\"message\",\"id\":\"cut\",\"parentId\":{},\"message\":{{\"role\":\"assistant\",\"stopReason\":\"aborted\"}}}}",
+        quote(&id))).unwrap();
+    assert!(permitted(&rows, true).is_empty());
+    Ok(())
 }
