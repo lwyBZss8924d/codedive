@@ -1,6 +1,6 @@
 # Running shell commands
 
-Shell access is off by default. Enabling it lets a model or a configured cell program run commands with your account's permissions. Anyone who can write to a live session socket shares that access. Use a trusted provider, an isolated project and an account without unrelated secrets. File-tool restrictions do not constrain a shell.
+Shell access is off until you allow it at the [first start](../README.md#chat-in-a-terminal) or in the settings below. Enabling it lets a model or a configured cell program run commands with your account's permissions. Anyone who can write to a live session socket shares that access. Use a trusted provider, an isolated project and an account without unrelated secrets. File-tool restrictions do not constrain a shell.
 
 ## Enable for an isolated project
 

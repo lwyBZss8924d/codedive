@@ -162,6 +162,7 @@ let failure: unknown, firstRowsMs = 0;
 try {
   for (const dir of [state, sessions, home, a, b, join(a, "src"), join(b, "src"), join(a, ".github"), blocked,
     join(a, "ignored-branch"), join(a, "vanishing-branch")]) mkdirSync(dir, { mode: 0o700 });
+  writeFileSync(join(state, "settings.json"), '{"tools":{}}', { mode: 0o600 });
   seed(id, a, title, tail);
   seed("22222222-2222-4222-8222-222222222222", b, "Boreal launcher fixture", "Boreal original tail");
   const write = (name: string, text = "") => writeFileSync(join(a, name), text, { mode: 0o600 });

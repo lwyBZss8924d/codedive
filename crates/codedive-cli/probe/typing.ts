@@ -98,7 +98,7 @@ const ctl=async(...args:string[])=>{
 try {
   mkdirSync(join(state,"models"),{recursive:true,mode:0o700});
   // Keep terminal failures in this paste test. retry.ts exercises the default retry policy.
-  writeFileSync(join(state,"settings.json"),JSON.stringify({defaultProvider:"demo",defaultModel:chosen,retry:{enabled:false}}));
+  writeFileSync(join(state,"settings.json"),JSON.stringify({defaultProvider:"demo",defaultModel:chosen,tools:{},retry:{enabled:false}}));
   writeFileSync(join(state,"models.json"),JSON.stringify({providers:{demo:{
     baseUrl:provider.url.origin+"/v1", api:"openai-completions"}}}));
   writeFileSync(catalog,JSON.stringify({schemaVersion:1,models}));

@@ -82,7 +82,7 @@ writeFileSync(join(root, "models.json"), JSON.stringify({ providers: {
   items: { baseUrl, api: "openai-responses", apiKey: "fixture-key", models: [{ id: "unit" }] },
   // The profile names a local placeholder. The real key comes from the environment.
   cloud: { baseUrl, api: "bedrock-converse-stream", apiKey: "test", models: [{ id: "unit" }] } } }));
-writeFileSync(join(root, "settings.json"), '{"defaultProvider":"cloud","defaultModel":"unit"}');
+writeFileSync(join(root, "settings.json"), '{"defaultProvider":"cloud","defaultModel":"unit","tools":{}}');
 
 async function client(env: Record<string, string>, ...args: string[]) {
   const child = Bun.spawn([binary!, ...args], { cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 20000 });

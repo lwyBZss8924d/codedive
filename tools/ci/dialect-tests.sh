@@ -192,6 +192,7 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/system.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/terminal-options.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/typing.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/first-start.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/guard.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/scroll.ts "$scratch/print-control" --extended
     bun tests/cell/cell.ts "$scratch/print-control"

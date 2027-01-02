@@ -4,7 +4,7 @@ use crate::term::Term;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 pub const PRODUCT: &str = "codedive";
@@ -76,12 +76,63 @@ fn fixture_path(name: &'static str) -> Result<Option<String>, &'static str> {
     std::env::var_os(name).map(|value| value.into_string().map_err(|_| name)).transpose()
 }
 
+// Unit tests have no product that could answer.
+fn switches() -> bool {
+    cfg!(test) || std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("CODEDIVE_KIT_"))
+}
+
+static SAVED: OnceLock<Result<Value, &'static str>> = OnceLock::new();
+
+/// Without switches the kit does what a user does: it says yes at the first start and uses what the product saves.
+fn first_start(binary: PathBuf) -> Result<Value, &'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, agent, project) = installation("first", "http://127.0.0.1:1/v1", json!({}), None);
+    let product = Product { root, agent, project, extra_env: vec![], binary, daemon: Mutex::new(None) };
+    let mut term = product.cold_chat().map_err(|_| "the first start failed")?;
+    term.see(5.0, "Allow this? [y/N]").map_err(|_| "the first start did not ask")?;
+    term.send(b"y\r");
+    term.see(10.0, READY).map_err(|_| "no chat opened after the first answer")?;
+    term.send(QUIT);
+    if !term.exit(5.0).is_some_and(|status| status.success()) { return Err("the first chat did not end properly"); }
+    let mut shutdown = product.base_command();
+    shutdown.args(["shutdown", "--force"]);
+    let ended = capture(shutdown, &[], std::time::Duration::from_secs(5));
+    if !ended.is_ok_and(|output| output.status.success()) { return Err("the shutdown after the first chat failed"); }
+    let file = product.agent.join("settings.json");
+    let private = file.symlink_metadata().is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o77 == 0);
+    let saved: Value = serde_json::from_slice(&std::fs::read(file).unwrap_or_default()).unwrap_or_default();
+    // Without Python a yes still allows the shell and edits.
+    let path = |name: &str| saved["cell"][name].as_str().is_some_and(|path| Path::new(path).is_absolute());
+    let python = path("python") && path("library");
+    let tools = ["allowShell", "allowEdit", "allowSubagents"].map(|name| saved["tools"][name].as_bool());
+    if !private || tools != [Some(true), Some(true), Some(python)] || saved.get("cell").is_some() != python {
+        return Err("the first answer was not saved completely");
+    }
+    Ok(saved)
+}
+
+fn python() -> Option<String> {
+    if switches() { return std::env::var("CODEDIVE_KIT_PYTHON").ok(); }
+    // The first start lists processes itself when it cleans up, so this must not wait for it.
+    SAVED.get()?.as_ref().ok()?["cell"]["python"].as_str().map(String::from)
+}
+
 fn fixture_settings(settings: Value) -> Result<Value, &'static str> {
-    configure(settings, fixture_path("CODEDIVE_KIT_PYTHON")?.as_deref(),
+    if !switches() {
+        let saved = SAVED.get_or_init(|| first_start(binary())).as_ref().map_err(|reason| *reason)?;
+        let (tools, cell) = (&saved["tools"], &saved["cell"]);
+        let allowed = |name: &str| tools[name] == true;
+        return configure(settings, cell["python"].as_str(), cell["library"].as_str(),
+            allowed("allowShell"), allowed("allowEdit"), allowed("allowSubagents"));
+    }
+    let mut settings = configure(settings, fixture_path("CODEDIVE_KIT_PYTHON")?.as_deref(),
         fixture_path("CODEDIVE_KIT_LIBRARY")?.as_deref(),
         std::env::var("CODEDIVE_KIT_SHELL").as_deref() == Ok("1"),
         std::env::var("CODEDIVE_KIT_EDIT").as_deref() == Ok("1"),
-        std::env::var("CODEDIVE_KIT_CHILDREN").as_deref() == Ok("1"))
+        std::env::var("CODEDIVE_KIT_CHILDREN").as_deref() == Ok("1"))?;
+    // To allow nothing is an answer too. Without one the first input of a trial would answer the question.
+    if settings.get("tools").or(settings.get("cell")).is_none() { settings["tools"] = json!({}); }
+    Ok(settings)
 }
 
 fn cell_process(words: &[std::borrow::Cow<'_, str>], python: Option<&str>) -> bool {
@@ -421,7 +472,7 @@ pub fn open_saved(term: &mut Term, name: &str, last_line: &str) -> Result<Instan
 
 pub fn role(words: &[std::borrow::Cow<'_, str>]) -> Role {
     if words.is_empty() { return Role::Other; }
-    if cell_process(words, std::env::var("CODEDIVE_KIT_PYTHON").ok().as_deref()) ||
+    if cell_process(words, python().as_deref()) ||
         (words.get(1).map(|s| s.as_ref()) == Some("-m") && words.get(2).map(|s| s.as_ref()) == Some("rlm.repl")) {
         return Role::Python;
     }
@@ -498,6 +549,65 @@ mod tests {
         assert!(configure(json!({}), Some("/python"), Some("/dir:."), false, false, false).is_err());
         assert!(configure(json!({"tools":{"allowEdit":false}}), None, None, false, true, false).is_err());
         assert!(configure(configured, Some("/python"), Some("/dir"), false, false, false).is_err());
+    }
+
+    #[test]
+    fn a_fixture_without_permissions_has_answered_the_first_question() {
+        assert_eq!(fixture_settings(json!({"other": 9})).unwrap(), json!({"other": 9, "tools": {}}));
+        for answered in [json!({"tools": {"allowEdit": false}}), json!({"cell": {"program": ["true"]}})] {
+            assert_eq!(fixture_settings(answered.clone()).unwrap(), answered);
+        }
+    }
+
+    #[test]
+    fn a_first_start_counts_only_if_every_step_worked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = nix::unistd::mkdtemp(&std::env::temp_dir().join("first-XXXXXX")).unwrap();
+        // A client that does this before the question, after the answer, at its end and at the shutdown.
+        let run = |start: &str, answer: &str, end: &str, shutdown: &str| {
+            let client = dir.join("client");
+            std::fs::write(&client, format!(r#"#!/bin/sh
+test "$1" = shutdown && {{ {shutdown}; exit 0; }}
+{start}
+printf 'Allow this? [y/N] '
+read line
+test "$line" = y || exit 7
+file="$CODEDIVE_HOME/settings.json"
+chmod 600 "$file"
+{answer}
+echo '{READY}'
+read line
+{end}
+exit 0
+"#)).unwrap();
+            std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o700)).unwrap();
+            first_start(client)
+        };
+        let save = |text: &str| format!("echo '{text}' > \"$file\"");
+        let plain = r#"{"tools":{"allowShell":true,"allowEdit":true,"allowSubagents":false}}"#;
+        let full = r#"{"tools":{"allowShell":true,"allowEdit":true,"allowSubagents":true},"cell":{"python":"/a/python3.11","library":"/b"}}"#;
+        for text in [plain, full] {
+            assert_eq!(run(":", &save(text), ":", ":"), Ok(serde_json::from_str(text).unwrap()));
+        }
+        let failed = "the first answer was not saved completely";
+        for (step, reason) in [
+            (run("exit 0", ":", ":", ":"), "the first start did not ask"),
+            (run(":", "exit 0", ":", ":"), "no chat opened after the first answer"),
+            (run(":", &save(full), "exit 9", ":"), "the first chat did not end properly"),
+            (run(":", &save(full), ":", "exit 9"), "the shutdown after the first chat failed"),
+            (run(":", ":", ":", ":"), failed),
+            (run(":", "rm \"$file\"", ":", ":"), failed),
+            (run(":", &save("{"), ":", ":"), failed),
+            (run(":", &save(&full.replace("true}", "false}")), ":", ":"), failed),
+            (run(":", &save(&plain.replace("false}", "true}")), ":", ":"), failed),
+            (run(":", &save(&full.replace("true}", "false}").replace(r#","library":"/b""#, "")), ":", ":"), failed),
+            (run(":", &save(&plain.replace(r#""allowEdit":true,"#, "")), ":", ":"), failed),
+            (run(":", &format!("{}; chmod 644 \"$file\"", save(full)), ":", ":"), failed),
+        ] { assert_eq!(step, Err(reason)); }
+        let start = Instant::now();
+        assert_eq!(run(":", &save(full), ":", "sleep 78"), Err("the shutdown after the first chat failed"));
+        assert!(start.elapsed().as_secs() < 8);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

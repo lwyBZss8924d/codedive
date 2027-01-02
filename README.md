@@ -59,6 +59,8 @@ codedive ui --local 8080 --model example-model
 
 With the provider files below, run `codedive` on its own. Start typing as soon as `opening>` appears. The prompt changes to `ready>` once the session is attached. The first Enter waits for that connection.
 
+The first start asks whether the model may run Python and shell commands, edit files and start subagents. Enter refuses. Codedive saves your answer as [tool permissions](#tool-permissions) and asks again only after you remove `tools` and `cell` from `~/.codedive/settings.json`. If you answer in another terminal first or change these settings while the question is open, the later answer is not saved and that terminal returns to your shell.
+
 While an answer streams, you can type the next draft or scroll through the loaded conversation. Headings, list items and fenced code have a simple text layout. The screen labels provider reasoning, tool requests and their results. A failed or interrupted turn shows an incomplete notice. A token limit has a separate warning.
 
 After a response with usage data, the top line shows the latest token count and, when available, the model's context window. Open a saved conversation with `codedive ui --resume ID`, `codedive ui --resume PATH` or `codedive ui --continue`. The first screen reads the saved branch directly. When the connection opens, it replaces the current turn with the live version so you can follow an answer in progress.
@@ -252,7 +254,9 @@ Codedive leaves out a file it cannot read or parse and names it above the chat. 
 
 ## Tool permissions
 
-Print mode and live chats run the same tool loop. The model can call `echo`, `list_files` and `read_file`. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. Shell commands are off by default. See [running shell commands](docs/shell.md) for the private setting, job handles, output limits and crash behavior.
+> Codedive runs the model's Python code, shell commands and edits with your user permissions. Its worker and interpreter processes are **not** a security sandbox. Allow them only if you trust the provider and your projects, or run Codedive in an isolated environment.
+
+Print mode and live chats run the same tool loop. Until you [allow more](#chat-in-a-terminal), the model can call only `echo`, `list_files` and `read_file`. Print mode never asks. For unattended runs, write the permissions to the private `settings.json` yourself. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. See [running shell commands](docs/shell.md) for the private setting, job handles, output limits and crash behavior.
 
 To let the model edit project files, see [file tools and read tracking](docs/cells.md#enable-file-tools). This requires explicit permission. You can use the file tools without Python.
 
@@ -283,7 +287,7 @@ If the worker stops while waiting to retry, recovery keeps the previous charge w
 
 Codedive identifies itself as Codedive and does not impersonate another client. Gateways can omit the function type or ID or end a complete call with `stop`. A missing ID is generated deterministically from the request and the call order. The server can reuse a call ID in a later reply. Duplicate IDs within the same reply are rejected. A clean `[DONE]` can finish a complete streamed call. A lost stream without a finish signal cannot. The deprecated singular `function_call` field is unsupported and any non-null value stops the turn. Each tool still requires complete JSON matching its schema. Codedive never fixes a backslash escape, adds a missing quote or executes a payload marked `INVALID_JSON`. Even a valid-looking prefix stays inert after truncation. The error includes the original arguments with known credentials redacted. Later requests replace broken arguments with `{}`, because many servers refuse a conversation that contains broken JSON.
 
-The optional [Python cell runner](docs/cells.md#use-stock-cpython-311) exposes `python_repl` to the selected model. It uses your CPython 3.11 installation and a separately built Rattle extension. Saved live sessions can [recover data after a restart](docs/cells.md#recover-python-variables). Code-bearing object recovery requires a separate, explicit opt-in. The default installation needs no Python. A missing configured interpreter or extension removes this tool from the model request.
+The optional [Python cell runner](docs/cells.md#use-stock-cpython-311) exposes `python_repl` to the selected model. It uses your CPython 3.11 installation and a separately built Rattle extension. The first start finds both if `python3.11` is on your `PATH` and the extension is in a `cells-311` folder next to the `codedive` program. It skips a `python3.11` that lies in the current project or is reached through a link there. Saved live sessions can [recover data after a restart](docs/cells.md#recover-python-variables). Code-bearing object recovery requires a separate, explicit opt-in. The default installation needs no Python. A missing configured interpreter or extension removes this tool from the model request.
 
 **Only enable cells in a trusted, isolated environment.** A model can run arbitrary code with your account's permissions. Denying a host function does not restrict what Python itself can read or run. The [architecture notes](docs/ARCHITECTURE.md#optional-python-execution) list the dependencies and unproved interfaces.
 
@@ -404,6 +408,7 @@ done
 bun crates/codedive-cli/probe/early.ts "$bin"
 bun crates/codedive-cli/probe/terminal-options.ts "$bin"
 bun crates/codedive-cli/probe/typing.ts "$bin" --extended
+bun crates/codedive-cli/probe/first-start.ts "$bin"
 bun crates/codedive-cli/probe/guard.ts "$bin" --extended
 bun crates/codedive-cli/probe/scroll.ts "$bin" --extended
 bun crates/codedive-cli/probe/slow.ts "$bin"
@@ -463,6 +468,6 @@ The probes require Linux process descriptors and a private writable temporary di
 For a functional replay of all five client scenarios with the pinned model
 catalog, run the [C01 smoke check](bench/c01-runner/README.md#exercise-the-native-client).
 
-To install, copy the built executable to an unused destination on your path. Replace only an installation you own. Remove that copy to uninstall. Keep or back up your configuration separately.
+To install, copy the built executable to an unused destination on your path. For Python, put the [extension](docs/cells.md#use-stock-cpython-311) next to it as `cells-311`. If your path holds only a link, the folder belongs next to the real file. Replace only an installation you own. Remove the copies to uninstall. Keep or back up your configuration separately.
 
 The terminal probes require Linux x86-64, a working `/dev/pts`, Bash, `setsid`, `stty` and glibc with PID file descriptor wrappers. They signal their own processes inside a disposable environment. The external CI job checks the Rust dialect with a pinned `rustc` and runs unit tests and local probes. The product build uses Rattle. See [SPEC.md](SPEC.md) for the roadmap and [LICENSE](LICENSE) for the license.

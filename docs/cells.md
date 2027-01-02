@@ -4,7 +4,7 @@ A session can keep one user-selected program alive across requests. It runs in t
 
 ## Use stock CPython 3.11
 
-Python execution is off by default. Follow the [build instructions](../README.md#build-and-test) to build the CLI and [bootstrap the pinned compiler](ARCHITECTURE.md#toolchain-layout). Use a trusted Linux x86-64 CPython 3.11 with matching development headers. Choose a new directory under a private parent. Here `RATTLE_ROOT` points to the checkout above its `rattle/` subdirectory.
+Python execution is off until you allow it at the [first start](../README.md#chat-in-a-terminal) or in the settings below. Follow the [build instructions](../README.md#build-and-test) to build the CLI and [bootstrap the pinned compiler](ARCHITECTURE.md#toolchain-layout). Use a trusted Linux x86-64 CPython 3.11 with matching development headers. Choose a new directory under a private parent. Here `RATTLE_ROOT` points to the checkout above its `rattle/` subdirectory.
 
 ```sh
 python_bin=/usr/bin/python3.11
@@ -14,7 +14,7 @@ library="$HOME/.local/lib/codedive/cells-311"
 bash crates/codedive-sys/cpython/build.sh "$RATTLE_ROOT/rattle" "$headers" "$library"
 ```
 
-The build refuses an existing destination. Use the actual absolute paths of the interpreter executable and extension directory in your private `settings.json`, replacing the example values. Keep the generated directory intact. It contains `sitecustomize.cpython-311-x86_64-linux-gnu.so` and a `child/rlm.cpython-311-x86_64-linux-gnu.so` hard link to the same image. Both names must refer to the same inode. Use a real directory without a colon. Keep the file and directory protected from group and other writes. Never put the extension in a global site directory or your shell's `PYTHONPATH`.
+The build refuses an existing destination. If this directory is next to the `codedive` program and is called `cells-311`, the first start offers Python and saves both paths. Otherwise use the actual absolute paths of the interpreter executable and extension directory in your private `settings.json`, replacing the example values. Keep the generated directory intact. It contains `sitecustomize.cpython-311-x86_64-linux-gnu.so` and a `child/rlm.cpython-311-x86_64-linux-gnu.so` hard link to the same image. Both names must refer to the same inode. Use a real directory without a colon. Keep the file and directory protected from group and other writes. Never put the extension in a global site directory or your shell's `PYTHONPATH`.
 
 ```json
 {
@@ -102,7 +102,7 @@ Use a real outstanding ID from that session. Invalid arguments leave the origina
 
 ## Enable file tools
 
-File editing is off by default. To enable it for a trusted project, set `tools.allowEdit` in the private `settings.json` and start a fresh session. Keep the directory at mode 0700 and the file at 0600. Preserve any existing limits and denied functions. Configuration applies to all projects using this state directory. Use a dedicated state directory when granting access to one project.
+File editing is off until you allow it at the first start or here. To enable it for a trusted project, set `tools.allowEdit` in the private `settings.json` and start a fresh session. Keep the directory at mode 0700 and the file at 0600. Preserve any existing limits and denied functions. Configuration applies to all projects using this state directory. Use a dedicated state directory when granting access to one project.
 
 ```json
 {
@@ -182,6 +182,7 @@ bin="$PWD/bazel-bin/crates/codedive-cli/codedive"
 bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" --extended
 bun crates/codedive-sys/cpython/probe/kernel.ts "$bin" "$python_bin" "$library" --shell
 bun crates/codedive-sys/cpython/probe/cell-print.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-cli/probe/first-start.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library" --boundary
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
