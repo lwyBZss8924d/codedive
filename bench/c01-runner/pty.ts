@@ -731,6 +731,17 @@ class Screen {
     return view;
   }
 
+  async settle() {
+    // A second synchronized paint can straddle reads, including at the final tail.
+    // Wake on frame completion, but still reject a stalled writer's unfinished markers.
+    if (!this.terminal.incomplete || this.failure || this.abort.aborted) return;
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, 100);
+      this.wake = () => { clearTimeout(timer); resolve(); };
+    });
+    this.wake = undefined;
+  }
+
   checkPending() {
     this.terminal.flush(true);
     if (this.failure) throw this.failure;
@@ -739,8 +750,7 @@ class Screen {
   }
 
   async send(keys: string) {
-    // A complete response and the start of a repaint can share one PTY read.
-    if (this.terminal.incomplete) await Bun.sleep(2);
+    if (this.terminal.incomplete) await this.settle();
     this.abort.throwIfAborted();
     this.checkPending();
     this.terminal.input();
@@ -810,9 +820,9 @@ function descendants(tasks: Task[], daemon: number) {
 
 export async function drive(
   client: Client, root: string, scenario: Scenario, seed: number,
-  origin: number, timeoutMs: number,
+  origin: number, timeoutMs: number, socket = join(root, "d"),
 ) {
-  const state = join(root, "agent"), cwd = join(root, "project"), socket = join(root, "d");
+  const state = join(root, "agent"), cwd = join(root, "project");
   const variables = {
     PATH: client.path ?? env.PATH ?? "",
     HOME: root, TMPDIR: root, TERM: "xterm-ghostty", TERM_PROGRAM: "ghostty", LANG: "C.UTF-8",
@@ -842,6 +852,7 @@ export async function drive(
   };
   let started = now();
   const details: Record<string, unknown> = {};
+  let lastPeerCount: number | undefined;
   const issues: string[] = [];
   let elapsed: number | undefined;
   try {
@@ -872,6 +883,7 @@ export async function drive(
       return screens.map(({ child }, i) => {
         if (child.exitCode !== null || child.signalCode || !taskInfo(child.pid)) throw new TrialError("early PTY exit");
         const matches = connectedDaemon(socket, child.pid, servers).filter(conn => taskInfo(conn.pid));
+        lastPeerCount = matches.length;
         if (matches.some(conn => clientsSeen.has(conn.client) || serversSeen.has(conn.server)))
           throw new TrialError("missing live daemon attachment");
         for (const conn of matches) {
@@ -917,6 +929,7 @@ export async function drive(
       elapsed = Math.max(...finishes) - started;
       // Drain PTY callbacks already queued at the last client's endpoint.
       await Bun.sleep(1);
+      await Promise.all(clients.map(screen => screen.settle()));
       for (const screen of clients) screen.checkPending();
       verifyAttachments(clients, attachedPairs);
       details.wrong_session_checks_passed = true;
@@ -1041,6 +1054,10 @@ export async function drive(
     elapsed ??= now() - started;
     issues.push(now() >= deadline || cancel.signal.aborted ? "timeout" :
       error instanceof TrialError ? error.message : "process failure");
+    details.failure_context = {
+      socket_bytes: Buffer.byteLength(socket), last_owned_peers: lastPeerCount ?? null,
+      children: processes.children.map(p => ({ pty: !!p.terminal, exit: p.exitCode, signal: p.signalCode })),
+    };
   } finally {
     clearInterval(sampler);
     clearTimeout(timer);
