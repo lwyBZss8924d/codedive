@@ -1,0 +1,168 @@
+//! Validate each decoded member, then apply the request-level error precedence.
+use crate::{Access, Tool};
+
+#[total]
+pub fn tool(name: &str, tagged: bool) -> Tool
+    ensures operation { result ≡ specs.tool name.now tagged }
+{
+    if name.cmp("bash").is_eq() { Tool::Shell }
+    else if name.cmp("bash_poll").is_eq() { Tool::Poll }
+    else if name.cmp("bash_kill").is_eq() { Tool::Kill }
+    else if tagged & name.cmp("persistent_shells").is_eq() { Tool::Discover }
+    else { Tool::Unknown }
+}
+
+#[total]
+pub fn field(op: Tool, tagged: bool, key: &str, fresh: bool, string: bool, boolean: bool, matches: bool) -> bool
+    ensures member { result ≡ specs.field op tagged key.now fresh string boolean matches }
+    ensures unique { fresh ≡ false → result ≡ false }
+{
+    if !fresh { return false; }
+    if key.cmp("type").is_eq() { return tagged & matches; }
+    match op {
+        Tool::Shell => (key.cmp("command").is_eq() & string)
+            | ((key.cmp("persistent").is_eq() | key.cmp("background").is_eq()) & boolean),
+        Tool::Poll => (key.cmp("handle").is_eq() & string) | (key.cmp("wait").is_eq() & tagged & boolean),
+        Tool::Kill => key.cmp("handle").is_eq() & string,
+        _ => false,
+    }
+}
+
+#[total]
+pub fn authorize(op: Tool, denied: bool, enabled: bool, valid: bool, persistent: bool,
+                 background: bool, restricted: bool) -> Access
+    ensures decision { result ≡ specs.authorize op denied enabled valid persistent background restricted }
+    ensures grant { result ≡ types.Allowed → (enabled ≡ true) × (valid ≡ true) × (denied ≡ false) }
+{
+    if matches!(op, Tool::Unknown) { return Access::Invalid; }
+    if denied { return Access::Denied; }
+    if !enabled { return Access::Disabled; }
+    if !valid { return Access::Invalid; }
+    if persistent & !background { return Access::Background; }
+    if restricted & (matches!(op, Tool::Discover) | (matches!(op, Tool::Shell) & persistent)) {
+        return Access::Permissions;
+    }
+    Access::Allowed
+}
+
+#[total]
+pub fn command(enabled: bool, denied: bool, nul: bool, blank: bool, sensitive: bool) -> Access
+    ensures access { result ≡ specs.command enabled denied nul blank sensitive }
+{
+    if !enabled { Access::Disabled }
+    else if denied { Access::Denied }
+    else if nul | blank | sensitive { Access::Invalid }
+    else { Access::Allowed }
+}
+
+/// None means that the request can proceed. An empty name identifies the
+/// terminal entry point, which has its own policy-denial message.
+#[total]
+pub fn diagnostic(decision: Access, name: &str) -> Option<String>
+    ensures message { result ≡ specs.diagnostic decision name.now }
+{
+    let message = match decision {
+        Access::Allowed => return None,
+        Access::Invalid => "invalid shell tool arguments",
+        Access::Denied if name.is_empty() => "shell denied by policy",
+        Access::Denied => {
+            let mut text = String::from("tool denied by policy deny:");
+            text.push_str(name);
+            return Some(text);
+        }
+        Access::Disabled => "shell disabled by tools.allowShell",
+        Access::Background => "invalid arguments: persistent shells require background=true",
+        Access::Permissions => "persistent shells require shell, poll and stop permissions",
+    };
+    Some(String::from(message))
+}
+
+/// A colon-separated GOPATH uses the same rules as PATH. All other
+/// toolchain paths name one directory, even when the value contains ':'.
+#[total]
+pub fn path(name: &str, size: usize, control: bool, absolute: bool, entries: bool) -> bool
+    ensures allowed { result ≡ specs.path name.now size control absolute entries }
+{
+    if (size > 8192) | control { return false; }
+    if name.cmp("PATH").is_eq() | name.cmp("GOPATH").is_eq() { return entries; }
+    absolute & (name.cmp("SHELL").is_eq() | name.cmp("TMPDIR").is_eq()
+        | name.cmp("VIRTUAL_ENV").is_eq() | name.cmp("CONDA_PREFIX").is_eq()
+        | name.cmp("JAVA_HOME").is_eq() | name.cmp("CARGO_HOME").is_eq()
+        | name.cmp("RUSTUP_HOME").is_eq() | name.cmp("GOROOT").is_eq())
+}
+
+#[total]
+pub fn path_frame(object: bool, size: usize) -> bool
+    ensures frame { (result ≡ true) ↔ ((object ≡ true) × (size ≤ 32768)) }
+{
+    object & (size <= 32 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Tool::*;
+
+    #[test]
+    fn only_the_tagged_protocol_supports_discovery_and_wait() {
+        assert_eq!(tool("persistent_shells", false), Unknown);
+        assert_eq!(tool("persistent_shells", true), Discover);
+        assert_eq!(tool("bash", false), Shell);
+        assert_eq!(tool("bash_kill", true), Kill);
+        assert_eq!(tool("bash_poll", false), Poll);
+        assert_eq!(tool("unknown", true), Unknown);
+        for op in [Shell, Poll, Kill, Discover] {
+            for tag in [false,true] {
+                assert_eq!(field(op, tag, "wait", true, false, true, false), tag && op == Poll);
+                assert_eq!(field(op, tag, "type", true, true, false, true), tag);
+                assert!(!field(op, tag, "type", true, true, false, false));
+                assert!(!field(op, tag, "handle", false, true, false, false));
+                assert_eq!(field(op, tag, "handle", true, true, false, false), matches!(op, Poll | Kill));
+                assert_eq!(field(op, tag, "persistent", true, false, true, false), op == Shell);
+                assert_eq!(field(op, tag, "command", true, true, false, false), op == Shell);
+                assert!(!field(op, tag, "command", false, true, false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn denial_order_and_terminal_access() {
+        use crate::Access::*;
+        assert_eq!(diagnostic(Allowed,"bash"),None);
+        assert_eq!(diagnostic(Denied,"").as_deref(),Some("shell denied by policy"));
+        assert_eq!(diagnostic(Denied,"bash").as_deref(),Some("tool denied by policy deny:bash"));
+        assert_eq!(diagnostic(Disabled,"").as_deref(),Some("shell disabled by tools.allowShell"));
+        assert_eq!(diagnostic(Invalid,"").as_deref(),Some("invalid shell tool arguments"));
+        for bits in 0..64 {
+            let [deny, enabled, valid, persistent, background, restricted] = [1,2,4,8,16,32].map(|m| bits & m != 0);
+            for op in [Shell, Poll, Kill, Discover, Unknown] {
+                let expected = match op {
+                    Unknown => Invalid,
+                    _ if deny => Denied,
+                    _ if !enabled => Disabled,
+                    _ if !valid => Invalid,
+                    _ if persistent && !background => Background,
+                    Discover if restricted => Permissions,
+                    Shell if persistent && restricted => Permissions,
+                    _ => Allowed,
+                };
+                assert_eq!(authorize(op,deny,enabled,valid,persistent,background,restricted), expected);
+            }
+            let access = command(enabled,deny,valid,persistent,restricted);
+            assert_eq!(access == Allowed, enabled && !deny && !valid && !persistent && !restricted);
+            if !enabled { assert_eq!(access, Disabled); }
+        }
+    }
+
+    #[test]
+    fn paths_are_bounded_and_explicit() {
+        assert!(path_frame(true,32768) && !path_frame(true,32769) && !path_frame(false,0));
+        for k in crate::DEV_PATHS.iter().chain(["SHELL","TMPDIR","PATH"].iter()) {
+            assert!(path(k,8192,false,true,true));
+            assert!(!path(k,8193,false,true,true));
+            assert!(!path(k,1,true,true,true));
+            assert_eq!(path(k,2,false,true,false), !matches!(*k,"PATH" | "GOPATH"));
+        }
+        assert!(!path("HOME",4,false,true,true));
+    }
+}
