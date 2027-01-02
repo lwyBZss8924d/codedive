@@ -1,0 +1,109 @@
+//! Bridge between a per-peer side reducer, the provider worker and the
+//! journal. The reducer owns its history and usage totals. No question,
+//! response text or tool argument belongs in this effect plan.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedPhase { Starting, Running, Answered, Retrying }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedEffect {
+    ReleaseQuestion, RegisterStart, SendStarted, KeepFeed, DeliverResult, PrepareRetry,
+}
+
+/// Announce the first request only after its feed has started. A retry
+/// charges another request but never announces another question.
+#[total]
+pub fn started(initial: bool, success: bool, counted: bool) -> FeedEffect
+    ensures release { success ≡ false → result ≡ types.ReleaseQuestion }
+    ensures count { success ≡ true → counted ≡ false → result ≡ types.RegisterStart }
+    ensures first { success ≡ true → counted ≡ true → initial ≡ true → result ≡ types.SendStarted }
+    ensures retry { success ≡ true → counted ≡ true → initial ≡ false → result ≡ types.KeepFeed }
+{
+    if !success { FeedEffect::ReleaseQuestion }
+    else if !counted { FeedEffect::RegisterStart }
+    else if initial { FeedEffect::SendStarted }
+    else { FeedEffect::KeepFeed }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalKind { NoData, Thinking, TextDelta, Reply, FailedRead }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Poll { ReadMore, YieldPeer, TakeFeed, FailQuestion }
+
+/// Never forward partial side output to the main chat. A terminal event in
+/// the last position of a 32-update burst still consumes its feed.
+#[total]
+pub fn poll(update: SignalKind, consumed: usize) -> Poll
+    ensures action { result ≡ specs.sidePoll update consumed }
+{
+    match update {
+        SignalKind::FailedRead => Poll::FailQuestion,
+        SignalKind::NoData => Poll::YieldPeer,
+        SignalKind::Reply => Poll::TakeFeed,
+        SignalKind::Thinking | SignalKind::TextDelta => {
+            if consumed >= 32 { Poll::YieldPeer } else { Poll::ReadMore }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row { PreserveFields, SynthesizeRow, InvalidFields }
+
+/// A successful native reply is authoritative. Malformed native fields
+/// cannot silently fall through to a synthesized tool or usage receipt.
+#[total]
+pub fn assistant(fields: bool, error: bool, parsed: bool) -> Row
+    ensures fallback { ((fields ≡ false) ⊎ (error ≡ true)) → result ≡ types.SynthesizeRow }
+    ensures retained { fields ≡ true → error ≡ false → parsed ≡ true → result ≡ types.PreserveFields }
+    ensures refused { fields ≡ true → error ≡ false → parsed ≡ false → result ≡ types.InvalidFields }
+{
+    if !fields | error { Row::SynthesizeRow }
+    else if parsed { Row::PreserveFields }
+    else { Row::InvalidFields }
+}
+
+#[total]
+pub fn native_object(fields: &str) -> String
+    ensures wrapped { result ≡ [ 123 ] ++ fields.now ++ [ 125 ] }
+{
+    let mut data = String::from("{");
+    data.push_str(fields);
+    data.push_str("}");
+    data
+}
+
+/// A line returned by the reducer ends this exchange. Ask for another
+/// tools-off request only when the reducer still owns the active slot.
+#[total]
+pub fn next(phase: FeedPhase, line: bool, active: bool) -> FeedEffect
+    ensures handoff { result ≡ specs.nextFeed phase line active }
+{
+    match phase {
+        FeedPhase::Starting | FeedPhase::Retrying => FeedEffect::RegisterStart,
+        FeedPhase::Running => FeedEffect::KeepFeed,
+        FeedPhase::Answered => {
+            if line { FeedEffect::DeliverResult }
+            else if active { FeedEffect::PrepareRetry }
+            else { FeedEffect::ReleaseQuestion }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Save { FlushPrevious, NoUsage, AwaitOtherRecord, AppendUsage }
+
+/// The adapter resamples unsaved tokens after flushing a pending record.
+/// A failed flush must keep the existing write outstanding.
+#[total]
+pub fn save(pending: bool, unsaved: u64, occupied: bool) -> Save
+    ensures flush { pending ≡ true → result ≡ types.FlushPrevious }
+    ensures empty { pending ≡ false → unsaved ≡ 0 → result ≡ types.NoUsage }
+    ensures wait { pending ≡ false → 0 < unsaved → occupied ≡ true → result ≡ types.AwaitOtherRecord }
+    ensures append { pending ≡ false → 0 < unsaved → occupied ≡ false → result ≡ types.AppendUsage }
+{
+    if pending { Save::FlushPrevious }
+    else if unsaved == 0 { Save::NoUsage }
+    else if occupied { Save::AwaitOtherRecord }
+    else { Save::AppendUsage }
+}
