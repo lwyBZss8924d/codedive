@@ -271,6 +271,16 @@ To disable the built-in file tools, shell and cell execution, use this object in
 
 The limit counts all provider requests for one prompt, including the first and final calls. By default the client continues until the model finishes or you cancel. Set an explicit limit for metered providers. When a reply uses the last request, the client records tool requests as refused and exits the turn with an error. Denied tools are omitted from the request. Unknown, malformed and truncated calls produce errors that the model can correct. Only the final answer goes to stdout.
 
+Print and interactive turns share the same retry policy. By default Codedive can retry an eligible HTTP 429 up to three times. Set `retry.maxRetries` in `settings.json` to change the limit or set `retry.enabled` to `false` for a single attempt. Every attempt counts toward `tools.maxRequests` and can incur provider charges. A retry resends the model request with its saved tool results. The retry never runs a completed tool batch again. If a retried response reissues a completed call with the same ID, tool name and argument bytes in the current turn, Codedive refuses the new batch. A later uninterrupted reply can request the same action again. This check cannot identify equivalent commands with different arguments or IDs.
+
+An interrupted stream that has shown tool data in any choice cannot trigger an automatic resend. Context overflow is separate from transient throttling. With compaction enabled, a qualifying length rejection can still lead to a shorter request. The session total includes reported tokens from discarded attempts and shows how many reports are missing. Retry receipts omit the draft and tool arguments. The latest response count covers only that response.
+
+A failed request can still report usage. Codedive keeps the last valid cumulative report through the end of the response, including a usage trailer. An explicit total takes precedence over a checked sum of input and output. A known total can have an unknown breakdown. The journal marks missing components with `usageSplitKnown: false` so numeric placeholders stay distinct from measured zero.
+
+Cancelling during a retry delay discards the failed attempt's preview. The usage receipt stays in the session. Cancelling an active stream keeps the partial answer you saw.
+
+If the worker stops while waiting to retry, recovery keeps the previous charge without adding another missing report. Immediately before starting a saved retry, the worker records its intent to send. After that point a crash can leave the actual send uncertain, so recovery counts a missing report unless the answer was saved. Older receipts without a wait marker use the same conservative rule. Reopening the session never resends the interrupted request automatically.
+
 Codedive identifies itself as Codedive and does not impersonate another client. Gateways can omit the function type or ID or end a complete call with `stop`. A missing ID is generated deterministically from the request and the call order. The server can reuse a call ID in a later reply. Duplicate IDs within the same reply are rejected. A clean `[DONE]` can finish a complete streamed call. A lost stream without a finish signal cannot. The deprecated singular `function_call` field is unsupported and any non-null value stops the turn. Each tool still requires complete JSON matching its schema. Codedive never fixes a backslash escape, adds a missing quote or executes a payload marked `INVALID_JSON`. Even a valid-looking prefix stays inert after truncation. The error includes the original arguments with known credentials redacted. Later requests replace broken arguments with `{}`, because many servers refuse a conversation that contains broken JSON.
 
 The optional [Python cell runner](docs/cells.md#use-stock-cpython-311) exposes `python_repl` to the selected model. It uses your CPython 3.11 installation and a separately built Rattle extension. Saved live sessions can [recover data after a restart](docs/cells.md#recover-python-variables). Code-bearing object recovery requires a separate, explicit opt-in. The default installation needs no Python. A missing configured interpreter or extension removes this tool from the model request.
@@ -431,6 +441,8 @@ Run the manager crash probes inside a disposable Linux container with an init pr
 
 ```sh
 bun crates/codedive-cli/probe/worker-crash.ts "$bin"
+bun crates/codedive-cli/probe/retry-crash.ts "$bin"
+bun crates/codedive-cli/probe/retry-cancel.ts "$bin"
 bun crates/codedive-cli/probe/worker-guard.ts "$bin"
 bun crates/codedive-cli/probe/worker-retry.ts "$bin" "$PWD/bench/c01-runner/pty.ts"
 bun crates/codedive-cli/probe/side.ts "$bin"

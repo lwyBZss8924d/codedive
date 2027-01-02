@@ -47,6 +47,7 @@ exec "$REAL_GIT" "$@"
 if [ "$1" = --version ]; then echo 1.3.14; fi
 if [ "$1" = tools/ci/bitter-lesson.ts ] && [ "$FAILURE" = bitter ]; then exit 31; fi
 if [ "$*" = "test bench/c01-runner/runner.test.ts" ]; then exit 32; fi
+if [ "$*" = "test tools/proofs/mutation-gate.test.ts" ] && [ "$FAILURE" = mutation ]; then exit 33; fi
 `, { mode: 0o700 });
     const env: Record<string, string> = {
       ...clean, PATH: cwd + ":" + clean.PATH, FAILURE: failure, REAL_GIT: git,
@@ -68,9 +69,10 @@ test("genuine absence on both sides succeeds", () => {
   expect(result.stdout.toString().match(/absent on both revisions/g)).toHaveLength(2);
 });
 
-test("the candidate check propagates Bitter Lesson and present runner failures", () => {
+test("the candidate check propagates Bitter Lesson, runner and mutation coverage failures", () => {
   expect(run("bitter").exitCode).toBe(31);
   expect(run("runner").exitCode).toBe(32);
+  expect(run("mutation").exitCode).toBe(33);
 });
 
 for (const failure of ["first", "final", "index", "dirty", "discovery", "previous"]) {

@@ -105,6 +105,7 @@ The following checks use synthetic data and loopback services throughout.
 | Rows | Required evidence |
 | --- | --- |
 | 7, 13, 14 | Persist model, effort and tier across resume, compare project and user settings and change the quit key, verify header-only use of a marker from the environment |
+| 30 | Run a Python child chain with default depth 2 and configured depth 3. Match each tool call and its result, the exact limit error and zero requests for the refused child. Quit, shut down, reopen the same parent with prior model history and repeat with distinct task names. |
 | 32, 34, 35 | Rename and delete a held child and reject a duplicate, browse 100 saved chats beside a live turn, page through 5,000 messages with client RSS spread below 10 MiB |
 | 40, 41, 42 | Fork from a middle prompt without changing the source, observe a live rename from another display and search, export and re-import a transcript and verify inert HTML data |
 | 49, 50 | Recover Python state in a fresh worker after idle eviction, reject a damaged archive without losing a live response |
