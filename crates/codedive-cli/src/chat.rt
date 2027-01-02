@@ -119,8 +119,8 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub fn new(settings: Settings, log: Session, recovering: bool) -> io::Result<Self> {
-        let mut chat = Self::create(settings, Some(log), true, recovering, crate::system::skills()?)?;
+    pub fn new(settings: Settings, log: Session, recovering: bool, inherited: Option<Document>) -> io::Result<Self> {
+        let mut chat = Self::create(settings, Some(log), true, recovering, crate::system::skills()?, inherited)?;
         if recovering {
             chat.interrupted = chat.log.interrupt(&chat.settings.provider, &chat.settings.model)?;
             chat.before_turn = chat.log.position();
@@ -131,13 +131,13 @@ impl Chat {
     }
 
     pub fn open(settings: Settings, log: Option<Session>, skills: codedive_skills::Catalog) -> io::Result<Self> {
-        let chat = Self::create(settings, log, false, false, skills)?;
+        let chat = Self::create(settings, log, false, false, skills, None)?;
         if let Some(note) = &chat.note { writeln!(io::stderr(), "codedive: {}", note)?; }
         Ok(chat)
     }
 
     fn create(mut settings: Settings, log: Option<Session>, persistent: bool, recovering: bool,
-              skills: codedive_skills::Catalog) -> io::Result<Self> {
+              skills: codedive_skills::Catalog, inherited: Option<Document>) -> io::Result<Self> {
         let (id, mut cells) = match &log {
             Some(saved) => {
                 (saved.id().to_string(), Cells::new(saved.path()))
@@ -149,11 +149,11 @@ impl Chat {
         let mut jobs = crate::jobs::Jobs::new(job_key, policy.shell, settings.offline)?;
         let log = codedive_session::Transcript::new(log);
         // Queue tickets and notices must see the same route as the live worker.
-        let saved = if recovering { log.recover_preferences()? } else { None };
-        if let Some(saved) = saved {
+        let own = if recovering { log.recover_preferences()? } else { None };
+        if let Some(saved) = own.as_ref().or(inherited.as_ref()) {
             let (_, catalog, _) = config::preference_source()?;
-            let next = settings.active().recover(&catalog, saved.root(), |next|
-                Self::route(&settings, &policy, &next.model, &next.inference))?;
+            let (active, route) = (settings.active(), |next: &prefs::Update| Self::route(&settings, &policy, &next.model, &next.inference));
+            let next = if own.is_some() { active.recover(&catalog, saved.root(), route) } else { active.inherit(&catalog, saved.root(), route) }?;
             settings.apply(next);
         } else if persistent && log.stats().answers > 0 {
             if let Ok((_, catalog, user)) = config::preference_source() {
@@ -202,8 +202,11 @@ impl Chat {
             if !origin.is_empty() { return Err(io::Error::other("child sessions are disabled")); }
             return Ok(());
         };
-        let tree = crate::children::Tree::new(door, origin, &self.log, &self.id, &self.route,
-                                               &self.settings.model, depth)?;
+        let mut tree = crate::children::Tree::new(door, origin, &self.log, &self.id, &self.route,
+                                                   &self.settings.model, depth)?;
+        // Another chat can change the saved default, so children get the choice of this one.
+        let choice = config::preference_source().ok().and_then(|(_, catalog, _)| self.settings.active().choice(&catalog, &self.route));
+        tree.follow(&self.route, &self.settings.model, choice);
         self.policy.offer_children()?;
         self.cells.manage(tree);
         self.compose(true)
@@ -409,7 +412,8 @@ impl Chat {
 
     fn preference(&mut self, arg: &str) -> io::Result<Line> {
         if !prefs::can_switch(self.quiescent() && self.summary.is_none(), self.queue.is_empty(), self.closing,
-            self.cells.children.is_some(), self.jobs.notices.as_ref().is_some_and(|store| store.pending())) {
+            self.cells.children.as_ref().is_some_and(crate::children::Tree::waiting),
+            self.jobs.notices.as_ref().is_some_and(|store| store.pending())) {
             return Err(io::Error::other("session is busy or owns route-bound jobs"));
         }
         let settings = Arc::get_mut(&mut self.settings).ok_or_else(|| io::Error::other("session is busy"))?;
@@ -426,6 +430,9 @@ impl Chat {
         settings.apply(next);
         self.jobs.notices = notices;
         self.route = route;
+        if let Some(tree) = &mut self.cells.children {
+            tree.follow(&self.route, &settings.model, settings.active().choice(&catalog, &self.route));
+        }
         let model = quote(&settings.model);
         let window = settings.window;
         let reply = line(format!("{{\"type\":\"info\",\"command\":\"preference\",\"body\":{},\"route\":{}}}", model, settings.worker_route()));
@@ -865,7 +872,7 @@ impl Chat {
             // A restore report belongs after every tool result in this
             // group. It travels on the ordinary continuation request.
             if let Some(note) = &batch.recovery {
-                self.log.admit(&quote(note), None)?;
+                self.log.admit_cell_report(note)?;
                 batch.recovery = None;
             }
             let cancelled = batch.cancelled;

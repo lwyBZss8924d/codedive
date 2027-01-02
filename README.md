@@ -18,6 +18,18 @@ This check runs without a model, network or daemon. The directory holds one
 `init03-smoke.jsonl`. Use a new directory for a different input. See the
 [offline task contract](SPEC.md#first-public-interface) for recovery limits.
 
+To check a saved chat, pass its ID as the task and your state directory, which
+is `~/.codedive` by default. Run the command in the chat's project directory.
+
+```sh
+codedive resume --state-dir ~/.codedive --task ID --verify
+```
+
+The command prints the last answer and its digest. It uses no model or tool and
+writes nothing, so the chat can stay open. It fails if a record is damaged, if a
+resume could not read a record or one of its fields, or if the last turn has no
+finished answer.
+
 ## Try a local model
 
 Start a trusted chat completions server on your machine. Replace `example-model` with its model ID and change the port as needed. The CLI appends `/chat/completions` to the API root.

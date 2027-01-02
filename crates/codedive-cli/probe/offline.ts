@@ -49,6 +49,7 @@ try {
   await refuses(verify, /no saved offline task/);
   await refuses(run(""), /expected/);
   await refuses(run("x".repeat(4097)), /expected/);
+  await refuses(run("hello").with(4, "other"), /expected/);
   assert.deepEqual(readdirSync(root), []);
   chmodSync(root, 0o755);
   await refuses(run("hello"), /0700/);

@@ -6,6 +6,7 @@ use crate::{broken, millis, nonce, time};
 use crate::log::Pending;
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_message::{Content, Message, Role, SessionRow, StopReason};
+use session_policy::Part;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
@@ -87,6 +88,13 @@ pub(super) fn user_ticket(parent: Option<&str>, input: &str, typed: Option<&str>
     let id = match ticket { Some(id) => id.to_string(), None => nonce()? };
     let mut row = identified(parent, &format!("\"role\":\"user\",\"content\":{}", stored(input)?), id)?;
     row.data.insert_str(row.data.len() - "}\n".len(), &original(typed));
+    Ok(row)
+}
+
+pub(super) fn cell_report(parent: Option<&str>, text: &str) -> io::Result<Pending> {
+    let result = parent.ok_or_else(broken)?;
+    let mut row = user(parent, &quote(text))?;
+    row.data.insert_str(row.data.len() - "}\n".len(), &format!(",\"cellRestoreAfter\":{}", quote(result)));
     Ok(row)
 }
 
@@ -323,7 +331,8 @@ fn root_row(row: &SessionRow) -> bool {
 /// Most histories are linear. Only allocate the parent index when a row
 /// does not continue the preceding row. A branch may return to an older
 /// leaf. Unknown record kinds count as links just like messages.
-fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -> Vec<(usize, usize)> {
+fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>, lost: &mut u64) -> Vec<(usize, usize)> {
+    let mut skip = |offset| { damaged(path, offset); *lost += 1; };
     let mut ids = std::collections::BTreeMap::new();
     let mut spans = Vec::new();
     let mut parents = Vec::new();
@@ -338,8 +347,8 @@ fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -
             continue;
         }
         if at == data.len() { continue; }
-        let Some(row) = SessionRow::parse_bytes(bytes).ok() else { damaged(path, offset); continue; };
-        let Some(id) = row.id() else { damaged(path, offset); continue; };
+        let Some(row) = SessionRow::parse_bytes(bytes).ok() else { skip(offset); continue; };
+        let Some(id) = row.id() else { skip(offset); continue; };
         if row.message().is_some_and(|m| m.role() == Some(Role::User)) {
             // A ticket already delivered on another branch is still spent.
             users.insert(id.clone());
@@ -357,7 +366,7 @@ fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -
         let Some(parent) = session_policy::link(index, parent, repeated) else {
             // Reserve disconnected IDs, but never let a duplicate poison
             // the first binding. A recovered writer can still extend it.
-            damaged(path, offset);
+            skip(offset);
             ids.entry(id).or_insert(usize::MAX);
             continue;
         };
@@ -371,9 +380,80 @@ fn ancestry(path: &Path, base: u64, data: &[u8], users: &mut BTreeSet<String>) -
 }
 
 pub(super) fn committed(path: &Path, data: &[u8]) -> io::Result<Vec<SessionRow>> {
-    ancestry(path, 0, data, &mut BTreeSet::new()).into_iter().map(|(start, end)| {
+    ancestry(path, 0, data, &mut BTreeSet::new(), &mut 0).into_iter().map(|(start, end)| {
         SessionRow::parse_bytes(&data[start..end]).map_err(|_| broken())
     }).collect()
+}
+
+/// The fields that a resume reads as they stand, with their type. The policy says which record or block has them.
+const FIELDS: [(&str, Kind); 27] = [
+    ("api", Kind::String), ("provider", Kind::String), ("model", Kind::String), ("fullOutputPath", Kind::String), ("harnessDigest", Kind::String),
+    ("command", Kind::String), ("output", Kind::String), ("cancelled", Kind::Bool), ("truncated", Kind::Bool),
+    ("excludeFromContext", Kind::Bool), ("toolCallId", Kind::String), ("toolName", Kind::String), ("isError", Kind::Bool),
+    ("customType", Kind::String), ("summary", Kind::String), ("text", Kind::String), ("textSignature", Kind::String),
+    ("thinking", Kind::String), ("thinkingSignature", Kind::String), ("redacted", Kind::Bool), ("id", Kind::String),
+    ("name", Kind::String), ("arguments", Kind::Object), ("rawArguments", Kind::String), ("thoughtSignature", Kind::String),
+    ("data", Kind::String), ("mimeType", Kind::String),
+];
+
+/// What one field holds: nothing, something that a reader would drop, or a value that it takes.
+fn found(object: Value<'_>, key: &str, takes: impl Fn(Value<'_>) -> bool) -> Option<bool> {
+    let value = object.get(key)?;
+    if object.members().filter(|(name, _)| name == key).count() > 1 { return Some(false); }
+    if value.kind() == Kind::Null { None } else { Some(takes(value)) }
+}
+
+fn intact(object: Value<'_>, part: Part) -> bool {
+    FIELDS.iter().all(|(key, kind)| session_policy::field(part, key, found(object, key, |value| value.kind() == *kind)))
+}
+
+/// A name that decides how the rest is read. Empty if the object does not say it exactly once.
+fn word(object: Value<'_>, key: &str) -> String {
+    let once = found(object, key, |value| value.kind() == Kind::String) == Some(true);
+    object.get(key).filter(|_| once).and_then(Value::text).unwrap_or_default()
+}
+
+/// The answer that ends the selected branch. A screen can skip a record and go on. This check
+/// needs every record, and a last turn that the model ended itself.
+pub(super) fn finished(path: &Path, data: &[u8]) -> io::Result<String> {
+    let (mut lost, mut replay, mut last, mut ids) = (0, History::default(), None, BTreeSet::new());
+    for (start, end) in ancestry(path, 0, data, &mut BTreeSet::new(), &mut lost) {
+        let row = SessionRow::parse_bytes(&data[start..end]).map_err(|_| broken())?;
+        ids.insert(row.id().unwrap_or_default());
+        let message = row.message().filter(|_| found(row.value(), "message", |_| true) == Some(true));
+        let (body, reason) = (message.map_or(row.value(), Message::value), message.and_then(Message::stop_reason));
+        let part = session_policy::part(&word(row.value(), "type"), &message.map(|m| word(m.value(), "role")).unwrap_or_default());
+        // The reader of a resume, which reports what it cannot read and goes on.
+        let replayed = message.is_none_or(|message| replay.message(&row, message).is_ok());
+        let takes = |key: &str, takes: &dyn Fn(Value<'_>) -> bool| session_policy::field(part, key, found(body, key, takes));
+        let fields = intact(body, part)
+            && takes("content", &|content| match content.kind() {
+                Kind::String => session_policy::plain(part),
+                Kind::Array => content.items().all(|block| {
+                    let part = session_policy::block(part, reason == Some(StopReason::Stop), &word(block, "type"));
+                    session_policy::readable(part, true, intact(block, part))
+                }),
+                _ => false,
+            })
+            && takes("stopReason", &|_| !matches!(reason, None | Some(StopReason::Other(_))))
+            // Without its status the model would take a failed command for a success.
+            && takes("exitCode", &|code| code.raw().parse::<i32>().is_ok())
+            // A summary may name itself. Then it keeps no record.
+            && takes("firstKeptEntryId", &|first| first.text().is_some_and(|id| ids.contains(&id)));
+        if !session_policy::readable(part, replayed, fields) {
+            damaged(path, start as u64);
+            lost += 1;
+        }
+        if row.message().is_some_and(|m| m.role() != Some(Role::BashExecution)) { last = Some(row); }
+    }
+    if !session_policy::whole(data.ends_with(b"\n"), lost) { return Err(broken()); }
+    let last = last.as_ref().and_then(SessionRow::message);
+    let text = last.and_then(|last| last.text()).unwrap_or_default();
+    let answer = last.and_then(|last| last.role()) == Some(Role::Assistant);
+    if !session_policy::ended(answer, last.and_then(|last| last.stop_reason()) == Some(StopReason::Stop), text.len()) {
+        return Err(io::Error::other("the last turn has no finished answer"));
+    }
+    Ok(text)
 }
 
 pub(super) fn history(path: &Path, offset: u64, data: &[u8]) -> History {
@@ -400,7 +480,7 @@ fn project(path: &Path, offset: u64, data: &[u8], display: bool) -> History {
     let mut state = empty();
     if !state.scan(path, offset, data, true) {
         state = empty();
-        for (at, end) in ancestry(path, offset, data, &mut state.users) {
+        for (at, end) in ancestry(path, offset, data, &mut state.users, &mut 0) {
             state.append(path, offset + at as u64, &data[at..end]);
         }
     }
