@@ -8,6 +8,22 @@ scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 
+# These policies also serve the production CLI dependency graph.
+kernel() {
+    local name=$1
+    sed -e '/^#!\[dialect(Rust)\]$/d' -e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#!*\[total\]$/d' \
+        -e '/^    ensures .*}$/d' -e '/^    spec { .* }$/d' "$2" > "$scratch/$name.rs"
+    rustc "+$toolchain" --edition 2024 --crate-name "$name" -D warnings --crate-type lib \
+        "$scratch/$name.rs" -o "$scratch/lib$name.rlib"
+}
+
+kernel codedive_cli_policy crates/codedive-cli/policy/src/lib.rt
+kernel codedive_mcp_policy crates/codedive-mcp/policy/src/lib.rt
+kernel mcp_auth_policy crates/codedive-mcp-auth/src/policy.rt
+kernel oauth_policy crates/codedive-oauth/policy/src/lib.rt
+kernel oauth_pkce crates/codedive-oauth/src/pkce.rt
+kernel ultra_swarm_policy crates/codedive-ultra-swarm/src/policy.rt
+
 # Build and test the executable subset. Stage 5 checks the original contracts.
 cli_core() {
     local core=$1 lib=codedive_cli_$1 path dep
@@ -100,6 +116,13 @@ for unit in json subagents jobs message retry session compact edit tui files htt
         "$scratch/test-tls-policy" --nocapture
         args+=(--extern "codedive_tls_policy=$scratch/libcodedive_tls_policy.rlib")
     fi
+    args+=(-L "$scratch")
+    case $unit in
+        cli) args+=(--extern codedive_cli_policy) ;;
+        http) args+=(--extern mcp_auth_policy --extern oauth_pkce) ;;
+        providers) args+=(--extern oauth_policy) ;;
+        subagents) args+=(--extern codedive_mcp_policy --extern ultra_swarm_policy) ;;
+    esac
     if [[ $unit == subagents ]]; then
         rustc "+$toolchain" --edition 2024 --crate-name subagents_policy -D warnings \
             --crate-type lib "$scratch/subagents/policy.rs" -o "$scratch/libsubagents_policy.rlib"
