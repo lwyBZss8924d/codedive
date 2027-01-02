@@ -216,7 +216,8 @@ try {
 
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 45, fetch: requestHandler });
   writeFileSync(join(home, "settings.json"), "// synthetic JSONC settings\n" + JSON.stringify({
-    onboardingShown: true, agentTraces: { enabled: false }, defaultProvider: "parity", defaultModel: "fake-1",
+    // Exercise terminal diagnostics here. retry.ts covers recovery.
+    retry: { enabled: false }, onboardingShown: true, agentTraces: { enabled: false }, defaultProvider: "parity", defaultModel: "fake-1",
   }));
   models(server.url.origin + "/v1");
   failed(await invoke(["--offline", "-p", "missing", "--api-key-env", "DOES_NOT_EXIST"]), /credential/);

@@ -91,6 +91,13 @@ pub(super) fn user_ticket(parent: Option<&str>, input: &str, typed: Option<&str>
     Ok(row)
 }
 
+pub(super) fn cell_report(parent: Option<&str>, text: &str) -> io::Result<Pending> {
+    let result = parent.ok_or_else(broken)?;
+    let mut row = user(parent, &quote(text))?;
+    row.data.insert_str(row.data.len() - "}\n".len(), &format!(",\"cellRestoreAfter\":{}", quote(result)));
+    Ok(row)
+}
+
 pub(super) fn original(typed: Option<&str>) -> String {
     typed.map(|typed| format!(",\"typed\":{}", quote(typed))).unwrap_or_default()
 }
@@ -161,11 +168,10 @@ fn assistant_row(parent: Option<&str>, turn: &Assistant<'_>, api: &str, calls: &
     }
     blocks.extend(calls.iter().map(call_block));
     let usage = turn.usage.and_then(|raw| Document::parse(raw).ok());
-    let count = |name| usage.as_ref().and_then(|doc| doc.root().get(name)).and_then(|v| v.unsigned());
-    let input = count("prompt_tokens");
-    let output = count("completion_tokens");
-    let total = count("total_tokens");
-    let known = input.is_some() && output.is_some() && total.is_some();
+    let (input, output, total) = usage.as_ref().map(|doc| crate::token_counts(doc.root())).unwrap_or_default();
+    let split = if crate::receipt::known_split(input.is_some(), output.is_some()) {
+        ""
+    } else { ",\"usageSplitKnown\":false" };
     let reason = if !calls.is_empty() { "toolUse" } else if turn.error == Some("cancelled") { "aborted" }
         else if turn.error.is_some() { "error" }
         else if turn.truncated { "length" } else { "stop" };
@@ -175,11 +181,11 @@ fn assistant_row(parent: Option<&str>, turn: &Assistant<'_>, api: &str, calls: &
     entry(parent, &format!(concat!(
         "\"role\":\"assistant\",\"content\":[{}],\"api\":{},",
         "\"provider\":{},\"model\":{},\"stopReason\":\"{}\"{},",
-        "\"usageKnown\":{},\"costKnown\":false,",
+        "\"usageKnown\":{}{},\"costKnown\":false,",
         "\"usage\":{{\"input\":{},\"output\":{},\"cacheRead\":0,\"cacheWrite\":0,",
         "\"totalTokens\":{},\"cost\":{{\"input\":0,\"output\":0,",
         "\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}}"),
-        blocks.join(","), quote(api), quote(turn.provider), quote(turn.model), reason, error, known,
+        blocks.join(","), quote(api), quote(turn.provider), quote(turn.model), reason, error, total.is_some(), split,
         input.unwrap_or(0), output.unwrap_or(0), total.unwrap_or(0)))
 }
 
@@ -280,6 +286,7 @@ pub struct Stats {
     pub last_tokens: Option<u64>,
     pub total_tokens: u64,
     pub unknown: u64,
+    pub retry_attempts: u64,
     pub last_answer: Option<String>,
     /// Reported auxiliary tokens. These never change the last main answer.
     pub side_tokens: u64,
@@ -294,6 +301,9 @@ pub(super) struct History {
     pub context: String,
     pub users: BTreeSet<String>,
     pub unanswered: bool,
+    /// Only a new-format receipt proves a retry was still waiting. Historical
+    /// receipts without a following dispatch marker are ambiguous.
+    pub retry_waiting: Option<String>,
     pub retryable: Option<(String, Prompt)>,
     pending_calls: Vec<(String, String)>,
     display: Option<Vec<crate::SavedText>>,
@@ -583,6 +593,7 @@ impl History {
                 self.users.insert(id.clone());
             }
             self.parent = Some(id);
+            self.retry_receipt(&row);
             match row.kind().as_deref() {
                 Some("session_info") => self.stats.name = row.value().get("name").and_then(Value::text),
                 Some("compaction") => {
@@ -592,10 +603,17 @@ impl History {
                 }
                 Some("custom") if row.value().get("customType").and_then(Value::text).as_deref() == Some("model_usage") => {
                     if let Some(data) = row.value().get("data") {
-                        let n = crate::metadata::reported(data);
+                        let total = data.get("usage").and_then(|u| u.get("totalTokens")).and_then(Value::unsigned);
                         match data.get("source").and_then(Value::text).as_deref() {
-                            Some("side_question") => self.stats.side_tokens = self.stats.side_tokens.saturating_add(n),
-                            Some("compaction_discarded") => self.stats.summary_tokens = self.stats.summary_tokens.saturating_add(n),
+                            Some("retry_attempt") => {
+                                self.stats.retry_attempts += 1;
+                                let known = data.get("usageKnown").and_then(Value::boolean) == Some(true);
+                                if let Some(n) = crate::receipt::measured(known, total) {
+                                    self.stats.total_tokens = self.stats.total_tokens.saturating_add(n);
+                                } else { self.stats.unknown += 1; }
+                            }
+                            Some("side_question") => self.stats.side_tokens = self.stats.side_tokens.saturating_add(total.unwrap_or(0)),
+                            Some("compaction_discarded") => self.stats.summary_tokens = self.stats.summary_tokens.saturating_add(total.unwrap_or(0)),
                             _ => {}
                         }
                     }
@@ -608,6 +626,20 @@ impl History {
             }
         }
         true
+    }
+
+    fn retry_receipt(&mut self, row: &SessionRow) {
+        let custom = row.kind().as_deref() == Some("custom");
+        let tag = if custom { row.value().get("customType").and_then(Value::text) } else { None };
+        let data = row.value().get("data");
+        let receipt = tag.as_deref() == Some("model_usage") && data.and_then(|v| v.get("source"))
+            .and_then(Value::text).as_deref() == Some("retry_attempt");
+        let pending = data.and_then(|v| v.get("retryPending")).and_then(Value::boolean) == Some(true);
+        let clear = tag.as_deref() == Some("retry_dispatch") ||
+            row.message().is_some_and(|m| matches!(m.role(), Some(Role::User | Role::Assistant)));
+        if !crate::receipt::waiting(self.retry_waiting.is_some(), receipt, pending, clear) {
+            self.retry_waiting = None;
+        } else if receipt { self.retry_waiting = self.parent.clone(); }
     }
 
     fn message(&mut self, row: &SessionRow, message: Message<'_>) -> io::Result<()> {

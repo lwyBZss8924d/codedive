@@ -618,3 +618,86 @@ fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> 
     })();
     checked.and(fs::remove_dir_all(&dir))
 }
+
+#[test]
+fn retry_charges_are_separate_from_the_answer_and_never_enter_the_prompt() -> io::Result<()> {
+    let mut log = Transcript::new(None);
+    log.admit(r#""work""#, None)?;
+    let before = log.context().to_string();
+    for report in [
+        Some(r#"{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,"discard":"private-draft"}"#),
+        None,
+        Some(r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}"#),
+    ] { log.push_retry_usage("provider", "model", report)?; }
+    assert_eq!(log.context(), before);
+    assert_eq!(log.stats().last_tokens, None);
+    assert_eq!((log.stats().answers, log.stats().total_tokens, log.stats().unknown), (0,11,1));
+    assert!(log.committed()?.iter().all(|r| !r.raw().contains("private-draft")));
+    let done = Assistant { provider: "provider", model: "model", text: "finished", thinking: "",
+        usage: Some(r#"{"prompt_tokens":6,"completion_tokens":1,"total_tokens":7}"#), truncated: false, error: None };
+    log.push_answer(&done)?;
+    assert_eq!((log.stats().answers, log.stats().total_tokens, log.stats().unknown), (1,18,1));
+    assert_eq!(log.stats().last_tokens, Some(7));
+    assert!(!log.context().contains("retry_attempt"));
+    Ok(())
+}
+
+#[test]
+fn retry_recovery_needs_an_explicit_wait_on_the_selected_branch() -> io::Result<()> {
+    let path = Path::new("fixture.jsonl");
+    let mut log = Transcript::new(None);
+    log.admit(r#""once""#, Some("/do once"))?;
+    log.push_retry_usage("p", "m", Some(r#"{"total_tokens":11}"#))?;
+    let receipt = log.memory.parent.clone().unwrap();
+    let side = format!(concat!(
+        "{{\"type\":\"custom\",\"id\":\"side\",\"parentId\":{},\"customType\":\"model_usage\",",
+        "\"data\":{{\"source\":\"side_question\",\"usage\":{{\"totalTokens\":9}}}}}}\n"), quote(&receipt));
+    let waiting = format!("{}{}", log.lines, side);
+    let replay = |s: &str| rows::history(path, 0, s.as_bytes());
+    let saved = replay(&waiting);
+    assert_eq!(saved.retry_waiting.as_deref(), Some(receipt.as_str()));
+    let (_, prompt) = saved.retryable.as_ref().unwrap();
+    assert_eq!(prompt.shown, "/do once");
+    assert_eq!(prompt.text, "once");
+    assert!(!saved.context.contains("/do once"));
+    assert_eq!((saved.stats.total_tokens, saved.stats.side_tokens), (11, 9));
+    assert!(replay(&waiting.replace("\"retryPending\":true,", "")).retry_waiting.is_none());
+    let sent = format!("{}{}", waiting,
+        "{\"type\":\"custom\",\"id\":\"sent\",\"parentId\":\"side\",\"customType\":\"retry_dispatch\",\"data\":{}}\n");
+    assert!(replay(&sent).retry_waiting.is_none());
+    let other = rows::name_row(Some("side"), "waiting branch")?;
+    assert_eq!(replay(&(sent + &other.data)).retry_waiting.as_deref(), Some(receipt.as_str()));
+    let next = rows::user(Some("side"), r#""next""#)?;
+    assert!(replay(&(waiting + &next.data)).retry_waiting.is_none());
+    Ok(())
+}
+
+#[test]
+fn missing_retry_totals_remain_unknown_on_reopen() -> io::Result<()> {
+    let mut log = Transcript::new(None);
+    log.admit(r#""run""#, None)?;
+    log.push_retry_usage("p", "m", Some(r#"{"total_tokens":0}"#))?;
+    let path = Path::new("fixture.jsonl");
+    for (value, unknown) in [("0", 0), ("null", 1), ("-1", 1), ("1.5", 1), ("false", 1)] {
+        let rows = log.lines.replace("\"totalTokens\":0", &format!("\"totalTokens\":{value}"));
+        let replay = rows::history(path, 0, rows.as_bytes());
+        assert_eq!(replay.stats.unknown, unknown, "{value}");
+        assert_eq!((replay.stats.retry_attempts, replay.stats.total_tokens), (1, 0));
+        assert_eq!(replay.retry_waiting, log.memory.parent);
+        assert_eq!(replay.context, log.context());
+    }
+    let rows = log.lines.replace("\"usageKnown\":true", "\"usageKnown\":false");
+    assert_eq!(rows::history(path, 0, rows.as_bytes()).stats.unknown, 1);
+    Ok(())
+}
+
+#[test]
+fn explicit_totals_win_and_sums_never_wrap() {
+    let counts = |raw: &str| token_counts(codedive_json::Document::parse(raw).unwrap().root());
+    assert_eq!(counts(r#"{"total_tokens":0,"prompt_tokens":13,"completion_tokens":1}"#), (Some(13), Some(1), Some(0)));
+    assert_eq!(counts(r#"{"prompt_tokens":12,"completion_tokens":2}"#), (Some(12), Some(2), Some(14)));
+    assert_eq!(counts(r#"{"total_tokens":14}"#), (None, None, Some(14)));
+    assert_eq!(counts(r#"{"prompt_tokens":14}"#), (Some(14), None, None));
+    assert_eq!(counts(r#"{"prompt_tokens":18446744073709551615,"completion_tokens":1}"#).2, None);
+    assert_eq!(counts(r#"{"total_tokens":11,"total\u005ftokens":1}"#).2, None);
+}

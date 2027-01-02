@@ -1,0 +1,1021 @@
+//! Required, nullable and defaulted fields of the pinned tagged unions.
+//! Prime's flattened extensions and opaque Value fields stay in the document.
+use super::{Document, Event, Kind, PROTOCOL, Reason, VERSION, Value, text};
+
+enum Field {
+    Text,
+    Flag,
+    Uint,
+    Signed,
+    Any,
+    Strings,
+    Messages,
+    Environment,
+    Choice(&'static [&'static str]),
+    Page,
+    Resume,
+    Cursor,
+    Meta,
+    Protocol,
+    ReplayInfo,
+    Saved,
+    Runtime,
+    Update,
+    Outcome,
+    Snapshot,
+    Usage,
+    ErrorInfo,
+}
+
+use Field::*;
+
+fn has(v: Value<'_>, key: &str, field: Field) -> bool {
+    v.get(key).is_some_and(|x| check(x, field))
+}
+
+fn opt(v: Value<'_>, key: &str, field: Field) -> bool {
+    match v.get(key) {
+        Some(x) if x.kind() != Kind::Null => check(x, field),
+        _ => true,
+    }
+}
+
+fn defaulted(v: Value<'_>, key: &str, field: Field) -> bool {
+    match v.get(key) {
+        Some(x) => check(x, field),
+        None => true,
+    }
+}
+
+#[total]
+fn optional_field(field: Option<bool>) -> bool
+    ensures nullable { result ≡ specs.optional field }
+{
+    match field {
+        Some(typed) => typed,
+        None => true,
+    }
+}
+
+// Required fields record a type match. Nullable fields distinguish a
+// missing or null value from a present value of the wrong type.
+#[total]
+fn assistant_block(
+    tag: &str,
+    text: bool, text_signature: Option<bool>,
+    thinking: bool, thinking_signature: Option<bool>, redacted: Option<bool>,
+    id: bool, name: bool, arguments: bool, thought_signature: Option<bool>,
+) -> bool
+    ensures shape { result ≡ specs.assistant tag.now text text_signature thinking thinking_signature redacted id name arguments thought_signature }
+{
+    if tag.cmp("text").is_eq() {
+        text & optional_field(text_signature)
+    } else if tag.cmp("thinking").is_eq() {
+        thinking & optional_field(thinking_signature) & optional_field(redacted)
+    } else if tag.cmp("toolCall").is_eq() {
+        id & name & arguments & optional_field(thought_signature)
+    } else {
+        false
+    }
+}
+
+fn read_assistant_block(v: Value<'_>) -> bool {
+    let nullable = |key: &str, kind: Kind| v.get(key)
+        .filter(|x| x.kind() != Kind::Null)
+        .map(|x| x.kind() == kind);
+    assistant_block(
+        text(v, "type").as_deref().unwrap_or(""),
+        has(v, "text", Text),
+        nullable("textSignature", Kind::String),
+        has(v, "thinking", Text),
+        nullable("thinkingSignature", Kind::String),
+        nullable("redacted", Kind::Bool),
+        has(v, "id", Text),
+        has(v, "name", Text),
+        v.get("arguments").is_some_and(|args| args.kind() == Kind::Object),
+        nullable("thoughtSignature", Kind::String),
+    )
+}
+
+fn message(v: Value<'_>) -> bool {
+    let role = text(v, "role");
+    if role.as_deref() != Some("custom") && !has(v, "timestamp", Uint) {
+        return false;
+    }
+    let content = v.get("content").map(Value::kind);
+    match role.as_deref() {
+        Some("user" | "custom") => {
+            matches!(content, Some(Kind::String | Kind::Array))
+                && (role.as_deref() == Some("user")
+                    || (has(v, "customType", Text)
+                        && has(v, "display", Flag)
+                        && defaulted(v, "timestamp", Uint)))
+        }
+        Some("assistant") => {
+            v.get("content").is_some_and(|blocks| blocks.kind() == Kind::Array && blocks.items().all(read_assistant_block))
+                && has(v, "api", Text)
+                && has(v, "provider", Text)
+                && has(v, "model", Text)
+                && has(v, "usage", Usage)
+                && has(
+                    v,
+                    "stopReason",
+                    Choice(&["stop", "length", "toolUse", "tool_calls", "error", "aborted"]),
+                )
+        }
+        Some("toolResult") => {
+            content == Some(Kind::Array)
+                && has(v, "toolCallId", Text)
+                && defaulted(v, "toolName", Text)
+                && has(v, "isError", Flag)
+        }
+        Some("bashExecution") => {
+            has(v, "command", Text)
+                && has(v, "output", Text)
+                && has(v, "cancelled", Flag)
+                && has(v, "truncated", Flag)
+                && opt(v, "exitCode", Signed)
+        }
+        Some("branchSummary") => has(v, "summary", Text) && has(v, "fromId", Text),
+        Some("compactionSummary") => has(v, "summary", Text) && has(v, "tokensBefore", Uint),
+        _ => false,
+    }
+}
+
+fn check(v: Value<'_>, field: Field) -> bool {
+    match field {
+        Any => true,
+        Text => v.kind() == Kind::String,
+        Flag => v.kind() == Kind::Bool,
+        Uint => v.unsigned().is_some(),
+        Signed => v.kind() == Kind::Number && v.raw().parse::<i64>().is_ok(),
+        Strings => v.kind() == Kind::Array && v.items().all(|s| s.kind() == Kind::String),
+        Messages => v.kind() == Kind::Array && v.items().all(message),
+        Environment => v.kind() == Kind::Object && v.members().all(|(_, x)| x.kind() == Kind::String),
+        Choice(set) => v.text().is_some_and(|s| set.contains(&s.as_str())),
+        Page => {
+            has(v, "limit", Uint)
+                && match text(v, "from").as_deref() {
+                    Some("end") => opt(v, "before", Text),
+                    Some("start") => opt(v, "after", Text) && opt(v, "until", Text),
+                    _ => false,
+                }
+        }
+        Resume => {
+            v.kind() == Kind::Object
+                && opt(v, "activeSessionId", Text)
+                && opt(v, "generation", Text)
+                && opt(v, "sequence", Uint)
+                && opt(v, "eventSequence", Uint)
+        }
+        Cursor => has(v, "generation", Text) && has(v, "sequence", Uint),
+        Protocol => {
+            text(v, "name").as_deref() == Some(PROTOCOL)
+                && v.get("version").and_then(Value::unsigned) == Some(VERSION)
+        }
+        Meta => {
+            has(v, "id", Text)
+                && has(v, "protocol", Protocol)
+                && has(v, "emittedAt", Text)
+                && opt(v, "activeSessionId", Text)
+                && opt(v, "sequence", Uint)
+                && opt(v, "cursor", Cursor)
+                && opt(v, "replayed", Flag)
+                && agrees(v, "sequence", "cursor")
+        }
+        ReplayInfo => {
+            has(v, "status", Choice(&["complete", "partial", "unavailable"]))
+                && has(v, "toSequence", Uint)
+                && opt(v, "fromSequence", Uint)
+                && opt(v, "reason", Text)
+                && opt(v, "fromCursor", Cursor)
+                && opt(v, "toCursor", Cursor)
+                && agrees(v, "fromSequence", "fromCursor")
+                && agrees(v, "toSequence", "toCursor")
+        }
+        Saved => {
+            has(v, "path", Text)
+                && has(v, "id", Text)
+                && has(v, "cwd", Text)
+                && has(v, "created", Text)
+                && has(v, "modified", Text)
+                && has(v, "messageCount", Uint)
+                && has(v, "firstMessage", Text)
+                && opt(v, "name", Text)
+                && opt(v, "rlmDepth", Uint)
+                && opt(v, "parentSessionPath", Text)
+        }
+        Runtime => {
+            has(v, "buildId", Text)
+                && has(v, "executablePath", Text)
+                && opt(v, "entrypointPath", Text)
+                && opt(v, "launcherPath", Text)
+        }
+        Update => opt(v, "updateId", Text) && has(v, "complete", Flag),
+        Outcome => has(v, "taskState", Text) && has(v, "repliedSinceTask", Flag),
+        Snapshot => {
+            has(v, "activeSessionId", Text)
+                && has(v, "summary", Any)
+                && has(v, "state", Any)
+                && has(v, "messages", Messages)
+                && has(v, "lastEventSequence", Uint)
+                && opt(v, "lastEventCursor", Cursor)
+                && agrees(v, "lastEventSequence", "lastEventCursor")
+        }
+        Usage => {
+            let Some(cost) = v.get("cost") else {
+                return false;
+            };
+            for key in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+                if !has(v, if key == "total" { "totalTokens" } else { key }, Uint)
+                    || cost.get(key).map(Value::kind) != Some(Kind::Number)
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        ErrorInfo => {
+            let Some(code) = text(v, "code") else {
+                return false;
+            };
+            let slot = super::lookup(&super::ERRORS, &code);
+            refusal(super::reason(slot), v)
+                && match v.get("retryable") {
+                    None => true,
+                    Some(flag) => flag.boolean() == Some(super::retryable(slot)),
+                }
+        }
+    }
+}
+
+pub(super) fn agrees(v: Value<'_>, key: &str, cursor: &str) -> bool {
+    match (v.get(key).and_then(Value::unsigned), v.get(cursor).and_then(|c| c.get("sequence"))) {
+        (Some(n), Some(s)) => s.unsigned() == Some(n),
+        _ => true,
+    }
+}
+
+
+fn optional<'a, T>(v: Value<'a>, key: &str, parse: impl FnOnce(Value<'a>) -> Option<T>) -> Option<Option<T>> {
+    match v.get(key) {
+        Some(x) if x.kind() != Kind::Null => Some(Some(parse(x)?)),
+        _ => Some(None),
+    }
+}
+
+fn default_text(v: Value<'_>, key: &str) -> Option<String> {
+    match v.get(key) {
+        Some(x) => x.text(),
+        None => Some(String::new()),
+    }
+}
+
+fn choice(v: Value<'_>, values: &[&str]) -> Option<String> {
+    let s = v.text()?;
+    if values.contains(&s.as_str()) { Some(s) } else { None }
+}
+
+fn strings(v: Value<'_>) -> Option<Vec<String>> {
+    if v.kind() != Kind::Array { return None; }
+    let mut strings = Vec::new();
+    for x in v.items() { strings.push(x.text()?); }
+    Some(strings)
+}
+
+fn signed(v: Value<'_>) -> Option<i64> {
+    if v.kind() == Kind::Number { v.raw().parse().ok() } else { None }
+}
+
+fn small(v: Value<'_>) -> Option<u32> {
+    u32::try_from(v.unsigned()?).ok()
+}
+
+fn object(v: Value<'_>, field: Field) -> Option<Document> {
+    if !check(v, field) { return None; }
+    Document::parse(v.raw()).ok()
+}
+
+// One declaration binds the spelling, discriminant and payload decoder.
+// Opaque subdocuments stay lossless. The full envelope also retains all
+// flattened extensions and distinguishes absent fields from explicit nulls.
+macro_rules! commands {
+    ($v:ident; $($kind:ident => $tag:literal { $($field:ident: $ty:ty = $value:expr),* },)+) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Command { $($kind,)+ }
+        pub const COMMANDS: [&str; 128] = [$($tag,)+];
+        pub(super) const ACTIONS: [Command; 128] = [$(Command::$kind,)+];
+
+        pub enum Arguments {
+            $($kind { $($field: $ty,)* },)+
+        }
+
+        pub(super) fn command(kind: Command, $v: Value<'_>) -> Option<Arguments> {
+            if !opt($v, "id", Text) { return None; }
+            match kind {
+                $(Command::$kind => Some(Arguments::$kind { $($field: $value,)* }),)+
+            }
+        }
+    };
+}
+
+// The first 78 tags are on the session plane. The last two typed control
+// commands are absent from the release's diagnostic name list.
+commands! { v;
+    AbortAndClearQueue => "abort_and_clear_queue" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    AbortAndSendQueued => "abort_and_send_queued" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    AbortSideQuestion => "abort_side_question" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        side_question_id: String = default_text(v, "sideQuestionId")?
+    },
+    AcquireSessionInputPause => "acquire_session_input_pause" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        lease_key: String = v.get("leaseKey")?.text()?
+    },
+    AppendCustomMessage => "append_custom_message" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        message: Document = object(v.get("message")?, Any)?
+    },
+    CancelPromptAdmission => "cancel_prompt_admission" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        admission_id: String = v.get("admissionId")?.text()?,
+        cancel_owned: Option<bool> = optional(v, "cancelOwned", |x| x.boolean())?
+    },
+    CancelRlmChild => "cancel_rlm_child" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        child_id: String = v.get("childId")?.text()?
+    },
+    ClearQueue => "clear_queue" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    Compact => "compact" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        custom_instructions: Option<String> = optional(v, "customInstructions", |x| x.text())?
+    },
+    CycleModel => "cycle_model" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        direction: Option<String> = optional(v, "direction", |x| choice(x, &["forward", "backward"]))?
+    },
+    CycleThinkingLevel => "cycle_thinking_level" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    DeleteRlmSubagent => "delete_rlm_subagent" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        child_id: String = v.get("childId")?.text()?
+    },
+    Detach => "detach" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?
+    },
+    ExecuteBash => "execute_bash" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        command: String = v.get("command")?.text()?,
+        exclude_from_context: Option<bool> = optional(v, "excludeFromContext", |x| x.boolean())?,
+        transient: Option<bool> = optional(v, "transient", |x| x.boolean())?,
+        run_id: Option<String> = optional(v, "runId", |x| x.text())?
+    },
+    ExecuteBashAndWait => "execute_bash_and_wait" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        command: String = v.get("command")?.text()?
+    },
+    ExportHtml => "export_html" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        output_path: Option<String> = optional(v, "outputPath", |x| x.text())?
+    },
+    ExportJsonl => "export_jsonl" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        output_path: Option<String> = optional(v, "outputPath", |x| x.text())?
+    },
+    FollowUp => "follow_up" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        message: String = v.get("message")?.text()?,
+        content: Option<Document> = optional(v, "content", |x| object(x, Any))?,
+        images: Option<Document> = optional(v, "images", |x| object(x, Any))?,
+        streaming_behavior: Option<String> = optional(v, "streamingBehavior", |x| choice(x, &["steer", "followUp"]))?,
+        queue_if_busy: Option<bool> = optional(v, "queueIfBusy", |x| x.boolean())?,
+        expand_prompt_templates: Option<bool> = optional(v, "expandPromptTemplates", |x| x.boolean())?,
+        source: Option<Document> = optional(v, "source", |x| object(x, Any))?,
+        agent_message_id: Option<String> = optional(v, "agentMessageId", |x| x.text())?,
+        custom_message: Option<Document> = optional(v, "customMessage", |x| object(x, Any))?,
+        queue_key: Option<String> = optional(v, "queueKey", |x| x.text())?,
+        prefix_messages: Option<Document> = optional(v, "prefixMessages", |x| object(x, Any))?,
+        admission_id: Option<String> = optional(v, "admissionId", |x| x.text())?,
+        rlm_notice_nonce: Option<String> = optional(v, "rlmNoticeNonce", |x| x.text())?
+    },
+    Fork => "fork" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        entry_id: String = v.get("entryId")?.text()?,
+        position: Option<String> = optional(v, "position", |x| choice(x, &["before", "at"]))?
+    },
+    ImportJsonl => "import_jsonl" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        input_path: String = v.get("inputPath")?.text()?,
+        cwd_override: Option<String> = optional(v, "cwdOverride", |x| x.text())?
+    },
+    MutateQueuedMessage => "mutate_queued_message" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        lane: Document = object(v.get("lane")?, Any)?,
+        index: u64 = v.get("index")?.unsigned()?,
+        expected_text: String = v.get("expectedText")?.text()?,
+        mutation: Document = object(v.get("mutation")?, Any)?
+    },
+    NavigateTree => "navigate_tree" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        target_id: String = v.get("targetId")?.text()?,
+        summarize: Option<bool> = optional(v, "summarize", |x| x.boolean())?,
+        custom_instructions: Option<String> = optional(v, "customInstructions", |x| x.text())?,
+        replace_instructions: Option<bool> = optional(v, "replaceInstructions", |x| x.boolean())?,
+        label: Option<String> = optional(v, "label", |x| x.text())?
+    },
+    NewSession => "new_session" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        parent_session: Option<String> = optional(v, "parentSession", |x| x.text())?
+    },
+    Prompt => "prompt" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        message: String = v.get("message")?.text()?,
+        content: Option<Document> = optional(v, "content", |x| object(x, Any))?,
+        images: Option<Document> = optional(v, "images", |x| object(x, Any))?,
+        streaming_behavior: Option<String> = optional(v, "streamingBehavior", |x| choice(x, &["steer", "followUp"]))?,
+        queue_if_busy: Option<bool> = optional(v, "queueIfBusy", |x| x.boolean())?,
+        expand_prompt_templates: Option<bool> = optional(v, "expandPromptTemplates", |x| x.boolean())?,
+        source: Option<Document> = optional(v, "source", |x| object(x, Any))?,
+        agent_message_id: Option<String> = optional(v, "agentMessageId", |x| x.text())?,
+        custom_message: Option<Document> = optional(v, "customMessage", |x| object(x, Any))?,
+        queue_key: Option<String> = optional(v, "queueKey", |x| x.text())?,
+        prefix_messages: Option<Document> = optional(v, "prefixMessages", |x| object(x, Any))?,
+        admission_id: Option<String> = optional(v, "admissionId", |x| x.text())?,
+        rlm_notice_nonce: Option<String> = optional(v, "rlmNoticeNonce", |x| x.text())?
+    },
+    PromptAndWait => "prompt_and_wait" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        message: String = v.get("message")?.text()?,
+        content: Option<Document> = optional(v, "content", |x| object(x, Any))?,
+        images: Option<Document> = optional(v, "images", |x| object(x, Any))?,
+        streaming_behavior: Option<String> = optional(v, "streamingBehavior", |x| choice(x, &["steer", "followUp"]))?,
+        queue_if_busy: Option<bool> = optional(v, "queueIfBusy", |x| x.boolean())?,
+        expand_prompt_templates: Option<bool> = optional(v, "expandPromptTemplates", |x| x.boolean())?,
+        source: Option<Document> = optional(v, "source", |x| object(x, Any))?,
+        agent_message_id: Option<String> = optional(v, "agentMessageId", |x| x.text())?,
+        custom_message: Option<Document> = optional(v, "customMessage", |x| object(x, Any))?,
+        queue_key: Option<String> = optional(v, "queueKey", |x| x.text())?,
+        prefix_messages: Option<Document> = optional(v, "prefixMessages", |x| object(x, Any))?,
+        admission_id: Option<String> = optional(v, "admissionId", |x| x.text())?,
+        rlm_notice_nonce: Option<String> = optional(v, "rlmNoticeNonce", |x| x.text())?
+    },
+    Refine => "refine" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        instructions: Option<String> = optional(v, "instructions", |x| x.text())?,
+        rollback_id: Option<String> = optional(v, "rollbackId", |x| x.text())?,
+        global: Option<bool> = optional(v, "global", |x| x.boolean())?
+    },
+    ReleaseSessionInputPause => "release_session_input_pause" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        pause_id: String = v.get("pauseId")?.text()?
+    },
+    Reload => "reload" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    ReplaceAcpMcpServers => "replace_acp_mcp_servers" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        owner_id: String = v.get("ownerId")?.text()?,
+        servers: Document = object(v.get("servers")?, Any)?
+    },
+    RestoreActions => "restore_actions" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        snapshot: Document = object(v.get("snapshot")?, Any)?
+    },
+    RestoreNextTurn => "restore_next_turn" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        messages: Document = object(v.get("messages")?, Messages)?
+    },
+    ResumeQueue => "resume_queue" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    RetireContinuations => "retire_continuations" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    SetAutoCompaction => "set_auto_compaction" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        enabled: bool = v.get("enabled")?.boolean()?
+    },
+    SetAutoRetry => "set_auto_retry" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        enabled: bool = v.get("enabled")?.boolean()?
+    },
+    SetFollowUpMode => "set_follow_up_mode" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        mode: Document = object(v.get("mode")?, Any)?
+    },
+    SetModel => "set_model" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        provider: String = v.get("provider")?.text()?,
+        model_id: String = v.get("modelId")?.text()?
+    },
+    SetRlmMaxDepth => "set_rlm_max_depth" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        max_depth: u64 = v.get("maxDepth")?.unsigned()?,
+        global: Option<bool> = optional(v, "global", |x| x.boolean())?
+    },
+    SetServiceTier => "set_service_tier" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        service_tier: Option<String> = optional(v, "serviceTier", |x| choice(x, &["auto", "default", "flex", "scale", "priority"]))?
+    },
+    SetSessionEntryLabel => "set_session_entry_label" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        entry_id: String = v.get("entryId")?.text()?,
+        label: Option<String> = optional(v, "label", |x| x.text())?
+    },
+    SetSteeringMode => "set_steering_mode" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        mode: Document = object(v.get("mode")?, Any)?
+    },
+    SetThinkingLevel => "set_thinking_level" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        level: String = default_text(v, "level")?
+    },
+    SetTransport => "set_transport" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        transport: String = choice(v.get("transport")?, &["sse", "websocket", "websocket-cached", "auto"])?
+    },
+    StartSideQuestion => "start_side_question" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        side_question_id: String = default_text(v, "sideQuestionId")?,
+        question: String = default_text(v, "question")?,
+        previous_turns: Option<Document> = optional(v, "previousTurns", |x| object(x, Any))?
+    },
+    Steer => "steer" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        message: String = v.get("message")?.text()?,
+        require_busy: Option<bool> = optional(v, "requireBusy", |x| x.boolean())?,
+        content: Option<Document> = optional(v, "content", |x| object(x, Any))?,
+        images: Option<Document> = optional(v, "images", |x| object(x, Any))?,
+        streaming_behavior: Option<String> = optional(v, "streamingBehavior", |x| choice(x, &["steer", "followUp"]))?,
+        queue_if_busy: Option<bool> = optional(v, "queueIfBusy", |x| x.boolean())?,
+        expand_prompt_templates: Option<bool> = optional(v, "expandPromptTemplates", |x| x.boolean())?,
+        source: Option<Document> = optional(v, "source", |x| object(x, Any))?,
+        agent_message_id: Option<String> = optional(v, "agentMessageId", |x| x.text())?,
+        custom_message: Option<Document> = optional(v, "customMessage", |x| object(x, Any))?,
+        queue_key: Option<String> = optional(v, "queueKey", |x| x.text())?,
+        prefix_messages: Option<Document> = optional(v, "prefixMessages", |x| object(x, Any))?,
+        admission_id: Option<String> = optional(v, "admissionId", |x| x.text())?,
+        rlm_notice_nonce: Option<String> = optional(v, "rlmNoticeNonce", |x| x.text())?
+    },
+    SwitchSession => "switch_session" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        session_path: String = v.get("sessionPath")?.text()?,
+        cwd_override: Option<String> = optional(v, "cwdOverride", |x| x.text())?
+    },
+    WaitForHeadlessCompletion => "wait_for_headless_completion" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        wait_for_rlm_quiescence: Option<bool> = optional(v, "waitForRlmQuiescence", |x| x.boolean())?
+    },
+    Abort => "abort" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        scope: Option<String> = optional(v, "scope", |x| x.text())?
+    },
+    AbortBash => "abort_bash" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    AbortBranchSummary => "abort_branch_summary" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    AbortCompaction => "abort_compaction" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    AbortRetry => "abort_retry" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    KillKernelBash => "kill_kernel_bash" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        activity_id: String = v.get("activityId")?.text()?
+    },
+    GetAvailableModels => "get_available_models" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetCommands => "get_commands" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetConnectionState => "get_connection_state" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetContextTree => "get_context_tree" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetLastAssistantText => "get_last_assistant_text" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetMcpConnections => "get_mcp_connections" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetMessages => "get_messages" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        page: Option<Document> = optional(v, "page", |x| object(x, Page))?,
+        capabilities: Option<Vec<String>> = optional(v, "capabilities", |x| strings(x))?
+    },
+    GetModelCatalog => "get_model_catalog" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetQueue => "get_queue" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetResourceSnapshot => "get_resource_snapshot" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetRlmChildren => "get_rlm_children" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetRlmMaxDepthStatus => "get_rlm_max_depth_status" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetSemanticEdges => "get_semantic_edges" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetSessionContext => "get_session_context" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetSessionHeader => "get_session_header" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetSessionStats => "get_session_stats" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetSessionTree => "get_session_tree" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetState => "get_state" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetSystemPrompt => "get_system_prompt" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    GetToolDefinition => "get_tool_definition" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        name: String = v.get("name")?.text()?
+    },
+    GetUserMessagesForForking => "get_user_messages_for_forking" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    ListKernelBash => "list_kernel_bash" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    TailKernelBash => "tail_kernel_bash" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        activity_id: String = v.get("activityId")?.text()?,
+        lines: Option<u32> = optional(v, "lines", |x| small(x))?
+    },
+    WaitForIdle => "wait_for_idle" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        wait_for_rlm_quiescence: Option<bool> = optional(v, "waitForRlmQuiescence", |x| x.boolean())?,
+        timeout_ms: Option<u64> = optional(v, "timeoutMs", |x| x.unsigned())?
+    },
+    Attach => "attach" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        client_id: Option<String> = optional(v, "clientId", |x| x.text())?,
+        capabilities: Option<Vec<String>> = optional(v, "capabilities", |x| strings(x))?,
+        resume_cursor: Option<Document> = optional(v, "resumeCursor", |x| object(x, Resume))?,
+        telemetry_disabled: Option<bool> = optional(v, "telemetryDisabled", |x| x.boolean())?,
+        recovery_config: Option<Document> = optional(v, "recoveryConfig", |x| object(x, Any))?,
+        env: Option<Document> = optional(v, "env", |x| object(x, Environment))?,
+        launch_env: Option<Document> = optional(v, "launchEnv", |x| object(x, Environment))?
+    },
+    GetDirectWorkerTransport => "get_direct_worker_transport" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    Reattach => "reattach" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        target_active_session_id: String = v.get("targetActiveSessionId")?.text()?,
+        client_id: Option<String> = optional(v, "clientId", |x| x.text())?,
+        capabilities: Option<Vec<String>> = optional(v, "capabilities", |x| strings(x))?,
+        resume_cursor: Option<Document> = optional(v, "resumeCursor", |x| object(x, Resume))?,
+        telemetry_disabled: Option<bool> = optional(v, "telemetryDisabled", |x| x.boolean())?,
+        recovery_config: Option<Document> = optional(v, "recoveryConfig", |x| object(x, Any))?,
+        env: Option<Document> = optional(v, "env", |x| object(x, Environment))?,
+        launch_env: Option<Document> = optional(v, "launchEnv", |x| object(x, Environment))?
+    },
+    AckResult => "ack_result" {
+        command_id: String = v.get("commandId")?.text()?
+    },
+    AgentMessagesStatus => "agent_messages_status" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?
+    },
+    CronList => "cron_list" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?,
+        include_inactive: Option<bool> = optional(v, "includeInactive", |x| x.boolean())?
+    },
+    GetSessionMessages => "get_session_messages" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        start: i64 = signed(v.get("start")?)?,
+        limit: u64 = v.get("limit")?.unsigned()?,
+        roles: Vec<String> = strings(v.get("roles")?)?,
+        session_file: Option<String> = optional(v, "sessionFile", |x| x.text())?
+    },
+    HeartbeatGet => "heartbeat_get" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    HeartbeatsList => "heartbeats_list" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?
+    },
+    List => "list" {
+        all: Option<bool> = optional(v, "all", |x| x.boolean())?,
+        cwd: Option<String> = optional(v, "cwd", |x| x.text())?,
+        session_dir: Option<String> = optional(v, "sessionDir", |x| x.text())?,
+        include_client_owned: Option<bool> = optional(v, "includeClientOwned", |x| x.boolean())?
+    },
+    ListAgentPeers => "list_agent_peers" {
+        worker_token: String = default_text(v, "workerToken")?
+    },
+    ListPersistentShells => "list_persistent_shells" {},
+    ListSavedSessions => "list_saved_sessions" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?,
+        cwd: Option<String> = optional(v, "cwd", |x| x.text())?,
+        session_dir: Option<String> = optional(v, "sessionDir", |x| x.text())?,
+        scope: Option<Document> = optional(v, "scope", |x| object(x, Any))?,
+        limit: Option<u64> = optional(v, "limit", |x| x.unsigned())?,
+        cursor: Option<String> = optional(v, "cursor", |x| x.text())?
+    },
+    RosterSubscribe => "roster_subscribe" {},
+    RosterUnsubscribe => "roster_unsubscribe" {},
+    SearchSessionContent => "search_session_content" {
+        session_dir: Option<String> = optional(v, "sessionDir", |x| x.text())?,
+        query: String = v.get("query")?.text()?
+    },
+    TailPersistentShell => "tail_persistent_shell" {
+        shell_id: String = v.get("shellId")?.text()?,
+        lines: u32 = small(v.get("lines")?)?
+    },
+    UpdateRestoreStatus => "update_restore_status" {
+        update_id: Option<String> = optional(v, "updateId", |x| x.text())?
+    },
+    AgentMessagesClear => "agent_messages_clear" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    AgentMessagesPause => "agent_messages_pause" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?
+    },
+    AgentMessagesResume => "agent_messages_resume" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?
+    },
+    CommitUpdateRestart => "commit_update_restart" {
+        update_id: Option<String> = optional(v, "updateId", |x| x.text())?
+    },
+    CompleteOwnedSession => "complete_owned_session" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    Create => "create" {
+        session_path: Option<String> = optional(v, "sessionPath", |x| x.text())?,
+        continue_recent: Option<bool> = optional(v, "continueRecent", |x| x.boolean())?,
+        no_session: Option<bool> = optional(v, "noSession", |x| x.boolean())?,
+        name: Option<String> = optional(v, "name", |x| x.text())?,
+        config: Option<Document> = optional(v, "config", |x| object(x, Any))?,
+        telemetry_disabled: Option<bool> = optional(v, "telemetryDisabled", |x| x.boolean())?,
+        runtime_metadata: Option<Document> = optional(v, "runtimeMetadata", |x| object(x, Any))?,
+        lifecycle: Option<String> = optional(v, "lifecycle", |x| choice(x, &["resident", "client_owned"]))?,
+        env: Option<Document> = optional(v, "env", |x| object(x, Environment))?,
+        launch_env: Option<Document> = optional(v, "launchEnv", |x| object(x, Environment))?
+    },
+    CronAdd => "cron_add" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        schedule: String = v.get("schedule")?.text()?,
+        prompt: String = v.get("prompt")?.text()?,
+        promote_owned_session: Option<bool> = optional(v, "promoteOwnedSession", |x| x.boolean())?
+    },
+    CronCancel => "cron_cancel" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?,
+        job_id: String = v.get("jobId")?.text()?
+    },
+    DeleteSavedSession => "delete_saved_session" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?,
+        session_path: String = v.get("sessionPath")?.text()?
+    },
+    GetWorkerPeerTransport => "get_worker_peer_transport" {
+        worker_token: String = v.get("workerToken")?.text()?,
+        target_active_session_id: String = v.get("targetActiveSessionId")?.text()?
+    },
+    HeartbeatManage => "heartbeat_manage" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        job_id: String = v.get("jobId")?.text()?,
+        action: Document = object(v.get("action")?, Any)?
+    },
+    HeartbeatSet => "heartbeat_set" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        schedule: String = v.get("schedule")?.text()?,
+        prompt: String = v.get("prompt")?.text()?,
+        delivery_mode: Option<Document> = optional(v, "deliveryMode", |x| object(x, Any))?,
+        promote_owned_session: Option<bool> = optional(v, "promoteOwnedSession", |x| x.boolean())?
+    },
+    HeartbeatUpdate => "heartbeat_update" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        action: Document = object(v.get("action")?, Any)?
+    },
+    Kill => "kill" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    KillPersistentShell => "kill_persistent_shell" {
+        shell_id: String = v.get("shellId")?.text()?
+    },
+    MarkAnthropicWarningShown => "mark_anthropic_warning_shown" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    PrepareUpdateRestart => "prepare_update_restart" {
+        update_id: Option<String> = optional(v, "updateId", |x| x.text())?
+    },
+    PromoteOwnedSession => "promote_owned_session" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    RemoveMcpConnection => "remove_mcp_connection" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        server: String = v.get("server")?.text()?
+    },
+    Rename => "rename" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        name: String = v.get("name")?.text()?,
+        renamed_by: Option<String> = optional(v, "renamedBy", |x| x.text())?
+    },
+    RenameSavedSession => "rename_saved_session" {
+        active_session_id: Option<String> = optional(v, "activeSessionId", |x| x.text())?,
+        session_path: String = v.get("sessionPath")?.text()?,
+        name: String = v.get("name")?.text()?
+    },
+    Restart => "restart" {},
+    RetryWorker => "retry_worker" {
+        active_session_id: String = v.get("activeSessionId")?.text()?
+    },
+    SendMessage => "send_message" {
+        target_active_session_id: String = v.get("targetActiveSessionId")?.text()?,
+        message: String = v.get("message")?.text()?,
+        from_active_session_id: Option<String> = optional(v, "fromActiveSessionId", |x| x.text())?,
+        agent_origin: Option<bool> = optional(v, "agentOrigin", |x| x.boolean())?,
+        delivery_mode: Option<Document> = optional(v, "deliveryMode", |x| object(x, Any))?
+    },
+    SetMcpStaticToken => "set_mcp_static_token" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        server: String = v.get("server")?.text()?,
+        token: String = v.get("token")?.text()?
+    },
+    SetSessionName => "set_session_name" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        name: String = v.get("name")?.text()?,
+        worker_token: Option<String> = optional(v, "workerToken", |x| x.text())?
+    },
+    Shutdown => "shutdown" {
+        force: Option<bool> = optional(v, "force", |x| x.boolean())?
+    },
+    WorkerChildOutcome => "worker_child_outcome" {
+        worker_token: String = v.get("workerToken")?.text()?,
+        child_active_session_id: String = default_text(v, "childActiveSessionId")?,
+        child_session_file: Option<String> = optional(v, "childSessionFile", |x| x.text())?,
+        child_session_id: Option<String> = optional(v, "childSessionId", |x| x.text())?,
+        outcome: Document = object(v.get("outcome")?, Outcome)?
+    },
+    WorkerRegister => "worker_register" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        session_id: Option<String> = optional(v, "sessionId", |x| x.text())?,
+        socket_path: String = v.get("socketPath")?.text()?,
+        worker_instance_id: String = v.get("workerInstanceId")?.text()?,
+        token: String = v.get("token")?.text()?,
+        pid: u64 = v.get("pid")?.unsigned()?
+    },
+    WorkerRosterDelta => "worker_roster_delta" {
+        worker_token: String = v.get("workerToken")?.text()?,
+        summary: Document = object(v.get("summary")?, Any)?,
+        removed: Option<Vec<String>> = optional(v, "removed", |x| strings(x))?,
+        sequence: Option<u64> = optional(v, "sequence", |x| x.unsigned())?,
+        worker_instance_id: Option<String> = optional(v, "workerInstanceId", |x| x.text())?
+    },
+    WorkerUsage => "worker_usage" {
+        worker_token: String = v.get("workerToken")?.text()?,
+        session_id: String = v.get("sessionId")?.text()?,
+        entry_id: String = v.get("entryId")?.text()?,
+        usage: Document = object(v.get("usage")?, Usage)?
+    },
+    FactoryActivity => "factory_activity" {
+        active_session_id: String = v.get("activeSessionId")?.text()?,
+        action: String = v.get("action")?.text()?,
+        run_id: Option<String> = optional(v, "runId", |x| x.text())?,
+        spec_id: Option<String> = optional(v, "specId", |x| x.text())?,
+        timeout_ms: Option<u64> = optional(v, "timeoutMs", |x| x.unsigned())?
+    },
+    WorkerIdlePassivation => "worker_idle_passivation" {
+        worker_token: String = v.get("workerToken")?.text()?,
+        idle_minutes: Option<u64> = optional(v, "idleMinutes", |x| x.unsigned())?
+    },
+}
+
+pub(super) fn outbound(kind: Event, v: Value<'_>) -> bool {
+    use Event::*;
+    match kind {
+        Response => {
+            opt(v, "id", Text)
+                && has(v, "command", Text)
+                && has(v, "success", Flag)
+                && opt(v, "error", Text)
+                && opt(v, "errorInfo", ErrorInfo)
+        }
+        SessionListProgress => {
+            opt(v, "id", Text)
+                && has(v, "command", Text)
+                && opt(v, "activeSessionId", Text)
+                && has(v, "loaded", Uint)
+                && has(v, "total", Uint)
+        }
+        SessionListItem => {
+            opt(v, "id", Text)
+                && has(v, "command", Text)
+                && opt(v, "activeSessionId", Text)
+                && has(v, "session", Saved)
+        }
+        DaemonHello => {
+            has(v, "socketPath", Text)
+                && has(v, "protocol", Protocol)
+                && opt(v, "schemaId", Text)
+                && opt(v, "schemaRevision", Uint)
+                && opt(v, "appVersion", Text)
+                && opt(v, "runtime", Runtime)
+                && opt(v, "supervisorGeneration", Text)
+                && opt(v, "supervisorPid", Uint)
+                && opt(v, "supervisorOwnerToken", Text)
+                && opt(v, "supervisorProcessStartId", Text)
+                && opt(v, "supervisorSocketPath", Text)
+                && opt(v, "updateResume", Update)
+                && has(v, "clientId", Text)
+                && has(v, "serverCapabilities", Strings)
+        }
+        DaemonClosing => has(v, "reason", Choice(&["shutdown", "update"])),
+        HeartbeatsChanged | ModelCatalogChanged => true,
+        RosterUpdate => has(v, "changed", Any) && opt(v, "removed", Strings) && opt(v, "resync", Flag),
+        SessionEvent => has(v, "activeSessionId", Text) && has(v, "event", Any) && opt(v, "meta", Meta),
+        SideQuestionEvent => has(v, "activeSessionId", Text) && has(v, "event", Any),
+        SessionReplaced => {
+            has(v, "activeSessionId", Text)
+                && has(v, "state", Any)
+                && has(v, "messages", Messages)
+                && opt(v, "snapshotFollows", Flag)
+                && opt(v, "meta", Meta)
+        }
+        SessionResynced => {
+            has(v, "activeSessionId", Text) && has(v, "snapshot", Snapshot) && opt(v, "meta", Meta)
+        }
+        SessionAttached => {
+            has(v, "activeSessionId", Text)
+                && has(v, "state", Any)
+                && has(v, "messages", Messages)
+                && opt(v, "snapshot", Snapshot)
+                && opt(v, "replay", ReplayInfo)
+                && opt(v, "lastEventSequence", Uint)
+        }
+        SessionSnapshotBegin => {
+            has(v, "activeSessionId", Text)
+                && has(v, "snapshotId", Text)
+                && has(v, "snapshot", Any)
+                && has(v, "messageCount", Uint)
+                && has(v, "targetChunkBytes", Uint)
+                && opt(v, "purpose", Choice(&["attach", "replacement", "resync"]))
+        }
+        SessionSnapshotChunk => {
+            has(v, "activeSessionId", Text)
+                && has(v, "snapshotId", Text)
+                && has(v, "index", Uint)
+                && has(v, "messages", Messages)
+        }
+        SessionSnapshotEnd => {
+            has(v, "activeSessionId", Text)
+                && has(v, "snapshotId", Text)
+                && has(v, "chunkCount", Uint)
+                && has(v, "lastEventSequence", Uint)
+                && opt(v, "lastEventCursor", Cursor)
+        }
+        SessionSnapshotFailed => {
+            has(v, "activeSessionId", Text) && has(v, "snapshotId", Text) && has(v, "error", Text)
+        }
+        SessionDetached => has(v, "activeSessionId", Text),
+        SessionBinding => {
+            has(v, "previousActiveSessionId", Text)
+                && has(v, "activeSessionId", Text)
+                && opt(v, "sessionId", Text)
+                && opt(v, "sessionFile", Text)
+        }
+        SessionClosed => {
+            has(v, "activeSessionId", Text)
+                && has(v, "reason", Choice(&["killed", "shutdown", "completed", "replaced", "update"]))
+                && opt(v, "meta", Meta)
+        }
+    }
+}
+
+pub(super) fn refusal(kind: Reason, v: Value<'_>) -> bool {
+    use Reason::*;
+    match kind {
+        MissingSessionCwd => has(v, "issue", Any),
+        SessionImportFileNotFound => has(v, "filePath", Text),
+        SessionAlreadyActive => has(v, "sessionPath", Text) && opt(v, "activeSessionId", Text),
+        SessionRecovering => has(v, "activeSessionId", Text),
+        UpdateRestarting | SupervisorShuttingDown | WorkerOverloaded | Unknown => true,
+        CommandResultUncertain => has(v, "clientId", Text) && has(v, "commandId", Text),
+        UpdatePrepareRefused => has(v, "activeUpdateId", Text),
+        ModelProviderUnauthenticated => has(v, "provider", Text),
+    }
+}
