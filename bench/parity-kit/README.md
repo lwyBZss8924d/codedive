@@ -130,9 +130,9 @@ loopback and never forwards the connection. No live accounts, successful release
 
 ### Select Codedive capabilities
 
-The Codedive adapter creates a new private settings file for each trial. Without any `CODEDIVE_KIT_` variable it does what a user does. It starts the program once in an empty home, answers the first question with yes and uses the saved permissions for every trial. Prime Agent allows the same tools without a question, so both products run with what they offer by themselves. For Python, put the matching [native extension](../../docs/cells.md#use-stock-cpython-311) as `cells-311` next to the program and `python3.11` on your `PATH`.
+The Codedive adapter creates a new private settings file for each trial. Without any `CODEDIVE_KIT_` variable it does what a user does. It starts the program once in an empty home, answers the first question with yes and uses the saved permissions for every trial. If a step of this start fails or the saved permissions are incomplete, the run ends with status 2 and no verdict. Prime Agent allows the same tools without a question, so both products run with what they offer by themselves. For Python, put the matching [native extension](../../docs/cells.md#use-stock-cpython-311) as `cells-311` next to the program and `python3.11` on your `PATH`.
 
-Any of the variables below replaces this choice. In the disposable Linux guest, use absolute paths and only the permissions you intend to test.
+Any of the variables below replaces this choice. `CODEDIVE_KIT_SHELL=0` alone allows nothing. In the disposable Linux guest, use absolute paths and only the permissions you intend to test.
 
 ```sh
 export CODEDIVE_BIN=/opt/example/codedive

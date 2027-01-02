@@ -56,8 +56,8 @@ type Home = ReturnType<typeof home>;
 const variables = (at: Home, path = python) => ({ HOME: at.dir, TMPDIR: at.dir, PATH: path + ":/usr/bin:/bin", TERM: "xterm", PI_OFFLINE: "1" });
 const question = "Allow this? [y/N] ", ready = "ready>";
 
-// Type each answer after its question, then send one prompt and leave.
-async function start(program: string, at: Home, answers: string[], env = variables(at), cwd = at.project) {
+type Chat = { screen: () => string; exit: () => number | null; type: (keys: string) => void; wait: (label: string, done: () => boolean) => Promise<void> };
+async function terminal<T>(program: string, at: Home, env: Record<string, string>, cwd: string, use: (chat: Chat) => Promise<T>) {
   let screen = "";
   const decoder = new TextDecoder();
   const terminal = new Bun.Terminal({ cols: 100, rows: 30, data(_, bytes) { screen += decoder.decode(bytes, { stream: true }); } });
@@ -66,24 +66,42 @@ async function start(program: string, at: Home, answers: string[], env = variabl
     for (const end = performance.now() + 9000; !done(); await Bun.sleep(10)) assert(performance.now() < end, label + "\n" + screen);
   };
   try {
-    for (const [index, line] of answers.entries()) {
-      await wait("question " + index, () => screen.split(question).length === index + 2);
-      terminal.write(line);
-    }
-    if (answers.at(-1) === "\x04") { await wait("end without an answer", () => child.exitCode !== null); return { screen, exit: child.exitCode, tools: [] }; }
-    const before = posts.length;
-    await wait("chat", () => screen.includes(ready));
-    terminal.write("hello\r");
-    await wait("answer", () => /answer \d/.test(screen));
-    const result = code && posts.at(-1).messages.at(-1).content;
-    terminal.write("\x04");
-    await wait("end", () => child.exitCode !== null);
-    return { screen, exit: child.exitCode, result, tools: (posts[before].tools ?? []).map((tool: any) => tool.function.name) as string[] };
+    return await use({ screen: () => screen, exit: () => child.exitCode, type: keys => { terminal.write(keys); }, wait });
   } finally {
     if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; }
     terminal.close();
     Bun.spawnSync([program, "shutdown", "--force"], { cwd: at.project, env, timeout: 9000 });
   }
+}
+// Type each answer after its question, then send one prompt and leave.
+function start(program: string, at: Home, answers: string[], env = variables(at), cwd = at.project) {
+  return terminal(program, at, env, cwd, async ({ screen, exit, type, wait }) => {
+    for (const [index, line] of answers.entries()) {
+      await wait("question " + index, () => screen().split(question).length === index + 2);
+      type(line);
+    }
+    if (answers.at(-1) === "\x04") { await wait("end without an answer", () => exit() !== null); return { screen: screen(), exit: exit(), tools: [] }; }
+    const before = posts.length;
+    await wait("chat", () => screen().includes(ready));
+    type("hello\r");
+    await wait("answer", () => /answer \d/.test(screen()));
+    const result = code && posts.at(-1).messages.at(-1).content;
+    type("\x04");
+    await wait("end", () => exit() !== null);
+    return { screen: screen(), exit: exit(), result, tools: (posts[before].tools ?? []).map((tool: any) => tool.function.name) as string[] };
+  });
+}
+// Something else happens between the question and the answer. Returns whether this answer was saved.
+function late(at: Home, meanwhile: () => unknown, answer: string, path = python) {
+  return terminal(complete, at, variables(at, path), at.project, async ({ screen, exit, type, wait }) => {
+    await wait("question", () => screen().includes(question));
+    await meanwhile();
+    type(answer);
+    await wait("result", () => screen().includes("Saved in") || exit() !== null);
+    if (exit() === null) return true;
+    assert(exit() !== 0 && screen().includes("this answer was not saved") && !screen().includes("Saved in"), screen());
+    return false;
+  });
 }
 // A run that ends by itself, with a terminal for its messages.
 async function alone(at: Home, args: string[], text: RegExp) {
@@ -154,13 +172,35 @@ try {
   assert(run.screen.replace(/\s+/g, " ").includes("cells-311 cannot be used"), run.screen);
   assert.deepEqual(saved(unusable), { ...chosen, tools: partial });
 
-  // A project cannot bring the interpreter for all later sessions.
+  // A project cannot bring the interpreter for all later sessions, also not through a link that leads out again.
+  // Neither that nor something that cannot run hides the next one.
   const planted = home("planted", files);
-  const own = interpreterIn(join(planted.project, "bin")), link = join(planted.dir, "link");
-  symlinkSync(own, link);
-  run = await start(complete, planted, ["y\r"], variables(planted, link + ":" + own + ":bin:."));
+  const own = interpreterIn(join(planted.project, "bin")), other = interpreterIn(join(planted.dir, "other"));
+  symlinkSync(other, join(planted.project, "way"));
+  const wrong = [own, "bin", "."];
+  for (const [name, target] of [["folder", own], ["way", join(planted.project, "way")]] as const) {
+    symlinkSync(target, join(planted.dir, name));
+    wrong.push(join(planted.dir, name));
+  }
+  for (const [name, make] of Object.entries({
+    file: (path: string) => symlinkSync(join(own, "python3.11"), path),
+    through: (path: string) => symlinkSync("../project/way/python3.11", path),
+    text: (path: string) => writeFileSync(path, "no program"),
+    gone: (path: string) => symlinkSync("nowhere", path),
+    directory: (path: string) => mkdirSync(path),
+  })) {
+    mkdirSync(join(planted.dir, name));
+    make(join(planted.dir, name, "python3.11"));
+    wrong.push(join(planted.dir, name));
+  }
+  run = await start(complete, planted, ["y\r"], variables(planted, wrong.join(":")));
   assert(run.screen.includes("python3.11 is not on your PATH"), run.screen);
   assert.deepEqual(saved(planted), { ...chosen, tools: partial });
+  for (const path of wrong) {
+    writeFileSync(planted.settings, JSON.stringify(chosen));
+    assert(await late(planted, () => {}, "y\r", path + ":" + other));
+    assert.equal(saved(planted).cell.python, join(other, "python3.11"), path);
+  }
 
   // But a program in the home directory is fine when the chat starts there.
   const local = home("local", files);
@@ -180,6 +220,43 @@ try {
     assert(linked ? mode(target) === 0o644 && readFileSync(target, "utf8") === JSON.stringify(chosen) : !existsSync(target));
   }
 
+  // The first answer counts. A later one is not saved and its chat does not open.
+  const full = { allowShell: true, allowEdit: true, allowSubagents: true };
+  for (const [first, second] of [["y\r", "\r"], ["\r", "y\r"]] as const) {
+    const twice = home("twice" + first.length, files);
+    assert(!await late(twice, () => start(complete, twice, [first]), second));
+    run = await start(complete, twice, []);
+    assert(!run.screen.includes("[y/N]"));
+    for (const tool of ["bash", "python_repl"]) assert.equal(run.tools.includes(tool), first === "y\r", tool);
+  }
+  for (let round = 0; round < 5; round++) {
+    const both = home("both" + round, files);
+    let waiting = 0;
+    const meet = async () => { for (waiting++; waiting < 2;) await Bun.sleep(1); };
+    const [yes, no] = await Promise.all([late(both, meet, "y\r"), late(both, meet, "\r")]);
+    assert.notEqual(yes, no);
+    assert.deepEqual([saved(both).tools, "cell" in saved(both)], yes ? [full, true] : [refused, false]);
+  }
+
+  // Other changes that come before the answer stay. Permissions among them count as the answer.
+  const changed = home("changed", files), more = { ...chosen, defaultThinkingLevel: "low" };
+  assert(await late(changed, () => writeFileSync(changed.settings, JSON.stringify(more)), "y\r"));
+  const { cell, ...rest } = saved(changed);
+  assert.deepEqual([rest, mode(changed.settings)], [{ ...more, tools: full }, 0o600]);
+  assert.equal(cell.python, join(python, "python3.11"));
+  const edited = home("edited", files), byHand = { ...chosen, tools: { allowEdit: true } };
+  assert(!await late(edited, () => writeFileSync(edited.settings, JSON.stringify(byHand)), "y\r"));
+  assert.deepEqual(saved(edited), byHand);
+  const moved = home("moved", files), elsewhere = join(moved.dir, "elsewhere.json");
+  assert(!await late(moved, () => { renameSync(moved.settings, elsewhere); symlinkSync(elsewhere, moved.settings); }, "y\r"));
+  assert(mode(elsewhere) === 0o644 && readFileSync(elsewhere, "utf8") === JSON.stringify(chosen));
+
+  // An empty list of permissions is an answer too.
+  const nothing = home("nothing", { ...files, ".codedive/settings.json": JSON.stringify({ ...chosen, tools: {} }) });
+  run = await start(complete, nothing, []);
+  assert(!run.screen.includes("[y/N]"));
+  assert.deepEqual(run.tools.toSorted(), reading);
+
   // A folder that others can read cannot hold permissions. The error comes before the question.
   const shared = home("shared", files);
   rmSync(shared.settings);
@@ -198,7 +275,7 @@ try {
   assert((await printed(silent)).includes(hint));
   assert.deepEqual(saved(silent), chosen);
   assert(!existsSync(join(silent.project, "made.txt")));
-  console.log("PASS yes, no, without Python, planted interpreter, home directory, linked settings, shared folder, no answer and print mode" + (interpreter ? ", with a real cell" : ""));
+  console.log("PASS yes, no, without Python, planted interpreters, home directory, linked settings, two terminals, changed settings, shared folder, no answer and print mode" + (interpreter ? ", with a real cell" : ""));
 } finally {
   provider.stop(true);
   rmSync(root, { recursive: true, force: true });

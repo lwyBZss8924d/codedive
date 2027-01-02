@@ -18,7 +18,7 @@ while ! test -f "$d/continue"; do sleep 0.02; done
 "#).unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).unwrap();
     let kit = Command::new(env!("CARGO_BIN_EXE_parity-kit")).args(["check", "4"])
-        .envs([("CODEDIVE_BIN", &stub)]).stdout(Stdio::piped()).spawn().unwrap();
+        .env("CODEDIVE_BIN", &stub).env("CODEDIVE_KIT_SHELL", "0").stdout(Stdio::piped()).spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     let project = loop {
         if let Ok(path) = std::fs::read_to_string(dir.join("project")) {
@@ -44,6 +44,13 @@ while ! test -f "$d/continue"; do sleep 0.02; done
 }
 
 #[test]
+fn a_failed_first_start_gives_no_verdict() {
+    let output = Command::new(env!("CARGO_BIN_EXE_parity-kit")).args(["check", "57"]).env("CODEDIVE_BIN", "/bin/true").output().unwrap();
+    assert_eq!((output.status.code(), output.stdout.len()), (Some(2), 0));
+    assert!(String::from_utf8_lossy(&output.stderr).ends_with(": the first start did not ask\n"));
+}
+
+#[test]
 fn detached_writers_cannot_hold_print_or_shutdown_open() {
     let dir = nix::unistd::mkdtemp(&std::env::temp_dir().join("inherited-XXXXXX")).unwrap();
     let stub = dir.join("stub");
@@ -60,7 +67,7 @@ echo "$!" > "$(dirname "$0")/pid"
     for row in ["57", "4"] {
         let start = Instant::now();
         let out = Command::new("timeout").args(["-k", "1", "6", env!("CARGO_BIN_EXE_parity-kit"), "check", row])
-            .envs([("CODEDIVE_BIN", &stub)]).output().unwrap();
+            .env("CODEDIVE_BIN", &stub).env("CODEDIVE_KIT_SHELL", "0").output().unwrap();
         assert!(out.status.success() && start.elapsed() < Duration::from_secs(5));
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(json["verdict"], "DIFFERS");
