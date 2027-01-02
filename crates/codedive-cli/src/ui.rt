@@ -6,6 +6,7 @@ use codedive_cli_preferences::{self as prefs, Control, Effect};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_sys::{guard, terminal};
 use codedive_tui::{editor::Editor, keys::{Action, Decoder}, render::Renderer};
+use codedive_cli_ui_core::{argv, events::{self, Inbound, Receipt, Reply}, focus, layout};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -17,7 +18,6 @@ use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(16);
 const INPUT_ACK: Duration = Duration::from_secs(4);
-const MAX_EVENT: usize = 128 * 1024 * 1024;
 
 fn bad() -> io::Error { io::Error::other("invalid terminal session or options") }
 fn string(row: Value<'_>, field: &str) -> Option<String> { row.get(field)?.text() }
@@ -135,9 +135,11 @@ impl Target {
                 }
                 let event = match registry::next_record(&mut manager, 128 * 1024) {
                     Ok(event) => event,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => break,
-                    Err(e) => return Err(e),
+                    Err(e) => match events::manager_failure(e.kind()) {
+                        events::ManagerFailure::ReadAgain => continue,
+                        events::ManagerFailure::Rejoin => break,
+                        events::ManagerFailure::Propagate => return Err(e),
+                    },
                 };
                 let notice = Document::parse(&event).map_err(|_| bad())?;
                 let fields = notice.root();
@@ -150,10 +152,10 @@ impl Target {
                 }
                 writeln!(remote, "{}", event)?;
             }
-            if attached.elapsed() >= Duration::from_secs(30) { attempts = 0; }
+            attempts = events::retry_index(attempts, attached.elapsed().as_secs());
             loop {
-                if attempts == 5 { return Err(io::Error::other("manager restart limit reached")); }
-                std::thread::sleep(Duration::from_millis(75u64 << attempts));
+                let delay = events::rejoin_delay(attempts).ok_or_else(|| io::Error::other("manager restart limit reached"))?;
+                std::thread::sleep(Duration::from_millis(delay));
                 attempts += 1;
                 // Never use open/attach as a retry. Rejoin the exact live
                 // worker or leave a lost session for explicit recovery.
@@ -165,7 +167,7 @@ impl Target {
                         break;
                     }
                     Ok(_) => return Err(bad()),
-                    Err(e) if attempts == 5 => return Err(e),
+                    Err(e) if events::rejoin_delay(attempts).is_none() => return Err(e),
                     Err(_) => {}
                 }
             }
@@ -173,56 +175,41 @@ impl Target {
     }
 }
 
+fn attach_args(tail: &[String]) -> io::Result<(&String, &[String])> {
+    let usage = || io::Error::other("expected attach [--] ID [--sync] [--catalog]");
+    let index = argv::attach_id(tail).ok_or_else(usage)?;
+    let flags = &tail[index + 1..];
+    if !flags.iter().all(|s| argv::screen_flag(s)) { return Err(usage()); }
+    Ok((&tail[index], flags))
+}
+
 pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
-    let (socket, words) = match args {
-        [flag, path, tail @ ..] if matches!(flag.as_str(), "--socket" | "--daemon-socket") =>
-            (Some(PathBuf::from(path)), tail),
-        _ => (None, args),
-    };
+    use argv::OptionStep;
+    let (prefix, words) = args.split_at(argv::socket_prefix(args));
+    let socket = prefix.get(1).map(PathBuf::from);
     let explicit = words.first().is_some_and(|s| s == "ui");
     let interactive = terminal::is_terminal(0) && terminal::is_terminal(1);
-    if let [op, rest @ ..] = words {
-        if matches!(op.as_str(), "agents" | "sessions" | "list" | "--resume")
-            && (rest.is_empty() || matches!(rest, [arg] if arg == "--json"))
-            && (op != "list" || rest.is_empty())
-            && !(op == "--resume" && interactive && rest.is_empty()) {
-            crate::roster::print(&config::session_dir()?, !rest.is_empty())?;
-            return Ok(Some(0));
-        }
+    if let Some(json) = argv::roster(words, interactive) {
+        crate::roster::print(&config::session_dir()?, json)?;
+        return Ok(Some(0));
     }
-    if let [name, tail @ ..] = words {
-        if name == "attach" {
-            let usage = || io::Error::other("expected attach [--] ID [--sync] [--catalog]");
-            let (id, flags) = match tail {
-                [escape, id, flags @ ..] if escape == "--" => (id, flags),
-                [id, flags @ ..] if !id.starts_with("--") && id != "-h" => (id, flags),
-                _ => return Err(usage()),
-            };
-            if flags.iter().any(|s| !matches!(s.as_str(), "--sync" | "--catalog")) {
-                return Err(usage());
-            }
-            if !interactive { return Err(io::Error::other("attach requires a terminal for input and output")); }
-            let root = config::session_dir()?;
-            let socket = socket.unwrap_or_else(|| root.join("door.sock"));
-            if !socket.is_absolute() { return Err(bad()); }
-            let room = registry::live(&root, id)?;
-            let mut screen = vec![String::from("--linked"), id.clone(), room.channel()?.to_string()];
-            screen.extend_from_slice(flags);
-            let target = Target { root, socket, id: Some(id.clone()), defaults: Vec::new(), live: Some(room), browse: false };
-            return target.run(screen);
-        }
+    if words.first().is_some_and(|s| s == "attach") {
+        let (id, flags) = attach_args(&words[1..])?;
+        if !interactive { return Err(io::Error::other("attach requires a terminal for input and output")); }
+        let root = config::session_dir()?;
+        let socket = socket.unwrap_or_else(|| root.join("door.sock"));
+        if !socket.is_absolute() { return Err(bad()); }
+        let room = registry::live(&root, id)?;
+        let mut screen = vec![String::from("--linked"), id.clone(), room.channel()?.to_string()];
+        screen.extend_from_slice(flags);
+        let target = Target { root, socket, id: Some(id.clone()), defaults: Vec::new(), live: Some(room), browse: false };
+        return target.run(screen);
     }
     if !explicit {
-        if !interactive || words.iter().any(|s| matches!(s.as_str(), "--print" | "-p" | "--no-session")) {
-            return Ok(None);
-        }
-        if let Some(first) = words.first() {
-            if !matches!(first.as_str(), "--provider" | "--model" | "--resume" | "--continue" | "--base-url" | "--local" |
-                         "--sync" | "--catalog" | "--thinking" | "--offline" | "--system-prompt" | "--append-system-prompt" |
-                         "--no-context-files" | "-nc") {
-                return Ok(None);
-            }
-        }
+        let print = words.iter().any(|s| argv::print_only(s));
+        // These context options landed after the core's original option set.
+        let context = matches!(words.first().map(String::as_str), Some("--append-system-prompt" | "--no-context-files" | "-nc"));
+        if !argv::implicit(words, interactive, print) && !(context && interactive && !print) { return Ok(None); }
     }
     if !interactive { return Err(io::Error::other("ui requires a terminal for input and output")); }
     let mut tail = if explicit { &words[1..] } else { words };
@@ -238,24 +225,26 @@ pub fn launch(args: &[String]) -> io::Result<Option<i32>> {
     let mut continuing = false;
     let mut options = Vec::new();
     let mut browse = false;
-    let mut args = tail.iter().peekable();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--sync" | "--catalog" => screen.push(arg.clone()),
-            "--continue" if id.is_none() && !continuing && !browse => continuing = true,
-            "--resume" if id.is_none() && !continuing && !browse => {
-                if args.peek().is_none_or(|value| value.starts_with("--")) {
-                    browse = true;
-                    screen.push(String::from("--browse"));
-                } else { id = Some(args.next().filter(|s| !s.is_empty()).ok_or_else(bad)?.clone()); }
-            }
-            "--offline" | "--no-context-files" | "-nc" => options.push(arg.clone()),
-            "--local" | "--model" | "--provider" | "--base-url" | "--thinking" | "--system-prompt" | "--append-system-prompt" => {
+    while let Some((arg, rest)) = tail.split_first() {
+        let step = match arg.as_str() {
+            "--append-system-prompt" => OptionStep::Pair,
+            "--no-context-files" | "-nc" => OptionStep::Offline,
+            _ => argv::option(tail, continuing || id.is_some() || browse, explicit),
+        };
+        tail = rest;
+        match step {
+            OptionStep::ForwardScreen => screen.push(arg.clone()),
+            OptionStep::ContinueLast => continuing = true,
+            OptionStep::BrowseSaved => { browse = true; screen.push(String::from("--browse")); }
+            OptionStep::ResumeId => { id = Some(rest[0].clone()); tail = &rest[1..]; }
+            OptionStep::Offline => options.push(arg.clone()),
+            OptionStep::Pair => {
                 options.push(arg.clone());
-                options.push(args.next().ok_or_else(bad)?.clone());
+                options.push(rest.first().ok_or_else(bad)?.clone());
+                tail = &rest[1..];
             }
-            _ if !explicit => return Ok(None),
-            _ => return Err(bad()),
+            OptionStep::FallThrough => return Ok(None),
+            OptionStep::InvalidOption => return Err(bad()),
         }
     }
     // Select once so an intervening save in another chat cannot redirect
@@ -292,7 +281,7 @@ impl Link {
     }
 
     fn send(&mut self, message: &str) -> io::Result<()> {
-        if message.len() >= 128 * 1024 || self.outgoing.len() > 256 * 1024 {
+        if !events::sendable(message.len(), self.outgoing.len()) {
             return Err(io::Error::other("prompt too long or session busy"));
         }
         self.outgoing.extend_from_slice(message.as_bytes());
@@ -335,7 +324,7 @@ impl Link {
                 start = i + 1;
             }
             self.incoming.extend_from_slice(&bytes[start..n]);
-            if self.incoming.len() > MAX_EVENT { return Err(bad()); }
+            if !events::keep_partial(self.incoming.len()) { return Err(bad()); }
         }
         Ok(())
     }
@@ -372,9 +361,6 @@ impl QueueEdit {
                 self.turn, self.lane.name(), self.index, quote(&self.expected), change)
     }
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reply { Prompt, Retry, Shell, Mutation, Abort(u64), Info(&'static str), NewName }
 
 struct Pending { reply: Reply, body: String }
 
@@ -413,17 +399,17 @@ impl Opening {
     fn open(path: &Path) -> Option<(File, (u64, u64), u64)> {
         use std::os::unix::fs::MetadataExt;
         let info = std::fs::symlink_metadata(path).ok()?;
-        if !info.is_file() || info.nlink() != 1 { return None; }
+        if !layout::preview_candidate(info.is_file(), info.nlink()) { return None; }
         let file = OpenOptions::new().read(true).custom_flags(0o404000).open(path).ok()?;
         let observed = file.metadata().ok()?;
         let id = (observed.dev(), observed.ino());
-        if observed.nlink() != 1 || (info.dev(), info.ino()) != id { return None; }
+        if !layout::preview_identity((info.dev(), info.ino()), id, observed.nlink()) { return None; }
         Some((file, id, observed.len()))
     }
 
     fn capture(path: &Path) -> Option<Self> {
         let (mut input, file, len) = Self::open(path)?;
-        if !(1..=4 * 1024 * 1024).contains(&len) { return None; }
+        if !layout::capture_size(len) { return None; }
         let mut bytes = vec![0; len as usize];
         input.read_exact(&mut bytes).ok()?;
         if !bytes.ends_with(b"\n") { return None; }
@@ -433,7 +419,7 @@ impl Opening {
     fn matches(&self, path: &Path, end: u64) -> bool {
         if self.bytes.len() as u64 != end { return false; }
         let Some((mut input, file, len)) = Self::open(path) else { return false; };
-        if file != self.file || len != end { return false; }
+        if !layout::compare_preview(self.file, file, len, end) { return false; }
         let mut buf = [0; 16384];
         for part in self.bytes.chunks(buf.len()) {
             if input.read_exact(&mut buf[..part.len()]).is_err() || &buf[..part.len()] != part { return false; }
@@ -498,7 +484,7 @@ impl Ui {
         self.view.notice = format!("refused: {}", why);
         // Do not run any later line of an unmarked paste against a
         // rejected prompt. Keep the first draft available for editing.
-        if self.pending.as_ref().is_some_and(|pending| matches!(pending.reply, Reply::Prompt | Reply::Shell)) {
+        if events::clear_typeahead(self.pending.as_ref().map(|p| p.reply)) {
             self.keys.clear();
         }
         self.clear_pending();
@@ -554,9 +540,7 @@ impl Ui {
         self.abort_requested = None;
         // Keep typeahead editable. Never run a buffered submission after
         // losing the connection and its outstanding receipts.
-        self.keys.retain(|key| !matches!(key, Action::Enter | Action::FollowUp | Action::Retry |
-            Action::QueuePrev | Action::QueueNext | Action::QueueMove(_) |
-            Action::Stop | Action::Interrupt | Action::Quit));
+        self.keys.retain(focus::retain_key);
         self.dirty = true;
     }
 
@@ -567,7 +551,7 @@ impl Ui {
 
     fn history(&mut self, through: Option<u64>) -> io::Result<()> {
         let Some(saved) = &self.saved else { return Ok(()); };
-        if through.is_some() && through == self.through { return Ok(()); }
+        if layout::history_current(through, self.through) { return Ok(()); }
         if let (Some(end), Some(preview)) = (through, self.opening.take()) {
             if preview.matches(&saved.path, end) {
                 self.through = through;
@@ -592,12 +576,6 @@ impl Ui {
         Ok(())
     }
 
-    fn take_reply(&mut self, reply: Reply) -> bool {
-        if self.replies.front().copied() != Some(reply) { return false; }
-        self.replies.pop_front();
-        true
-    }
-
     fn show_retry(&mut self, value: Value<'_>) -> io::Result<()> {
         let attempt = value.get("attempt").and_then(Value::unsigned).filter(|n| *n != 0).ok_or_else(bad)?;
         let delay = value.get("delayMs").and_then(Value::unsigned).ok_or_else(bad)?;
@@ -615,22 +593,27 @@ impl Ui {
     }
 
     fn event(&mut self, event: Value<'_>) -> io::Result<()> {
-        let kind = string(event, "type");
-        let sequence = event.get("seq").and_then(Value::unsigned);
-        if event.get("seq").is_some() && sequence.is_none() { return Err(bad()); }
-        if kind.as_deref() == Some("queue_update") && (sequence.is_none() || event.get("queue").is_none()) {
-            return Err(bad());
-        }
-        if let Some(seq) = sequence {
-            if self.sequence.is_some_and(|last| seq < last || (seq == last && kind.as_deref() != Some("snapshot"))) {
-                return Ok(());
-            }
-            self.sequence = Some(seq);
+        let kind = string(event, "type").unwrap_or_default();
+        let raw = event.get("seq");
+        let sequence = raw.and_then(Value::unsigned);
+        let queue = kind == "queue_update" && event.get("queue").is_some();
+        match events::sequence(&kind, raw.is_some(), sequence, self.sequence, queue) {
+            Inbound::BadEvent => return Err(bad()),
+            Inbound::StaleEvent => return Ok(()),
+            Inbound::Direct => {}
+            Inbound::Broadcast => self.sequence = sequence,
         }
         let turn = event.get("turn").and_then(Value::unsigned).unwrap_or(0);
         self.dirty = true;
-        match kind.as_deref() {
-            Some("snapshot") => {
+        let front = self.replies.front().copied();
+        let side_error = if kind == "sideResult" && sequence.is_none() && self.side_active {
+            string(event, "error")
+        } else { None };
+        let receipt = events::receipt(&kind, sequence.is_some(), front, turn, self.side_active,
+                                      side_error.as_deref() == Some("cancelled"));
+        if receipt != Receipt::Unmatched { self.replies.pop_front(); }
+        match (kind.as_str(), receipt) {
+            ("snapshot", _) => {
                 self.clear_retry_notice();
                 self.preferences.check_snapshot(self.route.as_ref(), event)?;
                 self.view.preview.clear();
@@ -652,11 +635,9 @@ impl Ui {
                     self.view.notice = String::from("interrupted prompt available · Ctrl+R to send it again");
                 }
                 self.view.ready = true;
-                let state = string(event, "state");
-                self.view.running = state.as_deref() != Some("idle");
-                if state.as_deref() == Some("stopping") {
-                    self.view.notice = String::from("Stopping shell command");
-                }
+                let (running, stopping) = events::snapshot_state(&string(event, "state").unwrap_or_default());
+                self.view.running = running;
+                if stopping { self.view.notice = String::from("Stopping shell command"); }
                 self.turn = turn;
                 self.set_queue(event)?;
                 if let Some(saved) = &self.saved {
@@ -698,138 +679,107 @@ impl Ui {
                     }
                 }
             }
-            Some("compactStarted") if sequence.is_none() && self.take_reply(Reply::Info("compact")) => {
+            (_, Receipt::SentPrompt | Receipt::SentShell | Receipt::CompactAck) => {
                 self.clear_pending();
                 self.acknowledge_draft();
-                self.view.notice = String::from("summarizing older turns");
+                if receipt == Receipt::SentPrompt { self.view.menu.clear(); }
+                if receipt == Receipt::CompactAck { self.view.notice = String::from("summarizing older turns"); }
+                else { self.view.notice.clear(); }
             }
-            Some("compacting") if sequence.is_some() => {
-                if event.get("manual").and_then(Value::boolean) == Some(true) {
-                    self.turn = turn;
-                    self.abort_requested = None;
+            ("compacting" | "compacted" | "compactFailed", _) if sequence.is_some() => {
+                let start = kind == "compacting";
+                let manual = event.get("manual").and_then(Value::boolean) == Some(true);
+                (self.turn, self.view.running, self.abort_requested) =
+                    events::compacting(start, manual, turn, self.turn, self.view.running, self.abort_requested);
+                if start { self.view.notice = String::from("summarizing older turns"); }
+                else {
+                    self.view.notice = string(event, "message").unwrap_or_default();
+                    self.view.scroll.append("notice", &format!("{}\n", self.view.notice));
                 }
-                self.view.running = true;
-                self.view.notice = String::from("summarizing older turns");
             }
-            Some("compacted" | "compactFailed") if sequence.is_some() => {
-                if event.get("manual").and_then(Value::boolean) == Some(true) {
-                    self.view.running = false;
-                    self.abort_requested = None;
-                }
-                self.view.notice = string(event, "message").unwrap_or_default();
-                self.view.scroll.append("notice", &format!("{}\n", self.view.notice));
-            }
-            Some("sideStarted") if sequence.is_none() && self.take_reply(Reply::Info("btw")) => {
+            (_, Receipt::SideOpened | Receipt::SideClosed) => {
                 self.clear_pending();
                 self.side_sent();
-                self.side_active = true;
-                self.view.notice = String::from("side question running");
+                self.side_active = receipt == Receipt::SideOpened;
+                self.view.notice = String::from(if self.side_active { "side question running" } else { "side thread closed" });
             }
-            Some("sideClosed") if sequence.is_none() && self.take_reply(Reply::Info("btw_close")) => {
-                self.clear_pending();
-                self.side_sent();
+            ("sideResult", _) if sequence.is_none() && self.side_active => {
                 self.side_active = false;
-                self.view.notice = String::from("side thread closed");
-            }
-            Some("sideResult") if sequence.is_none() && self.side_active => {
-                self.side_active = false;
-                let error = string(event, "error");
-                if error.as_deref() == Some("cancelled") && self.take_reply(Reply::Info("btw_cancel")) {
-                    self.clear_pending();
-                    self.side_sent();
-                }
-                if let Some(reason) = error { self.view.notice = format!("side question: {}", reason); }
+                if receipt == Receipt::SideCancelled { self.clear_pending(); self.side_sent(); }
+                if let Some(reason) = side_error { self.view.notice = format!("side question: {}", reason); }
                 else { self.panel("Side answer", string(event, "text").ok_or_else(bad)?); }
             }
-            Some("preferences") if sequence.is_some() => {
+            ("preferences", _) if sequence.is_some() => {
                 self.view.model = string(event, "model").ok_or_else(bad)?;
                 self.view.window = event.get("window").and_then(Value::unsigned);
             }
-            Some("info") if sequence.is_none() => self.info(event)?,
-            Some("shell_started") if sequence.is_none() && self.take_reply(Reply::Shell) => {
-                self.clear_pending();
-                self.acknowledge_draft();
-                self.view.notice.clear();
-            }
-            Some("shell_stopping") if turn == self.turn => {
+            ("info", _) if sequence.is_none() => self.info(event)?,
+            ("shell_stopping", _) if turn == self.turn => {
                 self.view.notice = String::from("Stopping shell command");
             }
-            Some("shell_result") if turn == self.turn => {
+            ("shell_result", _) if turn == self.turn => {
                 if self.view.notice == "Stopping shell command" { self.view.notice.clear(); }
                 self.view.scroll.begin(&self.view.prompt, true);
                 self.view.scroll.append("result", &string(event, "text").ok_or_else(bad)?);
             }
-            Some("retried") => {
+            ("retried", _) => {
                 self.interrupted = None;
                 if self.view.notice.starts_with("interrupted prompt") { self.view.notice.clear(); }
             }
-            Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Retry) => {
+            (_, Receipt::SentRetry) => {
                 self.clear_pending();
                 self.interrupted = None;
                 self.view.notice.clear();
             }
-            Some("queue_update") => self.set_queue(event)?,
-            Some("accepted" | "queued") if sequence.is_none() && self.take_reply(Reply::Prompt) => {
-                self.clear_pending();
-                self.acknowledge_draft();
-                self.view.menu.clear();
-                self.view.notice.clear();
-            }
-            Some("mutation") if sequence.is_none() && self.take_reply(Reply::Mutation) => {
+            ("queue_update", _) => self.set_queue(event)?,
+            (_, Receipt::Edited) => {
                 let status = event.get("data").and_then(|data| string(data, "status"));
                 self.clear_pending();
-                match status.as_deref() {
-                    Some("applied") => { self.close_edit(); self.view.notice.clear(); }
-                    Some("rejected") => self.view.notice = String::from("queue edit rejected"),
-                    _ => return Err(bad()),
+                match events::mutation_status(status.as_deref().unwrap_or_default()) {
+                    events::Mutation::Applied => { self.close_edit(); self.view.notice.clear(); }
+                    events::Mutation::Rejected => self.view.notice = String::from("queue edit rejected"),
+                    events::Mutation::InvalidMutation => return Err(bad()),
                 }
             }
-            Some("cancelling") if sequence.is_none() => {
-                if let Some(Reply::Abort(expected)) = self.replies.front().copied() {
-                    if turn == 0 || turn == expected { self.replies.pop_front(); }
-                }
-            }
-            Some("start") => {
+            ("start", _) => {
                 self.clear_retry_notice();
                 self.view.preview.clear();
                 self.turn = turn;
                 self.view.prompt = string(event, "prompt").unwrap_or_default();
                 self.view.scroll.begin(&self.view.prompt, false);
-                if self.edit.is_none() && self.pending.is_none() && self.interrupted.is_none() {
+                if events::start_clears_notice(self.edit.is_some(), self.pending.is_some(), self.interrupted.is_some()) {
                     self.view.notice.clear();
                 }
                 self.view.running = true;
                 self.abort_requested = None;
             }
-            Some("retry") if sequence.is_some() && turn == self.turn && self.view.running =>
+            ("retry", _) if sequence.is_some() && turn == self.turn && self.view.running =>
                 self.show_retry(event)?,
-            Some("retry_reset") if sequence.is_some() && turn == self.turn && self.view.running => {
+            ("retry_reset", _) if sequence.is_some() && turn == self.turn && self.view.running => {
                 self.clear_retry_notice();
                 self.view.scroll.discard_attempt();
             }
-            Some("delta") => {
-                if let Some(piece) = string(event, "text") { self.view.scroll.append_attempt("answer", &piece); }
+            ("delta" | "thinking", _) => {
+                let label = if kind == "delta" { "answer" } else { "thinking" };
+                if let Some(piece) = string(event, "text") { self.view.scroll.append_attempt(label, &piece); }
             }
-            Some("thinking") => {
-                if let Some(piece) = string(event, "text") { self.view.scroll.append_attempt("thinking", &piece); }
-            }
-            Some("tool") => {
+            ("tool", _) => {
                 self.view.scroll.commit_attempt();
                 if let Some(piece) = string(event, "text") { self.view.scroll.append("tool", &piece); }
             }
-            Some("toolOutput") if turn == self.turn && self.view.running => {
+            ("toolOutput", _) if turn == self.turn && self.view.running => {
                 let handle = string(event, "handle").unwrap_or_default();
                 let text = string(event, "text").unwrap_or_default();
                 if let Some(last) = text.lines().rev().find(|s| !s.trim().is_empty()) {
                     self.view.preview = format!("{} · {}", handle, last.chars().take(256).collect::<String>());
                 }
             }
-            Some("fileDiff") => {
+            ("fileDiff", _) => {
                 if let Some(diff) = string(event, "text") {
                     self.view.scroll.append("result", &format!("{}\n", diff));
                 }
             }
-            Some("toolResult") => {
+            ("toolResult", _) => {
                 self.view.preview.clear();
                 let result = string(event, "text").unwrap_or_default();
                 let error = event.get("isError").and_then(Value::boolean) == Some(true);
@@ -842,7 +792,7 @@ impl Ui {
                 let label = if error { "Tool error" } else { "Result" };
                 self.view.scroll.append("result", &format!("{} · {}\n", label, message));
             }
-            Some("done") if turn == self.turn => {
+            ("done", _) if turn == self.turn => {
                 self.clear_retry_notice();
                 self.view.scroll.commit_attempt();
                 self.view.preview.clear();
@@ -855,22 +805,20 @@ impl Ui {
                     self.view.notice = String::from("cut at token limit");
                 }
             }
-            Some("error") => {
+            ("error", _) => {
                 let reason = string(event, "message").unwrap_or_else(|| String::from("session error"));
-                match if sequence.is_none() { self.replies.pop_front() } else { None } {
-                    Some(Reply::Prompt | Reply::Retry | Reply::Shell | Reply::Mutation | Reply::Info(_) | Reply::NewName) =>
-                        self.refused(reason),
-                    Some(Reply::Abort(turn)) => {
-                        if self.abort_requested == Some(turn) { self.abort_requested = None; }
-                        self.view.notice = format!("refused: {}", reason);
+                if receipt == Receipt::Refused { self.refused(reason); }
+                else {
+                    if let (Receipt::AbortRefused, Some(Reply::Abort(id))) = (receipt, front) {
+                        self.abort_requested = events::refused_abort(id, self.abort_requested);
                     }
-                    None => self.view.notice = format!("refused: {}", reason),
+                    self.view.notice = format!("refused: {}", reason);
                 }
             }
-            Some("refused" | "warning") => {
+            ("refused" | "warning", _) => {
                 self.view.notice = string(event, "message").unwrap_or_default();
             }
-            Some("closing") => return Err(io::Error::other("session closed")),
+            ("closing", _) => return Err(io::Error::other("session closed")),
             _ => {}
         }
         Ok(())
@@ -887,16 +835,8 @@ impl Ui {
     }
 
     fn browse(&mut self, up: bool) {
-        let count = self.view.queue.len();
-        if count == 0 { return; }
         let old = self.edit.as_ref().and_then(|edit| self.view.queue.position(edit.turn));
-        let index = match (old, up) {
-            (Some(at), true) => at.saturating_sub(1),
-            (Some(at), false) => (at + 1).min(count - 1),
-            (None, true) => count - 1,
-            (None, false) => 0,
-        };
-        if old == Some(index) { return; }
+        let Some(index) = focus::browse(self.view.queue.len(), old, up) else { return; };
         if self.edit.as_ref().is_some_and(|edit| edit.draft.text() != edit.expected.as_str()) {
             self.view.notice = String::from("apply the queue edit or press Esc");
             return;
@@ -910,18 +850,20 @@ impl Ui {
     }
 
     fn prepare(&mut self, reply: Reply, body: String) {
-        if self.view.detached {
-            self.keys.clear();
-            if self.view.notice.is_empty() {
-                self.refused(String::from("session is offline, reconnect to check its state"));
+        use events::Preparation;
+        let step = events::prepare(self.view.detached, self.view.notice.is_empty(), body.len());
+        match step {
+            Preparation::PreserveNotice | Preparation::ReportOffline => {
+                self.keys.clear();
+                if step == Preparation::ReportOffline {
+                    self.refused(String::from("session is offline, reconnect to check its state"));
+                }
             }
-            return;
-        }
-        self.pending = Some(Pending { reply, body });
-        if self.pending.as_ref().is_some_and(|pending| pending.body.len() >= 128 * 1024) {
-            self.refused(String::from("request exceeds 128 KiB"));
-        } else {
-            self.view.notice = String::from("sending");
+            Preparation::TooLarge | Preparation::Sending => {
+                self.pending = Some(Pending { reply, body });
+                if step == Preparation::TooLarge { self.refused(String::from("request exceeds 128 KiB")); }
+                else { self.view.notice = String::from("sending"); }
+            }
         }
     }
 
@@ -1010,10 +952,10 @@ impl Ui {
             Remote("compact", argument) => self.prepare(Reply::Info("compact"),
                 format!("{{\"type\":\"compact\",\"instructions\":{}}}", quote(&argument))),
             Remote("btw", argument) => {
-                let (op, data) = match argument.as_str() {
-                    "--cancel" => ("btw_cancel", String::new()),
-                    "--close" => ("btw_close", String::new()),
-                    text => ("btw", format!(",\"text\":{}", quote(text))),
+                let (op, data) = match events::side(&argument) {
+                    events::Side::CancelSide => ("btw_cancel", String::new()),
+                    events::Side::CloseSide => ("btw_close", String::new()),
+                    events::Side::AskSide => ("btw", format!(",\"text\":{}", quote(&argument))),
                 };
                 self.prepare(Reply::Info(op), format!("{{\"type\":{}{}}}", quote(op), data));
             }
@@ -1076,7 +1018,7 @@ impl Ui {
             let editor = self.edit.as_ref().map_or(&self.draft, |edit| &edit.draft);
             (&mut self.view, editor, self.saved.as_ref())
         };
-        if view.panel.is_some() || view.menu.open() || self.pending.is_some() {
+        if !focus::search_files(self.picker.open, view.panel.is_some(), view.menu.open(), self.pending.is_some()) {
             view.files.clear();
             return (false, false);
         }
@@ -1145,7 +1087,7 @@ impl Ui {
     fn acknowledge_draft(&mut self) {
         self.draft.acknowledge();
         // Never replay buffered keystrokes against an older unsent draft.
-        if self.keys.is_empty() {
+        if focus::restore_draft(self.keys.len(), self.draft_key.is_some()) {
             if let Some(old) = self.draft_key.as_ref().and_then(|key| self.parked.remove(key)) {
                 self.draft = old;
             }
@@ -1305,20 +1247,20 @@ impl Ui {
     }
 
     fn abort(&mut self) {
-        if self.view.running && self.turn != 0 && self.abort_requested != Some(self.turn) {
+        if events::abort(self.view.running, self.turn, self.abort_requested) {
             self.stop = Some(self.turn);
             self.abort_requested = Some(self.turn);
         }
     }
 
     fn next_key(&mut self) -> Option<Action> {
-        if self.switching.is_some() || self.selecting.is_some() || self.quit { return None; }
-        if self.picker.open && self.picker.waiting && matches!(self.keys.front(), Some(Action::Enter)) {
-            return None;
+        let enter = matches!(self.keys.front(), Some(Action::Enter));
+        match focus::next_key(self.switching.is_some(), self.selecting.is_some(), self.quit,
+                              self.picker.open, self.picker.waiting, enter, self.pending.is_some()) {
+            focus::Input::Hold => None,
+            focus::Input::Front => self.keys.pop_front(),
+            focus::Input::FindInterrupt => self.keys.remove(self.keys.iter().position(focus::interrupt)?),
         }
-        if self.pending.is_none() { return self.keys.pop_front(); }
-        let index = self.keys.iter().position(|key| matches!(key, Action::Stop | Action::Interrupt))?;
-        self.keys.remove(index)
     }
 
     fn apply(&mut self) {
@@ -1356,19 +1298,19 @@ impl Ui {
             }
             let draft = match &mut self.edit { Some(edit) => &mut edit.draft, None => &mut self.draft };
             if self.view.files.handle(&key, draft) { continue; }
-            if self.edit.is_none() && self.view.menu.open() {
-                match key {
-                    Action::Up | Action::Down => { self.view.menu.step(key == Action::Up); continue; }
-                    Action::Stop if !self.view.running => { self.view.menu.clear(); continue; }
-                    Action::Tab | Action::Enter => {
-                        if let Some(word) = self.view.menu.completion(key == Action::Enter) {
-                            self.draft = Editor::with_text(word);
-                            self.view.menu.clear();
-                        }
-                        if key == Action::Tab { continue; }
+            use focus::MenuKey::*;
+            let menu = focus::menu_key(&key, self.edit.is_some(), self.view.menu.open(), self.view.running);
+            match menu {
+                StepUp | StepDown => { self.view.menu.step(menu == StepUp); continue; }
+                DismissMenu => { self.view.menu.clear(); continue; }
+                Complete | CompleteAndSubmit => {
+                    if let Some(word) = self.view.menu.completion(menu == CompleteAndSubmit) {
+                        self.draft = Editor::with_text(word);
+                        self.view.menu.clear();
                     }
-                    _ => {}
+                    if menu == Complete { continue; }
                 }
+                PassKey => {}
             }
             match key {
                 Action::Quit if self.edit.is_none() && self.draft.text().is_empty() && self.preferences.keys.matches("ctrl+d", "app.exit") => { self.quit = true; return; }
@@ -1404,12 +1346,11 @@ impl Ui {
             link.send(&format!("{{\"type\":\"abort_and_send_queued\",\"turn\":{}}}", turn))?;
             self.replies.push_back(Reply::Abort(turn));
         }
-        if self.view.ready && self.deadline.is_none() {
-            if let Some(pending) = &self.pending {
-                link.send(&pending.body)?;
-                self.replies.push_back(pending.reply);
-                self.deadline = Some(Instant::now() + INPUT_ACK);
-            }
+        if events::send_pending(self.view.ready, self.deadline.is_some(), self.pending.is_some()) {
+            let pending = self.pending.as_ref().ok_or_else(bad)?;
+            link.send(&pending.body)?;
+            self.replies.push_back(pending.reply);
+            self.deadline = Some(Instant::now() + INPUT_ACK);
         }
         Ok(())
     }
@@ -1472,7 +1413,7 @@ impl Tty {
         ui.actions(self.decoder.feed(&bytes[start..count]));
         // Coalesce model deltas, but do not make each key wait behind a
         // streaming frame when browsing saved conversations.
-        if browsing || ui.picker.open || ui.reading.is_some() { self.next = Instant::now(); }
+        if layout::immediate_frame(browsing, ui.picker.open, ui.reading.is_some()) { self.next = Instant::now(); }
         self.escape = self.decoder.awaiting_escape().then(|| Instant::now() + Duration::from_millis(45));
         Ok(())
     }
@@ -1494,13 +1435,13 @@ impl Tty {
 
     fn draw(&mut self, ui: &mut Ui) -> io::Result<()> {
         let (rows, cols) = terminal::size(1).unwrap_or((24, 80));
-        let size = (rows.min(512), cols.min(2048));
+        let size = layout::screen_size(rows, cols);
         if self.size != size {
             self.size = size;
             self.render.invalidate();
             ui.dirty = true;
         }
-        if !ui.dirty || !self.bytes.is_empty() || self.next > Instant::now() { return Ok(()); }
+        if !layout::draw_due(ui.dirty, self.bytes.len(), self.next <= Instant::now()) { return Ok(()); }
         if ui.picker.open {
             ui.picker.filter();
             ui.picker.draw(&mut self.render, &mut self.bytes, size)?;
@@ -1556,7 +1497,7 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         }
         ui.apply();
         if ui.quit { return Ok(()); }
-        if notified && (ui.switching.is_some() || ui.selecting.is_some()) && !ui.switch_sent {
+        if events::switch_due(notified, ui.switching.is_some(), ui.selecting.is_some(), ui.switch_sent) {
             let message = match &ui.selecting { Some(choice) => choice.request()?, None => String::from("N") };
             if watching && parent.get_mut().write_all(message.as_bytes()).is_ok() {
                 ui.switch_sent = true;
@@ -1570,7 +1511,7 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         let (loading_files, changed) = ui.refresh_files(file_worker.as_ref());
         if changed { ui.dirty = true; tty.next = Instant::now(); }
         tty.draw(&mut ui)?;
-        if !notified && tty.bytes.is_empty() {
+        if layout::acknowledge_frame(notified, tty.bytes.len()) {
             parent.get_mut().write_all(b"1")?;
             notified = true;
             file_worker = crate::file_menu::Worker::start().ok();
@@ -1581,8 +1522,8 @@ pub fn screen(args: &[String]) -> io::Result<()> {
         if ui.dirty && tty.bytes.is_empty() { delay = delay.min(tty.next.saturating_duration_since(now)); }
         if let Some(until) = tty.escape { delay = delay.min(until.saturating_duration_since(now)); }
         if let Some(until) = ui.deadline { delay = delay.min(until.saturating_duration_since(now)); }
-        let buffered = watching && !parent.buffer().is_empty();
-        if buffered || (notified && ui.selecting.is_some() && !ui.switch_sent) { delay = Duration::ZERO; }
+        let (buffered, immediate) = layout::poll_now(watching, parent.buffer().len(), notified, ui.selecting.is_some(), ui.switch_sent);
+        if immediate { delay = Duration::ZERO; }
         let fds = [
             (0, true, false),
             (tty.output.as_raw_fd(), false, !tty.bytes.is_empty()),
@@ -1742,6 +1683,36 @@ mod tests {
         let pending = ui.pending.as_ref().unwrap();
         ui.replies.push_back(pending.reply);
         Document::parse(&pending.body).unwrap()
+    }
+
+    #[test]
+    fn attach_keeps_an_escaped_id_separate_from_screen_flags() {
+        let args = ["--", "-h", "--sync", "--catalog"].map(String::from);
+        let (id, flags) = attach_args(&args).unwrap();
+        assert_eq!(id, "-h");
+        assert_eq!(flags, &args[2..]);
+        assert!(attach_args(&args[1..]).is_err());
+        assert!(attach_args(&args[..1]).is_err());
+        assert!(attach_args(&["session".into(), "--unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn only_a_matching_direct_reply_acknowledges_the_prompt() {
+        let mut ui = running();
+        ui.actions(vec![Paste("pending".into()), Enter]);
+        sent(&mut ui);
+        event(&mut ui, r#"{"type":"accepted","seq":6}"#);
+        event(&mut ui, r#"{"type":"shell_started"}"#);
+        for invalid in [r#"{"type":"accepted","seq":null}"#, r#"{"type":"queue_update","seq":7}"#] {
+            assert!(ui.event(Document::parse(invalid).unwrap().root()).is_err());
+        }
+        assert_eq!(ui.sequence, Some(6));
+        assert_eq!(ui.replies.front(), Some(&Reply::Prompt));
+        assert_eq!(ui.draft.text(), "pending");
+        assert!(ui.pending.is_some());
+        event(&mut ui, r#"{"type":"accepted"}"#);
+        assert!(ui.replies.is_empty() && ui.pending.is_none());
+        assert!(ui.draft.text().is_empty());
     }
 
     #[test]
