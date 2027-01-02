@@ -207,8 +207,10 @@ async function scenario(source: "local" | "named" | "fallback", startup: keyof t
             assert.equal(body.model, "before");
             assert.equal(body.reasoning_effort, "low");
             assert.equal(body.stream, true);
-            assert.deepEqual(body.messages.filter((m: { role: string }) => m.role !== "system"),
-              [{ role: "user", content: freshPrompt }]);
+            const [instructions, ...chat] = body.messages;
+            // Only models.json can say that the model thinks.
+            assert.equal(instructions.role, source === "local" ? "system" : "developer");
+            assert.deepEqual(chat, [{ role: "user", content: freshPrompt }]);
             posts.push(user.content);
             return sse(done(nextAnswer, "before"));
           }

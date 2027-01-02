@@ -938,3 +938,149 @@ fn persisted_tier_uses_storage_vocabulary_and_keeps_picker_narrow() {
     t.project(r#"{"defaultServiceTier":"unknown"}"#);
     assert_eq!(t.choice(&c).tier, "default");
 }
+
+/// The model "m" of a provider's entry, as a start finds it and as a switch in the chat does.
+fn found(provider: &str, base: &str, entry: &str, level: &str) -> Model {
+    let doc = parsed(entry);
+    let item = doc.root().get("models").and_then(|list| list.at(0));
+    let model = Model::chosen(provider, "m", base, Some(doc.root()), item, Some(level)).unwrap();
+    if item.is_some() && !provider.is_empty() {
+        let fields = entry.strip_prefix('{').unwrap().strip_suffix('}').unwrap();
+        let all = parsed(&format!(r#"{{"providers":{{"{}":{{"api":"openai-completions","baseUrl":"{}",{}}}}}}}"#, provider, base, fields));
+        let catalog = Catalog::new(Vec::new()).unwrap().with_custom(&all).unwrap();
+        let later = catalog.models().next().unwrap();
+        assert_eq!((later.context, later.max_tokens, later.thinks()), (model.context, model.max_tokens, model.thinks()));
+        let all = |m: &Model| { let wire = m.wire(level); (wire.turn(5), wire.summary(0), wire.role) };
+        assert_eq!(all(later), all(&model), "{}", entry);
+    }
+    model
+}
+
+/// The fields of a turn and of a summary, and who gives the instructions.
+fn sent(provider: &str, base: &str, entry: &str, level: &str) -> (String, String, &'static str) {
+    let wire = found(provider, base, entry, level).wire(level);
+    (wire.turn(5), wire.summary(0), wire.role)
+}
+
+#[test]
+fn requests_follow_the_server() {
+    let usage = r#","stream_options":{"include_usage":true}"#;
+    let (new, old) = (r#","max_completion_tokens":5"#, r#","max_tokens":5"#);
+    let effort = r#","reasoning_effort":"high""#;
+    let (router, deep) = (r#","reasoning":{"effort":"high"}"#, r#","thinking":{"type":"enabled"},"reasoning_effort":"high""#);
+    let (entry, here) = (r#"{"models":[{"id":"m","reasoning":true}]}"#, "http://127.0.0.1:1/v1");
+    for (provider, part, limit, thinking) in [
+        ("cerebras", "cerebras.ai", new, effort), ("xai", "api.x.ai", new, ""), ("zai", "api.z.ai", new, r#","enable_thinking":true"#),
+        ("opencode", "opencode.ai", new, effort), ("moonshotai", "api.moonshot.ai", old, ""), ("moonshotai-cn", "api.moonshot.cn", old, ""),
+        ("cloudflare-workers-ai", "api.cloudflare.com", new, effort), ("cloudflare-ai-gateway", "gateway.ai.cloudflare.com", old, ""),
+        ("prime-inference", "api.pinference.ai", old, effort), ("", "chutes.ai", old, effort), ("", "deepseek.com", new, deep),
+    ] {
+        let expected = [usage, limit, thinking].concat();
+        if !provider.is_empty() { assert_eq!(sent(provider, here, entry, "high"), (expected.clone(), sent(provider, here, entry, "off").1, "system")); }
+        let turn = sent("other", &format!("https://{}/v1", part), entry, "high");
+        assert_eq!((turn.0, turn.2), (expected, "system"), "{}", part);
+    }
+    for (provider, base, thinking) in [("openai", here, effort), ("other", here, effort), ("openrouter", here, router),
+        ("other", "https://openrouter.ai/api/v1", router), ("deepseek", here, deep)] {
+        let turn = sent(provider, base, entry, "high");
+        assert_eq!((turn.0, turn.2), ([usage, r#","store":false"#, new, thinking].concat(), "developer"), "{} {}", provider, base);
+    }
+}
+
+#[test]
+fn requests_follow_the_model() {
+    let head = r#","stream_options":{"include_usage":true},"store":false,"max_completion_tokens":5"#;
+    let say = |fields: &str, level: &str| {
+        let (turn, summary, role) = sent("p", "http://127.0.0.1:1", &format!(r#"{{"models":[{{"id":"m",{}}}]}}"#, fields), level);
+        let effort = |text: &str| text.split_once(r#","reasoning_effort":"#).map(|(_, word)| word.to_string()).unwrap_or_default();
+        assert!(turn.starts_with(head));
+        (effort(&turn), effort(&summary), role)
+    };
+    let found = |turn: &str, summary: &str, role| (turn.to_string(), summary.to_string(), role);
+    assert_eq!(say(r#""reasoning":false"#, "high"), found("", "", "system"));
+    assert_eq!(say(r#""reasoning":true"#, "max"), found(r#""high""#, "", "developer"));
+    assert_eq!(say(r#""reasoning":true"#, "off"), found(r#""none""#, "", "developer"));
+    let map = r#""reasoning":true,"thinkingLevelMap":{"off":null,"minimal":null,"low":"\"few\"","max":"top"}"#;
+    assert_eq!(say(map, "off"), found(r#""\"few\"""#, r#""\"few\"""#, "developer"));
+    assert_eq!(say(map, "xhigh"), found(r#""top""#, r#""\"few\"""#, "developer"));
+    assert_eq!(say(r#""thinkingLevelMap":{"off":"zero","high":"high"}"#, "off"), found(r#""zero""#, "", "system"));
+    // Nobody describes this model, so the level stays as it is.
+    let (turn, summary, role) = sent("p", "http://127.0.0.1:1", "{}", "max");
+    assert_eq!((turn, role), ([head, r#","reasoning_effort":"max""#].concat(), "system"));
+    assert_eq!(head.strip_prefix(summary.as_str()), Some(r#","max_completion_tokens":5"#));
+    assert_eq!(sent("p", "http://127.0.0.1:1", "{}", "off").0, head);
+    assert_eq!(Wire::native(Some("off")).turn(5), r#","max_tokens":5,"reasoning_effort":"off""#);
+    assert_eq!((Wire::native(None).turn(0), Wire::native(Some("high")).summary(5)), (String::new(), r#","max_tokens":5"#.to_string()));
+}
+
+#[test]
+fn a_provider_entry_corrects_the_address() {
+    let all = r#""supportsUsageInStreaming":false,"supportsStore":false,"supportsDeveloperRole":false,"supportsReasoningEffort":false"#;
+    let (entry, thinks) = (|compat: &str, model: &str| format!(r#"{{"compat":{{{}}},"models":[{{"id":"m",{}}}]}}"#, compat, model), r#""reasoning":true"#);
+    let here = "http://127.0.0.1:1";
+    let bare = (r#","max_completion_tokens":5"#.to_string(), String::new(), "system");
+    assert_eq!(sent("p", here, &entry(all, thinks), "high"), bare);
+    assert_eq!(sent("p", here, &entry("", &format!(r#"{},"compat":{{{}}}"#, thinks, all)), "high"), bare);
+    // The model has the last word, and it can also add what an address rules out.
+    let own = r#""reasoning":true,"compat":{"supportsStore":true,"maxTokensField":"max_tokens"}"#;
+    assert_eq!(sent("zai", here, &entry(all, own), "off").0, r#","store":false,"max_tokens":5,"enable_thinking":false"#);
+    for (format, turn) in [("openai", ""), ("openrouter", r#","reasoning":{"enabled":true}"#), ("qwen", r#","enable_thinking":true"#),
+        ("qwen-chat-template", r#","chat_template_kwargs":{"enable_thinking":true,"preserve_thinking":true}"#)] {
+        let compat = format!(r#"{},"thinkingFormat":"{}""#, all, format);
+        assert_eq!(sent("p", here, &entry(&compat, thinks), "high").0, [r#","max_completion_tokens":5"#, turn].concat());
+    }
+    let override_only = parsed(r#"{"modelOverrides":{"m":{"reasoning":true}}}"#);
+    let model = Model::chosen("p", "m", here, Some(override_only.root()), None, None).unwrap();
+    assert!(model.thinks() && model.wire("medium").role == "developer");
+    // Any entry for a model decides whether it thinks. Nobody guesses then.
+    assert!(!found("p", here, r#"{"modelOverrides":{"m":{"maxTokens":70}}}"#, "high").thinks());
+    let known = catalog().with_custom(&parsed(r#"{"providers":{"q":{"compat":{"supportsStore":false}}}}"#)).unwrap();
+    let stores = known.models().map(|m| (m.provider.as_str(), m.wire("off").turn(0).contains("store"))).collect::<Vec<_>>();
+    assert_eq!(stores, [("q", false), ("p", true)]);
+    for broken in [r#""supportsStore":"no""#, r#""maxTokensField":"tokens""#, r#""thinkingFormat":"other""#] {
+        let doc = parsed(&entry(broken, thinks));
+        let item = doc.root().get("models").and_then(|list| list.at(0));
+        assert!(Model::chosen("p", "m", here, Some(doc.root()), item, None).is_err());
+    }
+}
+
+#[test]
+fn the_last_entry_with_a_field_decides_and_a_null_gives_it_back_to_the_server() {
+    let here = "https://proxy.example/v1";
+    let entry = |layers: [&str; 3]| {
+        let [provider, model, change] = layers.map(|fields| format!(r#""compat":{{{}}}"#, fields));
+        format!(r#"{{{},"models":[{{"id":"m","reasoning":true,{}}}],"modelOverrides":{{"m":{{{}}}}}}}"#, provider, model, change)
+    };
+    let own = sent("p", here, &entry(["", "", ""]), "high");
+    for (name, value, back) in [("supportsStore", "false", "true"), ("supportsUsageInStreaming", "false", "true"),
+        ("supportsDeveloperRole", "false", "true"), ("supportsReasoningEffort", "false", "true"),
+        ("maxTokensField", "\"max_tokens\"", "\"max_completion_tokens\""), ("thinkingFormat", "\"qwen\"", "\"openai\"")] {
+        let [set, null, back] = [value, "null", back].map(|value| format!(r#""{}":{}"#, name, value));
+        let changed = sent("p", here, &entry([&set, "", ""]), "high");
+        assert_ne!(changed, own, "{}", name);
+        for same in [["", &set, ""], ["", "", &set], [&null, &set, ""], [&set, &null, &set], [&back, &set, ""], [&back, &null, &set], [&back, &back, &set]] {
+            assert_eq!(sent("p", here, &entry(same), "high"), changed, "{:?}", same);
+        }
+        for same in [["", &null, ""], [&set, &null, ""], [&set, "", &null], ["", &set, &null], [&set, &set, &null], [&set, &back, ""], [&set, &set, &back]] {
+            assert_eq!(sent("p", here, &entry(same), "high"), own, "{:?}", same);
+        }
+    }
+    // A null as the whole entry says nothing, and the last of two equal names counts.
+    let silent = r#"{"compat":{"supportsStore":false},"models":[{"id":"m","reasoning":true,"compat":null}]}"#;
+    assert!(!sent("p", here, silent, "high").0.contains("store"));
+    assert!(sent("p", here, &entry([r#""supportsStore":false,"supportsStore":null"#, "", ""]), "high").0.contains("store"));
+}
+
+#[test]
+fn a_listed_model_has_a_window_and_a_limit() {
+    let limits = |entry: &str| { let m = found("p", "http://127.0.0.1:1", entry, "high"); (m.context, m.max_tokens) };
+    assert_eq!(limits(r#"{"models":[{"id":"m"}]}"#), (128_000, 16_384));
+    assert_eq!(limits(r#"{"models":[{"id":"m","contextWindow":9000,"maxTokens":900}]}"#), (9000, 900));
+    assert_eq!(limits(r#"{"models":[{"id":"m","maxTokens":900}],"modelOverrides":{"m":{"maxTokens":70}}}"#), (128_000, 70));
+    // Nobody knows the limits of another model.
+    assert_eq!((limits("{}"), limits(r#"{"modelOverrides":{"m":{"maxTokens":70}}}"#)), ((0, 0), (0, 70)));
+    for broken in ["0", "4294967296", "-1", "\"9\""] {
+        let doc = parsed(&format!(r#"{{"models":[{{"id":"m","maxTokens":{}}}]}}"#, broken));
+        assert!(Model::chosen("p", "m", "", Some(doc.root()), doc.root().get("models").and_then(|list| list.at(0)), None).is_err());
+    }
+}

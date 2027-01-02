@@ -88,6 +88,7 @@ pub struct Settings {
     placeholder: bool,
     source_guard: Option<String>,
     pub thinking: codedive_cli_preferences::Inference,
+    pub wire: codedive_settings::Wire,
     pub prompt: Vec<String>,
     /// The chat fills this in when it knows its tools.
     pub system: String,
@@ -113,6 +114,7 @@ impl Settings {
     pub fn apply(&mut self, next: codedive_cli_preferences::Update, images: bool) {
         self.images = images;
         if let Some(codec) = &mut self.codec { codec.set_image_input(images); }
+        self.wire = next.described.wire(next.inference.as_deref().unwrap_or("off"));
         self.model = next.model;
         self.thinking = next.inference;
         self.window = next.window;
@@ -281,26 +283,27 @@ pub fn service_profile(root: &Path, args: &[String], vars: &mut Vec<(String, Str
 fn read_env(name: &str) -> Option<String> { env::var(name).ok() }
 
 fn resolve(options: Options, settings: Value<'_>, models: Value<'_>, read: impl Fn(&str) -> Option<String>) -> io::Result<Settings> {
-    resolve_route(options, settings, models, read, None)
+    resolve_route(options, settings, models, read, None, false)
 }
 
 fn resolve_route(mut options: Options, settings: Value<'_>, models: Value<'_>,
-                 read: impl Fn(&str) -> Option<String>, source: Option<&Settings>) -> io::Result<Settings> {
+                 read: impl Fn(&str) -> Option<String>, source: Option<&Settings>, image_turn: bool) -> io::Result<Settings> {
     let provider = options.provider.or(field(settings, "defaultProvider")?);
     let model = options.model.or(field(settings, "defaultModel")?)
         .ok_or_else(|| io::Error::other("select --model or set defaultModel"))?;
-    let thinking = options.thinking.or(field(settings, "defaultThinkingLevel")?);
-    if let Some(level) = &thinking {
+    let asked = options.thinking;
+    let saved = field(settings, "defaultThinkingLevel")?;
+    if let Some(level) = asked.as_ref().or(saved.as_ref()) {
         if !matches!(level.as_str(), "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
             return Err(usage());
         }
     }
-    let thinking = codedive_cli_preferences::Inference::new(thinking, provider.as_deref(), settings, options.base.is_some());
+    let mut thinking = codedive_cli_preferences::Inference::new(asked, provider.as_deref(), settings, options.base.is_some());
     let mut placeholder = false;
-    let (mut window, mut max_tokens) = (0, 0);
     let mut codec = None;
     // An explicit endpoint has no catalog. Keep its direct image wire format.
     let mut images = options.base.is_some();
+    let (mut server, mut listed) = (None, None);
     // An explicit URL does not inherit credentials from another origin.
     let (base, provider) = if let Some(base) = options.base {
         (base, String::from("custom"))
@@ -308,6 +311,7 @@ fn resolve_route(mut options: Options, settings: Value<'_>, models: Value<'_>,
         let selected = provider.ok_or_else(|| io::Error::other("select --provider or give --base-url"))?;
         let providers = single(models, "providers")?.ok_or_else(bad)?;
         let profile = single(providers, &selected)?.ok_or_else(|| io::Error::other("unknown provider"))?;
+        server = Some(profile);
         let mut url = field(profile, "baseUrl")?;
         if let Some(entries) = single(profile, "models")? {
             if entries.kind() != Kind::Array { return Err(bad()); }
@@ -316,14 +320,16 @@ fn resolve_route(mut options: Options, settings: Value<'_>, models: Value<'_>,
                 if item.get("id").and_then(Value::text).as_deref() != Some(model.as_str()) { continue; }
                 if seen || field(item, "id")?.as_deref() != Some(model.as_str()) { return Err(bad()); }
                 seen = true;
+                listed = Some(item);
                 // As in Prime, a model can have its own address.
                 url = field(item, "baseUrl")?.or(url);
-                let number = |key| single(item, key)?.map(|v| v.unsigned()
-                    .filter(|n| *n <= u32::MAX as u64).ok_or_else(bad)).transpose();
-                images = codedive_images::Model::from_metadata(&selected, item.raw(), true)
-                    .map_err(io::Error::other)?.supports_images;
-                window = number("contextWindow")?.unwrap_or(0);
-                max_tokens = number("maxTokens")?.unwrap_or(0);
+                // Invalid modality metadata cannot grant image access. A
+                // text-only request still uses its ordinary model fields.
+                images = match codedive_images::Model::from_metadata(&selected, item.raw(), true) {
+                    Ok(model) => model.supports_images,
+                    Err(_) if !image_turn => false,
+                    Err(error) => return Err(io::Error::other(error)),
+                };
             }
         }
         let url = url.ok_or_else(bad)?;
@@ -373,8 +379,13 @@ fn resolve_route(mut options: Options, settings: Value<'_>, models: Value<'_>,
         model.trim().is_empty() || model.chars().any(|c| c.is_control()) {
         return Err(bad());
     }
-    Ok(Settings { provider, model, window, max_tokens, images, base, key, placeholder, source_guard: None,
-                  prompt: options.prompt, system: String::new(), thinking, offline: options.offline, codec })
+    let chosen = codedive_settings::Model::chosen(&provider, &model, &base, server, listed, thinking.as_deref()).map_err(|_| bad())?;
+    if chosen.thinks() { thinking.level = Some(thinking.next(false, thinking.asked.as_deref(), saved.as_deref())); }
+    let wire = if codec.is_some() { codedive_settings::Wire::native(thinking.as_deref()) }
+        else { chosen.wire(thinking.as_deref().unwrap_or("off")) };
+    Ok(Settings { provider, model, window: chosen.context, max_tokens: chosen.max_tokens, images, base, key, placeholder, source_guard: None,
+                  prompt: options.prompt, system: String::new(),
+                  thinking, wire, offline: options.offline, codec })
 }
 
 // Match catalog references before reading any destination credential. Never
@@ -431,7 +442,7 @@ fn select_images(mut active: Settings, fresh: bool, prefs: (Option<String>, bool
         offline: active.offline, thinking: active.thinking.level.clone(), prompt: std::mem::take(&mut active.prompt),
         ..Options::default()
     };
-    let mut destination = resolve_route(next, settings, models, read_env, Some(&active)).map_err(|_| io::Error::other(
+    let mut destination = resolve_route(next, settings, models, read_env, Some(&active), true).map_err(|_| io::Error::other(
         "ImageModelUnusable. Check imageModel credentials and endpoint or use /model and resend."))?;
     if !active.secret().is_empty() && active.secret() != destination.secret() {
         destination.source_guard = Some(active.key);
@@ -464,7 +475,12 @@ pub fn load_turn(options: Options, fresh: bool) -> io::Result<Settings> {
     let settings = user.as_ref().unwrap_or(&empty).root();
     let loaded = if direct { None } else { Some(config(dir.as_ref().ok_or_else(bad)?, "models.json")?) };
     let models = loaded.as_ref().unwrap_or(&empty);
-    let active = resolve(options, if direct { empty.root() } else { settings }, models.root(), read_env)?;
+    let profile = if direct { empty.root() } else { settings };
+    let active = if fresh {
+        resolve_route(options, profile, models.root(), read_env, None, true)?
+    } else {
+        resolve(options, profile, models.root(), read_env)?
+    };
     let mut selected = if fresh || active.images {
         select_images(active, fresh, image_policy(settings)?, settings, models.root())?
     } else { active };
@@ -494,6 +510,20 @@ mod tests {
             active.apply(next, images);
             assert_eq!(active.images, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_modalities_allow_text_but_never_grant_or_redirect_images() -> io::Result<()> {
+        let user = jsonc(r#"{"defaultProvider":"p","defaultModel":"m","imageModel":"p/vision"}"#)?;
+        let models = jsonc(r#"{"providers":{"p":{"baseUrl":"http://127.0.0.1:1/v1","models":[
+            {"id":"m","input":"image","maxTokens":9},{"id":"vision","input":["image"]}]}}}"#)?;
+        let text = resolve(Options::default(), user.root(), models.root(), |_| None)?;
+        assert!(!text.images);
+        assert_eq!(text.max_tokens, 9);
+        let image = resolve_route(Options::default(), user.root(), models.root(), |_| None, None, true);
+        assert_eq!(image.err().unwrap().to_string(), "Invalid model input modalities");
+        assert!(selected_images("p/m", &user, &models).is_err());
         Ok(())
     }
 
@@ -543,6 +573,37 @@ mod tests {
         // A local placeholder without a cloud stays an ordinary word.
         let local = resolve(Options { model: Some("local".to_string()), ..Options::default() }, d.root(), m.root(), aws).unwrap();
         assert_eq!((local.key.as_str(), local.secret()), ("test", ""));
+    }
+
+    #[test]
+    fn a_request_has_the_fields_of_its_model() {
+        let d = jsonc(r#"{"defaultProvider":"p","defaultModel":"m"}"#).unwrap();
+        let m = jsonc(r#"{"providers":{"p":{"baseUrl":"http://127.0.0.1:1","apiKey":"test","models":[
+            {"id":"m","reasoning":true,"maxTokens":9,"input":"a mistake that no request needs"},{"id":"plain"},
+            {"id":"other","reasoning":true,"api":"mistral-conversations"}]}}}"#).unwrap();
+        let cfg = |model: &str, level: Option<&str>| {
+            let options = Options { model: Some(model.to_string()), thinking: level.map(str::to_string), ..Options::default() };
+            resolve(options, d.root(), m.root(), |_| None).unwrap()
+        };
+        let ask = |cfg: &Settings, context: &str, tools: &str| transport::request(cfg, context, Some("\"go\""), Some(tools)).unwrap();
+        let tail = r#","messages":[{"role":"developer","content":""},{"role":"user","content":"go"}]}"#;
+        let head = r#"{"model":"m","stream":true,"stream_options":{"include_usage":true},"store":false,"max_completion_tokens":9"#;
+        let thinking = cfg("m", None);
+        assert_eq!(thinking.thinking.as_deref(), Some("medium"));
+        assert_eq!(ask(&thinking, "", "[1]"), [head, r#","reasoning_effort":"medium","tools":[1]"#, tail].concat());
+        // An empty list only follows earlier calls.
+        assert_eq!(ask(&thinking, "", "[]"), [head, r#","reasoning_effort":"medium""#, tail].concat());
+        assert!(ask(&thinking, r#"{"role":"tool","tool_call_id":"a","content":"b"},"#, "[]").contains(r#","tools":[],"#));
+        assert!(!ask(&thinking, r#"{"role":"user","content":"\"role\":\"tool\""},"#, "[]").contains(r#""tools""#));
+        // No level, as nobody gave one. This model cannot think, whatever was asked. Its limits are the usual ones.
+        let plain = cfg("plain", None);
+        assert_eq!((plain.thinking.as_deref(), cfg("plain", Some("high")).wire.turn(0)), (None, plain.wire.turn(0)));
+        assert_eq!((plain.window, plain.max_tokens, cfg("unlisted", None).max_tokens), (128_000, 16_384, 0));
+        let broken = jsonc(r#"{"defaultProvider":"p","defaultModel":"m","defaultThinkingLevel":"huge"}"#).unwrap();
+        assert!(resolve(Options::default(), broken.root(), m.root(), |_| None).is_err());
+        // The other formats read the old names.
+        assert!(ask(&cfg("other", None), "", "[1]").starts_with(
+            r#"{"model":"other","stream":true,"max_tokens":16384,"reasoning_effort":"medium","tools":[1],"messages":[{"role":"system""#));
     }
 
     #[test]

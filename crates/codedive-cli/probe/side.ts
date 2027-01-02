@@ -144,7 +144,7 @@ async function mainTest() {
       };
       const question = messages.findLast(row => row.role === "user");
       assert(question);
-      const prompt = body.tools?.length === 0 && text(question.content).startsWith("<side_question>")
+      const prompt = !body.tools?.length && text(question.content).startsWith("<side_question>")
         ? sideQuestion(question.content) : text(question.content);
       posts++;
       if (prompt === main || prompt === fresh) {
@@ -154,7 +154,8 @@ async function mainTest() {
         assert(messages.some(row => row.role === "assistant" && text(row.content) === prefix + suffix));
         return speak(freshAnswer);
       }
-      assert.deepEqual(body.tools, [], "side tools advertised");
+      // Some servers want the field after earlier calls. OpenAI refuses an empty list without them.
+      assert.deepEqual(body.tools, messages.some(row => row.role === "tool") ? [] : undefined, "side tools advertised");
       assert.equal(prompt, sideQuestion(question.content));
       assert.equal(messages.filter(m => m.role === "user" && text(m.content) === main).length, 1);
       if (prompt === one) { postsFor(one, 1); return speak(oneAnswer); }

@@ -159,7 +159,7 @@ With [shell access](docs/shell.md) explicitly enabled, enter `!pwd` to run a com
 
 Run `/compact` in an idle saved chat. Add a focus such as `/compact preserve the build errors and pending checks`. Codedive sends older turns to the current provider with tools disabled. Press Esc to cancel a running summary, including the first one after reopening a saved chat. Codedive appends the summary to the journal only after a successful response. The next model request uses the summary and the retained turns. The terminal and saved file still contain the original messages. A summary can omit details. Inspect the notice and keep critical instructions in the recent turns.
 
-Automatic compaction uses the selected model's `contextWindow` and `maxTokens` from the provider file. A positive `maxTokens` also sets the request's `max_tokens`. When the window is unknown, including an explicit URL without a matching profile, the threshold check is skipped. To change the defaults, add this section to the private session settings.
+Automatic compaction uses the selected model's `contextWindow` and `maxTokens` from the provider file. `maxTokens` also limits each answer. A listed model without them has a window of 128,000 and a limit of 16,384 tokens. For a model that is not listed both are unknown, so the threshold check is skipped and no limit is sent. To change the defaults, add this section to the private session settings.
 
 ```json
 {
@@ -216,7 +216,9 @@ The `api` value of a provider, or of one of its models, selects the request form
 | `mistral-conversations` | `https://api.mistral.ai` | `apiKey` |
 | `bedrock-converse-stream` | `https://bedrock-runtime.us-east-1.amazonaws.com` | `AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY` and optionally `AWS_SESSION_TOKEN` |
 
-Azure also reads `AZURE_OPENAI_API_VERSION` and `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` (`model=deployment,…`), Vertex reads `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, and Bedrock reads `AWS_REGION`. Files with AWS profiles or Google service accounts are not read yet. Except in chat completions, a thinking level is sent only to a model with `"reasoning": true`, as the nearest level of its `thinkingLevelMap`. Each answer is saved with the provider's signatures, so the next request and a resumed chat can return them.
+Azure also reads `AZURE_OPENAI_API_VERSION` and `AZURE_OPENAI_DEPLOYMENT_NAME_MAP` (`model=deployment,…`), Vertex reads `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, and Bedrock reads `AWS_REGION`. Files with AWS profiles or Google service accounts are not read yet. A thinking level is sent only to a model with `"reasoning": true` or a level in its `thinkingLevelMap`, as the nearest level it has. The level you ask for with `--thinking` or `/effort` stays with the chat when you change the model. Without one the saved default counts, else `medium`. For a model that `models.json` does not describe, Codedive trusts that it has the level you ask for. Some servers take no levels, or only on and off. Each answer is saved with the provider's signatures, so the next request and a resumed chat can return them.
+
+A chat completions request has the fields that the named provider or the address in `baseUrl` is known to take. An unknown server is treated like OpenAI. If yours refuses a field, correct it in `compat` of the provider or of one model, for example `"compat": { "supportsStore": false, "maxTokensField": "max_tokens" }`. The model's entry wins, and a `null` there cancels what the provider's entry says. `supportsUsageInStreaming`, `supportsDeveloperRole` and `supportsReasoningEffort` can be switched off in the same way, and `thinkingFormat` is `openai`, `openrouter`, `deepseek`, `zai`, `qwen` or `qwen-chat-template`.
 
 `CODEDIVE_HOME` selects a different absolute directory for configuration and sessions. `CODEDIVE_STATE_DIR` is a compatibility alias used when `CODEDIVE_HOME` is unset. Without either setting the CLI also recognizes `PRIME_AGENT_CODING_AGENT_DIR` for provider configuration and falls back to `~/.prime/agent` if the default Codedive directory has no provider files. Use a dedicated configuration for Codedive to keep provider choices separate.
 
@@ -386,6 +388,7 @@ bun crates/codedive-cli/probe/offline.ts "$bin"
 bun crates/codedive-cli/probe/init03.ts "$bin"
 bun crates/codedive-cli/probe/print.ts "$bin"
 bun crates/codedive-cli/probe/print-wire.ts "$bin"
+bun crates/codedive-cli/probe/fields.ts "$bin"
 bun crates/codedive-cli/probe/session.ts "$bin"
 bun crates/codedive-cli/probe/lease.ts "$bin" --extended
 bun crates/codedive-cli/probe/recovery.ts "$bin" --extended
