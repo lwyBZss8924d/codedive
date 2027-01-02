@@ -51,7 +51,7 @@ Use the obligation printed by the pinned compiler. For example, relaxing the str
 
 These 81 mandatory functions account for 162 mutations. Wave 1's 14 adjacent functions contribute another 28. They cover ACP, RPC, schedule, update, logs, keys, goals and MCP authentication's `callback` and `permit`. The two earlier authentication pairs retain their adjacent classification. The PKCE pair checks alphabet selection only.
 
-The TLS witnesses check offline refusal of a non-loopback route and the SNI decision for a DNS name. Each of the ten service key groups admits an extra name in one mutant and loses a permitted name in the other. Another pair changes the combined service decision. The unit tests compare all 61 case-sensitive names, including both spellings of the four proxy variables, with the bytes in the AnTT specification.
+The TLS witnesses check offline refusal of a non-loopback route and the SNI decision for a DNS name. Each of the ten service key groups admits an extra name in one mutant and loses a permitted name in the other. Another pair changes the combined service decision. The unit tests compare all 62 case-sensitive names, including the single private `_CODEDIVE_MCP_INPUTS` binding and both spellings of the four proxy variables, with the bytes in the AnTT specification.
 
 The JSON witnesses check the whitespace set, the depth limit, a trailing byte, retention of outer whitespace and the exact `INVALID_JSON` marker and bytes. Dropping byte 255 from a refused input must fail even when the marker is unchanged.
 

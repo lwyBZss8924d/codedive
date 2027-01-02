@@ -1,7 +1,7 @@
 //! Host functions shared by direct tools and the cell callback.
 //! Filesystem calls use the session's verified, stable project directory.
 
-use codedive_cli_state_core::config_core::single;
+use codedive_cli_state_core::tools::{self, FUNCTIONS, Function, argument, denied};
 use codedive_json::{Value, quote};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
@@ -12,70 +12,12 @@ const FILE_LIMIT: u64 = 512 * 1024;
 // Linux O_NONBLOCK | O_NOFOLLOW. Check type and identity before reading.
 const READ_FLAGS: i32 = 0o404000;
 
-struct Spec {
-    name: &'static str,
-    description: &'static str,
-    parameter: Option<&'static str>,
-    run: fn(&Path, &str) -> io::Result<String>,
-}
-
-static FUNCTIONS: [Spec; 3] = [
-    Spec { name: "echo", description: "Return the supplied text verbatim.", parameter: Some("text"), run: echo },
-    Spec {
-        name: "read_file", parameter: Some("path"), run: read_file,
-        description: "Read at most 512 KiB of UTF-8 from a visible regular file. Supply a direct project-root basename with no links or directory components.",
-    },
-    Spec {
-        name: "list_files", parameter: None, run: list_files,
-        description: "List visible, unlinked regular files directly in the project root.",
-    },
-];
-
-fn denied(deny: &[String], name: &str) -> bool { deny.iter().any(|rule| rule.as_str() == name) }
-
 pub fn known(name: &str) -> bool {
-    matches!(name, "spawn" | "rlm.run" | "rlm.spawn_many" | "rlm.collect" | "rlm.list_subagents") || FUNCTIONS.iter().any(|spec| spec.name == name) || crate::jobs::NAMES.contains(&name) || crate::files::NAMES.contains(&name)
+    tools::inventory(name) || matches!(name, "spawn" | "rlm.run" | "rlm.spawn_many" | "rlm.collect" | "rlm.list_subagents") || FUNCTIONS.iter().any(|spec| spec.name == name) || crate::jobs::NAMES.contains(&name) || crate::files::NAMES.contains(&name)
 }
 
-/// Serialize the enabled functions as OpenAI tool declarations.
-pub fn tools(deny: &[String], shell: bool, files: bool) -> String {
-    let mut out = String::from("[");
-    for spec in &FUNCTIONS {
-        if denied(deny, spec.name) { continue; }
-        if out.len() > 1 { out.push(','); }
-        let (properties, required) = match spec.parameter {
-            Some(name) => {
-                let field = quote(name);
-                (format!("{{{}:{{\"type\":\"string\"}}}}", field), format!("[{}]", field))
-            }
-            None => ("{}".to_string(), "[]".to_string()),
-        };
-        out.push_str(&format!("{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"strict\":true,\"parameters\":{{\"type\":\"object\",\"properties\":{},\"required\":{},\"additionalProperties\":false}}}}}}",
-            quote(spec.name), quote(spec.description), properties, required));
-    }
-    for group in [files.then(|| crate::files::definitions(deny)), shell.then(|| crate::jobs::definitions(deny))] {
-        for definition in group.into_iter().flatten() {
-            if out.len() > 1 { out.push(','); }
-            out.push_str(&definition);
-        }
-    }
-    out.push(']');
-    out
-}
-
-fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, "invalid host function arguments") }
-
-fn argument(spec: &Spec, args: Value<'_>) -> io::Result<String> {
-    let required = usize::from(spec.parameter.is_some());
-    if args.len() > required + 1 { return Err(invalid()); }
-    let field = |key| single(args, key).map_err(|_| invalid());
-    let tag = field("type")?;
-    if tag.is_some_and(|v| v.text().as_deref() != Some(spec.name)) ||
-        args.len() != required + usize::from(tag.is_some()) { return Err(invalid()); }
-    match spec.parameter {
-        Some(key) => field(key)?.and_then(Value::text).ok_or_else(invalid),
-        None => Ok(String::new()),
-    }
+pub fn tools(deny: &[String], shell: bool, files: bool, inventory: bool) -> String {
+    tools::tools(deny, [files.then(|| crate::files::definitions(deny)), shell.then(|| crate::jobs::definitions(deny))], inventory)
 }
 
 /// Execute one permitted call with strictly checked arguments. A cell callback
@@ -87,7 +29,11 @@ pub fn call(cwd: &Path, deny: &[String], name: &str, args: Value<'_>) -> io::Res
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("deny:{}", spec.name)));
     }
     let input = argument(spec, args)?;
-    (spec.run)(cwd, input.as_str())
+    match spec.run {
+        Function::Echo => echo(cwd, &input),
+        Function::ReadFile => read_file(cwd, &input),
+        Function::ListFiles => list_files(cwd, &input),
+    }
 }
 
 fn echo(_: &Path, text: &str) -> io::Result<String> { Ok(format!("{{\"text\":{}}}", quote(text))) }
@@ -146,6 +92,7 @@ fn list_files(cwd: &Path, _: &str) -> io::Result<String> {
 mod tests {
     use super::*;
     use codedive_json::Document;
+    use tools::invalid;
 
     fn invoke(cwd: &Path, deny: &[String], name: &str, args: &str) -> io::Result<String> {
         let document = Document::parse(args).map_err(|_| invalid())?;
@@ -155,7 +102,7 @@ mod tests {
     #[test]
     fn schema_and_validation_share_the_function_table() -> io::Result<()> {
         let cwd = Path::new(".");
-        let schema = tools(&[], false, false);
+        let schema = tools(&[], false, false, false);
         let document = Document::parse(schema.as_str()).unwrap();
         assert_eq!(document.root().len(), 3);
         for (entry, spec) in document.root().items().zip(FUNCTIONS.iter()) {
@@ -179,7 +126,7 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
         let deny = ["list_files".to_string()];
-        assert!(!tools(&deny, false, false).contains("list_files"));
+        assert!(!tools(&deny, false, false, false).contains("list_files"));
         let error = invoke(cwd, &deny, "list_files", "[]").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(error.to_string(), "deny:list_files");

@@ -1,6 +1,7 @@
 //! Offer the same functions that dispatch actually permits. The provider
 //! supplies data only. A configured program is selected by its owner.
 use crate::{answer::Answer, cell::Cells, config, host, jobs, transport};
+use codedive_cli_state_core::tools::{self, CELL, INTERACTIVE_CELL, cell_input, settings_error};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_session::ToolCall;
 use std::collections::{BTreeSet, VecDeque};
@@ -8,36 +9,7 @@ use std::io;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
-const CELL: &str = r#"{"type":"function","function":{"name":"python_repl","description":"Run code in the configured persistent cell program.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}}}"#;
 const OUTPUT: usize = 2 * 1024 * 1024;
-
-const INTERACTIVE_CELL: &str = r#"{"type":"function","function":{"name":"python_repl","description":"Run code in a shared interpreter. After timeout seconds the cell can keep running in the background. Supply its ID in stop_cell to stop it before executing new code.","parameters":{"type":"object","properties":{"code":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":180,"default":60},"stop_cell":{"type":"string"}},"required":["code"],"additionalProperties":false}}}"#;
-
-struct CellInput {
-    code: String,
-    wait: Option<Duration>,
-    stop: Option<String>,
-}
-
-fn cell_input(params: Value<'_>, interactive: bool) -> io::Result<CellInput> {
-    let bad = || io::Error::other("invalid python_repl arguments");
-    let code = config::single(params, "code")?.and_then(Value::text).ok_or_else(bad)?;
-    if code.contains('\0') { return Err(bad()); }
-    if !interactive {
-        if params.len() != 1 { return Err(bad()); }
-        return Ok(CellInput { code, wait: None, stop: None });
-    }
-    let timeout = config::single(params, "timeout")?;
-    let target = config::single(params, "stop_cell")?;
-    if params.len() != 1 + usize::from(timeout.is_some()) + usize::from(target.is_some()) { return Err(bad()); }
-    let seconds = match timeout {
-        Some(v) => v.unsigned().filter(|n| *n != 0).ok_or_else(bad)?.min(180),
-        None => 60,
-    };
-    let stop = target.map(|v| v.text().filter(|s| s.len() > 1 && s.len() <= 40 && s.starts_with('c')
-        && s[1..].bytes().all(|byte| byte.is_ascii_digit())).ok_or_else(bad)).transpose()?;
-    Ok(CellInput { code, wait: Some(Duration::from_secs(seconds)), stop })
-}
 
 pub struct Policy {
     pub schema: String,
@@ -53,23 +25,7 @@ pub struct Policy {
     pub cell: bool,
     pub background: bool,
     pub shell: bool,
-}
-
-fn settings_error() -> io::Error { io::Error::other("invalid private tool settings") }
-
-// Both sections can restrict direct host functions. Only the top-level
-// tool list can also disable the cell entry point itself.
-fn exclusions(section: Value<'_>, allow_cell_name: bool, deny: &mut Vec<String>) -> io::Result<()> {
-    let Some(names) = config::single(section, "deny")? else { return Ok(()); };
-    if names.kind() != Kind::Array { return Err(settings_error()); }
-    for value in names.items() {
-        let name = value.text().ok_or_else(settings_error)?;
-        if !host::known(&name) && !(allow_cell_name && name == "python_repl") {
-            return Err(settings_error());
-        }
-        if !deny.contains(&name) { deny.push(name); }
-    }
-    Ok(())
+    inventory: Option<String>,
 }
 
 impl Policy {
@@ -82,41 +38,18 @@ impl Policy {
         } else {
             config::config(&config::session_dir()?, "settings.json")?
         };
-        let mut deny = Vec::new();
-        let mut requests = usize::MAX;
-        let mut children = None;
-        let mut shell = false;
-        let mut edit = false;
-        if let Some(tools) = config::single(file.root(), "tools")? {
-            if tools.kind() != Kind::Object { return Err(settings_error()); }
-            exclusions(tools, true, &mut deny)?;
-            if let Some(allow) = config::single(tools, "allowShell")? {
-                shell = allow.boolean().ok_or_else(settings_error)?;
-            }
-            if let Some(allow) = config::single(tools, "allowEdit")? {
-                edit = allow.boolean().ok_or_else(settings_error)?;
-            }
-            if let Some(allow) = config::single(tools, "allowSubagents")? {
-                if allow.boolean().ok_or_else(settings_error)? {
-                    children = Some(crate::children::depth(file.root())?);
-                }
-            }
-            if shell || edit || children.is_some() {
-                let private = crate::cell::trusted(&config::session_dir()?, true)?;
-                if file.root().raw() != private.root().raw() { return Err(settings_error()); }
-            }
-            if let Some(limit) = config::single(tools, "maxRequests")? {
-                requests = limit.unsigned().filter(|n| *n > 0)
-                    .and_then(|n| usize::try_from(n).ok()).ok_or_else(settings_error)?;
-            }
+        let tools::Permissions { mut deny, requests, shell, edit, children, cell, inventory } =
+            tools::permissions(file.root(), host::known)?;
+        let mut children = if children { Some(crate::children::depth(file.root())?) } else { None };
+        if shell || edit || children.is_some() || inventory.is_some() {
+            let private = crate::cell::trusted(&config::session_dir()?, true)?;
+            if file.root().raw() != private.root().raw() { return Err(settings_error()); }
         }
         if edit { cells.files.enable(&std::env::current_dir()?)?; }
-        let configured = config::single(file.root(), "cell")?;
-        if let Some(spec) = configured { exclusions(spec, false, &mut deny)?; }
-        let mut cell = configured.is_some() && !deny.iter().any(|s| s == "python_repl");
+        let mut cell = cell && !deny.iter().any(|s| s == "python_repl");
         if cell { cell = cells.configure(&mut deny, shell, persistent)?; }
         if deny.iter().any(|s| matches!(s.as_str(), "spawn" | "rlm.run")) { children = None; }
-        let mut schema = host::tools(&deny, shell, edit);
+        let mut schema = host::tools(&deny, shell, edit, inventory.is_some());
         let background = persistent && cell && cells.native();
         if cell {
             let spec = if background { INTERACTIVE_CELL } else { CELL };
@@ -125,6 +58,7 @@ impl Policy {
         }
         let config = |name| file.root().get(name).map_or("", |v| v.raw());
         let mut profile = codedive_session::checksum(&format!("{:?}", (config("tools"), config("cell"))));
+        if let Some(pin) = &inventory { profile = codedive_session::checksum(&format!("{profile}:mcp:{pin}")); }
         let compaction = crate::compaction::read(config::single(file.root(), "compaction")?)?;
         if !config("compaction").is_empty() {
             profile = codedive_session::checksum(&format!("{}:{}", profile, config("compaction")));
@@ -135,7 +69,7 @@ impl Policy {
         }
         let modes = crate::steering::Modes::read(file.root())?;
         let inbox = crate::job_notices::Delays::parse(file.root())?;
-        Ok(Self { schema, profile, modes, requests, backoff, compaction, inbox, children, cwd: std::env::current_dir()?, deny, cell, shell, background })
+        Ok(Self { schema, profile, inventory, modes, requests, backoff, compaction, inbox, children, cwd: std::env::current_dir()?, deny, cell, shell, background })
     }
 
     // Preserve the selected entry point. A configured interpreter
@@ -235,6 +169,7 @@ pub struct Batch {
     pub state_lost: bool,
     pub recovery: Option<String>,
     shell: Option<jobs::Wait>,
+    pub inventory: Option<crate::mcp::Listing>,
     text: String,
     native: Option<crate::cell_output::Output>,
     failure: Option<String>,
@@ -244,11 +179,11 @@ impl Batch {
     pub fn new(calls: Calls) -> Self {
         Self { queue: calls.list.into(), fault: calls.fault, result: None, cancelled: false,
                running: None, stopping: None, resumed: None, wait: None,
-               expires: None, lost: false, state_lost: false, recovery: None, shell: None, text: String::new(), native: None, failure: None }
+               expires: None, lost: false, state_lost: false, recovery: None, shell: None, inventory: None, text: String::new(), native: None, failure: None }
     }
 
     pub fn waiting(&self) -> bool {
-        self.running.is_some() || self.stopping.is_some() || self.shell.is_some()
+        self.running.is_some() || self.stopping.is_some() || self.shell.is_some() || self.inventory.is_some()
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -290,6 +225,16 @@ impl Batch {
     }
 
     pub fn progress(&mut self, jobs: &mut jobs::Jobs, key: &str) {
+        if let Some(listing) = &mut self.inventory {
+            match listing.poll() {
+                Ok(None) => return,
+                _ if self.cancelled => self.reject("cancelled"),
+                Ok(Some(text)) => self.result = Some(Outcome { text: transport::redact(&text, key), error: false }),
+                Err(e) => self.reject(&transport::redact(&e.to_string(), key)),
+            }
+            self.inventory = None;
+            return;
+        }
         let Some(wait) = &self.shell else { return; };
         match jobs.result(wait, key) {
             Ok(None) => return,
@@ -307,13 +252,13 @@ impl Batch {
             quote(&call.arguments)), error: true });
     }
 
-    pub fn start(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs, policy: &Policy, key: &str) {
-        if let Err(e) = self.execute(cells, jobs, policy, key) {
+    pub fn start(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs, policy: &Policy, key: &str, offline: bool) {
+        if let Err(e) = self.execute(cells, jobs, policy, key, offline) {
             self.reject(&transport::redact(&e.to_string(), key));
         }
     }
 
-    fn execute(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs, policy: &Policy, key: &str)
+    fn execute(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs, policy: &Policy, key: &str, offline: bool)
         -> io::Result<()> {
         let Some(call) = self.queue.front() else { return Ok(()); };
         if self.cancelled { return Err(io::Error::other("cancelled")); }
@@ -329,7 +274,10 @@ impl Batch {
         if policy.deny.contains(&call.name) {
             return Err(io::Error::other(format!("tool denied by policy deny:{}", call.name)));
         }
-        if call.name == "python_repl" {
+        if tools::inventory(&call.name) {
+            let pin = policy.inventory.as_deref().ok_or_else(|| io::Error::other("MCP listing not enabled"))?;
+            self.inventory = Some(crate::mcp::Listing::start(&policy.cwd, pin, tools::server(params)?, offline, key)?);
+        } else if call.name == "python_repl" {
             if !policy.cell { return Err(io::Error::other("cell tool not enabled")); }
             let input = cell_input(params, policy.background).map_err(|_| invalid())?;
             if let Some(id) = input.stop {
@@ -374,6 +322,7 @@ impl Batch {
 
     pub fn cancel(&mut self, cells: &mut Cells, jobs: &mut jobs::Jobs) -> io::Result<()> {
         self.cancelled = true;
+        if let Some(listing) = &mut self.inventory { listing.child.stop()?; }
         self.expires = None;
         if let Some(wait) = &mut self.shell { jobs.stop(wait)?; }
         if let Some(id) = &self.running {
@@ -439,40 +388,6 @@ impl Batch {
                 self.result = Some(Outcome { text: transport::redact(&text, key), error: self.failure.is_some() });
             }
             _ => {}
-        }
-    }
-}
-
-#[cfg(test)]
-mod background_tests {
-    use super::*;
-
-    fn parse(text: &str, enabled: bool) -> io::Result<CellInput> {
-        cell_input(Document::parse(text).unwrap().root(), enabled)
-    }
-
-    #[test]
-    fn private_native_sessions_alone_advertise_a_bounded_wait() {
-        let normal = parse(r#"{"code":"x"}"#, true).unwrap();
-        assert_eq!(normal.wait, Some(Duration::from_secs(60)));
-        let clamped = parse(r#"{"timeout":190,"stop_cell":"c77","code":"x"}"#, true).unwrap();
-        assert_eq!(clamped.wait, Some(Duration::from_secs(180)));
-        assert_eq!(clamped.stop.as_deref(), Some("c77"));
-        assert!(parse(r#"{"code":"x","timeout":1}"#, false).is_err());
-        assert!(parse(r#"{"code":"x"}"#, false).unwrap().wait.is_none());
-    }
-
-    #[test]
-    fn malformed_stop_and_timeout_are_rejected_before_touching_the_cell() {
-        for source in [
-            r#"{"code":"x","timeout":0}"#, r#"{"code":"x","timeout":-1}"#,
-            r#"{"code":"x","timeout":"1"}"#, r#"{"code":"x","timeout":1.1}"#,
-            r#"{"code":"x","timeout":1,"timeout":2}"#, r#"{"code":"x","code":"y"}"#,
-            r#"{"code":"x","stop_cell":"c"}"#, r#"{"code":"x","stop_cell":"c12 "}"#,
-            r#"{"code":"x","stop_cell":13}"#, r#"{"code":"x","stop_cell":"c1","stop_cell":"c2"}"#,
-            r#"{"code":"x","stop_cell":"c7","unknown":1}"#, r#"{"stop_cell":"c7"}"#,
-        ] {
-            assert!(parse(source, true).is_err(), "{}", source);
         }
     }
 }

@@ -44,13 +44,15 @@ test("session witnesses distinguish equal lengths from equal words and keep the 
     .toEqual([["1048577", "false", "true"], ["1048576", "true", "false"]]);
 });
 
-test("every group in the 61-name service allowlist has an extra and a dropped key", () => {
+test("every group in the 62-name service allowlist has an extra and a dropped key", () => {
   const sys = p.targets.find(t => t.target === "codedive_sys_policy")!;
   const keys = [...sys.source.matchAll(/key\.cmp\("([A-Za-z_]+)"\)\.is_eq\(\)/g)].map(m => m[1]);
   const spec = sys.specs.find(s => s.name === "Lib.antt")!;
   const names = [...spec.text.matchAll(/text_eq key \[ ([\d, ]+) \]/g)]
     .map(m => String.fromCharCode(...m[1].split(", ").map(Number)));
-  expect(new Set(keys).size).toBe(61);
+  expect(new Set(keys).size).toBe(62);
+  expect(keys).toContain("_CODEDIVE_MCP_INPUTS");
+  expect(keys).not.toContain("_CODEDIVE_MCP_INPUTS_EXTRA");
   expect(keys.sort()).toEqual(names.sort());
   const groups = [...sys.source.matchAll(/^fn (\w+_key)\(key: &str\)/gm)].map(m => m[1]);
   expect(groups.length).toBe(10);

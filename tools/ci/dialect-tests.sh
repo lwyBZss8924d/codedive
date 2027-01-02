@@ -30,11 +30,18 @@ cli_core() {
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
 for unit in json subagents jobs message retry session compact edit tui files http tls \
-            anthropic responses google-mistral bedrock providers prompt skills cli; do
+            anthropic responses google-mistral bedrock providers prompt skills mcp_policy mcp_codec mcp_core mcp mcp_http_core mcp_http cli; do
     src=crates/codedive-$unit/src
     mkdir -p "$scratch/$unit"
     root=lib
-    if [[ $unit == cli ]]; then root=main; fi
+    case $unit in
+        mcp_policy) src=crates/codedive-mcp/policy/src ;;
+        mcp_codec) src=crates/codedive-mcp/src; root=codec ;;
+        mcp_core) src=crates/codedive-mcp/src; root=data ;;
+        mcp_http_core) src=crates/codedive-mcp-http/src; root=data ;;
+        mcp_http) src=crates/codedive-mcp-http/src ;;
+        cli) root=main ;;
+    esac
     grep -Fxq '#![dialect(Rust)]' "$src/$root.rt"
     while IFS= read -r -d '' path; do
         module=${path#"$src"/}
@@ -55,7 +62,7 @@ for unit in json subagents jobs message retry session compact edit tui files htt
             # The external Rust control cannot check Rattle postconditions.
             # Bazel still verifies the original proved library.
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
-        elif [[ $unit/$module == compact/session.rt || $unit/$module == json/lib.rt ]]; then
+        elif [[ $unit/$module == compact/session.rt || $unit/$module == json/lib.rt || $unit == mcp_policy ]]; then
             filter+=(-e '/^ *#\[total\]$/d' -e '/^ *ensures { .* }$/d')
         elif [[ $unit == http ]]; then
             filter+=(-e '/^ *#\[total\]$/d' -e '/^ *#\[never_panics\]$/d'
@@ -88,9 +95,20 @@ for unit in json subagents jobs message retry session compact edit tui files htt
         args+=(--extern "$policy=$scratch/lib$policy.rlib")
     fi
     case $unit in
-        json|tui|files|http|tls) ;;
+        json|tui|files|http|tls|mcp_policy) ;;
         *) args+=(--extern "codedive_json=$scratch/libcodedive_json.rlib") ;;
     esac
+    case $unit in
+        mcp_codec) deps=(mcp_policy) ;;
+        mcp_core|mcp_http_core) deps=(mcp_codec mcp_policy) ;;
+        mcp) deps=(mcp_codec mcp_core sys) ;;
+        mcp_http) deps=(mcp_http_core http mcp_codec mcp_policy tls) ;;
+        cli) deps=(mcp mcp_http) ;;
+        *) deps=() ;;
+    esac
+    for dep in "${deps[@]}"; do
+        args+=(--extern "codedive_$dep=$scratch/libcodedive_$dep.rlib" -L "dependency=$scratch")
+    done
     if [[ $unit == tls ]]; then
         sed -e '/^#\[total\]$/d' -e '/^    ensures { .* }$/d' \
             crates/codedive-tls/policy/src/lib.rt > "$scratch/tls_policy.rs"
@@ -137,7 +155,7 @@ for unit in json subagents jobs message retry session compact edit tui files htt
         cli_core core json
         cli_core render_core compact json message session tui
         cli_core session_core compact files http json message session tui
-        cli_core state_core json session tui
+        cli_core state_core json session tui mcp_core mcp_http_core
         cli_core ui_core tui
     fi
     if [[ $unit == cli ]]; then
@@ -152,6 +170,11 @@ for unit in json subagents jobs message retry session compact edit tui files htt
         rustc "+$toolchain" "${args[@]}" --crate-type lib -o "$scratch/lib$name.rlib"
         # Bazel runs the TLS handshake tests with codedive_http and OpenSSL.
         if [[ $unit == tls ]]; then continue; fi
+    fi
+    # The MCP transport tests require the Linux monitor and OpenSSL test fixtures.
+    if [[ $unit == mcp || $unit == mcp_http ]]; then
+        rustc "+$toolchain" "${args[@]}" --test --emit metadata -o "$scratch/test-$unit.rmeta"
+        continue
     fi
     rustc "+$toolchain" "${args[@]}" --test -o "$scratch/test-$unit"
     if [[ $unit == session && $(uname -s) == Darwin ]]; then
@@ -169,6 +192,7 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
 fi
 bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
+bun crates/codedive-cli/probe/inventory.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/compat.ts "$scratch/print-control"
 if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/session.ts "$scratch/print-control"

@@ -1,0 +1,355 @@
+//! Shared tool declarations, private admission rules and checked arguments.
+use crate::config_core::single;
+use codedive_json::{Kind, Value, quote};
+use std::io;
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+pub enum Function { Echo, ReadFile, ListFiles }
+
+pub struct Spec {
+    pub name: &'static str,
+    description: &'static str,
+    pub parameter: Option<&'static str>,
+    pub run: Function,
+}
+
+pub static FUNCTIONS: [Spec; 3] = [
+    Spec { name: "echo", description: "Return the supplied text verbatim.", parameter: Some("text"), run: Function::Echo },
+    Spec {
+        name: "read_file", parameter: Some("path"), run: Function::ReadFile,
+        description: "Read at most 512 KiB of UTF-8 from a visible regular file. Supply a direct project-root basename with no links or directory components.",
+    },
+    Spec {
+        name: "list_files", parameter: None, run: Function::ListFiles,
+        description: "List visible, unlinked regular files directly in the project root.",
+    },
+];
+
+pub fn denied(deny: &[String], name: &str) -> bool { deny.iter().any(|rule| rule.as_str() == name) }
+
+/// Serialize the enabled functions as OpenAI tool declarations.
+pub fn tools(deny: &[String], groups: [Option<Vec<String>>; 2], inventory: bool) -> String {
+    let mut out = String::from("[");
+    for spec in &FUNCTIONS {
+        if denied(deny, spec.name) { continue; }
+        if out.len() > 1 { out.push(','); }
+        let (properties, required) = match spec.parameter {
+            Some(name) => {
+                let field = quote(name);
+                (format!("{{{}:{{\"type\":\"string\"}}}}", field), format!("[{}]", field))
+            }
+            None => ("{}".to_string(), "[]".to_string()),
+        };
+        out.push_str(&format!("{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"strict\":true,\"parameters\":{{\"type\":\"object\",\"properties\":{},\"required\":{},\"additionalProperties\":false}}}}}}",
+            quote(spec.name), quote(spec.description), properties, required));
+    }
+    for group in groups {
+        for definition in group.into_iter().flatten() {
+            if out.len() > 1 { out.push(','); }
+            out.push_str(&definition);
+        }
+    }
+    if inventory {
+        if out.len() > 1 { out.push(','); }
+        out.push_str(INVENTORY);
+    }
+    out.push(']');
+    out
+}
+
+pub fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, "invalid host function arguments") }
+
+pub fn argument(spec: &Spec, args: Value<'_>) -> io::Result<String> {
+    let required = usize::from(spec.parameter.is_some());
+    if args.len() > required + 1 { return Err(invalid()); }
+    let field = |key| single(args, key).map_err(|_| invalid());
+    let tag = field("type")?;
+    if tag.is_some_and(|v| v.text().as_deref() != Some(spec.name)) ||
+        args.len() != required + usize::from(tag.is_some()) { return Err(invalid()); }
+    match spec.parameter {
+        Some(key) => field(key)?.and_then(Value::text).ok_or_else(invalid),
+        None => Ok(String::new()),
+    }
+}
+
+pub const CELL: &str = r#"{"type":"function","function":{"name":"python_repl","description":"Run code in the configured persistent cell program.","parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}}}"#;
+
+pub const INTERACTIVE_CELL: &str = r#"{"type":"function","function":{"name":"python_repl","description":"Run code in a shared interpreter. After timeout seconds the cell can keep running in the background. Supply its ID in stop_cell to stop it before executing new code.","parameters":{"type":"object","properties":{"code":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":180,"default":60},"stop_cell":{"type":"string"}},"required":["code"],"additionalProperties":false}}}"#;
+
+pub struct CellInput {
+    pub code: String,
+    pub wait: Option<Duration>,
+    pub stop: Option<String>,
+}
+
+pub fn cell_input(params: Value<'_>, interactive: bool) -> io::Result<CellInput> {
+    let bad = || io::Error::other("invalid python_repl arguments");
+    let code = single(params, "code")?.and_then(Value::text).ok_or_else(bad)?;
+    if code.contains('\0') { return Err(bad()); }
+    if !interactive {
+        if params.len() != 1 { return Err(bad()); }
+        return Ok(CellInput { code, wait: None, stop: None });
+    }
+    let timeout = single(params, "timeout")?;
+    let target = single(params, "stop_cell")?;
+    if params.len() != 1 + usize::from(timeout.is_some()) + usize::from(target.is_some()) { return Err(bad()); }
+    let seconds = match timeout {
+        Some(v) => v.unsigned().filter(|n| *n != 0).ok_or_else(bad)?.min(180),
+        None => 60,
+    };
+    let stop = target.map(|v| v.text().filter(|s| s.len() > 1 && s.len() <= 40 && s.starts_with('c')
+        && s[1..].bytes().all(|byte| byte.is_ascii_digit())).ok_or_else(bad)).transpose()?;
+    Ok(CellInput { code, wait: Some(Duration::from_secs(seconds)), stop })
+}
+
+pub fn settings_error() -> io::Error { io::Error::other("invalid private tool settings") }
+
+// Both sections can restrict direct host functions. Only the top-level
+// tool list can also disable the cell entry point itself.
+fn exclusions(known: fn(&str) -> bool, section: Value<'_>, allow_cell_name: bool, deny: &mut Vec<String>) -> io::Result<()> {
+    let Some(names) = single(section, "deny")? else { return Ok(()); };
+    if names.kind() != Kind::Array { return Err(settings_error()); }
+    for value in names.items() {
+        let name = value.text().ok_or_else(settings_error)?;
+        if !known(&name) && !(allow_cell_name && name == "python_repl") {
+            return Err(settings_error());
+        }
+        if !deny.contains(&name) { deny.push(name); }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use codedive_json::Document;
+
+    fn parse(text: &str, enabled: bool) -> io::Result<CellInput> {
+        cell_input(Document::parse(text).unwrap().root(), enabled)
+    }
+
+    #[test]
+    fn private_native_sessions_alone_advertise_a_bounded_wait() {
+        let normal = parse(r#"{"code":"x"}"#, true).unwrap();
+        assert_eq!(normal.wait, Some(Duration::from_secs(60)));
+        let clamped = parse(r#"{"timeout":190,"stop_cell":"c77","code":"x"}"#, true).unwrap();
+        assert_eq!(clamped.wait, Some(Duration::from_secs(180)));
+        assert_eq!(clamped.stop.as_deref(), Some("c77"));
+        assert!(parse(r#"{"code":"x","timeout":1}"#, false).is_err());
+        assert!(parse(r#"{"code":"x"}"#, false).unwrap().wait.is_none());
+    }
+
+    #[test]
+    fn malformed_stop_and_timeout_are_rejected_before_touching_the_cell() {
+        for source in [
+            r#"{"code":"x","timeout":0}"#, r#"{"code":"x","timeout":-1}"#,
+            r#"{"code":"x","timeout":"1"}"#, r#"{"code":"x","timeout":1.1}"#,
+            r#"{"code":"x","timeout":1,"timeout":2}"#, r#"{"code":"x","code":"y"}"#,
+            r#"{"code":"x","stop_cell":"c"}"#, r#"{"code":"x","stop_cell":"c12 "}"#,
+            r#"{"code":"x","stop_cell":13}"#, r#"{"code":"x","stop_cell":"c1","stop_cell":"c2"}"#,
+            r#"{"code":"x","stop_cell":"c7","unknown":1}"#, r#"{"stop_cell":"c7"}"#,
+        ] {
+            assert!(parse(source, true).is_err(), "{}", source);
+        }
+    }
+}
+
+// Function-calling providers can restrict names to letters, digits, '_' and '-'.
+const INVENTORY: &str = r#"{"type":"function","function":{"name":"mcp_list_tools","description":"List tool schemas on a configured MCP server.","strict":true,"parameters":{"type":"object","properties":{"server":{"type":"string"}},"required":["server"],"additionalProperties":false}}}"#;
+
+pub fn inventory(name: &str) -> bool { matches!(name, "mcp.list_tools" | "mcp_list_tools") }
+
+#[total]
+fn admitted(configured: bool, blocked: bool) -> bool
+    ensures access { (result ≡ true) ↔ ((configured ≡ true) × (blocked ≡ false)) }
+{
+    configured & !blocked
+}
+
+fn inventory_pin(root: Value<'_>, deny: &[String]) -> io::Result<Option<String>> {
+    let servers = single(root, "mcpServers")?.filter(|v| v.kind() != Kind::Null);
+    if servers.is_some_and(|v| v.kind() != Kind::Object) { return Err(settings_error()); }
+    if !admitted(servers.is_some_and(|v| !v.is_empty()), deny.iter().any(|n| inventory(n))) {
+        return Ok(None);
+    }
+    Ok(servers.map(|v| codedive_session::checksum(v.raw())))
+}
+
+pub struct Permissions {
+    pub deny: Vec<String>,
+    pub requests: usize,
+    pub children: bool,
+    pub shell: bool,
+    pub edit: bool,
+    pub cell: bool,
+    pub inventory: Option<String>,
+}
+
+pub fn permissions(root: Value<'_>, known: fn(&str) -> bool) -> io::Result<Permissions> {
+    let mut deny = Vec::new();
+    let mut requests = usize::MAX;
+    let mut children = false;
+    let mut shell = false;
+    let mut edit = false;
+    if let Some(tools) = single(root, "tools")? {
+        if tools.kind() != Kind::Object { return Err(settings_error()); }
+        exclusions(known, tools, true, &mut deny)?;
+        if let Some(allow) = single(tools, "allowShell")? {
+            shell = allow.boolean().ok_or_else(settings_error)?;
+        }
+        if let Some(allow) = single(tools, "allowEdit")? {
+            edit = allow.boolean().ok_or_else(settings_error)?;
+        }
+        if let Some(allow) = single(tools, "allowSubagents")? {
+            children = allow.boolean().ok_or_else(settings_error)?;
+        }
+        if let Some(limit) = single(tools, "maxRequests")? {
+            requests = limit.unsigned().filter(|n| *n > 0)
+                .and_then(|n| usize::try_from(n).ok()).ok_or_else(settings_error)?;
+        }
+    }
+    let configured = single(root, "cell")?;
+    if let Some(spec) = configured { exclusions(known, spec, false, &mut deny)?; }
+    let inventory = inventory_pin(root, &deny)?;
+    Ok(Permissions { deny, requests, shell, edit, children, cell: configured.is_some(), inventory })
+}
+
+pub fn server(args: Value<'_>) -> io::Result<String> {
+    let invalid = || io::Error::other("invalid MCP server argument");
+    if args.len() != 1 { return Err(invalid()); }
+    single(args, "server")?.and_then(Value::text)
+        .filter(|s| !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
+        .ok_or_else(invalid)
+}
+
+pub fn selected<'a>(servers: Value<'a>, name: &str) -> io::Result<Value<'a>> {
+    let entry = single(servers, name)?.ok_or_else(settings_error)?;
+    if single(entry, "disabled")?.is_some_and(|flag| flag.boolean() != Some(false)) ||
+        single(entry, "enabled")?.is_some_and(|flag| flag.boolean() != Some(true)) {
+        return Err(settings_error());
+    }
+    Ok(entry)
+}
+
+pub fn loopback(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else { return false; };
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host = if let Some(ip) = authority.strip_prefix('[') {
+        ip.split(']').next().unwrap_or("")
+    } else { authority.split(':').next().unwrap_or("") };
+    host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+#[test]
+fn inventory_requires_private_configuration_and_both_aliases_must_be_allowed() {
+    use codedive_json::Document;
+    let doc = Document::parse(r#"{"mcpServers":{"demo":{"url":"http://127.0.0.1/mcp"}}}"#).unwrap();
+    assert!(inventory_pin(doc.root(), &[]).unwrap().is_some());
+    for alias in ["mcp.list_tools", "mcp_list_tools"] {
+        assert!(inventory_pin(doc.root(), &[alias.into()]).unwrap().is_none());
+    }
+    for raw in ["{}", r#"{"mcpServers":null}"#, r#"{"mcpServers":{}}"#] {
+        assert!(inventory_pin(Document::parse(raw).unwrap().root(), &[]).unwrap().is_none());
+    }
+    assert_eq!(server(Document::parse(r#"{"server":"demo"}"#).unwrap().root()).unwrap(), "demo");
+    for raw in ["{}", "[]", r#"{"server":1}"#, r#"{"server":" "}"#, r#"{"server":"a","server":"b"}"#,
+                r#"{"server":"a","url":"http://127.0.0.1"}"#] {
+        assert!(server(Document::parse(raw).unwrap().root()).is_err());
+    }
+    for raw in [r#"{"demo":{"disabled":true}}"#, r#"{"demo":{"enabled":false}}"#, r#"{"demo":{"disabled":1}}"#] {
+        assert!(selected(Document::parse(raw).unwrap().root(), "demo").is_err());
+    }
+    assert!(loopback("http://127.0.0.1:80/mcp"));
+    assert!(loopback("https://[::1]/mcp"));
+    assert!(!loopback("http://127.0.0.1.example/mcp"));
+    assert!(!loopback("http://outside/127.0.0.1"));
+}
+
+// Keep configured names inside a single private value. They must never become
+// process settings (for example PATH or loader controls) on either exec.
+pub const INPUTS: &str = "_CODEDIVE_MCP_INPUTS";
+
+pub fn inputs(servers: Value<'_>, pin: &str, selection: Option<&str>, previous: Option<&str>,
+              provider: &str, read: impl Fn(&str) -> Option<String>) -> io::Result<String> {
+    use codedive_mcp_http_core::config::{Entry, HeaderValue};
+    let saved = previous.map(codedive_json::Document::parse).transpose().map_err(|_| settings_error())?;
+    if let Some(doc) = &saved {
+        if single(doc.root(), "pin")?.and_then(Value::text).as_deref() != Some(pin) {
+            return Err(io::Error::other("MCP settings changed, restart the session manager"));
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (name, entry) in servers.members() {
+        if selection.is_some_and(|s| s != name) { continue; }
+        if entry.get("url").is_none() {
+            if entry.get("disabled").is_some_and(|v| v.boolean() != Some(false)) { continue; }
+            if let Ok(server) = codedive_mcp_core::registry::Server::parse(entry.raw()) {
+                if server.enabled { names.extend(server.env.values().cloned()); }
+            }
+            continue;
+        }
+        let options = Entry::parse(entry).map_err(|_| settings_error())?.http;
+        if !options.enabled { continue; }
+        if let Some(key) = &options.bearer_env { names.insert(key.clone()); }
+        for (_, header) in &options.headers {
+            if let HeaderValue::Env(key) = header { names.insert(key.clone()); }
+        }
+    }
+    let mut pairs = Vec::new();
+    for key in names {
+        if key.starts_with("_CODEDIVE_") { return Err(settings_error()); }
+        let value = match &saved {
+            Some(doc) => doc.root().get("values").and_then(|v| v.get(&key)).and_then(Value::text),
+            None => read(&key),
+        };
+        if let Some(value) = value {
+            if !provider.is_empty() && value.contains(provider) { return Err(settings_error()); }
+            pairs.push(format!("{}:{}", quote(&key), quote(&value)));
+        }
+    }
+    Ok(format!(r#"{{"pin":{},"values":{{{}}}}}"#, quote(pin), pairs.join(",")))
+}
+
+pub fn input(raw: &str, key: &str) -> Option<String> {
+    codedive_json::Document::parse(raw).ok()?.root().get("values")?.get(key)?.text()
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_selected_http_server_gets_its_inputs() {
+    let doc = codedive_json::Document::parse(r#"{
+        "a":{"url":"http://127.0.0.1/a","bearerTokenEnvVar":"A","headers":{"x-id":{"env":"B"}}},
+        "b":{"url":"http://127.0.0.1/b","bearer_token_env_var":"C"},
+        "off":{"url":"http://127.0.0.1/off","enabled":false,"bearerTokenEnv":"D"}
+    }"#).unwrap();
+    let all = inputs(doc.root(), "pin", None, None, "", |k| Some(k.to_string())).unwrap();
+    let one = inputs(doc.root(), "pin", Some("a"), Some(&all), "", |_| None).unwrap();
+    assert_eq!(input(&one, "A").as_deref(), Some("A"));
+    assert_eq!(input(&one, "B").as_deref(), Some("B"));
+    assert_eq!(input(&one, "C"), None);
+    assert_eq!(input(&all, "C").as_deref(), Some("C"));
+    assert_eq!(input(&all, "D"), None);
+    assert!(inputs(doc.root(), "other", None, Some(&all), "", |_| None).is_err());
+    assert!(inputs(doc.root(), "pin", Some("a"), Some(&all), "A", |_| None).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn stdio_inputs_are_projected_by_source_for_the_selected_program_only() {
+    let doc = codedive_json::Document::parse(r#"{
+        "notes":{"command":"notes","env":{"LABEL":{"env":"NOTES_LABEL"},"EXTRA":{"env":"ABSENT"}}},
+        "other":{"command":"other","env":{"LABEL":{"env":"OTHER"}}},
+        "off":{"command":"disabled","enabled":false,"env":{"LABEL":{"env":"OFF"}}}
+    }"#).unwrap();
+    let all = inputs(doc.root(), "pin", None, None, "", |k| match k {
+        "NOTES_LABEL" => Some("two words".into()), "OTHER" => Some("private".into()),
+        "ABSENT" => None, _ => panic!("unrequested input"),
+    }).unwrap();
+    assert_eq!(input(&all, "OTHER").as_deref(), Some("private"));
+    let one = inputs(doc.root(), "pin", Some("notes"), Some(&all), "", |_| panic!("ambient lookup")).unwrap();
+    assert_eq!(input(&one, "NOTES_LABEL").as_deref(), Some("two words"));
+    for key in ["OTHER", "OFF", "LABEL", "ABSENT"] { assert_eq!(input(&one, key), None); }
+    assert!(inputs(doc.root(), "pin", Some("notes"), Some(&all), "words", |_| None).is_err());
+}

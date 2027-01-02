@@ -1,0 +1,102 @@
+//! A listing runs in a monitored copy of this CLI. Its blocking discovery
+//! cannot hold the chat loop, and the parent alone publishes the result.
+use crate::{cell, config, host};
+use codedive_cli_state_core::tools;
+use codedive_json::{Document, Kind, Value};
+use codedive_mcp::{McpManager, Registry};
+use codedive_mcp_http::McpManager as Http;
+use codedive_sys::{Child, Program, Reason, State, Stream};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Duration;
+
+pub struct Listing {
+    pub child: Child,
+    bytes: Vec<u8>,
+}
+
+fn failed() -> io::Error { io::Error::other("MCP inventory failed") }
+
+pub fn forward(root: &Path, env: &mut Vec<(String, String)>, selection: Option<(&str, &str)>, key: &str) -> io::Result<()> {
+    let file = config::config(root, "settings.json")?;
+    let Some(servers) = config::single(file.root(), "mcpServers")? else { return Ok(()); };
+    let Some(pin) = tools::permissions(file.root(), host::known)?.inventory else { return Ok(()); };
+    if selection.is_some_and(|(_, expected)| pin != expected) { return Err(failed()); }
+    if cell::trusted(root, true)?.root().raw() != file.root().raw() { return Err(failed()); }
+    let previous = std::env::var(tools::INPUTS).ok();
+    let raw = tools::inputs(servers, &pin, selection.map(|(name, _)| name), previous.as_deref(),
+                            key, |name| std::env::var(name).ok())?;
+    env.push((tools::INPUTS.into(), raw));
+    Ok(())
+}
+
+impl Listing {
+    pub fn start(cwd: &Path, pin: &str, server: String, offline: bool, key: &str) -> io::Result<Self> {
+        let root = config::session_dir()?;
+        let mut env = vec![("CODEDIVE_HOME".into(), root.to_str().ok_or_else(failed)?.into()),
+                           ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into())];
+        if offline { env.push(("PI_OFFLINE".into(), "1".into())); }
+        forward(&root, &mut env, Some((&server, pin)), key)?;
+        let child = Child::start(&Program {
+            path: "/proc/self/exe".into(), cwd: cwd.to_path_buf(), env,
+            args: vec!["__mcp_inventory".into(), pin.into(), server],
+            timeout: Duration::from_secs(90),
+        })?;
+        Ok(Self { child, bytes: Vec::new() })
+    }
+
+    pub fn poll(&mut self) -> io::Result<Option<String>> {
+        let state = self.child.poll(|stream, part| {
+            if stream == Stream::Out {
+                if self.bytes.len() + part.len() > 2 * 1024 * 1024 { return Err(failed()); }
+                self.bytes.extend_from_slice(part);
+            }
+            Ok(())
+        })?;
+        let State::Complete(exit) = state else { return Ok(None); };
+        if exit.reason != Reason::Exited || exit.code != Some(0) { return Err(failed()); }
+        let reply = String::from_utf8(std::mem::take(&mut self.bytes)).map_err(|_| failed())?;
+        if reply.starts_with("MCP ") { return Err(io::Error::other(reply)); }
+        let doc = Document::parse(&reply).map_err(|_| failed())?;
+        if doc.root().kind() != Kind::Array { return Err(failed()); }
+        Ok(Some(reply))
+    }
+}
+
+fn isolated() -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else { return false; };
+    let Ok(mut devices) = std::fs::read_dir("/sys/class/net") else { return false; };
+    status.lines().any(|s| s.strip_prefix("CapPrm:").is_some_and(|v| v.trim() == "0000000000000000")) &&
+        matches!(devices.next(), Some(Ok(d)) if d.file_name() == "lo") && devices.next().is_none()
+}
+
+pub fn worker(pin: &str, server: &str) -> io::Result<()> {
+    let root = config::session_dir()?;
+    let doc = cell::trusted(&root, true)?;
+    let servers = config::single(doc.root(), "mcpServers")?.ok_or_else(failed)?;
+    if tools::permissions(doc.root(), host::known)?.inventory.as_deref() != Some(pin) { return Err(failed()); }
+    let entry = tools::selected(servers, server)?;
+    let offline = std::env::var("PI_OFFLINE").as_deref() == Ok("1");
+    let mut http = Http::from_settings_bytes(doc.raw().as_bytes()).map_err(|_| failed())?;
+    let lookup = |name: &str| tools::input(&std::env::var(tools::INPUTS).ok()?, name);
+    let reply = if let Some(url) = entry.get("url").and_then(Value::text) {
+        if offline && !tools::loopback(&url) { return Err(failed()); }
+        let client = http.server(server).map_err(|_| failed())?;
+        client.set_lookup(lookup);
+        client.list_tools().unwrap_or_else(|e| match e {
+            codedive_mcp_http::Error::Rpc => "MCP RPC error".into(),
+            _ => e.to_string(),
+        })
+    } else {
+        if offline && !isolated() { return Err(failed()); }
+        let user = Registry::user(&root).map_err(|_| failed())?;
+        let mut stdio = McpManager::with_lookup(user, &std::env::current_dir()?, lookup).map_err(|_| failed())?;
+        let result = stdio.list_pinned(server, entry.raw());
+        stdio.shutdown().map_err(|_| failed())?;
+        result.unwrap_or_else(|e| match e {
+            codedive_mcp::Error::Rpc(_) => "MCP RPC error".into(),
+            _ => format!("MCP {e:?}"),
+        })
+    };
+    io::stdout().write_all(reply.as_bytes())
+}

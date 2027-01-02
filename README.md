@@ -254,6 +254,10 @@ Codedive leaves out a file it cannot read or parse and names it above the chat. 
 
 Print mode and live chats run the same tool loop. The model can call `echo`, `list_files` and `read_file`. File access covers visible regular files directly in the project root, excluding links. Reads accept up to 512 KiB of UTF-8. Results go back to the provider. Shell commands are off by default. See [running shell commands](docs/shell.md) for the private setting, job handles, output limits and crash behavior.
 
+With a nonempty `mcpServers` object in private user settings (directory mode 0700, file mode 0600), a model can request `mcp.list_tools` with `{"server":"demo"}`. Providers see the spelling `mcp_list_tools`. Denying either spelling under `tools.deny` or `cell.deny` disables both. Listing can **start the configured stdio program** or contact the configured HTTP server. Only configure servers you trust. The model cannot supply a URL or command. Reopen the session after changing servers.
+
+Discovery returns a filtered array of tool schemas. A peer RPC failure becomes a local `MCP RPC error` tool result, so the model can continue. Each listing has a 90-second outer deadline and a 2 MiB output cap. The supervised process gets a fixed executable search path. HTTP discovery receives only the selected server’s configured bearer and header environment values, bound to the private server settings. Restart the manager after changing those variables. The stdio program does not inherit those values. Offline HTTP requires a numeric loopback address. Offline stdio requires a loopback-only namespace with no permitted capabilities. See the [HTTP](crates/codedive-mcp-http/README.md) and [stdio](crates/codedive-mcp/README.md) settings.
+
 To let the model edit project files, see [file tools and read tracking](docs/cells.md#enable-file-tools). This requires explicit permission. You can use the file tools without Python.
 
 To disable the built-in file tools, shell and cell execution, use this object in your private Codedive `settings.json`.
