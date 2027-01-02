@@ -1,64 +1,45 @@
-//! Index values in source order. The stack holds one node index per open
-//! container. Finishing a value either admits a sibling or closes its
-//! parent, which then becomes the next finished value.
+//! Index one JSON text in source order and decode quoted text on demand.
 
 use super::{Document, Error, Kind, Node, descend, digit, frame, unescaped, whitespace};
 
-fn err(offset: usize) -> Error { Error { offset } }
+#[total]
+fn err(offset: usize) -> Error
+    ensures location { result.offset ≡ offset }
+{
+    Error { offset }
+}
 
+#[total]
 fn take(bytes: &[u8], pos: &mut usize, byte: u8) -> bool {
-    if bytes.get(*pos) != Some(&byte) { return false; }
+    if *pos >= bytes.len() || bytes[*pos] != byte { return false; }
     *pos += 1;
     true
 }
 
-fn space(bytes: &[u8], pos: &mut usize) {
-    while bytes.get(*pos).is_some_and(|b| whitespace(*b)) { *pos += 1; }
-}
-
-fn word(bytes: &[u8], pos: &mut usize, expected: &[u8]) -> Result<(), Error> {
-    for &byte in expected {
-        if !take(bytes, pos, byte) { return Err(err(*pos)); }
-    }
-    Ok(())
-}
-
-fn digits(bytes: &[u8], pos: &mut usize) -> Result<(), Error> {
-    let start = *pos;
-    while bytes.get(*pos).is_some_and(|b| digit(*b)) { *pos += 1; }
-    if *pos == start { return Err(err(start)); }
-    Ok(())
-}
-
-fn number(bytes: &[u8], pos: &mut usize) -> Result<(), Error> {
-    take(bytes, pos, b'-');
-    if !take(bytes, pos, b'0') { digits(bytes, pos)?; }
-    if take(bytes, pos, b'.') { digits(bytes, pos)?; }
-    if take(bytes, pos, b'e') || take(bytes, pos, b'E') {
-        if !take(bytes, pos, b'+') { take(bytes, pos, b'-'); }
-        digits(bytes, pos)?;
-    }
-    Ok(())
-}
-
-fn quad(bytes: &[u8], pos: &mut usize) -> Result<u32, Error> {
+#[total]
+fn quad(bytes: &[u8], pos: &mut usize) -> Result<u32, Error>
+    ensures progress { pos.old ≤ pos.new }
+{
     let mut n = 0;
-    for _ in 0..4 {
-        let byte = *bytes.get(*pos).ok_or_else(|| err(*pos))?;
+    for _digit in 0..4 {
+        let byte = *bytes.get(*pos).ok_or(err(*pos))?;
         let digit = match byte {
             b'0'..=b'9' => byte - b'0',
             b'a'..=b'f' => byte - b'a' + 10,
             b'A'..=b'F' => byte - b'A' + 10,
             _ => return Err(err(*pos)),
         };
-        n = n * 16 + u32::from(digit);
+        n = (n << 4) | u32::from(digit);
         *pos += 1;
     }
     Ok(n)
 }
 
-fn escape(bytes: &[u8], pos: &mut usize) -> Result<char, Error> {
-    let tag = *bytes.get(*pos).ok_or_else(|| err(*pos))?;
+#[total]
+fn escape(bytes: &[u8], pos: &mut usize) -> Result<char, Error>
+    ensures progress { pos.old ≤ pos.new }
+{
+    let tag = *bytes.get(*pos).ok_or(err(*pos))?;
     *pos += 1;
     match tag {
         b'"' | b'/' | b'\\' => Ok(tag as char),
@@ -73,13 +54,14 @@ fn escape(bytes: &[u8], pos: &mut usize) -> Result<char, Error> {
             // in distinct JSON texts. Keep the wire spelling and replace
             // only an unpaired unit in the decoded view. Never swallow a
             // following character or a second, valid pair.
-            if (0xd800..=0xdbff).contains(&first) && bytes[*pos..].starts_with(b"\\u") {
+            if first >= 0xd800 && first <= 0xdbff && bytes.len().saturating_sub(*pos) >= 2
+                && bytes[*pos] == b'\\' && bytes[*pos + 1] == b'u' {
                 let mut look = *pos + 2;
                 let second = quad(bytes, &mut look)?;
-                if (0xdc00..=0xdfff).contains(&second) {
+                if second >= 0xdc00 && second <= 0xdfff {
                     *pos = look;
                     let scalar = 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00;
-                    return char::from_u32(scalar).ok_or_else(|| err(look - 4));
+                    return char::from_u32(scalar).ok_or(err(look.saturating_sub(4)));
                 }
             }
             Ok(char::from_u32(first).unwrap_or('\u{fffd}'))
@@ -89,93 +71,202 @@ fn escape(bytes: &[u8], pos: &mut usize) -> Result<char, Error> {
 }
 
 /// The scanner only slices at ASCII boundaries. The caller supplies UTF-8.
-/// Validation and later text decoding share the same escape rules.
-pub(super) fn string(source: &str, pos: &mut usize, mut out: Option<&mut String>) -> Result<(), Error> {
+/// The index has already checked the escape spelling.
+#[total]
+pub(super) fn string(source: &str, pos: &mut usize, out: &mut String) -> Result<(), Error> {
     let bytes = source.as_bytes();
     if !take(bytes, pos, b'"') { return Err(err(*pos)); }
     let mut start = *pos;
-    while let Some(&byte) = bytes.get(*pos) {
+    while *pos < bytes.len() {
+        let byte = bytes[*pos];
         if !unescaped(byte) {
             if byte < 32 { return Err(err(*pos)); }
-            if let Some(text) = &mut out { text.push_str(&source[start..*pos]); }
+            out.push_str(source.get(start..*pos).ok_or(err(start))?);
             *pos += 1;
             if byte == b'"' { return Ok(()); }
             let character = escape(bytes, pos)?;
-            if let Some(text) = &mut out { text.push(character); }
+            out.push(character);
             start = *pos;
         } else { *pos += 1; }
     }
     Err(err(*pos))
 }
 
-fn add(nodes: &mut Vec<Node>, kind: Kind, start: usize, end: usize) {
-    // Each node consumes at least one byte, so offsets and node counts
-    // both fit the source length checked at the start of index().
-    let next = nodes.len() + 1;
-    nodes.push(Node { kind, start: start as u32, end: end as u32, next: next as u32, count: 0 });
+// One transition per byte. Only the phase and the open container kinds
+// affect acceptance. Building the flat index cannot change a diagnostic.
+#[derive(Clone, Copy)]
+enum Phase {
+    NeedValue, First(bool), Key, Colon, Done,
+    Word(u8, u8, u8, u8), Quoted(bool), Escape(bool), Hex(bool, u8),
+    Minus, Zero, Whole, Point, Fraction, Power, Sign, Exponent,
 }
 
-fn key(text: &str, pos: &mut usize, nodes: &mut Vec<Node>) -> Result<(), Error> {
-    let bytes = text.as_bytes();
-    space(bytes, pos);
-    let start = *pos;
-    string(text, pos, None)?;
-    add(nodes, Kind::String, start, *pos);
-    space(bytes, pos);
-    if !take(bytes, pos, b':') { return Err(err(*pos)); }
-    Ok(())
+#[derive(Clone, Copy)]
+enum Step {
+    Start(Kind, Phase), Extend(Phase), Skip(Phase), Push(bool), Pop, Reject,
 }
 
-pub(super) fn index(text: &str) -> Result<Document, Error> {
-    if text.len() > u32::MAX as usize { return Err(err(u32::MAX as usize)); }
-    let bytes = text.as_bytes();
-    let mut nodes = Vec::new();
-    let mut stack = Vec::new();
-    let mut pos = 0;
-    loop {
-        space(bytes, &mut pos);
-        let start = pos;
-        let byte = *bytes.get(pos).ok_or_else(|| err(pos))?;
-        let kind = match byte {
-            b'n' => { word(bytes, &mut pos, b"null")?; Kind::Null }
-            b'f' => { word(bytes, &mut pos, b"false")?; Kind::Bool }
-            b't' => { word(bytes, &mut pos, b"true")?; Kind::Bool }
-            b'"' => { string(text, &mut pos, None)?; Kind::String }
-            b'0'..=b'9' | b'-' => { number(bytes, &mut pos)?; Kind::Number }
-            b'[' | b'{' => {
-                if !descend(stack.len()) { return Err(err(start)); }
-                let object = byte == b'{';
-                let kind = if object { Kind::Object } else { Kind::Array };
-                pos += 1;
-                space(bytes, &mut pos);
-                if !take(bytes, &mut pos, if object { b'}' } else { b']' }) {
-                    stack.push(nodes.len());
-                    add(&mut nodes, kind, start, pos);
-                    if object { key(text, &mut pos, &mut nodes)?; }
-                    continue;
-                }
-                kind
+use Phase::*;
+use Step::*;
+
+#[total]
+fn value(b: u8, depth: usize) -> Step
+    ensures token { result ≡ specs.value b depth }
+{
+    match b {
+        b'{' | b'[' => if descend(depth) { Push(b == b'{') } else { Reject },
+        b'"' => Start(Kind::String, Quoted(false)),
+        b'n' => Start(Kind::Null, Word(b'u', b'l', b'l', 0)),
+        b't' => Start(Kind::Bool, Word(b'r', b'u', b'e', 0)),
+        b'f' => Start(Kind::Bool, Word(b'a', b'l', b's', b'e')),
+        b'-' => Start(Kind::Number, Minus),
+        b'0' => Start(Kind::Number, Zero),
+        b'1'..=b'9' => Start(Kind::Number, Whole),
+        _ => Reject,
+    }
+}
+
+#[total]
+fn separator(b: u8, parent: Option<bool>) -> Step
+    ensures punct { result ≡ specs.separator b parent }
+{
+    if whitespace(b) { return Skip(Done); }
+    let Some(object) = parent else { return Reject; };
+    if b == b',' { return Skip(if object { Key } else { NeedValue }); }
+    if b == (if object { b'}' } else { b']' }) { Pop } else { Reject }
+}
+
+#[total]
+fn number(phase: Phase, b: u8, parent: Option<bool>) -> Step
+    ensures numeral { result ≡ specs.number phase b parent }
+{
+    match phase {
+        Minus => if b == b'0' { Extend(Zero) } else if digit(b) { Extend(Whole) } else { Reject },
+        Point => if digit(b) { Extend(Fraction) } else { Reject },
+        Power if (b == b'+') | (b == b'-') => Extend(Sign),
+        Power | Sign => if digit(b) { Extend(Exponent) } else { Reject },
+        Whole | Fraction | Exponent if digit(b) => Extend(phase),
+        Whole | Zero if b == b'.' => Extend(Point),
+        Whole | Zero | Fraction if (b == b'e') | (b == b'E') => Extend(Power),
+        _ => separator(b, parent),
+    }
+}
+
+#[total]
+fn step(phase: Phase, b: u8, parent: Option<bool>, depth: usize) -> Step
+    ensures transition { result ≡ specs.step phase b parent depth }
+{
+    match phase {
+        Word(w, x, y, z) => {
+            if b != w { return Reject; }
+            Extend(if x == 0 { Done } else { Word(x, y, z, 0) })
+        }
+        Quoted(key) => match b {
+            b'"' => Extend(if key { Colon } else { Done }),
+            b'\\' => Extend(Escape(key)),
+            _ => if unescaped(b) { Extend(phase) } else { Reject },
+        },
+        Escape(key) => match b {
+            b'u' => Extend(Hex(key, 4)),
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Extend(Quoted(key)),
+            _ => Reject,
+        },
+        Hex(key, left) => match b {
+            b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' =>
+                Extend(if left == 1 { Quoted(key) } else { Hex(key, left.saturating_sub(1)) }),
+            _ => Reject,
+        },
+        NeedValue | First(_) | Key | Colon if whitespace(b) => Skip(phase),
+        First(object) if b == (if object { b'}' } else { b']' }) => Pop,
+        Key | First(true) => if b == b'"' { Start(Kind::String, Quoted(true)) } else { Reject },
+        Colon => if b == b':' { Skip(NeedValue) } else { Reject },
+        NeedValue | First(false) => value(b, depth),
+        Done => separator(b, parent),
+        _ => number(phase, b, parent),
+    }
+}
+
+#[total]
+fn complete(phase: Phase) -> bool
+    ensures boundary { result ≡ specs.complete phase }
+{
+    matches!(phase, Done | Zero | Whole | Fraction | Exponent)
+}
+
+#[total]
+fn top(stack: &[bool]) -> Option<bool>
+    ensures container { result ≡ specs.top stack.now }
+{
+    match stack.last() {
+        Some(&object) => Some(object),
+        None => None,
+    }
+}
+
+struct Index {
+    nodes: Vec<Node>,
+    parent: u32,
+}
+
+impl Index {
+    #[total]
+    fn record(&mut self, action: Step, pos: usize) {
+        let end = pos.saturating_add(1) as u32;
+        let kind = match action {
+            Start(kind, _) => kind,
+            Push(object) => if object { Kind::Object } else { Kind::Array },
+            Extend(_) => {
+                if let Some(node) = self.nodes.last_mut() { node.end = end; }
+                return;
             }
-            _ => return Err(err(pos)),
+            Pop => {
+                let next = self.nodes.len() as u32;
+                if let Some(node) = self.nodes.get_mut(self.parent as usize) {
+                    self.parent = node.next;
+                    node.end = end;
+                    node.next = next;
+                }
+                return;
+            }
+            Skip(_) | Reject => return,
         };
-        add(&mut nodes, kind, start, pos);
-        loop {
-            space(bytes, &mut pos);
-            let Some(&parent) = stack.last() else {
-                let source = frame(text, pos).ok_or_else(|| err(pos))?;
-                return Ok(Document { source, nodes });
-            };
-            nodes[parent].count += 1;
-            let object = nodes[parent].kind == Kind::Object;
-            if take(bytes, &mut pos, if object { b'}' } else { b']' }) {
-                nodes[parent].end = pos as u32;
-                nodes[parent].next = nodes.len() as u32;
-                stack.pop();
-            } else {
-                if !take(bytes, &mut pos, b',') { return Err(err(pos)); }
-                if object { key(text, &mut pos, &mut nodes)?; }
-                break;
+        if !matches!(action, Start(_, Quoted(true))) {
+            if let Some(parent) = self.nodes.get_mut(self.parent as usize) {
+                parent.count = parent.count.saturating_add(1);
             }
         }
+        // Until a container closes, its next field links to the enclosing node.
+        let next = if matches!(action, Push(_)) {
+            let outer = self.parent;
+            self.parent = self.nodes.len() as u32;
+            outer
+        } else { self.nodes.len().saturating_add(1) as u32 };
+        self.nodes.push(Node { kind, start: pos as u32, end, next, count: 0 });
     }
+}
+
+#[total]
+pub(super) fn index(text: &str) -> Result<Document, Error>
+    ensures original { (d : _) → result ≡ Ok d → d.source ≡ text.now }
+    ensures syntax { specs.status result ≡ specs.syntax text.now }
+{
+    if text.len() > u32::MAX as usize { return Err(err(u32::MAX as usize)); }
+    let mut tree = Index { nodes: Vec::new(), parent: u32::MAX };
+    let mut stack = Vec::new();
+    let mut phase = NeedValue;
+    let mut pos = 0;
+    for &b in text.as_bytes() {
+        let action = step(phase, b, top(&stack), stack.len());
+        tree.record(action, pos);
+        phase = match action {
+            Reject => return Err(err(pos)),
+            Push(object) => { stack.push(object); First(object) }
+            Pop => { stack.truncate(stack.len().saturating_sub(1)); Done }
+            Start(_, next) | Extend(next) | Skip(next) => next,
+        };
+        pos += 1;
+    }
+    if !stack.is_empty() || !complete(phase) { return Err(err(pos)); }
+    let source = frame(text, pos).ok_or(err(pos))?;
+    Ok(Document { source, nodes: tree.nodes })
 }

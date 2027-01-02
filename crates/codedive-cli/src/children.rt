@@ -3,6 +3,8 @@
 pub mod group;
 
 use crate::{config, registry};
+use codedive_cli_core::children::{self, bad, breakdown, text};
+pub use codedive_cli_core::children::binding;
 use codedive_jobs::Process;
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_session::{Transcript, checksum, private_dir};
@@ -23,25 +25,12 @@ fn pool_busy(error: &io::Error) -> bool {
     error.kind() == ErrorKind::WouldBlock && error.to_string() == "session pool already owned"
 }
 
-fn bad() -> io::Error { io::Error::other("invalid child session or task") }
 fn refused() -> io::Error { io::Error::other("child sessions require tools.allowSubagents and a managed chat") }
-fn text(v: Value<'_>, key: &str) -> io::Result<String> {
-    config::single(v, key)?.and_then(Value::text).filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(bad)
-}
-
 pub fn depth(settings: Value<'_>) -> io::Result<u32> {
     match config::single(settings, "rlmMaxDepth")? {
         None => Ok(agents::DEFAULT_DEPTH),
         Some(v) => v.unsigned().and_then(|n| n.try_into().ok()).ok_or_else(bad),
     }
-}
-
-pub fn binding(value: &str) -> io::Result<(&str, usize)> {
-    let (family, slot) = value.split_once(':').ok_or_else(bad)?;
-    let id: usize = slot.parse().map_err(|_| bad())?;
-    if family.len() != 64 || !family.bytes().all(|b| b.is_ascii_hexdigit()) ||
-        id == 0 || id.to_string() != slot { return Err(bad()); }
-    Ok((family, id))
 }
 
 fn boot() -> io::Result<String> {
@@ -558,15 +547,7 @@ impl Tree {
             }
             let token = text(task.root(), "token")?;
             let ticket = checksum(&format!("child:{token}"))[..32].to_string();
-            let mut notice = format!("Child {} ({:?})\n{}", row.name, row.state, row.notice);
-            // Use one durable ticket for oversized notices as well. The
-            // complete answer remains in the private outcome and tree.
-            if notice.len() > 128 * 1024 {
-                let mut cut = 128 * 1024 - 96;
-                while !notice.is_char_boundary(cut) { cut -= 1; }
-                notice.truncate(cut);
-                notice.push_str("\n[child answer truncated in notice]");
-            }
+            let notice = children::notice(format!("Child {} ({:?})\n{}", row.name, row.state, row.notice));
             return Ok(Some(Entry { text: notice, ticket, job: None, seen: Some(seen) }));
         }
         if !pending { self.next = None; }
@@ -613,43 +594,6 @@ fn child_breakdown_counts_summary_and_side_calls_or_stays_unknown() {
     }
 }
 
-fn breakdown(rows: &[codedive_message::SessionRow]) -> Option<(u64,u64)> {
-    let mut input = 0u64;
-    let mut output = 0u64;
-    for row in rows {
-        // Match the committed usage sources in the session history.
-        // Compaction and side requests have no assistant message.
-        let body = match row.kind().as_deref() {
-            Some("compaction") => row.value(),
-            Some("custom") if row.value().get("customType").and_then(Value::text).as_deref() == Some("model_usage") => {
-                let data = row.value().get("data")?;
-                if !matches!(data.get("source")?.text()?.as_str(), "compaction_discarded" | "side_question" | "retry_attempt") {
-                    continue;
-                }
-                data
-            }
-            _ => {
-                let Some(message) = row.message() else { continue; };
-                if message.role() != Some(codedive_message::Role::Assistant) { continue; }
-                message.value()
-            }
-        };
-        if body.get("usageKnown").and_then(Value::boolean) == Some(false) ||
-            body.get("usageSplitKnown").is_some_and(|flag| flag.boolean() != Some(true)) { return None; }
-        let usage = body.get("usage")?;
-        let prompt = usage.get("input")?.unsigned()?;
-        let reply = usage.get("output")?.unsigned()?;
-        let mut total = prompt.checked_add(reply)?;
-        for key in ["cacheRead", "cacheWrite"] {
-            if let Some(n) = usage.get(key) { total = total.checked_add(n.unsigned()?)?; }
-        }
-        if total != usage.get("totalTokens")?.unsigned()? { return None; }
-        input = input.checked_add(prompt)?;
-        output = output.checked_add(reply)?;
-    }
-    Some((input, output))
-}
-
 pub fn spawn(tree: &mut Option<Tree>, args: Value<'_>, native: bool, secret: &str) -> io::Result<String> {
     let owner = tree.as_mut().ok_or_else(refused)?;
     let item = parse(args, native, secret)?;
@@ -657,23 +601,7 @@ pub fn spawn(tree: &mut Option<Tree>, args: Value<'_>, native: bool, secret: &st
 }
 
 fn parse(args: Value<'_>, native: bool, secret: &str) -> io::Result<(String, String)> {
-    let allowed: &[&str] = if native { &["type","prompt","kwargs"] } else { &["prompt","name"] };
-    if args.kind() != Kind::Object || args.members().any(|(k, _)| !allowed.contains(&k.as_str())) { return Err(bad()); }
-    let options = if native {
-        if text(args, "type")? != "rlm.run" { return Err(bad()); }
-        let opts = config::single(args, "kwargs")?.ok_or_else(bad)?;
-        if opts.kind() != Kind::Object || opts.members().any(|(k, _)| k != "name") { return Err(bad()); }
-        opts
-    } else { args };
-    let name = match config::single(options, "name")? {
-        Some(v) => v.text().ok_or_else(bad)?.trim().to_string(),
-        None => format!("child-{}", &unique()?[..12]),
-    };
-    let prompt = text(args, "prompt")?;
-    if prompt.len() > 120 * 1024 || (!secret.is_empty() && (name.contains(secret) || prompt.contains(secret))) {
-        return Err(bad());
-    }
-    Ok((name, prompt))
+    children::parse(args, native, secret, || Ok(format!("child-{}", &unique()?[..12])))
 }
 
 #[cfg(test)]
