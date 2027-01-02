@@ -234,19 +234,29 @@ pub struct Entry {
 // an explicit wait may also release calls from the currently open turn.
 fn permitted(rows: &[codedive_message::SessionRow], mut open: bool) -> BTreeSet<String> {
     use codedive_message::{Role, StopReason};
+    use codedive_cli_state_core::child_permit::{after_assistant, after_user};
     let mut ids = BTreeSet::new();
-    for row in rows.iter().rev() {
+    for (index, row) in rows.iter().enumerate().rev() {
         let Some(message) = row.message() else { continue; };
         match message.role() {
-            Some(Role::Assistant) => match message.stop_reason() {
-                Some(StopReason::ToolUse) => {
-                    if open {
-                        if let Some(id) = row.id() { ids.insert(id); }
-                    }
+            Some(Role::Assistant) => {
+                let reason = message.stop_reason();
+                let call = reason == Some(StopReason::ToolUse);
+                open = after_assistant(open, call, matches!(reason, Some(StopReason::Stop | StopReason::Length)));
+                if call && open {
+                    if let Some(id) = row.id() { ids.insert(id); }
                 }
-                reason => open = matches!(reason, Some(StopReason::Stop | StopReason::Length)),
-            },
-            Some(Role::User) => open = false,
+            }
+            Some(Role::User) => {
+                // Only a host report directly linked to the preceding
+                // tool result can belong to the same turn. Never infer
+                // origin from the user-visible wording of the report.
+                let report = config::single(row.value(), "cellRestoreAfter").ok().flatten().and_then(Value::text);
+                let prior = index.checked_sub(1).and_then(|i| rows.get(i));
+                let bound = report.is_some() && report == row.parent_id() && report == prior.and_then(|p| p.id());
+                let tool = prior.and_then(|p| p.message()).and_then(|m| m.tool_result()).is_some();
+                open = after_user(open, bound, tool);
+            }
             _ => {}
         }
     }
@@ -586,7 +596,11 @@ fn child_breakdown_counts_summary_and_side_calls_or_stays_unknown() {
         rows.push(SessionRow::parse(body).unwrap());
     }
     assert_eq!(breakdown(&rows), Some((27, 10)));
+    rows.push(SessionRow::parse(r#"{"type":"custom","customType":"model_usage","data":{"source":"retry_attempt","usageKnown":true,"usage":{"input":10,"output":1,"totalTokens":11}}}"#).unwrap());
+    assert_eq!(breakdown(&rows), Some((37, 11)));
     for invalid in [
+        r#"{"type":"message","message":{"role":"assistant","usageKnown":true,"usageSplitKnown":false,"usage":{"input":0,"output":0,"totalTokens":0}}}"#,
+        r#"{"type":"message","message":{"role":"assistant","usageKnown":true,"usageSplitKnown":false,"usage":{"input":14,"output":0,"totalTokens":14}}}"#,
         r#"{"type":"compaction"}"#,
         r#"{"type":"compaction","usage":{"input":3,"totalTokens":7}}"#,
         r#"{"type":"compaction","usage":{"input":0,"output":0,"totalTokens":7}}"#,
@@ -609,7 +623,7 @@ fn breakdown(rows: &[codedive_message::SessionRow]) -> Option<(u64,u64)> {
             Some("compaction") => row.value(),
             Some("custom") if row.value().get("customType").and_then(Value::text).as_deref() == Some("model_usage") => {
                 let data = row.value().get("data")?;
-                if !matches!(data.get("source")?.text()?.as_str(), "compaction_discarded" | "side_question") {
+                if !matches!(data.get("source")?.text()?.as_str(), "compaction_discarded" | "side_question" | "retry_attempt") {
                     continue;
                 }
                 data
@@ -620,7 +634,8 @@ fn breakdown(rows: &[codedive_message::SessionRow]) -> Option<(u64,u64)> {
                 message.value()
             }
         };
-        if body.get("usageKnown").and_then(Value::boolean) == Some(false) { return None; }
+        if body.get("usageKnown").and_then(Value::boolean) == Some(false) ||
+            body.get("usageSplitKnown").is_some_and(|flag| flag.boolean() != Some(true)) { return None; }
         let usage = body.get("usage")?;
         let prompt = usage.get("input")?.unsigned()?;
         let reply = usage.get("output")?.unsigned()?;
@@ -659,4 +674,48 @@ fn parse(args: Value<'_>, native: bool, secret: &str) -> io::Result<(String, Str
         return Err(bad());
     }
     Ok((name, prompt))
+}
+
+#[cfg(test)]
+#[test]
+fn cell_reports_preserve_a_permit_without_releasing_a_failed_turn() -> io::Result<()> {
+    use codedive_session::{Assistant, ToolCall};
+    let note = "Restored 0 Python variables. Skipped h (unsupported-type).";
+    let turn = Assistant { provider: "test", model: "test", text: "", thinking: "", usage: None,
+                           truncated: false, error: None };
+    let call = ToolCall { id: "id".into(), name: "python_repl".into(), arguments: "{}".into() };
+    let mut log = Transcript::new(None);
+    log.admit(&quote("start"), None)?;
+    let second = ToolCall { id: "later".into(), name: "read".into(), arguments: "{}".into() };
+    log.push_calls(&turn, &[call, second])?;
+    assert!(log.admit_cell_report(note).is_err());
+    log.push_result("id", "python_repl", "ready", false)?;
+    assert!(log.admit_cell_report(note).is_err());
+    log.push_result("later", "read", "mixed", false)?;
+    log.admit_cell_report(note)?;
+    assert_eq!(log.context().matches(note).count(), 1);
+    assert!(!log.context().contains("cellRestoreAfter"));
+    let rows = log.committed()?;
+    let anchor = rows[1].id().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(permitted(&rows, false).is_empty());
+    assert!(permitted(&rows, true).contains(&anchor));
+    log.push_answer(&Assistant { text: "done", ..turn })?;
+    let mut rows = log.committed()?;
+    assert!(permitted(&rows, false).contains(&anchor));
+    let id = rows[4].id().unwrap();
+    let parent = rows[3].id().unwrap();
+    for fields in [String::new(), String::from(r#","cellRestoreAfter":"other""#),
+                   format!(",\"cellRestoreAfter\":{},\"cellRestoreAfter\":{}", quote(&parent), quote(&parent))] {
+        rows[4] = codedive_message::SessionRow::parse(&format!(
+            "{{\"type\":\"message\",\"id\":{},\"parentId\":{},\"message\":{{\"role\":\"user\",\"content\":{}}}{}}}",
+            quote(&id), quote(&parent), quote(note), fields)).unwrap();
+        assert!(permitted(&rows, false).is_empty());
+    }
+    let mut rows = log.committed()?;
+    rows[5] = codedive_message::SessionRow::parse(&format!(
+        "{{\"type\":\"message\",\"id\":\"cut\",\"parentId\":{},\"message\":{{\"role\":\"assistant\",\"stopReason\":\"aborted\"}}}}",
+        quote(&id))).unwrap();
+    assert!(permitted(&rows, true).is_empty());
+    Ok(())
 }
