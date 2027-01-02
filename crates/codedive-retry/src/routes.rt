@@ -34,7 +34,65 @@ pub(super) struct Policy {
     pub max_retry_delay_ms: u64,
 }
 
+/// Resolve retry settings for a managed caller that already owns a single
+/// authenticated route. Each attempt is charged by the caller before send.
+pub struct SingleRoute(Policy);
+
+impl SingleRoute {
+    pub fn parse(source: &str) -> Result<Self, ConfigError> {
+        Ok(Self(Policy::parse(source, false)?))
+    }
+
+    pub fn delay_ms(&self, retries: u8, floor: u64, jitter: u64) -> Option<u64> {
+        if !crate::single::allowed(self.0.enabled, retries, self.0.retries, floor, self.0.max_retry_delay_ms) {
+            return None;
+        }
+        match self.0.delay(retries, floor, jitter) {
+            crate::RetryDelay::Wait { delay_ms } => Some(delay_ms),
+            crate::RetryDelay::ExceedsCap { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn single_route_uses_existing_retry_floors_and_caps() {
+    let policy = SingleRoute::parse(r#"{"retry":{"maxRetries":2,"baseDelayMs":100,"maxDelayMs":5000}}"#).unwrap();
+    assert_eq!(policy.delay_ms(0, 0, 20), Some(120));
+    assert_eq!(policy.delay_ms(1, 5000, 20), Some(5000));
+    assert_eq!(policy.delay_ms(1, 5001, 0), None);
+    assert_eq!(policy.delay_ms(2, 0, 0), None);
+    let off = SingleRoute::parse(r#"{"retry":{"enabled":false}}"#).unwrap();
+    assert_eq!(off.delay_ms(0, 1, 0), None);
+    assert_eq!(SingleRoute::parse("{}").unwrap().delay_ms(255, 1, 0), None);
+}
+
 impl Policy {
+    fn parse(source: &str, multiple: bool) -> Result<Self, ConfigError> {
+        let doc = Document::parse(source).map_err(|_| ConfigError::InvalidSettings)?;
+        let root = Some(doc.root());
+        let retry = setting(root, "retry");
+        let provider = setting(retry, "provider");
+        let backup = setting(retry, "failover");
+        for object in [root, retry, provider, backup].into_iter().flatten() {
+            if object.kind() != Kind::Object { return Err(ConfigError::InvalidSettings); }
+        }
+        let failover = multiple && enabled(backup)?;
+        let mut policy = Policy::new(failover);
+        let ladder = if failover { backup } else { retry };
+        policy.enabled = enabled(retry)?;
+        policy.retries = crate::single::bounded_retries(millis(setting(ladder, "maxRetries"), 3)?, crate::MAX_REQUESTS - 1);
+        policy.base_delay_ms = millis(setting(ladder, "baseDelayMs"), policy.base_delay_ms)?;
+        if failover {
+            policy.max_delay_ms = millis(setting(backup, "maxDelayMs"), policy.max_delay_ms)?;
+        }
+        let cap = setting(provider, "maxRetryDelayMs")
+            .or_else(|| setting(provider, "maxDelayMs"))
+            .or_else(|| setting(retry, "maxDelayMs"));
+        policy.max_retry_delay_ms = millis(cap, policy.max_retry_delay_ms)?;
+        Ok(policy)
+    }
+
     fn new(failover: bool) -> Self {
         Self {
             enabled: true, failover, retries: 3,
@@ -137,28 +195,7 @@ impl Routes {
 
     /// Apply the resolved settings document when starting a session.
     pub fn with_settings(mut self, source: &str) -> Result<Self, ConfigError> {
-        let doc = Document::parse(source).map_err(|_| ConfigError::InvalidSettings)?;
-        let root = Some(doc.root());
-        let retry = setting(root, "retry");
-        let provider = setting(retry, "provider");
-        let backup = setting(retry, "failover");
-        for object in [root, retry, provider, backup].into_iter().flatten() {
-            if object.kind() != Kind::Object { return Err(ConfigError::InvalidSettings); }
-        }
-        let failover = self.ordered.len() > 1 && enabled(backup)?;
-        let mut policy = Policy::new(failover);
-        let ladder = if failover { backup } else { retry };
-        policy.enabled = enabled(retry)?;
-        policy.retries = millis(setting(ladder, "maxRetries"), 3)?.min(u64::from(crate::MAX_REQUESTS - 1)) as u8;
-        policy.base_delay_ms = millis(setting(ladder, "baseDelayMs"), policy.base_delay_ms)?;
-        if failover {
-            policy.max_delay_ms = millis(setting(backup, "maxDelayMs"), policy.max_delay_ms)?;
-        }
-        let cap = setting(provider, "maxRetryDelayMs")
-            .or_else(|| setting(provider, "maxDelayMs"))
-            .or_else(|| setting(retry, "maxDelayMs"));
-        policy.max_retry_delay_ms = millis(cap, policy.max_retry_delay_ms)?;
-        self.policy = policy;
+        self.policy = Policy::parse(source, self.ordered.len() > 1)?;
         self.restart();
         Ok(self)
     }

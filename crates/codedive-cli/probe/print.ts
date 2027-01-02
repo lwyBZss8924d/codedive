@@ -215,7 +215,8 @@ try {
 
   server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 45, fetch: requestHandler });
   writeFileSync(join(home, "settings.json"), "// synthetic JSONC settings\n" + JSON.stringify({
-    onboardingShown: true, agentTraces: { enabled: false }, defaultProvider: "parity", defaultModel: "fake-1",
+    // Exercise terminal diagnostics here. retry.ts covers recovery.
+    retry: { enabled: false }, onboardingShown: true, agentTraces: { enabled: false }, defaultProvider: "parity", defaultModel: "fake-1",
   }));
   models(server.url.origin + "/v1");
   failed(await invoke(["--offline", "-p", "missing", "--api-key-env", "DOES_NOT_EXIST"]), /credential/);
@@ -370,24 +371,26 @@ try {
   const usage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 };
   const sessions = join(home, "sessions");
   const journals = () => readdirSync(sessions).filter(name => name.endsWith(".jsonl"));
-  for (const kind of ["unmetered", "partial", "metered", "plain"]) {
+  for (const kind of ["unmetered", "partial", "metered", "aggregate", "plain", "throttled"]) {
     const prior = journals(), before = contacts;
     const prompt = "check " + kind;
     active = { prompt, response() {
+      if (kind === "throttled") return Response.json({ error: { message: "busy" } }, { status: 429, headers: { "retry-after": "1" } });
       if (kind === "plain") return answer("done\n[goal: complete]");
       active = { prompt: "echo received", response: () => Response.json({
         choices: [{ message: { content: "done\n[goal: complete]" }, finish_reason: "stop" }], usage,
       }) };
       const call = { id: "goal-echo", type: "function", function: { name: "echo", arguments: '{"text":"echo received"}' } };
       return Response.json({ choices: [{ message: { content: "", tool_calls: [call] }, finish_reason: "tool_calls" }],
-        usage: kind === "metered" ? usage : kind === "partial" ? { total_tokens: 15 } : undefined });
+        usage: kind === "metered" ? usage : kind === "aggregate" ? { total_tokens: 15 } :
+          kind === "partial" ? { prompt_tokens: 12 } : undefined });
     } };
     const result = await invoke(["--offline", "--print", prompt, "--goal", "finish", "--goal-token-budget", "100"]);
     const added = journals().filter(name => !prior.includes(name));
     assert.equal(added.length, 1);
     const rows = readFileSync(join(sessions, added[0]), "utf8").trimEnd().split("\n")
       .map(line => JSON.parse(line).message).filter(Boolean);
-    if (kind === "metered") {
+    if (kind === "metered" || kind === "aggregate") {
       visible(result, "done\n[goal: complete]");
       assert.equal(contacts - before, 2);
       assert.deepEqual(rows.map(m => m.role), ["user", "assistant", "toolResult", "assistant"]);

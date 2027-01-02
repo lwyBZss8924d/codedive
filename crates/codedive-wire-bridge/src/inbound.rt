@@ -1,0 +1,404 @@
+use super::*;
+use super::outbound::{reject, success};
+
+/// Supplied by the authenticated adapter, never by a JSON field. A worker
+/// socket is pinned to one session. Only advertise installed handlers.
+pub struct Endpoint<'a> {
+    pub cwd: &'a str,
+    pub worker: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub handlers: &'a [Command],
+}
+
+pub enum Action {
+    Door(String),
+    Session { session: String, line: String },
+    Detach(Option<String>),
+    Snapshot(String),
+    Handler(Arguments),
+}
+
+pub enum Decision {
+    Execute(Request),
+    Reply(String),
+}
+
+// If even a short refusal cannot echo the key, reject the frame without inventing a different id.
+fn refusal(id: Option<&str>, name: &str, msg: &str, reason: Option<Failure<'_>>) -> Decision {
+    let line = reject(id, name, msg, reason)
+        .or_else(|| reject(id, name, "Reply exceeds frame limit", None))
+        .unwrap_or_else(|| String::from(concat!("{\"type\":\"response\",\"command\":\"unknown\",",
+            "\"success\":false,\"error\":\"Correlation exceeds frame limit\"}\n")));
+    Decision::Reply(line)
+}
+
+/// Retain exact request bytes (including extension fields and outer id)
+/// until the action is settled. No reference into a temporary JSON tree.
+pub struct Request {
+    doc: Document,
+    wrapped: bool,
+    id: Option<String>,
+    client: String,
+    command: Command,
+    name: String,
+    action: Action,
+}
+
+impl Request {
+    pub fn command(&self) -> Command { self.command }
+    pub fn name(&self) -> &str { &self.name }
+    pub fn id(&self) -> Option<&str> { self.id.as_deref() }
+    pub fn client(&self) -> &str { &self.client }
+    pub fn action(&self) -> &Action { &self.action }
+    pub fn wire(&self) -> &str { self.doc.raw() }
+    pub fn payload(&self) -> Value<'_> {
+        let root = self.doc.root();
+        if self.wrapped { root.get("command").unwrap_or(root) } else { root }
+    }
+
+    pub fn target(&self) -> Option<String> {
+        let v = self.payload();
+        match self.command {
+            Command::Reattach | Command::SendMessage | Command::GetWorkerPeerTransport => text(v, "targetActiveSessionId"),
+            _ => text(v, "activeSessionId"),
+        }
+    }
+}
+
+fn protocol(v: Value<'_>, wrapped: bool) -> bool {
+    let mut version = VERSION;
+    let mut schema = SCHEMA;
+    if let Some(p) = v.get("protocol") {
+        if text(p, "name").as_deref() != Some(PROTOCOL) { return false; }
+        let Some(n) = p.get("version").and_then(Value::unsigned) else { return false; };
+        version = n;
+    } else if wrapped { return false; }
+    for name in ["protocol_version", "schema_version", "schemaRevision"] {
+        if let Some(n) = v.get(name) {
+            let Some(n) = n.unsigned() else { return false; };
+            if name == "protocol_version" {
+                if v.get("protocol").is_some() && n != version { return false; }
+                version = n;
+            } else {
+                if schema != SCHEMA { return false; }
+                schema = n;
+            }
+        }
+    }
+    if v.get("schemaId").is_some() && text(v, "schemaId").as_deref() != Some(SCHEMA_ID) { return false; }
+    negotiate(version, schema).is_some()
+}
+
+// A lower-level operation must not erase options that change its meaning.
+// An installed typed handler can consume the complete payload instead.
+fn only(v: Value<'_>, keys: &[&str]) -> bool {
+    v.members().all(|(k, x)| matches!(k.as_str(), "id" | "type" | "activeSessionId") ||
+        keys.contains(&k.as_str()) || x.kind() == Kind::Null)
+}
+
+// Prime leaves these fields opaque on the wire. The native queue accepts
+// only one-step moves and text-only replacements, with a compare key.
+fn queue_edit(v: Value<'_>) -> bool {
+    let Some(op) = v.get("mutation") else { return false; };
+    let lane = |obj| matches!(text(obj, "lane").as_deref(), Some("steering" | "followUp"));
+    if !lane(v) { return false; }
+    match text(op, "type").as_deref() {
+        Some("delete") => op.len() == 1,
+        Some("move") => op.len() == 2 && matches!(op.get("direction").map(Value::raw), Some("-1" | "1")),
+        Some("replace") => text(op, "text").is_some_and(|s| !s.trim().is_empty()) &&
+            (op.len() == 2 || (op.len() == 3 && lane(op))),
+        _ => false,
+    }
+}
+
+fn native(kind: Command, name: &str, v: Value<'_>, endpoint: &Endpoint<'_>) -> Option<Action> {
+    use Command::*;
+    let active = text(v, "activeSessionId");
+    match kind {
+        List if only(v, &["all"]) && v.get("all").and_then(Value::boolean) != Some(false) =>
+            return Some(Action::Door(String::from("{\"op\":\"list\"}\n"))),
+        Create if only(v, &[]) && endpoint.cwd.starts_with('/') =>
+            return Some(Action::Door(format!("{{\"op\":\"open\",\"cwd\":{}}}\n", quote(endpoint.cwd)))),
+        Attach | Reattach if only(v, &["clientId", "capabilities", "resumeCursor", "targetActiveSessionId"]) => {
+            let id = if kind == Reattach { text(v, "targetActiveSessionId")? } else { active? };
+            if v.get("resumeCursor").and_then(|c| text(c, "activeSessionId")).is_some_and(|s| s != id) { return None; }
+            return Some(Action::Door(format!("{{\"op\":\"join\",\"id\":{}}}\n", quote(&id))));
+        }
+        Detach => return Some(Action::Detach(active)),
+        Kill => return Some(Action::Door(format!("{{\"op\":\"stop\",\"id\":{}}}\n", quote(&active?)))),
+        Shutdown if only(v, &[]) => return Some(Action::Door(String::from("{\"op\":\"shutdown\"}\n"))),
+        GetState | GetConnectionState => return Some(Action::Snapshot(active?)),
+        _ => {}
+    }
+    let session = active?;
+    let line = match kind {
+        Prompt | FollowUp | Steer => {
+            let allowed: &[&str] = match kind {
+                Prompt => &["message", "streamingBehavior", "queueIfBusy"],
+                Steer => &["message", "requireBusy", "queueIfBusy"],
+                _ => &["message", "queueIfBusy"],
+            };
+            if !only(v, allowed) || text(v, "message")?.trim().is_empty() { return None; }
+            let mut body = format!("{{\"type\":{}", quote(name));
+            for key in allowed {
+                if let Some(x) = v.get(key).filter(|x| x.kind() != Kind::Null) {
+                    body.push_str(&format!(",{}:{}", quote(key), raw(x)));
+                }
+            }
+            body.push('}');
+            body
+        }
+        Compact if text(v, "customInstructions").is_none_or(|s| s.len() <= 16384) => format!("{{\"type\":\"compact\",\"instructions\":{}}}",
+            quote(&text(v, "customInstructions").unwrap_or_default())),
+        ExecuteBash if only(v, &["command", "excludeFromContext"]) =>
+            format!("{{\"type\":\"shell\",\"command\":{},\"excludeFromContext\":{}}}",
+                quote(&text(v, "command")?), v.get("excludeFromContext").and_then(Value::boolean).unwrap_or(false)),
+        GetQueue | ResumeQueue | Abort | AbortAndSendQueued if only(v, &[]) =>
+            format!("{{\"type\":{}}}", quote(name)),
+        MutateQueuedMessage if queue_edit(v) => format!(concat!("{{\"type\":\"mutate_queued_message\",\"lane\":{},",
+            "\"index\":{},\"expectedText\":{},\"mutation\":{}}}"),
+            raw(v.get("lane")?), raw(v.get("index")?), raw(v.get("expectedText")?), raw(v.get("mutation")?)),
+        SetSteeringMode | SetFollowUpMode => {
+            let mode = text(v, "mode")?;
+            let value = match mode.as_str() {
+                "all" => "all",
+                "oneAtATime" | "one-at-a-time" => "one-at-a-time",
+                _ => return None,
+            };
+            format!("{{\"type\":{},\"mode\":{}}}", quote(name), quote(value))
+        }
+        SetModel if text(v, "provider").as_deref() == endpoint.provider =>
+            format!("{{\"type\":\"model\",\"model\":{}}}", quote(&text(v, "modelId")?)),
+        // The native side thread has no question id. A typed handler
+        // must bind both start and cancellation to the owning client and id.
+        StartSideQuestion | AbortSideQuestion => return None,
+        GetSessionHeader | GetSessionStats | GetSessionContext | GetSystemPrompt |
+        GetLastAssistantText | Rename | SetSessionName => {
+            let (info, argument) = match kind {
+                GetSessionContext => ("context", String::new()),
+                GetSystemPrompt => ("system-prompt", String::new()),
+                GetLastAssistantText => ("copy", String::new()),
+                Rename | SetSessionName => {
+                    if !only(v, &["name"]) { return None; }
+                    ("name", text(v, "name")?)
+                }
+                _ => ("session", String::new()),
+            };
+            format!("{{\"type\":\"info\",\"command\":{},\"argument\":{}}}", quote(info), quote(&argument))
+        }
+        _ => return None,
+    };
+    Some(Action::Session { session, line: format!("{}\n", line) })
+}
+
+struct Entry {
+    id: String,
+    input: String,
+    reply: Option<String>,
+}
+
+/// Bounded per-client result ledger. Never evict an outstanding or unacknowledged
+/// operation to admit a new one. Bare commands without ids have no replay key.
+pub struct Bridge {
+    client: String,
+    entries: Vec<Entry>,
+}
+
+impl Bridge {
+    pub fn new(client: &str) -> Self {
+        Self { client: client.to_string(), entries: Vec::new() }
+    }
+
+    pub fn receive(&mut self, line: &[u8], endpoint: &Endpoint<'_>) -> Decision {
+        let Some(doc) = record(line) else {
+            return refusal(None, "unknown", "Invalid daemon frame", Some(Failure::Other("InvalidFrame")));
+        };
+        let outer = doc.root();
+        let wrapped = text(outer, "type").as_deref() == Some("command");
+        let id = text(outer, "id");
+        let payload = if wrapped { outer.get("command") } else { Some(outer) };
+        let name = payload.and_then(|v| text(v, "type")).unwrap_or_else(|| String::from("unknown"));
+        let fail = |msg: &str, reason: Failure<'_>| refusal(id.as_deref(), &name, msg, Some(reason));
+        if !protocol(outer, wrapped) {
+            return fail("UnsupportedProtocolVersion", Failure::Other("UnsupportedProtocolVersion"));
+        }
+        let bad = || fail("Invalid daemon command", Failure::Other("InvalidCommand"));
+        let Some(v) = payload else { return bad(); };
+        if wrapped && id.as_deref().is_none_or(str::is_empty) { return bad(); }
+        if wrapped && !protocol(v, false) {
+            return fail("UnsupportedProtocolVersion", Failure::Other("UnsupportedProtocolVersion"));
+        }
+        for obj in [outer, v] {
+            if let Some(client) = obj.get("clientId").filter(|c| c.kind() != Kind::Null) {
+                if client.text().as_deref() != Some(self.client.as_str()) { return bad(); }
+            }
+        }
+        let (slot, _) = decode(&COMMANDS, &name);
+        let Some(kind) = ACTIONS.get(slot).copied() else {
+            return fail("Unknown daemon command", Failure::Other("UnknownCommand"));
+        };
+        let arguments = schema::command(kind, v);
+        let valid = arguments.is_some();
+        let direct = endpoint.worker.is_some();
+        if dispatch(&ACTIONS, slot, valid, true, direct).is_none() {
+            if !valid { return bad(); }
+            return fail("Control command on session connection", Failure::Other("WrongPlane"));
+        }
+        if let Some(bound) = endpoint.worker {
+            if !(kind == Command::Detach && v.get("activeSessionId").is_none()) &&
+                text(v, "activeSessionId").as_deref() != Some(bound) {
+                return fail("Session binding mismatch", Failure::Other("WrongSession"));
+            }
+        }
+        if kind == Command::AckResult {
+            if id.as_ref().is_some_and(|k| self.entries.iter().any(|r| &r.id == k)) { return bad(); }
+            let Some(line) = success(id.as_deref(), &name, None) else { return bad(); };
+            let ack = text(v, "commandId").unwrap_or_default();
+            self.entries.retain(|row| row.id != ack || row.reply.is_none());
+            return Decision::Reply(line);
+        }
+        if let Some(key) = &id {
+            let row = self.entries.iter().find(|row| row.id == *key);
+            let same = row.is_some_and(|r| correlated(&r.id, key, &r.input, doc.raw()));
+            let cached = row.and_then(|r| r.reply.as_ref());
+            let state = admission(row.is_some(), same, cached.is_some(), self.entries.len() < 128);
+            match state {
+                Admission::Conflict => return fail("Request id reused", Failure::Other("ConflictingRequest")),
+                Admission::Start | Admission::PendingReply => {
+                    // The pending reply repeats the escaped id and also includes the client.
+                    let reason = Failure::Uncertain { client: &self.client, command: key };
+                    let Some(line) = reject(Some(key), &name, "Command result uncertain", Some(reason)) else {
+                        return fail("Correlation exceeds frame limit", Failure::Other("InvalidFrame"));
+                    };
+                    if state == Admission::PendingReply { return Decision::Reply(line); }
+                }
+                Admission::Replay => {
+                    if let Some(s) = cached { return Decision::Reply(s.clone()); }
+                    return bad();
+                }
+                Admission::Full => return fail("Too many outstanding commands", Failure::Overloaded),
+            }
+        }
+        let installed = endpoint.handlers.contains(&kind);
+        let action = if installed { arguments.map(Action::Handler) } else { native(kind, &name, v, endpoint) };
+        let Some(command) = dispatch(&ACTIONS, slot, valid, action.is_some(), direct) else {
+            let msg = match kind {
+                Command::StartSideQuestion if text(v, "sideQuestionId").is_none_or(|s| s.is_empty()) =>
+                    "Side question id is required",
+                Command::AbortSideQuestion if text(v, "sideQuestionId").is_none_or(|s| s.is_empty()) => {
+                    // Empty ids can never name a run in Prime.
+                    let Ok(data) = Document::parse(r#"{"aborted":false}"#) else { return bad(); };
+                    let Some(line) = success(id.as_deref(), &name, Some(data.root())) else { return bad(); };
+                    return Decision::Reply(line);
+                }
+                Command::MutateQueuedMessage if !matches!(text(v, "lane").as_deref(), Some("steering" | "followUp")) =>
+                    "mutate_queued_message requires lane \"steering\" or \"followUp\"",
+                Command::FactoryActivity if text(v, "action").as_deref() == Some("overview") =>
+                    "the factory is disabled; run /factory on to enable it",
+                Command::WorkerIdlePassivation => "Worker authentication failed",
+                _ => return fail("Capability unavailable", Failure::Other("UnsupportedCapability")),
+            };
+            return refusal(id.as_deref(), &name, msg, None);
+        };
+        let Some(action) = action else { return bad(); };
+        if let Some(key) = &id {
+            self.entries.push(Entry { id: key.clone(), input: doc.raw().to_string(), reply: None });
+        }
+        Decision::Execute(Request { doc, wrapped, id, client: self.client.clone(), command, name, action })
+    }
+
+    /// Consuming the request prevents a second completion. Cache before
+    /// handing bytes to the socket writer, including on an effect failure.
+    fn settle(&mut self, req: Request, line: Option<String>) -> Option<String> {
+        if req.client != self.client { return None; }
+        let line = line.or_else(|| {
+            reject(req.id(), req.name(), "Invalid handler result", Some(Failure::Other("InvalidResult")))
+        })?;
+        if let Some(id) = req.id() {
+            let entry = self.entries.iter_mut().find(|r| correlated(&r.id, id, &r.input, req.wire()) && r.reply.is_none())?;
+            entry.reply = Some(line.clone());
+        }
+        Some(line)
+    }
+
+    pub fn finish(&mut self, req: Request, result: Result<Option<Value<'_>>, (&str, Failure<'_>)>) -> Option<String> {
+        let line = match result {
+            Ok(data) => success(req.id(), req.name(), data),
+            Err((message, refusal)) => reject(req.id(), req.name(), message, Some(refusal)),
+        };
+        self.settle(req, line)
+    }
+
+    /// Binding events can complete a request without carrying a response id.
+    pub fn finish_event(&mut self, req: Request, line: String) -> Option<String> {
+        let Some((kind, doc)) = read_event(line.as_bytes()) else {
+            return self.finish(req, Err(("Invalid completion", Failure::Other("InvalidResult"))));
+        };
+        let v = doc.root();
+        let bound = text(v, "activeSessionId") == req.target();
+        if let Some(id) = text(v, "id") {
+            if req.id() != Some(id.as_str()) {
+                return self.finish(req, Err(("Mismatched completion", Failure::Other("InvalidResult"))));
+            }
+        }
+        let ok = match (req.command(), kind) {
+            (Command::Attach | Command::Reattach, Event::SessionAttached) => bound,
+            (Command::Detach, Event::SessionDetached) => bound || req.target().is_none(),
+            (Command::Kill, Event::SessionClosed) => bound && text(v, "reason").as_deref() == Some("killed"),
+            (Command::Shutdown, Event::DaemonClosing) => text(v, "reason").as_deref() == Some("shutdown"),
+            _ => false,
+        };
+        if !ok { return self.finish(req, Err(("Unexpected completion", Failure::Other("InvalidResult")))); }
+        self.settle(req, Some(line))
+    }
+
+    /// Translate a door/Chat reply. A native error never becomes success.
+    pub fn finish_native(&mut self, req: Request, line: &[u8]) -> Option<String> {
+        let Ok(doc) = Document::parse_bytes(line) else {
+            return self.finish(req, Err(("Invalid native JSON", Failure::Other("InvalidResult"))));
+        };
+        let v = doc.root();
+        let tag = text(v, "type");
+        if v.kind() != Kind::Object || !clean(v) {
+            return self.finish(req, Err(("Invalid native reply", Failure::Other("InvalidResult"))));
+        }
+        if tag.as_deref() == Some("error") {
+            let message = text(v, "message").unwrap_or_else(|| String::from("Native error"));
+            let active = req.target();
+            let fault = match (message.as_str(), active.as_deref()) {
+                ("session is restarting", Some(id)) => Failure::Recovering(id),
+                ("session is busy", _) => Failure::Overloaded,
+                ("session closing", _) => Failure::Stopping,
+                _ => Failure::Other("NativeError"),
+            };
+            return self.finish(req, Err((&message, fault)));
+        }
+        use Command::*;
+        let ok = match req.command() {
+            List => v.get("sessions").is_some_and(|s| s.kind() == Kind::Array),
+            Create => text(v, "activeSessionId").is_some(),
+            Attach | Reattach => false, // Join locates the worker. Its snapshot completes attach.
+            Kill => text(v, "stopped") == req.target(),
+            Shutdown => v.get("shutdown").and_then(Value::boolean) == Some(true),
+            Prompt | Steer | FollowUp => matches!(tag.as_deref(), Some("queued" | "accepted")),
+            Abort | AbortAndSendQueued => tag.as_deref() == Some("cancelling"),
+            GetQueue => tag.as_deref() == Some("queue") && v.get("data").is_some(),
+            ResumeQueue => tag.as_deref() == Some("resumed"),
+            MutateQueuedMessage => tag.as_deref() == Some("mutation") && v.get("data").is_some(),
+            SetFollowUpMode | SetSteeringMode => tag.as_deref() == Some("mode"),
+            SetModel => tag.as_deref() == Some("model"),
+            Compact => tag.as_deref() == Some("compactStarted"),
+            GetState | GetConnectionState => tag.as_deref() == Some("snapshot") && text(v, "id") == req.target(),
+            ExecuteBash => tag.as_deref() == Some("shell_started"),
+            GetSessionHeader | GetSessionStats | GetSessionContext | GetSystemPrompt |
+            GetLastAssistantText | Rename | SetSessionName => tag.as_deref() == Some("info"),
+            _ => false,
+        };
+        if !ok { return self.finish(req, Err(("Unexpected native reply", Failure::Other("InvalidResult")))); }
+        let data = match req.command() {
+            GetQueue | MutateQueuedMessage => v.get("data"),
+            _ => Some(v),
+        };
+        self.finish(req, Ok(data))
+    }
+}

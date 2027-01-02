@@ -44,7 +44,7 @@ cli_core() {
 
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
-for unit in json subagents jobs message session compact edit tui files http tls \
+for unit in json subagents jobs message retry session compact edit tui files http tls \
             anthropic responses google-mistral bedrock providers prompt skills cli; do
     src=crates/codedive-$unit/src
     mkdir -p "$scratch/$unit"
@@ -64,7 +64,9 @@ for unit in json subagents jobs message session compact edit tui files http tls 
             filter+=(-e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#\[total\]$/d'
                      -e '/^ *ensures [a-z]* { .* }$/d')
         fi
-        if [[ $unit/$module == edit/disk.rt ]]; then
+        if [[ $unit/$module == edit/disk.rt || $unit/$module == retry/single.rt ||
+              $unit/$module == session/receipt.rt || $unit/$module == responses/subset.rt ||
+              $unit/$module == responses/stream.rt || $unit/$module == providers/metering.rt ]]; then
             # The external Rust control cannot check Rattle postconditions.
             # Bazel still verifies the original proved library.
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
@@ -119,7 +121,7 @@ for unit in json subagents jobs message session compact edit tui files http tls 
         args+=(--extern "subagents_policy=$scratch/libsubagents_policy.rlib")
     fi
     case $unit in
-        session|compact|anthropic|responses|google-mistral|bedrock|providers|prompt|cli)
+        session|compact|retry|anthropic|responses|google-mistral|bedrock|providers|prompt|cli)
             args+=(--extern "codedive_message=$scratch/libcodedive_message.rlib") ;;
     esac
     if [[ $unit == providers ]]; then
@@ -156,6 +158,7 @@ for unit in json subagents jobs message session compact edit tui files http tls 
                --extern "codedive_jobs=$scratch/libcodedive_jobs.rlib"
                --extern "codedive_prompt=$scratch/libcodedive_prompt.rlib"
                --extern "codedive_providers=$scratch/libcodedive_providers.rlib"
+               --extern "codedive_retry=$scratch/libcodedive_retry.rlib"
                --extern "codedive_skills=$scratch/libcodedive_skills.rlib"
                --extern "codedive_tui=$scratch/libcodedive_tui.rlib"
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
@@ -203,6 +206,9 @@ if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/lease.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/recovery.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/durability.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/retry.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/retry-guard.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/retry-usage.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/context.ts "$scratch/print-control" --extended
     bun crates/codedive-cli/probe/events.ts "$scratch/print-control"
     bun crates/codedive-cli/probe/turn.ts "$scratch/print-control"
