@@ -1,11 +1,17 @@
 # Terminal and session decisions
 
 The library operates on one decoded key, message, option tail or poll snapshot at
-a time. It owns no descriptors, wall clock, worker, terminal or journal. The
-library and its test target are standalone. Adding them does not change the
-running CLI.
+a time. It owns no descriptors, wall clock, worker, terminal or journal.
+
+The running CLI uses `argv`, `events`, `focus` and `layout` in `src/ui.rt`.
+The adapter decodes JSON, applies receipt decisions to the reply queue,
+updates the editor and schedules terminal I/O. It also handles the newer
+`--append-system-prompt`, `--no-context-files` and `-nc` options, preference
+replies and configurable key bindings.
 
 ## Caller map
+
+The map includes potential callers outside the current terminal integration.
 
 | Module | Existing decision sites | Values the caller retains |
 | --- | --- | --- |
@@ -34,7 +40,6 @@ running CLI.
 5. Reset the manager retry index once at disconnect. Rejoin only the recorded
    worker. The manager and worker restart schedules are different.
 
-The original methods that own I/O still need adapters at these boundaries.
-Keep the existing command and session controls when wiring them. Run
+Keep the existing command and session controls when wiring additional callers. Run
 `bash tools/ci/dialect-tests.sh` for the executable subset and verify
 `//crates/codedive-cli/ui_core:cli_ui_core_test` with Stage 5 for the contracts.
