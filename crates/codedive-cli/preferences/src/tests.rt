@@ -224,6 +224,77 @@ fn filtered_selection_cycles_and_restores_only_the_committed_model() {
 }
 
 #[test]
+fn a_model_that_can_think_starts_at_medium_unless_it_was_switched_off() {
+    let (catalog, user) = (catalog(), Document::parse("{}").unwrap());
+    let nothing = Inference::new(None, None, user.root(), true);
+    let active = Active { model: "plain", provider: "openrouter", inference: &nothing,
+        base: "http://127.0.0.1:1234/v1", offline: true, keyless: true };
+    let after = |model: &str, line: &str| {
+        let next = Active { model, ..active }.plan(&catalog, &user, line).unwrap().1;
+        (next.model, next.described.wire(next.inference.as_deref().unwrap_or("off")).turn(0), next.inference.level)
+    };
+    let thinking = |level: &str| format!(r#","stream_options":{{"include_usage":true}},"store":false,"reasoning":{{"effort":"{}"}}"#, level);
+    // The first model could not think, so nobody has decided anything.
+    assert_eq!(after("plain", "/model next"), ("group/reason".into(), thinking("medium"), Some("medium".into())));
+    assert_eq!(after("group/reason", "/tier flex"), ("group/reason".into(), thinking("none"), None));
+    let saved = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"group/reason",
+        "recentModels":["openrouter/group/reason"]}"#).unwrap();
+    let local = Active { provider: "custom", ..active };
+    let again = local.restore(&catalog, &saved, || Some("group/reason".into())).unwrap();
+    assert_eq!(again.inference.as_deref(), Some("medium"));
+}
+
+#[test]
+fn the_level_a_session_asked_for_outlives_models_tiers_and_workers() {
+    let catalog = codedive_settings_core::Catalog::new(Vec::new()).unwrap().with_custom(&Document::parse(r#"{"providers":{"openai":{
+        "api":"openai-completions","baseUrl":"http://127.0.0.1:1234/v1","models":[{"id":"reason","reasoning":true},{"id":"plain"},
+        {"id":"short","reasoning":true,"thinkingLevelMap":{"medium":null,"high":null}}]}}}"#).unwrap()).unwrap();
+    let alone = Document::parse(r#"{"defaultProvider":"openai"}"#).unwrap();
+    // Another session may have changed the saved default since this one started.
+    let shared = Document::parse(r#"{"defaultProvider":"openai","defaultThinkingLevel":"high"}"#).unwrap();
+    fn active<'a>(model: &'a str, inference: &'a Inference) -> Active<'a> {
+        Active { provider: "openai", base: "http://127.0.0.1:1234/v1", model, inference, offline: false, keyless: true }
+    }
+    let walk = |asked: Option<&str>, user: &Document, lines: &[&str]| {
+        let launch = Inference::new(asked.map(str::to_owned), Some("openai"), alone.root(), false);
+        let mut now = Inference { level: Some(launch.next(false, asked, None)), ..Inference::new(launch.asked.clone(), Some("openai"), alone.root(), false) };
+        let mut model = String::from("reason");
+        let mut fields = String::new();
+        for line in lines {
+            let (_, next) = active(&model, &now).plan(&catalog, user, line)?;
+            // Every command is followed by a new worker, which only has the first options and the record.
+            let saved = Document::parse(&next.checkpoint("route")).unwrap();
+            let next = active("reason", &launch).recover(&catalog, saved.root(), |_| "route".into())?;
+            fields = next.described.wire(next.inference.as_deref().unwrap_or("off")).turn(0);
+            (model, now) = (next.model, next.inference);
+        }
+        Ok::<_, std::io::Error>(fields.split_once(",\"reasoning_effort\":").map(|(_, word)| word.to_owned()))
+    };
+    let word = |level: &str| Some(quote(level));
+    let (plain, back) = ("/select openai/plain", "/select openai/reason");
+    for (asked, level) in [(None, "medium"), (Some("off"), "none"), (Some("high"), "high")] {
+        assert_eq!(walk(asked, &alone, &[plain]).unwrap(), None);
+        assert_eq!(walk(asked, &alone, &[plain, back]).unwrap(), word(level));
+        assert_eq!(walk(asked, &shared, &[plain, "/tier flex", back]).unwrap(), word(if asked.is_none() { "high" } else { level }));
+        assert_eq!(walk(asked, &shared, &["/tier flex"]).unwrap(), word(level));
+    }
+    assert_eq!(walk(None, &shared, &["/effort off", "/tier flex"]).unwrap(), word("none"));
+    assert_eq!(walk(Some("high"), &shared, &["/effort off", plain, back]).unwrap(), word("none"));
+    assert_eq!(walk(None, &alone, &[plain, "/effort low", back]).unwrap(), word("low"));
+    // This model only has the lower levels. The next one is asked for the same again.
+    assert_eq!(walk(Some("high"), &alone, &["/select openai/short"]).unwrap(), word("low"));
+    assert_eq!(walk(Some("high"), &alone, &["/select openai/short", "/tier flex", back]).unwrap(), word("high"));
+    assert_eq!(walk(Some("high"), &alone, &["/select openai/short", "/effort prev", back]).unwrap(), word("minimal"));
+    assert_eq!(walk(None, &alone, &["/effort off", "/effort next"]).unwrap(), word("minimal"));
+    assert!(walk(None, &alone, &[plain, "/effort next"]).is_err());
+    // Without a record the worker takes the choice from the saved settings, but not their level.
+    let launch = Inference::new(Some("low".into()), Some("openai"), alone.root(), false);
+    let chosen = Document::parse(r#"{"defaultProvider":"openai","defaultModel":"reason","defaultThinkingLevel":"high"}"#).unwrap();
+    let again = active("reason", &launch).restore(&catalog, &chosen, || Some("reason".into())).unwrap();
+    assert_eq!((again.inference.asked.as_deref(), again.inference.as_deref()), (Some("low"), Some("low")));
+}
+
+#[test]
 fn worker_recovery_uses_the_effective_route_even_when_only_one_field_changed() {
     let catalog = catalog();
     let user = Document::parse(r#"{"defaultProvider":"openrouter","defaultModel":"plain",
@@ -262,17 +333,18 @@ fn worker_recovery_uses_the_effective_route_even_when_only_one_field_changed() {
 #[test]
 fn a_child_inherits_exactly_what_its_parent_sends() {
     let catalog = catalog();
-    let other = Inference { level: Some("low".into()), service_tier: Some("flex".into()) };
+    let other = Inference { asked: Some("low".into()), level: Some("low".into()), service_tier: Some("flex".into()) };
     let child = Active { model: "group/reason", provider: "openrouter", inference: &other,
         base: "http://127.0.0.1:1234/v1", offline: true, keyless: true };
     let bind = |next: &Update| child.route_key("system", "profile", &next.model, &next.inference);
     for (level, tier) in [(None, None), (Some("off"), None), (Some("high"), None), (Some("high"), Some("default")), (None, Some("priority"))] {
-        let own = Inference { level: level.map(str::to_owned), service_tier: tier.map(str::to_owned) };
+        let own = Inference { asked: None, level: level.map(str::to_owned), service_tier: tier.map(str::to_owned) };
         let parent = Active { model: "plain", inference: &own, ..child };
         let choice = parent.choice(&catalog, &parent.route_key("system", "profile", "plain", &own)).unwrap();
         let choice = Document::parse(&choice).unwrap();
         let next = child.inherit(&catalog, choice.root(), bind).unwrap();
         assert_eq!((next.model.as_str(), next.inference.as_deref(), next.inference.service_tier.as_deref()), ("plain", level, tier));
+        assert!(next.inference.asked.is_none());
         assert!(child.inherit(&catalog, choice.root(), |_| "other route".into()).is_err());
         for wrong in [Active { provider: "other", ..child }, Active { base: "elsewhere", ..child }] {
             assert!(wrong.inherit(&catalog, choice.root(), bind).is_err());
@@ -281,8 +353,34 @@ fn a_child_inherits_exactly_what_its_parent_sends() {
     for other in [Active { model: "unknown", ..child }, Active { base: "elsewhere", ..child }] {
         assert!(other.choice(&catalog, "").is_none());
     }
-    for bad in [r#"[null,null,null,""]"#, r#"["openrouter/plain",1,null,""]"#, r#"["openrouter/plain",null,null]"#] {
+    let old = Document::parse(r#"["openrouter/plain",null,null,""]"#).unwrap();
+    assert!(child.inherit(&catalog, old.root(), |_| String::new()).unwrap().inference.asked.is_none());
+    for bad in [r#"[null,null,null,"",null]"#, r#"["openrouter/plain",1,null,"",null]"#, r#"["openrouter/plain",null,null,"",1]"#, r#"["openrouter/plain",null,null]"#] {
         assert!(child.inherit(&catalog, Document::parse(bad).unwrap().root(), |_| String::new()).is_err(), "{}", bad);
+    }
+}
+
+#[test]
+fn a_child_remembers_what_its_parent_asked_for() {
+    let catalog = catalog();
+    let user = Document::parse(r#"{"defaultThinkingLevel":"low"}"#).unwrap();
+    let nothing = Inference { asked: None, level: None, service_tier: None };
+    let child = Active { model: "plain", provider: "openrouter", inference: &nothing,
+        base: "http://127.0.0.1:1234/v1", offline: true, keyless: true };
+    let route = |_: &Update| String::from("route");
+    for (model, asked, level, later) in [("plain", None, None, "low"), ("plain", Some("high"), None, "high"), ("plain", Some("off"), None, "off"),
+        ("group/reason", None, Some("high"), "low"), ("group/reason", Some("high"), Some("high"), "high"), ("group/reason", Some("off"), Some("off"), "off")] {
+        let own = Inference { asked: asked.map(str::to_owned), level: level.map(str::to_owned), service_tier: None };
+        let choice = Active { model, inference: &own, ..child }.choice(&catalog, "route").unwrap();
+        let mut next = child.inherit(&catalog, Document::parse(&choice).unwrap().root(), route).unwrap();
+        for line in ["/select openrouter/plain", "/select openrouter/group/reason"] {
+            // Every command meets a new worker, which only has the record of the last one.
+            let saved = Document::parse(&next.checkpoint("route")).unwrap();
+            let now = child.recover(&catalog, saved.root(), route).unwrap();
+            assert_eq!(now.inference.asked.as_deref(), asked);
+            next = Active { model: &now.model, inference: &now.inference, ..child }.plan(&catalog, &user, line).unwrap().1;
+        }
+        assert_eq!(next.inference.as_deref().unwrap_or("off"), later, "{} {:?}", model, asked);
     }
 }
 

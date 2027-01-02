@@ -137,7 +137,7 @@ export class Provider {
       this.seen.add(hash);
       const body = JSON.parse(bytes);
       this.posts.push(body);
-      let step = body.tools?.length === 0 && this.summaries.length
+      let step = !body.tools?.length && this.summaries.length
         ? this.summaries.shift() : this.steps.shift();
       if (step === undefined) {
         this.unexpected++;
