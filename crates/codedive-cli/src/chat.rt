@@ -71,6 +71,7 @@ pub struct Chat {
     settings: Arc<Settings>,
     log: codedive_session::Transcript,
     foreground: bool,
+    goal_budget: u64,
     before_turn: u64,
     pub cells: Cells,
     pub jobs: crate::jobs::Jobs,
@@ -177,7 +178,7 @@ impl Chat {
             id, cells, jobs, policy, batch: None, shell: None, rounds: 0,
             summary: None, checkpoint: None, recovered_length: false, first_answer: true,
             background: None, notice_retry: None, job_retry: None, sides: crate::side::Budget::default(),
-            settings: Arc::new(settings), before_turn: log.position(), log, foreground: false,
+            settings: Arc::new(settings), before_turn: log.position(), log, foreground: false, goal_budget: 0,
             route, queue, next, parked, queue_dirty: false, send: None, group: Vec::new(),
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
@@ -698,14 +699,34 @@ impl Chat {
         Ok(())
     }
 
-    pub fn print(mut self, content: &str, typed: Option<&str>) -> io::Result<crate::answer::Answer> {
+    pub fn print(mut self, mut content: String, mut typed: Option<&str>, options: codedive_cli_automation::Options<'_>)
+        -> io::Result<crate::answer::Answer>
+    {
         // The foreground driver and live socket share admission, execution,
         // durability and recovery. Discard intermediate display events only.
         if !self.queue.is_empty() {
             return Err(io::Error::other("resume the live session to finish waiting prompts before printing"));
         }
         self.foreground = true;
-        self.begin(1, "", content, typed, &[])?;
+        self.goal_budget = options.budget;
+        let mut turns = automation_runtime::Turns::new(options, self.log.stats());
+        loop {
+            self.print_turn(turns.number, &content, typed.take())?;
+            let next = turns.after(self.log.stats(), &self.text, |command| {
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                let gate = autonomous_shell::check(&std::env::current_dir()?, command, Duration::from_secs(300), &stop)?;
+                Ok((gate.code, gate.diagnostic(command, |s| transport::redact(s, self.settings.secret()))))
+            })?;
+            let Some(prompt) = next else { break; };
+            content = prompt;
+        }
+        let stop = if self.truncated { "length" } else { "stop" };
+        Ok(crate::answer::Answer { text: self.text, thinking: self.thinking, stop: stop.into(),
+                                  ..crate::answer::Answer::default() })
+    }
+
+    fn print_turn(&mut self, turn: u64, content: &str, typed: Option<&str>) -> io::Result<()> {
+        self.begin(turn, "", content, typed, &[])?;
         while !self.idle() {
             let mut interests = vec![(self.fd(), true, false)];
             self.cells.watch(&mut interests);
@@ -724,10 +745,8 @@ impl Chat {
                 return Err(io::Error::other("could not confirm saved answer or tool result"));
             }
         }
-        if let Some(reason) = self.last_error { return Err(io::Error::other(reason)); }
-        let stop = if self.truncated { "length" } else { "stop" };
-        Ok(crate::answer::Answer { text: self.text, thinking: self.thinking, stop: stop.into(),
-                                  ..crate::answer::Answer::default() })
+        if let Some(reason) = self.last_error.take() { return Err(io::Error::other(reason)); }
+        Ok(())
     }
 
     fn start_summary(&mut self, reason: Trigger<'_>) -> io::Result<bool> {
@@ -753,7 +772,10 @@ impl Chat {
 
     fn next_summary(&mut self, reply: Reply) -> io::Result<()> {
         let job = self.summary.as_mut().ok_or_else(|| io::Error::other("no summary in progress"))?;
-        if job.answered(&reply)? {
+        let done = job.answered(&reply)?;
+        // Check each response before summarization can fold missing usage into zero.
+        automation_runtime::require_usage(self.goal_budget, tokens(reply.usage.as_deref()).is_some())?;
+        if done {
             self.end_summary(None);
         } else {
             let body = job.request(&self.settings, self.policy.requests.saturating_sub(self.rounds))?;
@@ -810,6 +832,10 @@ impl Chat {
         let jitter = codedive_retry::Clock::jitter_percent(&codedive_retry::RealClock::default());
         let Some(ms) = self.policy.backoff.delay_ms(self.attempt, floor, jitter) else { return false; };
         let Some(deadline) = Instant::now().checked_add(Duration::from_millis(ms)) else { return false; };
+        if let Err(error) = automation_runtime::require_usage(self.goal_budget, tokens(reply.usage.as_deref()).is_some()) {
+            reply.error = Some(error.to_string());
+            return false;
+        }
         // Keep the usage, never the abandoned draft. The normal assistant
         // row still accounts for the final attempt, even if the cap stops it.
         if let Err(error) = self.log.push_retry_usage(&self.settings.provider, &self.settings.model, reply.usage.as_deref()) {
@@ -953,11 +979,25 @@ impl Chat {
         let text = transport::redact(&batch.text, self.settings.secret());
         // The prepared batch is already on disk. Do not create a second
         // waiting ticket. A restart checks the exact original user row.
-        if let Some(ticket) = self.log.prepared_notice(self.next, &batch.ticket, &text)? {
-            self.begin(self.next, &text, &quote(&text), None, &[ticket])?;
+        self.deliver(&batch.ticket, &text)?;
+        self.jobs.delivered(&batch.ticket)
+    }
+
+    fn deliver(&mut self, id: &str, text: &str) -> io::Result<()> {
+        if let Some(ticket) = self.log.prepared_notice(self.next, id, text)? {
+            self.begin(self.next, text, &quote(text), None, &[ticket])?;
             self.next += 1;
         }
-        self.jobs.delivered(&batch.ticket)
+        Ok(())
+    }
+
+    pub fn scheduled(&mut self, timer: &mut automation_runtime::Timer) {
+        if let Err(e) = timer.poll(self.notice_ready(), |id, text| {
+            self.validate(text)?;
+            self.deliver(id, text)
+        }) {
+            let _ = writeln!(io::stderr(), "codedive: schedule delivery: {}", e);
+        }
     }
 
     /// The original tool call receives one result at timeout. Completion
@@ -1072,6 +1112,9 @@ impl Chat {
                 if reply.overflow && self.text.is_empty() && self.thinking.is_empty() && !self.recovered_length {
                     self.recovered_length = true;
                     if self.start_summary(Trigger::Overflow)? { return Ok(()); }
+                }
+                if reply.error.is_none() && !reply.calls.list.is_empty() {
+                    automation_runtime::require_usage(self.goal_budget, tokens(reply.usage.as_deref()).is_some())?;
                 }
                 if !reply.tools.is_empty() {
                     if !self.tools.is_empty() { self.tools.push('\n'); }

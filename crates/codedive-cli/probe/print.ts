@@ -1,6 +1,6 @@
 // Offline Step 3 print-mode probe. The synthetic provider binds only IPv4 loopback.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 const [binary, option, ...extra] = Bun.argv.slice(2);
@@ -333,6 +333,80 @@ try {
     visible(await print({ prompt: "EVENT100K", response: () => stream(reasoningFrames()) },
       [], undefined, false, 60_000), "Many reasoning events complete.");
   }
+
+  const gate = "cat check.out; cat check.err >&2; exit 7";
+  writeFileSync(join(project, "check.out"), "failed assertion " + marker);
+  writeFileSync(join(project, "check.err"), "expected two items");
+  const attempts = contacts;
+  active = { prompt: "repair", response() {
+    active = { prompt: "gate-failed", contents: [gate, "exited 7", "failed assertion [redacted]", "expected two items"],
+      response: () => answer("trying again") };
+    return answer("first attempt");
+  } };
+  const rejected = await invoke(["--offline", "-p", "repair", "--autonomous", "--autonomous-gate", gate,
+    "--autonomous-gate-retries", "1"]);
+  failed(rejected, /gate failed/i);
+  assert.equal(contacts - attempts, 2);
+  assert(rejected.stderr.includes("failed assertion [redacted]") && rejected.stderr.includes("expected two items"));
+
+  // A summary without a bill must stop the goal before resending the pending prompt.
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ defaultProvider: "parity", defaultModel: "fake-1",
+    compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 2 } }));
+  for (const prompt of ["retired request", "recent request"]) {
+    const text = (prompt + " answer ").repeat(48).trimEnd();
+    active = { prompt, response: () => answer(text) };
+    visible(await invoke(["--offline", "--print", prompt, "--continue"]), text);
+  }
+  const beforeSummary = contacts;
+  active = { prompt: "pending request", response() {
+    active = { prompt: "retired request", response: () => answer("summary without usage") };
+    return new Response(JSON.stringify({ error: { message: "maximum context length exceeded" } }), { status: 400 });
+  } };
+  failed(await invoke(["--offline", "--print", "pending request", "--continue", "--goal", "finish",
+    "--goal-token-budget", "8000"]), /goal token usage unavailable/);
+  assert.equal(contacts - beforeSummary, 2);
+  active = undefined;
+
+  // A bill is required before the first tool, even if the next reply would be metered.
+  const usage = { prompt_tokens: 12, completion_tokens: 3, total_tokens: 15 };
+  const sessions = join(home, "sessions");
+  const journals = () => readdirSync(sessions).filter(name => name.endsWith(".jsonl"));
+  for (const kind of ["unmetered", "partial", "metered", "aggregate", "plain", "throttled"]) {
+    const prior = journals(), before = contacts;
+    const prompt = "check " + kind;
+    active = { prompt, response() {
+      if (kind === "throttled") return Response.json({ error: { message: "busy" } }, { status: 429, headers: { "retry-after": "1" } });
+      if (kind === "plain") return answer("done\n[goal: complete]");
+      active = { prompt: "echo received", response: () => Response.json({
+        choices: [{ message: { content: "done\n[goal: complete]" }, finish_reason: "stop" }], usage,
+      }) };
+      const call = { id: "goal-echo", type: "function", function: { name: "echo", arguments: '{"text":"echo received"}' } };
+      return Response.json({ choices: [{ message: { content: "", tool_calls: [call] }, finish_reason: "tool_calls" }],
+        usage: kind === "metered" ? usage : kind === "aggregate" ? { total_tokens: 15 } :
+          kind === "partial" ? { prompt_tokens: 12 } : undefined });
+    } };
+    const result = await invoke(["--offline", "--print", prompt, "--goal", "finish", "--goal-token-budget", "100"]);
+    const added = journals().filter(name => !prior.includes(name));
+    assert.equal(added.length, 1);
+    const rows = readFileSync(join(sessions, added[0]), "utf8").trimEnd().split("\n")
+      .map(line => JSON.parse(line).message).filter(Boolean);
+    if (kind === "metered" || kind === "aggregate") {
+      visible(result, "done\n[goal: complete]");
+      assert.equal(contacts - before, 2);
+      assert.deepEqual(rows.map(m => m.role), ["user", "assistant", "toolResult", "assistant"]);
+      assert.equal(rows[2].toolCallId, "goal-echo");
+    } else {
+      failed(result, /goal token usage unavailable/);
+      assert.equal(contacts - before, 1);
+      assert.deepEqual(rows.map(m => m.role), ["user", "assistant"]);
+      assert.equal(rows[1].usageKnown, false);
+      if (kind !== "plain") {
+        assert.equal(rows[1].stopReason, "error");
+        assert(!rows[1].content.some((part: any) => part.type === "toolCall"));
+      }
+    }
+  }
+  active = undefined;
 
   const beforeExternal = contacts;
   models("http://provider-do-not-contact.invalid/v1");

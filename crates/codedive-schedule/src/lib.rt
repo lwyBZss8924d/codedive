@@ -241,12 +241,16 @@ impl Door {
         Ok(self.transaction()?.state.jobs)
     }
 
-    fn insert(&self, session: &str, message: &str, due: u64, interval: u64, model: bool, now: u64) -> io::Result<Job> {
+    fn insert(&self, session: &str, message: &str, due: u64, interval: u64, model: bool, now: u64,
+              expected: Option<u64>) -> io::Result<Job> {
         session_id(session)?;
         prompt(message)?;
         if due <= now || due > MAX_TIME_MS { return Err(bad("schedule time must be in the future within the ISO date range")); }
         if interval != 0 && !valid_interval(interval) { return Err(bad("heartbeat requires at least 10 seconds")); }
         let mut tx = self.transaction()?;
+        if expected.is_some_and(|generation| tx.state.generation != generation) {
+            return Err(bad("schedule changed during admission, check the live session and retry"));
+        }
         let job = Job {
             id: format!("s{}", tx.state.next()?), session_id: session.to_string(), prompt: message.trim().to_string(),
             next_due_ms: due, interval_ms: interval, epoch: 0, pending: false, model,
@@ -260,7 +264,15 @@ impl Door {
     }
 
     pub fn add(&self, session: &str, time: &str, message: &str, now: u64) -> io::Result<Job> {
-        self.insert(session, message, absolute(time)?, 0, false, now)
+        self.insert(session, message, absolute(time)?, 0, false, now, None)
+    }
+
+    pub fn add_live(&self, session: &str, time: &str, message: &str,
+                    live: impl FnOnce(&str) -> io::Result<()>) -> io::Result<Job> {
+        // The manager can be handling stop, so release the store lock before asking it.
+        let generation = self.transaction()?.state.generation;
+        live(session)?;
+        self.insert(session, message, absolute(time)?, 0, false, now_ms()?, Some(generation))
     }
 
     pub fn heartbeat(&self, session: &str, duration: &str, message: &str, now: u64) -> io::Result<Job> {
@@ -270,45 +282,57 @@ impl Door {
     fn repeat(&self, session: &str, duration: &str, message: &str, model: bool, now: u64) -> io::Result<Job> {
         let interval = interval_ms(duration)?;
         let due = now.checked_add(interval).ok_or_else(|| bad("heartbeat time overflow"))?;
-        self.insert(session, message, due, interval, model, now)
+        self.insert(session, message, due, interval, model, now, None)
     }
 
-    fn remove(&self, predicate: impl Fn(&Job) -> bool) -> io::Result<usize> {
+    fn remove(&self, fence: bool, predicate: impl Fn(&Job) -> bool) -> io::Result<usize> {
         let mut tx = self.transaction()?;
         let before = tx.state.jobs.len();
         tx.state.jobs.retain(|j| !predicate(j));
         let count = before - tx.state.jobs.len();
-        if count > 0 { tx.commit(false)?; }
+        // Even an empty stop must invalidate an add still waiting for a live reply.
+        if fence || count > 0 { tx.commit(false)?; }
         Ok(count)
     }
 
     pub fn cancel(&self, id: &str) -> io::Result<()> {
-        if self.remove(|j| j.id == id)? == 0 { return Err(bad("unknown schedule ID")); }
+        if self.remove(false, |j| j.id == id)? == 0 { return Err(bad("unknown schedule ID")); }
         Ok(())
     }
 
     /// Explicit session stop removes every outstanding instruction, including pending retries.
     pub fn stop(&self, session: &str) -> io::Result<usize> {
         session_id(session)?;
-        self.remove(|j| j.session_id == session)
+        self.remove(true, |j| j.session_id == session)
     }
 
     /// The callback acknowledges a durable inbox append, never a full model turn.
     /// Do not reenter the scheduler while holding this delivery lock.
     pub fn tick(&self, now: u64, enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<usize> {
-        let (sent, failure) = self.dispatch(|| Ok(now), enqueue)?;
+        let (sent, failure) = self.dispatch(None, || Ok(now), enqueue)?;
         match failure { Some(e) => Err(e), None => Ok(sent) }
     }
 
-    fn dispatch(&self, mut clock: impl FnMut() -> io::Result<u64>, mut enqueue: impl FnMut(&Job) -> io::Result<()>)
+    /// An idle session worker has room for one turn. Leave other sessions' claims untouched.
+    pub fn tick_session(&self, session: &str, enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<()> {
+        let (_, failure) = self.dispatch(Some(session), now_ms, enqueue)?;
+        match failure { Some(e) => Err(e), None => Ok(()) }
+    }
+
+    fn dispatch(&self, session: Option<&str>, mut clock: impl FnMut() -> io::Result<u64>,
+                mut enqueue: impl FnMut(&Job) -> io::Result<()>)
         -> io::Result<(usize, Option<Error>)> {
         let mut tx = self.transaction()?;
         let mut sent = 0;
         let mut failure = None;
         let mut i = 0;
         while i < tx.state.jobs.len() {
-            let now = clock()?;
             let j = &tx.state.jobs[i];
+            if session.is_some_and(|id| id != j.session_id) {
+                i += 1;
+                continue;
+            }
+            let now = clock()?;
             if !j.pending && !is_due(j.next_due_ms, now, false, false) {
                 i += 1;
                 continue;
@@ -321,6 +345,7 @@ impl Door {
             }
             if let Err(e) = enqueue(&tx.state.jobs[i]) {
                 failure = Some(e);
+                if session.is_some() { break; }
                 i += 1;
                 continue;
             }
@@ -343,6 +368,7 @@ impl Door {
             }
             tx.commit(false)?;
             sent += 1;
+            if session.is_some() { break; }
         }
         Ok((sent, failure))
     }
@@ -350,7 +376,7 @@ impl Door {
     /// Run on the door's timer thread independently of attached clients.
     pub fn serve(&self, mut shutdown: impl FnMut() -> bool, mut enqueue: impl FnMut(&Job) -> io::Result<()>) -> io::Result<()> {
         while !shutdown() {
-            let (_, failure) = self.dispatch(now_ms, &mut enqueue)?;
+            let (_, failure) = self.dispatch(None, now_ms, &mut enqueue)?;
             sleep(Duration::from_millis(if failure.is_some() { 1000 } else { 200 }));
         }
         Ok(())
@@ -385,7 +411,7 @@ impl Door {
                 table(&jobs)
             }
             ("/heartbeat", "off" | "cancel" | "stop" | "clear") => {
-                self.remove(|j| j.session_id == session && j.interval_ms != 0 && !j.model)?;
+                self.remove(false, |j| j.session_id == session && j.interval_ms != 0 && !j.model)?;
                 Ok("Heartbeat off".to_string())
             }
             ("/heartbeat", _) => {
@@ -408,7 +434,7 @@ impl Door {
         let v = doc.root();
         let job = match name {
             "schedule.add" if fields(v, &["time", "prompt"]) =>
-                self.insert(session, &text(v, "prompt")?, absolute(&text(v, "time")?)?, 0, true, now)?,
+                self.insert(session, &text(v, "prompt")?, absolute(&text(v, "time")?)?, 0, true, now, None)?,
             "heartbeat.set" if fields(v, &["interval", "prompt"]) =>
                 self.repeat(session, &text(v, "interval")?, &text(v, "prompt")?, true, now)?,
             "schedule.list" if fields(v, &[]) => {
@@ -418,13 +444,13 @@ impl Door {
             }
             "schedule.cancel" if fields(v, &["id"]) => {
                 let id = text(v, "id")?;
-                if self.remove(|j| j.model && j.session_id == session && j.id == id)? == 0 {
+                if self.remove(false, |j| j.model && j.session_id == session && j.id == id)? == 0 {
                     return Err(bad("unknown schedule ID"));
                 }
                 return Ok(format!(r#"{{"cancelled":{}}}"#, quote(&id)));
             }
             "heartbeat.clear" if fields(v, &[]) => {
-                let count = self.remove(|j| j.model && j.session_id == session && j.interval_ms != 0)?;
+                let count = self.remove(false, |j| j.model && j.session_id == session && j.interval_ms != 0)?;
                 return Ok(format!(r#"{{"cleared":{}}}"#, count));
             }
             _ => return Err(bad("unknown schedule tool or invalid arguments")),
@@ -664,6 +690,30 @@ mod tests {
         let t = Trial::new();
         for now in [5000, 5001] { assert!(t.open().add("s", AT, "ask60", now).is_err()); }
         assert!(t.open().list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_worker_claims_one_matching_firing_and_retries_the_same_ticket() {
+        let trial = Trial::new();
+        let door = trial.open();
+        door.add("other", AT, "ignore", 0).unwrap();
+        door.add("here", AT, "first", 0).unwrap();
+        door.add("here", AT, "second", 0).unwrap();
+        let mut ticket = String::new();
+        assert!(door.tick_session("here", |job| {
+            assert_eq!(job.prompt, "first");
+            ticket = job.firing_id();
+            Err(io::Error::other("busy"))
+        }).is_err());
+        let jobs = door.list().unwrap();
+        assert_eq!(jobs.iter().filter(|j| j.pending).count(), 1);
+        trial.open().tick_session("here", |job| {
+            assert_eq!(job.firing_id(), ticket);
+            Ok(())
+        }).unwrap();
+        let jobs = door.list().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|j| !j.pending && j.epoch == 0));
     }
 
     #[test]
@@ -1176,7 +1226,7 @@ mod tests {
         let d = t.open();
         d.heartbeat("s", "10s", "tick", 0).unwrap();
         let mut times = [10_000, 1_010_001].into_iter();
-        let (count, error) = d.dispatch(|| Ok(times.next().unwrap()), |_| Ok(())).unwrap();
+        let (count, error) = d.dispatch(None, || Ok(times.next().unwrap()), |_| Ok(())).unwrap();
         assert!(error.is_none());
         assert_eq!(count, 1);
         assert_eq!(d.list().unwrap()[0].next_due_ms, 1_020_001);

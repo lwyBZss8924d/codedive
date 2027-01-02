@@ -6,6 +6,21 @@ unset CDPATH
 cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+automation_control() {
+    local name=$1 source=$2 dep
+    shift 2
+    local flags=(--edition 2024 --crate-name "$name" -D warnings -L "dependency=$scratch")
+    for dep in "$@"; do flags+=(--extern "$dep=$scratch/lib$dep.rlib"); done
+    # The external compiler checks the executable subset. Stage 5 sees all contracts.
+    sed -E '/^#!?\[(dialect|targets|total)/d; /^    (ensures|requires|spec) .*\}$/d' \
+        "crates/$source.rt" > "$scratch/$name.rs"
+    rustc "+$toolchain" "${flags[@]}" --crate-type lib "$scratch/$name.rs" -o "$scratch/lib$name.rlib"
+    if [[ $name == automation_runtime || $name == codedive_schedule ]]; then
+        rustc "+$toolchain" "${flags[@]}" --test "$scratch/$name.rs" -o "$scratch/test-$name"
+        "$scratch/test-$name" --nocapture
+    fi
+}
+
 toolchain=nightly-2025-09-03
 
 # Build and test the executable subset. Stage 5 checks the original contracts.
@@ -120,6 +135,21 @@ for unit in json subagents jobs message retry session compact edit tui files htt
                --extern "codedive_settings_core=$scratch/libcodedive_settings_core.rlib" -L "dependency=$scratch")
     fi
     if [[ $unit == cli ]]; then
+        automation_control codedive_cli_automation codedive-cli/automation/src/lib
+        automation_control schedule_calendar codedive-schedule/src/calendar
+        automation_control schedule_policy codedive-schedule/src/policy
+        automation_control codedive_schedule codedive-schedule/src/lib schedule_calendar schedule_policy codedive_json
+        automation_control codedive_goals_policy codedive-goals/policy/src/lib
+        automation_control codedive_goals codedive-goals/src/lib codedive_goals_policy codedive_json
+        automation_control autonomous_policy codedive-autonomous/src/policy
+        sed '1{/^#!\[dialect(Rust)\]$/d;}' crates/codedive-autonomous/src/refine.rt > "$scratch/refine.rs"
+        automation_control codedive_autonomous codedive-autonomous/src/lib autonomous_policy codedive_goals codedive_json
+        automation_control autonomous_shell codedive-autonomous/src/shell codedive_autonomous codedive_sys
+        automation_control automation_runtime codedive-cli/automation/runtime codedive_cli_automation \
+            codedive_json codedive_session codedive_schedule
+        args+=(--extern "automation_runtime=$scratch/libautomation_runtime.rlib"
+               --extern "autonomous_shell=$scratch/libautonomous_shell.rlib"
+               --extern "codedive_cli_automation=$scratch/libcodedive_cli_automation.rlib")
         args+=(--extern "codedive_compact=$scratch/libcodedive_compact.rlib"
                --extern "codedive_edit=$scratch/libcodedive_edit.rlib"
                --extern "codedive_files=$scratch/libcodedive_files.rlib"
@@ -167,6 +197,7 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
     echo "Executable CLI controls require Linux x86-64."
     exit 0
 fi
+sha256sum "$scratch/print-control"
 bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/compat.ts "$scratch/print-control"

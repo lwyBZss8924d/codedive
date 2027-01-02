@@ -1,12 +1,34 @@
 # CLI automation
 
 This package operates on borrowed arguments, billed usage, clock readings,
-discovered files and decoded hits. Its two targets can be checked independently.
+discovered files and decoded hits. The runtime connects print and the session worker
+to the pure decision functions and the durable schedule store.
 
 ```sh
 bazel build //crates/codedive-cli/automation:codedive_cli_automation
 bazel test //crates/codedive-cli/automation:cli_automation_test
+bazel test //crates/codedive-cli/automation:automation_runtime_test //crates/codedive-schedule:schedule_test
 ```
+
+## Running from the CLI
+
+Use `codedive -p "Start" --goal "Review changes" --goal-token-budget 8000`.
+The objective travels as user text. A final line of `[goal: complete]` ends
+the loop. Without a token budget the goal can continue until completion or
+interruption. A budget crossing allows one summary turn. Only the last
+answer is printed. Missing usage stops a budgeted run.
+
+With `--autonomous --autonomous-gate "make test" --autonomous-gate-retries 1`,
+the user-supplied shell command runs after each answer. Use only trusted
+commands. A retry shares the failed command, exit code and bounded output
+with the model. Keep secrets out of the command and its output. A second
+failure prints the diagnostic to stderr and exits with status 1. Without a gate, autonomous
+mode uses the completion line and stops at `--autonomous-max-turns`.
+
+Use `schedule add ID 'at YYYY-MM-DDTHH:MM:SSZ' -- 'prompt'` for a live
+session, `schedule list ID --json` to find its jobs and `schedule cancel JOB_ID`
+to remove one. Detach leaves the worker running. An explicit session stop
+clears its jobs. A due job waits for its worker to be online and idle.
 
 ## Adapter contract
 
@@ -20,12 +42,11 @@ bazel test //crates/codedive-cli/automation:cli_automation_test
   its success and the completed turn count to `gate_step`. Use `render_step`
   for both modes. Send the returned text as a user turn when the exit code is
   absent. Otherwise report the diagnostic on stderr and exit with that code.
-* Pass the complete schedule argv to `parse_schedule`. Store the original
-  `at` argument with its parsed UTC milliseconds. The store assigns IDs and
-  checks that new deadlines are in the future. Serialize each transition
-  through `job_step` with the persistent dispatch claim. A true flag means
-  enqueue once using the job ID for deduplication. `list_json` takes a
-  snapshot and selects pending jobs by session.
+* Pass the complete schedule argv to `parse_schedule`. The [schedule store](../../codedive-schedule)
+  validates future deadlines and assigns IDs. Its locked `tick_session` persists
+  the firing ID before handoff. The worker uses that identity for its durable
+  user row so an acknowledgement retry cannot admit the same turn twice.
+  `list_json` selects pending jobs by session.
 * Give `assemble` the same base, ordered ancestor-to-project layers and
   precedence-ordered skill entries for inspection and chat. Send the first
   return value as the system message or pass both values to `preview_json`.
