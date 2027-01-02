@@ -102,6 +102,7 @@ export class Provider {
   steps: Step[] = [];
   duplicates = 0;
   unexpected = 0;
+  readonly inventoryMarker = crypto.randomUUID();
   inventoryRequests = 0;
   inventoryCode?: number;
   mcpErrors = 0;
@@ -113,7 +114,7 @@ export class Provider {
     fetch: async req => {
       const path = new URL(req.url).pathname;
       if (path === "/mcp") {
-        if (this.mcpClosed) this.unexpected++;
+        if (this.mcpClosed || req.headers.get("x-inventory") !== this.inventoryMarker) this.unexpected++;
         if (req.method !== "POST") return new Response(null, { status: 405 });
         const body = await req.text();
         this.requests.push({ path, body });
@@ -238,13 +239,15 @@ export class Trial {
     this.repo = root + "/repo";
     this.home = root + "/state";
     this.env = { HOME: root, CODEDIVE_HOME: this.home, TMPDIR: root, XDG_RUNTIME_DIR: root,
+      INVENTORY_MARKER: this.provider.inventoryMarker,
       PATH: "/usr/local/bin:/usr/bin:/bin", TERM: "xterm-256color", LC_ALL: "C.UTF-8", PI_OFFLINE: "1" };
     mkdirSync(this.home, { mode: 0o700 });
     writeFileSync(this.home + "/settings.json", JSON.stringify({
       tools: { allowShell: true, allowEdit: true, maxRequests: 8 },
       cell: { python: options.python, library: options.library },
       compaction: { enabled: false, keepRecentTokens: 1024, reserveTokens: 1024 },
-      mcpServers: { fixture: { type: "http", url: `http://127.0.0.1:${this.provider.server.port}/mcp` } },
+      mcpServers: { fixture: { type: "http", headers: { "x-inventory": { env: "INVENTORY_MARKER" } },
+        url: `http://127.0.0.1:${this.provider.server.port}/mcp` } },
     }), { mode: 0o600 });
   }
 

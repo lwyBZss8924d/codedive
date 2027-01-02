@@ -266,3 +266,64 @@ fn inventory_requires_private_configuration_and_both_aliases_must_be_allowed() {
     assert!(!loopback("http://127.0.0.1.example/mcp"));
     assert!(!loopback("http://outside/127.0.0.1"));
 }
+
+// Keep configured names inside a single private value. They must never become
+// process settings (for example PATH or loader controls) on either exec.
+pub const INPUTS: &str = "_CODEDIVE_MCP_INPUTS";
+
+pub fn inputs(servers: Value<'_>, pin: &str, selection: Option<&str>, previous: Option<&str>,
+              provider: &str, read: impl Fn(&str) -> Option<String>) -> io::Result<String> {
+    use codedive_mcp_http_core::config::{Entry, HeaderValue};
+    let saved = previous.map(codedive_json::Document::parse).transpose().map_err(|_| settings_error())?;
+    if let Some(doc) = &saved {
+        if single(doc.root(), "pin")?.and_then(Value::text).as_deref() != Some(pin) {
+            return Err(io::Error::other("MCP settings changed, restart the session manager"));
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (name, entry) in servers.members() {
+        if selection.is_some_and(|s| s != name) || entry.get("url").is_none() { continue; }
+        let options = Entry::parse(entry).map_err(|_| settings_error())?.http;
+        if !options.enabled { continue; }
+        if let Some(key) = options.bearer_env { names.insert(key); }
+        for (_, header) in options.headers {
+            if let HeaderValue::Env(key) = header { names.insert(key); }
+        }
+    }
+    let mut pairs = Vec::new();
+    for key in names {
+        if key.starts_with("_CODEDIVE_") { return Err(settings_error()); }
+        let value = match &saved {
+            Some(doc) => doc.root().get("values").and_then(|v| v.get(&key)).and_then(Value::text),
+            None => read(&key),
+        };
+        if let Some(value) = value {
+            if !provider.is_empty() && value.contains(provider) { return Err(settings_error()); }
+            pairs.push(format!("{}:{}", quote(&key), quote(&value)));
+        }
+    }
+    Ok(format!(r#"{{"pin":{},"values":{{{}}}}}"#, quote(pin), pairs.join(",")))
+}
+
+pub fn input(raw: &str, key: &str) -> Option<String> {
+    codedive_json::Document::parse(raw).ok()?.root().get("values")?.get(key)?.text()
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_selected_http_server_gets_its_inputs() {
+    let doc = codedive_json::Document::parse(r#"{
+        "a":{"url":"http://127.0.0.1/a","bearerTokenEnvVar":"A","headers":{"x-id":{"env":"B"}}},
+        "b":{"url":"http://127.0.0.1/b","bearer_token_env_var":"C"},
+        "off":{"url":"http://127.0.0.1/off","enabled":false,"bearerTokenEnv":"D"}
+    }"#).unwrap();
+    let all = inputs(doc.root(), "pin", None, None, "", |k| Some(k.to_string())).unwrap();
+    let one = inputs(doc.root(), "pin", Some("a"), Some(&all), "", |_| None).unwrap();
+    assert_eq!(input(&one, "A").as_deref(), Some("A"));
+    assert_eq!(input(&one, "B").as_deref(), Some("B"));
+    assert_eq!(input(&one, "C"), None);
+    assert_eq!(input(&all, "C").as_deref(), Some("C"));
+    assert_eq!(input(&all, "D"), None);
+    assert!(inputs(doc.root(), "other", None, Some(&all), "", |_| None).is_err());
+    assert!(inputs(doc.root(), "pin", Some("a"), Some(&all), "A", |_| None).is_err());
+}

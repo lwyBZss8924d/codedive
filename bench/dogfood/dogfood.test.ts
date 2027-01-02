@@ -265,7 +265,7 @@ async function exerciseInventory({ text = local, isError = true, saved = text, m
     if (statusOn) (statusOn === "client" ? frames : peer).push({ type: "status", detail: { error: remote } });
     const emit = (row: Data) => { frames.push(row); peer.push({ ...row }); };
     const rpc = (method: string, id?: number) => provider.server.fetch(new Request(new URL("/mcp", provider.server.url), {
-      method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { protocolVersion: "2025-06-18" } }),
+      method: "POST", headers: { "x-inventory": provider.inventoryMarker }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { protocolVersion: "2025-06-18" } }),
     }));
     let seq = 0;
     const client = { frames, send() {}, async until() {
