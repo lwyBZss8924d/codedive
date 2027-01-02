@@ -21,6 +21,11 @@ cli_core() {
     for dep in "$@"; do
         flags+=(--extern "codedive_$dep=$scratch/libcodedive_$dep.rlib")
     done
+    if [[ $lib == codedive_cli_core ]]; then
+        for dep in cli_preferences message providers retry session; do
+            flags+=(--extern "codedive_$dep=$scratch/libcodedive_$dep.rlib")
+        done
+    fi
     rustc "+$toolchain" "${flags[@]}" --crate-type lib -o "$scratch/lib$lib.rlib"
     rustc "+$toolchain" "${flags[@]}" --test -o "$scratch/test-$lib"
     "$scratch/test-$lib" --nocapture

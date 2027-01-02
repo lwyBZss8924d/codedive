@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+
+//! Child admission and usage over caller-supplied records.
+use codedive_cli_preferences as config;
+use codedive_json::{Kind, Value};
+use std::io;
+
+pub fn bad() -> io::Error { io::Error::other("invalid child session or task") }
+pub fn text(v: Value<'_>, key: &str) -> io::Result<String> {
+    config::single(v, key)?.and_then(Value::text).filter(|s| !s.trim().is_empty() && !s.contains('\0')).ok_or_else(bad)
+}
+
+pub fn binding(value: &str) -> io::Result<(&str, usize)> {
+    let (family, slot) = value.split_once(':').ok_or_else(bad)?;
+    let id: usize = slot.parse().map_err(|_| bad())?;
+    if family.len() != 64 || !family.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        id == 0 || id.to_string() != slot { return Err(bad()); }
+    Ok((family, id))
+}
+
+#[total]
+fn split_matches(input: u64, output: u64, read: u64, write: u64, total: u64) -> bool
+    ensures balanced { (result ≡ true) ↔ specs.Balanced input output read write total }
+{
+    input as u128 + output as u128 + read as u128 + write as u128 == total as u128
+}
+
+pub fn breakdown(rows: &[codedive_message::SessionRow]) -> Option<(u64,u64)> {
+    let mut input = 0u64;
+    let mut output = 0u64;
+    for row in rows {
+        // Match the committed usage sources in the session history.
+        // Compaction and side requests have no assistant message.
+        let body = match row.kind().as_deref() {
+            Some("compaction") => row.value(),
+            Some("custom") if row.value().get("customType").and_then(Value::text).as_deref() == Some("model_usage") => {
+                let data = row.value().get("data")?;
+                if !matches!(data.get("source")?.text()?.as_str(), "compaction_discarded" | "side_question" | "retry_attempt") {
+                    continue;
+                }
+                data
+            }
+            _ => {
+                let Some(message) = row.message() else { continue; };
+                if message.role() != Some(codedive_message::Role::Assistant) { continue; }
+                message.value()
+            }
+        };
+        if body.get("usageKnown").and_then(Value::boolean) == Some(false) ||
+            body.get("usageSplitKnown").is_some_and(|flag| flag.boolean() != Some(true)) { return None; }
+        let usage = body.get("usage")?;
+        let prompt = usage.get("input")?.unsigned()?;
+        let reply = usage.get("output")?.unsigned()?;
+        let cache = |key| usage.get(key).map_or(Some(0), Value::unsigned);
+        if !split_matches(prompt, reply, cache("cacheRead")?, cache("cacheWrite")?,
+                          usage.get("totalTokens")?.unsigned()?) { return None; }
+        input = input.checked_add(prompt)?;
+        output = output.checked_add(reply)?;
+    }
+    Some((input, output))
+}
+
+#[total]
+fn admissible(bytes: usize, secret: bool, reflected: bool) -> bool
+    ensures safe { (result ≡ true) ↔ specs.ChildPrompt bytes secret reflected }
+{
+    (bytes <= 120 * 1024) & !(secret & reflected)
+}
+
+pub fn parse(args: Value<'_>, native: bool, secret: &str, default_name: fn() -> io::Result<String>) -> io::Result<(String, String)> {
+    let allowed: &[&str] = if native { &["type","prompt","kwargs"] } else { &["prompt","name"] };
+    if args.kind() != Kind::Object || args.members().any(|(k, _)| !allowed.contains(&k.as_str())) { return Err(bad()); }
+    let options = if native {
+        if text(args, "type")? != "rlm.run" { return Err(bad()); }
+        let opts = config::single(args, "kwargs")?.ok_or_else(bad)?;
+        if opts.kind() != Kind::Object || opts.members().any(|(k, _)| k != "name") { return Err(bad()); }
+        opts
+    } else { args };
+    let name = match config::single(options, "name")? {
+        Some(v) => v.text().ok_or_else(bad)?.trim().to_string(),
+        None => default_name()?,
+    };
+    let prompt = text(args, "prompt")?;
+    if !admissible(prompt.len(), !secret.is_empty(), name.contains(secret) || prompt.contains(secret)) {
+        return Err(bad());
+    }
+    Ok((name, prompt))
+}
+
+pub fn notice(mut notice: String) -> String {
+    // Use one durable ticket for oversized notices as well. The
+    // complete answer remains in the private outcome and tree.
+    if notice.len() > 128 * 1024 {
+        let mut cut = 128 * 1024 - 96;
+        while !notice.is_char_boundary(cut) { cut -= 1; }
+        notice.truncate(cut);
+        notice.push_str("\n[child answer truncated in notice]");
+    }
+    notice
+}
+
+#[test]
+fn child_names_and_prompts_are_checked_before_admission() {
+    use codedive_json::Document;
+    let unnamed = Document::parse(r#"{"prompt":"question"}"#).unwrap();
+    assert_eq!(parse(unnamed.root(), false, "", || Ok("fresh".into())).unwrap().0, "fresh");
+    let named = Document::parse(r#"{"prompt":"question","name":" one "}"#).unwrap();
+    assert_eq!(parse(named.root(), false, "none", || Err(bad())).unwrap().0, "one");
+    assert!(parse(named.root(), false, "one", || Err(bad())).is_err());
+    assert!(parse(named.root(), false, "question", || Err(bad())).is_err());
+    assert!(admissible(122880, true, false) && !admissible(122881, false, false));
+    assert!(!split_matches(u64::MAX, 1, 0, 0, 0));
+    assert!(split_matches(1, 2, 3, 4, 10) && !split_matches(1, 2, 3, 4, 11));
+    let long = "雪".repeat(45000);
+    assert!(notice(long).ends_with("[child answer truncated in notice]"));
+}

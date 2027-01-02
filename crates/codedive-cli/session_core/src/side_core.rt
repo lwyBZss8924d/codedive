@@ -1,6 +1,5 @@
 //! A side thread belongs to one client connection. Never enqueue a
 //! question, continuation or answer as a turn of the shared conversation.
-use crate::Model;
 use codedive_compact::{Exchange, SideQuestion};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_message::{Message, SessionRow};
@@ -82,6 +81,13 @@ pub fn assistant(reply: &Reply<'_>) -> io::Result<SessionRow> {
 // Nothing about the prompts or responses is collected here.
 const CONCURRENT: usize = 2;
 
+#[total]
+fn recorded(appended: bool, pending: bool) -> bool
+    ensures retained { (result ≡ true) ↔ specs.Recorded appended pending }
+{
+    appended | pending
+}
+
 #[derive(Clone, Copy, Default)]
 struct Counts {
     started: u64,
@@ -135,7 +141,7 @@ impl Budget {
     /// second time when the owner finishes flushing those same bytes.
     pub fn saved(&mut self, appended: bool, needs_flush: bool) {
         self.writing = needs_flush;
-        if appended || needs_flush {
+        if recorded(appended, needs_flush) {
             let mut data = self.usage.get();
             data.input = 0;
             data.output = 0;
@@ -160,8 +166,7 @@ struct Active {
 }
 
 impl Active {
-    fn answer(&mut self, reply: &Reply<'_>) -> io::Result<Option<String>> {
-        let row = assistant(reply)?;
+    fn answer(&mut self, row: &SessionRow, truncated: bool, tools: bool) -> io::Result<Option<String>> {
         if let Some(usage) = row.message().and_then(|m| m.usage()).filter(|u| u.total_tokens().unwrap_or(0) > 0) {
             let n = usage.total_tokens().unwrap_or(0);
             let mut counts = self.counts.get();
@@ -172,11 +177,11 @@ impl Active {
             counts.measured = counts.measured.saturating_add(1);
             self.counts.set(counts);
         }
-        let status = self.query.answer(&row);
-        if reply.truncated { return Err(io::Error::other("side answer hit the output limit")); }
+        let status = self.query.answer(row);
+        if truncated { return Err(io::Error::other("side answer hit the output limit")); }
         match status {
             codedive_compact::Reply::Done(answer) => {
-                if !reply.calls.is_empty() { return Err(io::Error::other("tools are disabled in a side thread")); }
+                if tools { return Err(io::Error::other("tools are disabled in a side thread")); }
                 Ok(Some(answer))
             }
             codedive_compact::Reply::Failed(why) => Err(io::Error::other(why)),
@@ -232,22 +237,17 @@ impl Thread {
         }
     }
 
-    pub fn request(&mut self, model: &Model<'_>, project: fn(&[Message<'_>]) -> io::Result<String>) -> io::Result<String> {
+    /// A failed start drops the reservation without counting a request.
+    pub fn request<T>(&mut self, send: impl FnOnce(&[Message<'_>]) -> io::Result<T>) -> io::Result<T> {
         let mut active = self.active.take().ok_or_else(invalid)?;
         if active.remaining == 0 { return Err(io::Error::other("side question request limit reached")); }
         active.remaining -= 1;
-        let context = project(&active.query.list())?;
-        let body = model.body(&context, "[]")?;
+        let result = send(&active.query.list())?;
+        let mut counts = active.counts.get();
+        counts.started = counts.started.saturating_add(1);
+        active.counts.set(counts);
         self.active = Some(active);
-        Ok(body)
-    }
-
-    pub fn started(&self) {
-        if let Some(active) = &self.active {
-            let mut counts = active.counts.get();
-            counts.started = counts.started.saturating_add(1);
-            active.counts.set(counts);
-        }
+        Ok(result)
     }
 
     pub fn failed(&mut self, reason: &str) -> Line {
@@ -256,9 +256,9 @@ impl Thread {
     }
 
     /// No line with a still-active question means another tools-off request.
-    pub fn answer(&mut self, reply: &Reply<'_>) -> Option<Line> {
+    pub fn answer(&mut self, row: &SessionRow, truncated: bool, tools: bool) -> Option<Line> {
         let mut active = self.active.take()?;
-        let response = match active.answer(reply) {
+        let response = match active.answer(row, truncated, tools) {
             Ok(None) => { self.active = Some(active); return None; }
             Err(e) => return Some(result("", Some(&e.to_string()))),
             Ok(Some(answer)) => answer,
@@ -298,15 +298,27 @@ mod tests {
         let mut thread = Thread::default();
         let ask = Document::parse(r#"{"type":"btw","text":"private question"}"#).unwrap();
         thread.control(ask.root(), "", 1, &budget, || Ok(vec![])).unwrap();
-        thread.started();
+        thread.request(|_| Ok(())).unwrap();
         let reply = Reply { text: "answer", usage: Some(r#"{"prompt_tokens":12,"completion_tokens":4}"#),
             ..Reply::default() };
-        assert_eq!(&**thread.answer(&reply).unwrap(), b"{\"type\":\"sideResult\",\"text\":\"answer\",\"error\":null}\n");
+        assert_eq!(&**thread.answer(&assistant(&reply).unwrap(), false, false).unwrap(), b"{\"type\":\"sideResult\",\"text\":\"answer\",\"error\":null}\n");
         assert!(!thread.active() && budget.dirty());
         let row = budget.usage_row("p", "m", "id", None, "time").unwrap().unwrap();
         assert!(row.raw().contains("\"totalTokens\":16") && !row.raw().contains("private question"));
+        budget.saved(false, false);
+        assert!(budget.dirty() && !budget.writing());
         budget.saved(false, true);
         assert!(budget.writing() && budget.usage_row("p", "m", "id", None, "time").unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_start_releases_the_slot_without_billing() {
+        let budget = Budget::default();
+        let mut thread = Thread::default();
+        let ask = Document::parse(r#"{"type":"btw","text":"question"}"#).unwrap();
+        thread.control(ask.root(), "", 1, &budget, || Ok(vec![])).unwrap();
+        assert!(thread.request(|_| Err::<(), _>(invalid())).is_err());
+        assert!(!thread.active() && budget.idle() && budget.report().is_empty());
     }
 
     #[test]

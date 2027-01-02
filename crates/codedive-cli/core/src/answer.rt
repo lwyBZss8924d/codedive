@@ -4,6 +4,7 @@
 //! describes the choice. [DONE] ends the response, even on a live socket.
 
 use codedive_json::{Document, Kind, Value};
+use std::collections::BTreeSet;
 use std::io;
 
 fn invalid() -> io::Error { io::Error::other("invalid chat completion") }
@@ -28,6 +29,20 @@ fn line_break(byte: u8, after_cr: bool) -> (bool, bool)
     (cr | lf, cr | (lf & !after_cr))
 }
 
+#[total]
+fn accept_usage(duplicate: bool, measured: bool) -> bool
+    ensures measured { (result ≡ true) ↔ specs.UsableReport duplicate measured }
+{
+    !duplicate & measured
+}
+
+#[total]
+fn missing_finish(empty: bool, tools: bool, done: bool) -> bool
+    ensures incomplete { (result ≡ true) ↔ specs.MissingFinish empty tools done }
+{
+    empty & tools & !done
+}
+
 #[derive(Default)]
 pub struct Tool {
     pub id: String,
@@ -44,6 +59,16 @@ pub struct Answer {
     pub invalid_tools: bool,
     pub usage: Option<String>,
     pub error: Option<String>,
+    /// The provider's own message, for the formats that need it again.
+    pub row: Option<String>,
+}
+
+impl From<codedive_providers::live::Turn> for Answer {
+    fn from(turn: codedive_providers::live::Turn) -> Self {
+        let tools = turn.calls.into_iter().map(|[id, name, arguments]| Tool { id, name, arguments }).collect();
+        Self { text: turn.text, thinking: turn.thinking, stop: turn.stop.to_string(), tools, usage: turn.usage,
+               row: Some(turn.row), ..Self::default() }
+    }
 }
 
 fn append(delta: Value<'_>, name: &str, out: &mut String) {
@@ -62,6 +87,45 @@ fn index(object: Value<'_>, default: usize) -> io::Result<usize> {
     }
 }
 
+// A retry needs a well-formed text envelope, even for choices we do not render.
+fn retryable_fields(object: Value<'_>) -> bool {
+    let mut seen = BTreeSet::new();
+    object.kind() == Kind::Object && object.members().all(|(key, value)| {
+        let safe = match key.as_str() {
+            "tool_calls" => value.kind() == Kind::Null || (value.kind() == Kind::Array && value.is_empty()),
+            "function_call" | "error" => value.kind() == Kind::Null,
+            "finish_reason" => value.kind() == Kind::Null || value.text().is_some_and(|reason|
+                !matches!(reason.as_str(), "tool_calls" | "function_call" | "error" | "content_filter")),
+            "content" | "role" => matches!(value.kind(), Kind::Null | Kind::String),
+            "refusal" => value.kind() == Kind::Null || value.text().is_some_and(|text| text.is_empty()),
+            _ => true,
+        };
+        safe && seen.insert(key)
+    })
+}
+
+fn retryable_event(root: Value<'_>) -> bool {
+    if !retryable_fields(root) || root.get("delta").is_some() || root.get("message").is_some() {
+        return false;
+    }
+    let Some(choices) = root.get("choices") else { return true; };
+    if choices.kind() == Kind::Null { return true; }
+    let mut indices = BTreeSet::new();
+    choices.kind() == Kind::Array && choices.items().enumerate().all(|(position, choice)| {
+        if !retryable_fields(choice) || choice.get("choices").is_some() ||
+            !index(choice, position).is_ok_and(|n| indices.insert(n)) {
+            return false;
+        }
+        match (choice.get("delta"), choice.get("message")) {
+            (Some(_), Some(_)) => false,
+            (Some(envelope), None) | (None, Some(envelope)) =>
+                envelope.kind() == Kind::Null || (retryable_fields(envelope) &&
+                    ["choices", "delta", "message"].into_iter().all(|name| envelope.get(name).is_none())),
+            (None, None) => true,
+        }
+    })
+}
+
 pub fn error_message(raw: Value<'_>) -> Option<String> {
     let error = raw.get("error")?;
     let message = error.get("message").and_then(|v| v.text()).or_else(|| error.text());
@@ -73,18 +137,25 @@ pub fn error_message(raw: Value<'_>) -> Option<String> {
 }
 
 impl Answer {
-    fn accept(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let doc = Document::parse_bytes(bytes).map_err(|_| invalid())?;
-        let root = doc.root();
+    // A terminal error can carry the final cumulative bill. Never let an
+    // empty or ambiguous envelope erase the last usable measurement.
+    fn observe_usage(&mut self, root: Value<'_>) -> bool {
+        let Some(usage) = root.get("usage").filter(|v| v.kind() == Kind::Object) else { return false; };
+        if !accept_usage(duplicates(root, &["usage"]), codedive_session::token_counts(usage).2.is_some()) {
+            return false;
+        }
+        self.usage = Some(usage.raw().to_string());
+        true
+    }
+
+    fn accept(&mut self, root: Value<'_>) -> io::Result<()> {
         if root.kind() != Kind::Object { return Err(invalid()); }
+        let root_usage = self.observe_usage(root);
         if root.get("error").is_some_and(|v| v.kind() != Kind::Null) {
             self.error = Some(error_message(root).unwrap_or_else(|| String::from("model request failed")));
             return Ok(());
         }
         if duplicates(root, &["choices", "error"]) { self.invalid_tools = true; }
-        if let Some(usage) = root.get("usage") {
-            if usage.kind() == Kind::Object { self.usage = Some(usage.raw().to_string()); }
-        }
         let Some(choices) = root.get("choices") else { return Ok(()); };
         if choices.kind() == Kind::Null { return Ok(()); }
         if choices.kind() != Kind::Array { return Err(invalid()); }
@@ -114,11 +185,7 @@ impl Answer {
             if dual || duplicates(choice, &["index", "finish_reason", "error"]) {
                 self.invalid_tools = true;
             }
-            if self.usage.is_none() {
-                if let Some(usage) = choice.get("usage").filter(|v| v.kind() == Kind::Object) {
-                    self.usage = Some(usage.raw().to_string());
-                }
-            }
+            if !root_usage { self.observe_usage(choice); }
             let reason = match choice.get("finish_reason") {
                 Some(v) if v.kind() != Kind::Null => v.text().ok_or_else(invalid)?,
                 _ => String::new(),
@@ -159,7 +226,7 @@ impl Answer {
                     continue;
                 }
                 if finished || duplicates(delta, &["tool_calls", "content"]) { self.invalid_tools = true; }
-                let mut indices = std::collections::BTreeSet::new();
+                let mut indices = BTreeSet::new();
                 for (position, call) in calls.items().enumerate() {
                     if call.kind() != Kind::Object { return Err(invalid()); }
                     let n = index(call, position)?;
@@ -208,27 +275,55 @@ pub struct Events {
     ping: bool,
     failed: bool,
     done: bool,
+    open_event: bool,
+    retry_blocked: bool,
     answer: Answer,
 }
 
 impl Events {
+    pub fn unfinished_text(&self) -> bool {
+        // Until a pending event is parsed it could carry a tool call.
+        codedive_retry::may_repeat(self.line.is_empty(), self.open_event, self.done, self.retry_blocked,
+            self.answer.stop.is_empty() && self.answer.error.is_none(),
+            !self.answer.invalid_tools && self.answer.tools.is_empty())
+    }
+
     pub fn visible(&self) -> &str { &self.answer.text }
     pub fn thinking(&self) -> &str { &self.answer.thinking }
+    pub fn reported_usage(&self) -> Option<&str> { self.answer.usage.as_deref() }
 
     fn deliver(&mut self) -> io::Result<()> {
-        if self.failed {
+        if self.answer.error.is_some() {
+            // The provider may send a usage trailer. The turn stays failed
+            // and cannot acquire new text, calls, a stop reason or a retry.
+            if !self.ping {
+                if let Ok(doc) = Document::parse_bytes(&self.data) {
+                    self.answer.observe_usage(doc.root());
+                }
+            }
+        } else if self.failed {
             let detail = Document::parse_bytes(&self.data).ok().and_then(|d| {
+                self.answer.observe_usage(d.root());
                 error_message(d.root()).or_else(|| d.root().get("message").and_then(|v| v.text()))
             });
             self.answer.error = Some(detail.unwrap_or_else(|| String::from("error event from provider")));
-            self.done = true;
-        } else if !self.data.is_empty() && !self.ping {
-            self.answer.accept(&self.data)?;
-            if self.answer.error.is_some() { self.done = true; }
+        } else if !self.data.is_empty() {
+            match Document::parse_bytes(&self.data) {
+                Ok(doc) => {
+                    let root = doc.root();
+                    self.retry_blocked = self.retry_blocked || !retryable_event(root);
+                    if !self.ping {
+                        self.answer.accept(root)?;
+                    }
+                }
+                Err(_) if !self.ping => return Err(invalid()),
+                Err(_) => {}
+            }
         }
         self.data.clear();
         self.ping = false;
         self.failed = false;
+        self.open_event = false;
         Ok(())
     }
 
@@ -239,6 +334,7 @@ impl Events {
             line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
         }
         if line.is_empty() { return self.deliver(); }
+        if !line.starts_with(b":") { self.open_event = true; }
         if let Some(bytes) = line.strip_prefix(b"data:") {
             let value = bytes.strip_prefix(b" ").unwrap_or(bytes);
             if value.trim_ascii() == b"[DONE]" {
@@ -259,9 +355,9 @@ impl Events {
         if self.done { return Ok(true); }
         let mut start = 0;
         for (i, &byte) in bytes.iter().enumerate() {
-            let (separator, emit) = line_break(byte, self.cr);
+            let (consume, emit) = line_break(byte, self.cr);
             self.cr = byte == b'\r';
-            if !separator { continue; }
+            if !consume { continue; }
             if emit {
                 self.line.extend_from_slice(&bytes[start..i]);
                 self.line()?;
@@ -281,19 +377,36 @@ impl Events {
         Ok(self.answer)
     }
 
-    pub fn finish(mut self) -> io::Result<Answer> {
+    fn drain(&mut self) -> io::Result<()> {
         if !self.line.is_empty() {
-            if let Err(e) = self.line() { return self.reject(e); }
+            self.line()?;
+            self.line.clear();
         }
-        if !self.done {
-            if let Err(e) = self.deliver() { return self.reject(e); }
+        if !self.done { self.deliver()?; }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn finish(self) -> io::Result<Answer> { self.finish_with_usage(&mut None) }
+
+    pub fn finish_with_usage(mut self, usage: &mut Option<String>) -> io::Result<Answer> {
+        // The EOF drain can recover a valid final value, but it cannot
+        // certify that an unterminated event was safe to retry.
+        let retryable = self.unfinished_text();
+        let drained = self.drain();
+        if let Some(reported) = self.reported_usage() { *usage = Some(reported.to_string()); }
+        if let Err(reason) = drained {
+            return self.reject(reason);
         }
-        if self.answer.stop.is_empty() && !self.answer.tools.is_empty() && !self.done {
+        if missing_finish(self.answer.stop.is_empty(), !self.answer.tools.is_empty(), self.done) {
             self.answer.invalid_tools = true;
             self.answer.stop = String::from("missing tool finish");
         }
         if self.answer.stop.is_empty() && self.answer.error.is_none() {
-            if !self.done { return Err(io::Error::other("incomplete event stream")); }
+            if !self.done {
+                let kind = if retryable { io::ErrorKind::UnexpectedEof } else { io::ErrorKind::InvalidData };
+                return Err(io::Error::new(kind, "incomplete event stream"));
+            }
             // A standalone [DONE] also terminates an otherwise valid stream.
             self.answer.stop = String::from("stop");
         }
@@ -302,14 +415,27 @@ impl Events {
 }
 
 pub fn complete(data: &[u8]) -> io::Result<Answer> {
+    let doc = Document::parse_bytes(data).map_err(|_| invalid())?;
     let mut reply = Answer::default();
-    reply.accept(data)?;
+    reply.accept(doc.root())?;
     Ok(reply)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_usage_and_incomplete_tools_stay_distinct() {
+        for a in [false, true] {
+            for b in [false, true] {
+                assert_eq!(accept_usage(a, b), !a && b);
+                for done in [false, true] {
+                    assert_eq!(missing_finish(a, b, done), a && b && !done);
+                }
+            }
+        }
+    }
 
     #[test]
     fn crlf_emits_once_and_only_a_stronger_reason_replaces_length() {
@@ -322,6 +448,13 @@ mod tests {
         assert!(!replace_stop("length", "stop"));
         assert!(!replace_stop("tool_calls", "length"));
         assert!(!replace_stop("stop", ""));
+    }
+
+    #[test]
+    fn a_lost_stream_cannot_become_success() {
+        let mut events = Events::default();
+        events.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n").unwrap();
+        assert!(events.finish().is_err());
     }
 
     #[test]
@@ -358,13 +491,62 @@ mod tests {
     }
 
     #[test]
+    fn failed_stream_accepts_only_accounting_until_the_end_marker() {
+        for label in ["", "event: error\r\n"] {
+            for terminal in [
+                r#"{"usage":{"total_tokens":14},"error":"failed"}"#,
+                r#"{"error":"failed"}"#,
+            ] {
+                let wire = format!(concat!(
+                    "data: {{\"usage\":{{\"total_tokens\":2}}}}\r\n\r\n",
+                    "{}data: {}\r\n\r\n",
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"inert\"}},\"finish_reason\":\"stop\"}}]}}\r\n\r\n",
+                    "data: {{\"choices\":[],\"usage\":{{\"total_tokens\":14}}}}\r\n\r\n",
+                    "data: [DONE]\r\n\r\ndata: {{\"usage\":{{\"total_tokens\":99}}}}\n\n"), label, terminal);
+                for cut in 0..=wire.len() {
+                    let mut parser = Events::default();
+                    parser.push(&wire.as_bytes()[..cut]).unwrap();
+                    assert!(parser.push(&wire.as_bytes()[cut..]).unwrap());
+                    let mut bill = None;
+                    let answer = parser.finish_with_usage(&mut bill).unwrap();
+                    assert_eq!(answer.error.as_deref(), Some("failed"));
+                    assert!(answer.text.is_empty() && answer.tools.is_empty());
+                    assert_eq!(bill.as_deref(), Some(r#"{"total_tokens":14}"#));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_terminal_report_does_not_erase_a_bill() {
+        for raw in [
+            r#"{"error":"failed","usage":null}"#,
+            r#"{"error":"failed","usage":{"total_tokens":-1}}"#,
+            r#"{"error":"failed","usage":{"total_tokens":2,"total\u005ftokens":9}}"#,
+            r#"{"error":"failed","usage":{},"usage":{"total_tokens":9}}"#,
+        ] {
+            for initial in [None, Some(r#"{"total_tokens":7}"#)] {
+                let mut events = Events::default();
+                if let Some(usage) = initial {
+                    events.push(format!("data: {{\"usage\":{usage}}}\n\n").as_bytes()).unwrap();
+                }
+                events.push(format!("data: {raw}\n\n").as_bytes()).unwrap();
+                assert!(!events.unfinished_text());
+                let mut bill = None;
+                assert!(events.finish_with_usage(&mut bill).unwrap().error.is_some());
+                assert_eq!(bill.as_deref(), initial);
+            }
+        }
+    }
+    #[test]
     fn failed_completions_cannot_be_reclassified_by_trailing_events() {
         for reason in ["content_filter", "error"] {
             let choice = format!(r#"{{"choices":[{{"message":{{"content":"partial"}},"finish_reason":"{}"}}]}}"#, reason);
             assert!(complete(choice.as_bytes()).unwrap().error.is_some());
             let mut events = Events::default();
-            assert!(events.push(format!("data: {}\n\n", choice).as_bytes()).unwrap());
-            events.push(b"data: [DONE]\n\n").unwrap();
+            assert!(!events.push(format!("data: {}\n\n", choice).as_bytes()).unwrap());
+            assert!(!events.unfinished_text());
+            assert!(events.push(b"data: [DONE]\n\n").unwrap());
             assert!(events.finish().unwrap().error.is_some());
         }
         let event = b"event: error\r\ndata: {\"message\":\"declined\"}\r\n\r\ndata: [DONE]\n\n";
@@ -422,9 +604,101 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_stream_cannot_become_success() {
+    fn incomplete_frames_never_authorize_an_unknown_tool_request() {
         let mut events = Events::default();
         events.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n").unwrap();
-        assert!(events.finish().is_err());
+        assert!(events.unfinished_text());
+        let call = br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"echo","arguments":"{}"}}]}}]}"#;
+        events.push(call).unwrap();
+        assert!(!events.unfinished_text());
+        events.push(b"\n").unwrap();
+        assert!(!events.unfinished_text());
+        events.push(b"\n").unwrap();
+        assert!(!events.unfinished_text());
+        let answer = events.finish().unwrap();
+        assert_eq!(answer.tools.len(), 1);
+        assert!(answer.invalid_tools);
+    }
+
+    fn assert_incomplete(wire: &str, kind: io::ErrorKind) {
+        for at in 0..=wire.len() {
+            let mut events = Events::default();
+            let bytes = wire.as_bytes();
+            assert!(!events.push(&bytes[..at]).unwrap(), "split at {}", at);
+            assert!(!events.push(&bytes[at..]).unwrap(), "split at {}", at);
+            // The transport consults this first if the HTTP body itself is cut.
+            assert_eq!(events.unfinished_text(), kind == io::ErrorKind::UnexpectedEof, "split at {}", at);
+            // A complete HTTP body without a finished SSE choice uses this path.
+            assert_eq!(events.finish().err().unwrap().kind(), kind, "split at {}", at);
+        }
+    }
+
+    const TEXT: &str = r#"{"choices":[{"index":0,"delta":{"content":"text only","tool_calls":[],"function_call":null}},{"index":1,"delta":{"content":"other text","tool_calls":null}}]}"#;
+    const IGNORED_TOOL: &str = r#"{"choices":[{"index":0,"delta":{"content":"selected text"}},{"index":1,"delta":{"tool_calls":[{"index":0,"id":"fixture","function":{"name":"fixture","arguments":"{}"}}]}}]}"#;
+
+    #[test]
+    fn text_only_frames_retry_at_complete_event_boundaries() {
+        assert_incomplete(&format!("data: {}\r\n\r\n", TEXT), io::ErrorKind::UnexpectedEof);
+        for tail in [format!("data: {}", TEXT), format!("data: {}\n", TEXT),
+                     "data:\n".to_string(), "data\n".to_string(), "event: message\n".to_string()] {
+            let wire = format!("data: {}\n\n{}", TEXT, tail);
+            assert_incomplete(&wire, io::ErrorKind::InvalidData);
+        }
+        assert_incomplete(&format!("data: {}\n\ndata: {{\"choices\":[", TEXT), io::ErrorKind::Other);
+    }
+
+    #[test]
+    fn ignored_tool_choices_block_retry_without_becoming_selected() {
+        for raw in [
+            IGNORED_TOOL,
+            r#"{"choices":[{"index":1,"message":{"function_call":null,"function\u005fcall":{}}}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"tool_calls":false}}]}"#,
+            r#"{"choices":[{"index":1,"finish_reason":"function_call"}]}"#,
+        ] {
+            // Later text cannot erase the tool observation.
+            let wire = format!("data: {}\n\ndata: {}\n\n", raw, TEXT);
+            assert_incomplete(&wire, io::ErrorKind::InvalidData);
+        }
+        let mut events = Events::default();
+        assert!(events.push(format!("data: {}\n\ndata: [DONE]\n\n", IGNORED_TOOL).as_bytes()).unwrap());
+        let answer = events.finish().unwrap();
+        assert_eq!(answer.text, "selected text");
+        assert!(answer.tools.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_envelopes_in_ignored_choices_block_retry() {
+        for raw in [
+            r#"{"choices":[{"index":1,"delta":{},"message":{}},{"index":0,"delta":{"content":"text"}}]}"#,
+            r#"{"choices":[{"index":1,"delta":[]},{"index":0,"delta":{"content":"text"}}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"message":{"function_call":{}}}}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"tool_calls":null,"tool_calls":[]}}]}"#,
+            r#"{"choices":[{"index":1,"delta":{}},{"index":1,"delta":{}}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"function_call":{}}}],"choices":[{"index":0,"delta":{"content":"text"}}]}"#,
+        ] {
+            assert_incomplete(&format!("data: {}\n\n", raw), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn eof_drain_returns_latest_usage_on_both_outcomes() {
+        let prefix = concat!(
+            "data: {\"choices\":[],\"usage\":{\"total_tokens\":1}}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"text\"},\"usage\":{\"total_tokens\":2}},",
+            "{\"index\":1,\"usage\":{\"total_tokens\":99}}]}\n\n",
+        );
+        for (tail, finished, expected) in [
+            (r#"{"choices":[{"usage":{"total_tokens":4}}],"usage":{"total_tokens":3}}"#, false, 3),
+            (r#"{"choices":[{"usage":{"total_tokens":4},"finish_reason":"stop"}]}"#, true, 4),
+        ] {
+            let mut events = Events::default();
+            assert!(!events.push(prefix.as_bytes()).unwrap());
+            assert_eq!(events.reported_usage(), Some(r#"{"total_tokens":2}"#));
+            assert!(!events.push(format!("data: {}", tail).as_bytes()).unwrap());
+            let mut usage = None;
+            let result = events.finish_with_usage(&mut usage);
+            assert_eq!(result.is_ok(), finished);
+            assert_eq!(usage.unwrap(), format!(r#"{{"total_tokens":{}}}"#, expected));
+        }
     }
 }
