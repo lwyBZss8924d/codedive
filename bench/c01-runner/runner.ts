@@ -100,7 +100,7 @@ export async function runTrial(
   arm: Arm, client: Client, scenario: Scenario, origin: number, timeout: number,
   snapshot = freezeCatalog(config.bundle), previousAge = 0,
 ) {
-  let root: string | undefined, owner: { dev: bigint; ino: bigint } | undefined;
+  const owned = new Map<string, { dev: bigint; ino: bigint }>();
   const row: Record<string, unknown> & { scenario: Scenario; catalog_age_ms_at_end?: number } =
     { scenario, catalog_cache_hit: false };
   const issues: string[] = [];
@@ -111,8 +111,8 @@ export async function runTrial(
     if (!bundle || !snapshot) {
       issues.push("missing or changed bundle");
     } else {
-      root = allocateTrial(config.trial_parent);
-      owner = lstatSync(root, { bigint: true });
+      const root = allocateTrial(config.trial_parent);
+      owned.set(root, lstatSync(root, { bigint: true }));
       const state = join(root, "agent");
       const cache = join(state, "models", "provider-model-catalog.v1.json");
       const proof = join(state, "catalog-use.json");
@@ -130,7 +130,14 @@ export async function runTrial(
       if (row.snapshot_sha256 !== expected || !fresh(startAge) || startAge < previousAge) {
         issues.push("invalid initial cache");
       } else {
-        const { issues: failures, ...metrics } = await drive(client, root, scenario, config.seed, origin, timeout);
+        // sockaddr_un includes a terminating NUL. Keep the saved project path intact.
+        let socket = join(root, "d");
+        if (Buffer.byteLength(socket) >= (process.platform === "darwin" ? 104 : 108)) {
+          const short = mkdtempSync("/tmp/c01-socket-");
+          owned.set(short, lstatSync(short, { bigint: true }));
+          socket = join(short, "d");
+        }
+        const { issues: failures, ...metrics } = await drive(client, root, scenario, config.seed, origin, timeout, socket);
         Object.assign(row, metrics);
         issues.push(...failures);
       }
@@ -155,19 +162,19 @@ export async function runTrial(
       }
     }
   } catch {
-    issues.push(root ? "trial setup or verification failed" : "temporary directory allocation failed");
+    issues.push(owned.size ? "trial setup or verification failed" : "temporary directory allocation failed");
   } finally {
-    try {
-      if (root) {
+    for (const [root, owner] of owned) {
+      try {
         const current = lstatSync(root, { bigint: true, throwIfNoEntry: false });
         if (current) {
-          if (!owner || !current.isDirectory() || current.dev !== owner.dev || current.ino !== owner.ino)
+          if (!current.isDirectory() || current.dev !== owner.dev || current.ino !== owner.ino)
             throw new Error("trial directory changed");
           rmSync(root, { recursive: true, force: true });
         }
+      } catch {
+        issues.push("temporary directory cleanup failed");
       }
-    } catch {
-      issues.push("temporary directory cleanup failed");
     }
   }
   return { ...row, status: issues.includes("timeout") ? "timeout" : issues.length ? "fail" : "pass", issues };

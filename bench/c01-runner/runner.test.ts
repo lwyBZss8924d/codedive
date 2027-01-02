@@ -527,6 +527,11 @@ int main(int argc, char **argv) {
             snprintf(text, sizeof text, "[session:c01-%03d][tail:c01-%03d]", FAULT("wrong") && id == 27 ? 0 : id, id);
             if (FAULT("header")) {
                 printf(BEGIN CLEAR "\033[8;1H%s" END BEGIN "\033[1;1Hsession c01-%03d  $0.00\033[8;1H%s" END, text, id, text);
+            } else if ((FAULT("slow-header") || FAULT("slow-duplicate")) && (i == 0 || i == 24)) {
+                printf(BEGIN CLEAR "\033[8;1H%s" END BEGIN "%s\033[8;1H%s", text,
+                       FAULT("slow-header") ? "\033[1;1Hsession header" : "", text);
+                usleep(20000);
+                fputs(END, stdout);
             } else if (FAULT("cross-input") && i == 23) printf(BEGIN CLEAR "%s" END BEGIN, text);
             else frame(text);
             if (FAULT("sticky")) fputs(BEGIN "\033[36;1Hclock" END, stdout);
@@ -571,6 +576,7 @@ int main(int argc, char **argv) {
 const compile = Bun.spawnSync(["cc", "-x", "c", "-", "-o", mock, ...(process.platform === "linux" ? ["-lcrypto"] : [])],
   { stdin: Buffer.from(source), stderr: "inherit" });
 if (compile.exitCode !== 0) throw Error("could not build the PTY test client");
+console.log("Mock PTY client SHA-256", new Bun.CryptoHasher("sha256").update(readFileSync(mock)).digest("hex"));
 
 function client(delayUs: number, fault = "none") {
   return { command: [mock, String(delayUs), fault] };
@@ -595,12 +601,21 @@ test("fresh copies of both arms share one canonical project path without rewriti
     writeFileSync(input, bytes, { flag: "wx" });
     try {
       const row = await runTrial(candidate, arm, client(0, "cwd"), "tui", Bun.nanoseconds(), 3000);
+      if (row.status !== "pass") console.error("Canonical trial", JSON.stringify({ arm, parent, row }));
       expect(row.status).toBe("pass");
+      expect(row).toMatchObject({ issues: [], surviving_processes: 0 });
       expect(existsSync(trial)).toBe(false);
       expect(readFileSync(input, "utf8")).toBe(bytes);
     } finally { rmSync(input); }
   }
 }, 10000);
+
+test("a deep private trial path still has a live owned daemon socket", async () => {
+  const parent = realpathSync(mkdtempSync(join(root, "界".repeat(36))));
+  const row = await runTrial({ ...config(), trial_parent: parent }, "prime", client(0), "tui", Bun.nanoseconds(), 3000);
+  expect(row).toMatchObject({ status: "pass", issues: [], catalog_cache_hit: true, surviving_processes: 0 });
+  expect(existsSync(join(parent, "trial"))).toBe(false);
+});
 
 test("decline an occupied, indirect or shared trial path without deleting its contents", async () => {
   const parent = realpathSync(mkdtempSync(join(root, "occupied-")));
@@ -827,6 +842,7 @@ for (const [scenario, fault, reason] of [
   ["throughput", "final", "unexpected extra tail"], ["throughput", "double", "unexpected extra tail"],
   ["throughput", "split", "unexpected extra tail"], ["throughput", "overprint", "unexpected extra tail"],
   ["throughput", "late", "unexpected extra tail"],
+  ["throughput", "slow-duplicate", "unexpected extra tail"],
   ["throughput", "prefilled", "unexpected extra tail"], ["throughput", "intruder", "unexpected extra tail"],
   ["cold", "mismatch", "unexpected extra tail"], ["tui", "multiple", "unexpected extra tail"],
   ["cold", "dead", "missing live daemon attachment"], ["cold", "disconnected", "missing live daemon attachment"],
@@ -876,6 +892,7 @@ for (const [scenario, fault, reason] of [
     if (scenario === "throughput" && fault === "reconnect-replace")
       expect(row).toHaveProperty("verified_completions_per_client.2", 0);
     if (fault === "replace-at-1") expect(row).toHaveProperty("verified_completions_per_client.2", 1);
+    if (scenario === "tui" && fault === "offline") expect(row).toHaveProperty("failure_context.last_owned_peers", 0);
     if (scenario === "reconnect") expect(row).toHaveProperty("session_integrity_passed", false);
   }, 10_000);
 }
@@ -901,6 +918,12 @@ for (const mode of ["menu", "highlight", "menu-after-prompt", "menu-displaced", 
 test("Prime header repaint can rewrite the selected pair before the next input", async () => {
   const row = await runTrial(config(), "prime", client(0, "header"), "throughput", Bun.nanoseconds(), 5000);
   expect(row).toMatchObject({ status: "pass", verified_completions_per_client: [25, 25, 25, 25] });
+}, 10_000);
+
+test("a split synchronized header finishes before the next key and at the final tail", async () => {
+  const row = await runTrial(config(), "prime", client(0, "slow-header"), "throughput", Bun.nanoseconds(), 5000);
+  expect(row).toMatchObject({ status: "pass", issues: [], surviving_processes: 0,
+    verified_completions_per_client: [25, 25, 25, 25], wrong_session_checks_passed: true });
 }, 10_000);
 
 for (const scenario of ["tui", "switch", "throughput"] as const) {
