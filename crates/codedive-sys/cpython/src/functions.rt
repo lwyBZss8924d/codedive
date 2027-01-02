@@ -2,7 +2,7 @@
 //! edit helper only constructs the request. Awaiting it performs the edit.
 
 use crate::bridge::{current, dispatch, future, unwrap};
-use crate::python::{self, Method, Py, Raw, Result, keywords, raise};
+use crate::python::{self, Callback, Method, Py, Raw, Result, keywords, raise};
 use std::os::unix::fs::MetadataExt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -16,6 +16,7 @@ fn positional(name: &str) -> &'static [&'static [u8]] {
         "edit" => &[b"path\0", b"old_str\0", b"new_str\0"],
         "apply_patch" => &[b"patch\0"],
         "echo" => &[b"text\0"],
+        "websearch" => &[b"query\0"],
         "read_file" => &[b"path\0"],
         _ => &[],
     }
@@ -80,7 +81,7 @@ fn invoke(owner: Raw, args: Raw) -> Result<Py> {
     }
     if style.unicode()? == "typed" { return future(answer)?.invoke(b"__await__\0", &[]); }
     let value = match request {
-        "read_file" | "echo" => answer.get(b"text\0")?,
+        "read_file" | "echo" | "websearch" => answer.get(b"text\0")?,
         "list_files" => answer.get(b"files\0")?,
         _ => answer,
     };
@@ -89,6 +90,27 @@ fn invoke(owner: Raw, args: Raw) -> Result<Py> {
 
 extern "C" fn wait(owner: Raw, args: Raw) -> Raw {
     invoke(owner, args).map_or(null_mut(), Py::give)
+}
+
+// asyncio makes a task only of something that acts like a coroutine. One step completes a call.
+extern "C" fn send(_: Raw, args: Raw) -> Raw {
+    let step = || Py::borrow(args)?.arg(0)?.invoke(b"__await__\0", &[])?.invoke(b"send\0", &[&Py::builtin(b"None\0")?]);
+    step().map_or(null_mut(), Py::give)
+}
+
+// A task that ends before its first step makes no request.
+extern "C" fn close(_: Raw, args: Raw) -> Raw {
+    let end = || { Py::borrow(args)?.arg(0)?.set(b"data\0", &Py::builtin(b"None\0")?)?; Py::builtin(b"None\0") };
+    end().map_or(null_mut(), Py::give)
+}
+
+extern "C" fn throw(_: Raw, args: Raw) -> Raw {
+    let end = || {
+        let (args, none) = (Py::borrow(args)?, Py::builtin(b"None\0")?);
+        args.arg(0)?.set(b"data\0", &none)?;
+        future(none)?.invoke(b"__await__\0", &[])?.invoke(b"throw\0", &[&args.arg(1)?])
+    };
+    end().map_or(null_mut(), Py::give)
 }
 
 // A successful open is the read boundary. Pass only a descriptor and
@@ -132,12 +154,13 @@ extern "C" fn open(owner: Raw, args: Raw, kwargs: Raw) -> Raw {
 pub fn install(globals: &Py, rlm: &Py, context: &Py, names: &str) -> Result<Py> {
     let fields = Py::builtin(b"dict\0")?.call(&[])?;
     fields.insert(b"__module__\0", &Py::string("rlm")?)?;
-    let method = Method::permanent(b"__await__\0", wait, 1).bind(context)?.method()?;
-    fields.insert(b"__await__\0", &method)?;
+    for (name, function) in [(b"__await__\0".as_slice(), wait as Callback), (b"send\0", send), (b"throw\0", throw), (b"close\0", close)] {
+        fields.insert(name, &Method::permanent(name, function, 1).bind(context)?.method()?)?;
+    }
     let cls = Py::builtin(b"type\0")?.call(&[&Py::string("ToolCall")?, &Py::tuple(&[])?, &fields])?;
     for (name, key) in [("echo", b"echo\0".as_slice()), ("read_file", b"read_file\0"),
                         ("list_files", b"list_files\0"), ("read", b"read\0"),
-                        ("edit", b"edit\0"), ("apply_patch", b"apply_patch\0")] {
+                        ("edit", b"edit\0"), ("apply_patch", b"apply_patch\0"), ("websearch", b"websearch\0")] {
         if !names.split(',').any(|value| value == name) { continue; }
         let binding = Py::tuple(&[&cls, &Py::string(name)?])?;
         let mut function = keywords(key, construct, &binding)?;

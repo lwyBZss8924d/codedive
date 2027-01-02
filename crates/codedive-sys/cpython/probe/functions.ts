@@ -111,6 +111,13 @@ try {
       "assert (await read_file('shared')) == 'two\\n'\n" +
       "assert await rlm.read(Path('shared'), offset=1, limit=1) == '1: two\\n'\n" +
       "print('read complete')", t => assert.equal(t, "read complete\n")),
+    cell("import asyncio\nasync with asyncio.TaskGroup() as group:\n" +
+      "    tasks = [group.create_task(echo(text)) for text in ('a', 'b')]\n" +
+      "late = asyncio.create_task(edit('shared', 'two', 'never'))\nlate.cancel()\n" +
+      "try: await late\nexcept asyncio.CancelledError: print([task.result() for task in tasks])\n" +
+      "gone = edit('shared', 'two', 'never')\ngone.close()\ntry: await gone\nexcept Exception: print('closed')", t => {
+        assert.equal(t, "['a', 'b']\nclosed\n"); assert.equal(read("shared"), "two\n");
+      }),
     { name: "edit", args: { path: "through-path", old_str: "text", new_str: "next" },
       check: t => { assert.match(t, /-1 text\n\+1 next/); assert.equal(read("through-path"), "next\n"); } },
     { name: "read_file", args: { path: "legacy" }, check: t => assert.deepEqual(JSON.parse(t), { text: "original\n" }) },
