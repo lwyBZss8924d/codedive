@@ -10,6 +10,7 @@ mod metadata;
 mod queue;
 pub use queue::{Lane, Waiting};
 mod rows;
+mod receipt;
 mod saved;
 mod shelf;
 pub use shelf::{Shelf, Listing};
@@ -27,6 +28,19 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Read provider usage once under the same counting rules for a live
+/// reply, a discarded attempt and a committed assistant message.
+pub fn token_counts(usage: codedive_json::Value<'_>) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let count = |key: &str| {
+        let mut fields = usage.members().filter(|(name, _)| name == key);
+        let number = fields.next()?.1.unsigned()?;
+        fields.next().is_none().then_some(number)
+    };
+    let input = count("prompt_tokens");
+    let output = count("completion_tokens");
+    let total = receipt::charge(count("total_tokens"), input.and_then(|n| n.checked_add(output?)));
+    (input, output, total)
+}
 fn broken() -> io::Error { io::Error::other("invalid session log or unexpected concurrent write") }
 
 fn millis() -> io::Result<u64> {
@@ -303,12 +317,17 @@ impl Transcript {
     /// Never infer that a tool whose reply was lost had no external effect.
     pub fn interrupt(&mut self, provider: &str, model: &str) -> io::Result<Option<(String, Prompt)>> {
         let log = self.saved.as_mut().ok_or_else(broken)?;
-        if !log.history.unanswered { return Ok(None); }
+        let Some(unsent) = receipt::closure(log.history.unanswered, log.history.retry_waiting.is_some()) else {
+            return Ok(None);
+        };
         let pending = log.history.retryable.take();
         let text = if pending.is_some() { "[interrupted]" }
             else { "[interrupted, check prior work before sending another request]" };
         log.push_answer(&Assistant {
-            provider, model, text, thinking: "", usage: None, truncated: false,
+            // Like a cancellation during backoff, closing a waiting turn
+            // consumes no additional tokens. Its earlier receipt still counts.
+            provider, model, text, thinking: "", truncated: false,
+            usage: unsent.then_some(r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}"#),
             error: Some("session process exited before the final answer was saved"),
         })?;
         Ok(pending)
@@ -339,6 +358,53 @@ impl Transcript {
 
     pub fn flush(&mut self) -> io::Result<()> {
         match &mut self.saved { Some(log) => log.flush(), None => Ok(()) }
+    }
+
+    /// Save just the accounting for a discarded attempt. Never put failed
+    /// model output, tool arguments or arbitrary usage fields into history.
+    pub fn push_retry_usage(&mut self, provider: &str, model: &str, raw: Option<&str>) -> io::Result<()> {
+        let history = match &self.saved { Some(log) => &log.history, None => &self.memory };
+        if !receipt::can_record(self.needs_flush(), history.settled()) { return Err(broken()); }
+        let usage = raw.and_then(|text| codedive_json::Document::parse(text).ok());
+        let (input, output, total) = usage.as_ref().map(|doc| token_counts(doc.root())).unwrap_or_default();
+        let field = |v: Option<u64>| v.map_or_else(|| String::from("null"), |n| n.to_string());
+        let id = nonce()?;
+        let parent = history.parent.as_deref().map(codedive_json::quote).unwrap_or_else(|| String::from("null"));
+        let data = format!(concat!(
+            "{{\"type\":\"custom\",\"id\":\"{}\",\"parentId\":{},\"timestamp\":\"{}\",",
+            "\"customType\":\"model_usage\",\"data\":{{\"source\":\"retry_attempt\",\"retryPending\":true,",
+            "\"provider\":{},\"modelId\":{},\"usageKnown\":{},\"costKnown\":false,",
+            "\"usage\":{{\"input\":{},\"output\":{},\"totalTokens\":{}}}}}}}\n"),
+            id, parent, stamp()?, codedive_json::quote(provider), codedive_json::quote(model),
+            total.is_some(), field(input), field(output), field(total));
+        let entry = log::Pending { id, data };
+        if let Some(log) = &mut self.saved {
+            log.pending = Some(entry);
+            return log.flush();
+        }
+        self.remember(entry)
+    }
+
+    /// Write ahead of launching the next feed. After this fence, recovery
+    /// conservatively treats an unanswered attempt as potentially sent.
+    pub fn dispatch_retry(&mut self) -> io::Result<()> {
+        let Some(log) = &mut self.saved else { return Ok(()) };
+        let receipt = log.history.retry_waiting.as_deref().ok_or_else(broken)?;
+        let id = nonce()?;
+        let parent = log.history.parent.as_deref().ok_or_else(broken)?;
+        let data = format!(concat!(
+            "{{\"type\":\"custom\",\"id\":\"{}\",\"parentId\":{},\"timestamp\":\"{}\",",
+            "\"customType\":\"retry_dispatch\",\"data\":{{\"receiptId\":{}}}}}\n"),
+            id, quote(parent), stamp()?, quote(receipt));
+        log.commit_entry(log::Pending { id, data })
+    }
+
+    /// Forget a superseded provider attempt without touching durable rows.
+    pub fn reset_draft(&mut self) -> io::Result<()> {
+        if let Some(log) = &mut self.saved {
+            if let Some(draft) = &mut log.draft { clear_preview(draft)?; }
+        }
+        Ok(())
     }
 
     pub fn draft(&mut self, text: &str) -> io::Result<()> {
@@ -392,6 +458,33 @@ impl Transcript {
         if !self.memory.awaits(id, name) { return Err(broken()); }
         self.remember(rows::result(self.memory.parent.as_deref(), id, name, content, error)?)
     }
+}
+
+
+fn clear_preview((file, offset): &mut (File, usize)) -> io::Result<()> {
+    use std::io::Seek;
+    file.set_len(0)?;
+    file.rewind()?;
+    *offset = 0;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn resetting_a_draft_discards_old_bytes_and_resets_both_cursors() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("codedive-draft-{}", nonce()?));
+    let file = OpenOptions::new().create_new(true).mode(0o600).read(true).write(true).open(&path)?;
+    fs::remove_file(path)?;
+    let mut draft = (file, 13);
+    draft.0.write_all(b"discarded old")?;
+    clear_preview(&mut draft)?;
+    assert_eq!(draft.1, 0);
+    draft.0.write_all(b"new")?;
+    let mut data = String::new();
+    std::io::Seek::rewind(&mut draft.0)?;
+    draft.0.read_to_string(&mut data)?;
+    assert_eq!(data, "new");
+    Ok(())
 }
 
 #[cfg(test)]

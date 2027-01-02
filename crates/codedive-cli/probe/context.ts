@@ -1,6 +1,6 @@
 // Offline context across failed answers, full history and directory errors.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, chmodSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, chmodSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 const [bin, option] = Bun.argv.slice(2);
@@ -9,6 +9,8 @@ process.umask(0o077);
 const root = realpathSync(mkdtempSync("/tmp/codedive-context-"));
 const agent = join(root, "state");
 mkdirSync(agent, { mode: 0o700 });
+// The cut stream must fail this turn so the next request tests saved history.
+writeFileSync(join(agent, "settings.json"), '{"retry":{"enabled":false}}');
 const env = { HOME: root, CODEDIVE_HOME: agent, TMPDIR: root, PATH: "/usr/bin:/bin" };
 let submitted: string[] = [], requests = 0;
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {

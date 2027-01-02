@@ -12,7 +12,7 @@ use crate::transport;
 use crate::turn::{Feed, Reply, Update};
 use codedive_json::{Document, Kind, quote};
 use codedive_session::{Assistant, Lane, Prompt, Session, Waiting};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,14 +39,31 @@ pub fn failure(message: &str) -> Line {
 
 fn tokens(raw: Option<&str>) -> Option<u64> {
     let doc = Document::parse(raw?).ok()?;
-    let count = |name| doc.root().get(name).and_then(|n| n.unsigned());
-    count("total_tokens").or_else(|| count("prompt_tokens")?.checked_add(count("completion_tokens")?))
+    codedive_session::token_counts(doc.root()).2
 }
 
 struct Shell {
     wait: crate::jobs::Wait,
     entry: codedive_session::Bash,
     finished: bool,
+}
+
+// Scope receipts to one user turn. The provider may reuse IDs or
+// repeat an operation on a normal, uninterrupted continuation.
+fn action_key(call: &codedive_session::ToolCall) -> String {
+    codedive_session::checksum(&format!("{}\0{}\0{}", call.id, call.name, call.arguments))
+}
+
+// The original attempt already has its own usage receipt. Closing an
+// unsent retry did not consume another request or any additional tokens.
+fn unsent(reason: &str) -> Reply {
+    let zero = r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}"#;
+    Reply { usage: Some(zero.into()), ..Reply::failed(reason) }
+}
+
+struct Backoff {
+    deadline: Instant,
+    body: Arc<String>,
 }
 
 pub struct Chat {
@@ -88,6 +105,9 @@ pub struct Chat {
     last_error: Option<String>,
     pub events: Vec<Broadcast>,
     feed: Option<Feed>,
+    backoff: Option<Backoff>,
+    attempt: u8,
+    completed_calls: BTreeSet<String>,
     saving: Option<Reply>,
     retry: Option<Instant>,
     interrupted: Option<(String, Prompt)>,
@@ -153,6 +173,7 @@ impl Chat {
             return Err(io::Error::other("waiting prompt includes the configured credential"));
         }
         let mut chat = Self {
+            completed_calls: BTreeSet::new(),
             id, cells, jobs, policy, batch: None, shell: None, rounds: 0,
             summary: None, checkpoint: None, recovered_length: false, first_answer: true,
             background: None, notice_retry: None, job_retry: None, sides: crate::side::Budget::default(),
@@ -160,7 +181,7 @@ impl Chat {
             route, queue, next, parked, queue_dirty: false, send: None, group: Vec::new(),
             current: 0, prompt: String::new(), text: String::new(), sequence: 0,
             thinking: String::new(), tools: String::new(), tokens: None, truncated: false,
-            completed: 0, last_error: None, events: Vec::new(), feed: None, saving: None, retry: None, interrupted: None,
+            completed: 0, last_error: None, events: Vec::new(), feed: None, backoff: None, attempt: 0, saving: None, retry: None, interrupted: None,
             warning: None, skills, note: None, closing: false,
         };
         chat.compose(persistent)?;
@@ -193,6 +214,7 @@ impl Chat {
 
     pub fn fd(&self) -> i32 { self.feed.as_ref().map_or(-1, Feed::fd) }
     pub fn stop(&mut self) {
+        self.backoff = None;
         if let Some(feed) = self.feed.take() { feed.cancel(); }
         for waiting in self.queue.drain(..) {
             if let Err(e) = self.log.forget(&waiting) {
@@ -210,16 +232,22 @@ impl Chat {
             self.cells.children.as_ref().and_then(crate::children::Tree::deadline)
         } else { None };
         let usage = self.cells.children.as_ref().and_then(crate::children::Tree::usage_deadline);
-        wake.into_iter().chain(self.notice_retry).chain(jobs).chain(children).chain(usage).min()
+        wake.into_iter().chain(self.notice_retry).chain(jobs).chain(children).chain(usage)
+            .chain(self.backoff.as_ref().map(|wait| wait.deadline)).min()
     }
 
-    pub fn idle(&self) -> bool { !self.sides.writing() && self.feed.is_none() && self.checkpoint.is_none() && self.saving.is_none() && self.batch.is_none() && self.shell.is_none() && !self.cells.busy() }
+    pub fn idle(&self) -> bool { !self.sides.writing() && self.feed.is_none() && self.backoff.is_none() && self.checkpoint.is_none() && self.saving.is_none() && self.batch.is_none() && self.shell.is_none() && !self.cells.busy() }
 
     pub fn snapshot(&self) -> Line {
         let state = if self.summary.is_some() { "compacting" }
             else if self.saving.is_some() || self.checkpoint.is_some() { "saving" }
             else if self.shell.as_ref().is_some_and(|s| s.entry.cancelled) { "stopping" }
-            else if self.feed.is_some() || self.batch.is_some() || self.shell.is_some() { "running" } else { "idle" };
+            else if self.feed.is_some() || self.backoff.is_some() || self.batch.is_some() || self.shell.is_some() { "running" } else { "idle" };
+        let draft = self.summary.is_none() && (self.feed.is_some() || self.backoff.is_some());
+        let retry = self.backoff.as_ref().map_or_else(|| String::from("null"), |wait| {
+            let delay = wait.deadline.saturating_duration_since(Instant::now()).as_millis();
+            format!("{{\"attempt\":{},\"delayMs\":{}}}", self.attempt, delay)
+        });
         let interrupted = self.interrupted.as_ref().map_or_else(|| String::from("null"), |(id, _)| quote(id));
         let cell = self.cells.current().map_or_else(|| String::from("null"), quote);
         let warning = self.warning.as_ref().map_or_else(|| String::from("null"), |v| quote(v));
@@ -229,12 +257,12 @@ impl Chat {
             "\"beforeTurn\":{},\"completedSeq\":{},\"lastError\":{},\"activeCell\":{},\"route\":{},",
             "\"state\":\"{}\",\"turn\":{},\"queued\":{},\"queue\":{},\"model\":{},\"provider\":{},",
             "\"thinking\":{},\"tools\":{},\"tokens\":{},\"truncated\":{},",
-            "\"prompt\":{},\"text\":{},\"warning\":{},\"note\":{},\"interrupted\":{}}}"),
+            "\"providerDraft\":{},\"retry\":{},\"prompt\":{},\"text\":{},\"warning\":{},\"note\":{},\"interrupted\":{}}}"),
             self.sequence, quote(&self.id), std::process::id(), self.before_turn, self.completed, error, cell, self.settings.worker_route(), state,
             self.current, self.queue.len(), self.preview(),
             quote(&self.settings.model), quote(&self.settings.provider),
             quote(&self.thinking), quote(&self.tools), self.token_count(), self.truncated,
-            quote(&self.prompt), quote(&self.text), warning, note, interrupted))
+            draft, retry, quote(&self.prompt), quote(&self.text), warning, note, interrupted))
     }
 
     fn token_count(&self) -> String {
@@ -265,7 +293,7 @@ impl Chat {
             return side.control(req, &self.settings, &self.log, self.policy.requests, &self.sides);
         }
         if name.as_deref() == Some("cell") {
-            if self.closing || self.sides.writing() || self.feed.is_some() || self.checkpoint.is_some() || self.saving.is_some() || self.batch.is_some() || self.shell.is_some() {
+            if self.closing || self.sides.writing() || self.feed.is_some() || self.backoff.is_some() || self.checkpoint.is_some() || self.saving.is_some() || self.batch.is_some() || self.shell.is_some() {
                 return Err(io::Error::other("session is busy"));
             }
             if !self.policy.cell { return Err(io::Error::other("cell tool not enabled or denied by policy")); }
@@ -424,7 +452,7 @@ impl Chat {
             }
             "context" if arg.is_empty() || arg == "all" => {
                 let latest = stats.last_tokens.map_or_else(|| "unknown".into(), |v| v.to_string());
-                let total = if stats.answers == stats.unknown { String::from("unknown") }
+                let total = if stats.retry_attempts == 0 && stats.answers == stats.unknown { String::from("unknown") }
                     else if stats.unknown == 0 { stats.total_tokens.to_string() }
                     else { format!("{} reported, {} missing", stats.total_tokens, stats.unknown) };
                 let children = match &self.cells.children {
@@ -492,7 +520,7 @@ impl Chat {
         }
         let cell = self.cells.current().map(str::to_string);
         if (id != self.current && !self.group.contains(&id)) ||
-            (self.feed.is_none() && self.batch.is_none() && cell.is_none() && self.shell.is_none()) {
+            (self.feed.is_none() && self.backoff.is_none() && self.batch.is_none() && cell.is_none() && self.shell.is_none()) {
             return Err(io::Error::other("no such active or queued turn"));
         }
         if let Some(shell) = &mut self.shell {
@@ -500,6 +528,10 @@ impl Chat {
             self.jobs.stop(&mut shell.wait)?;
             shell.entry.cancelled = true;
             self.emit("shell_stopping", id, "");
+        } else if self.backoff.is_some() {
+            self.log.flush()?;
+            self.backoff = None;
+            self.close_unsent("cancelled");
         } else if let Some(feed) = self.feed.take() {
             // Drop the receiver immediately. No buffered delta or partial
             // function argument may cross the stop boundary.
@@ -648,6 +680,7 @@ impl Chat {
         self.current = id;
         self.jobs.turn = id;
         self.rounds = 0;
+        self.completed_calls.clear();
         self.recovered_length = false;
         self.first_answer = true;
         self.prompt = prompt.to_string();
@@ -683,6 +716,9 @@ impl Chat {
             }
             let ready = codedive_sys::terminal::multiplex(&interests, delay)?;
             self.tick(ready[0].0)?;
+            // A print turn has no socket driver to dispatch due requests.
+            // Pump the same deadline without replaying the initiating tool.
+            self.resume_provider();
             self.events.clear();
             if self.retry.is_some() {
                 return Err(io::Error::other("could not confirm saved answer or tool result"));
@@ -762,6 +798,66 @@ impl Chat {
     }
 
     fn provider(&mut self, body: String) {
+        self.attempt = 0;
+        self.post(Arc::new(body));
+    }
+
+    // Each retry reuses the request envelope, never the tool batch that
+    // produced its history. It spends a physical request just like the first.
+    fn schedule_retry(&mut self, reply: &mut Reply) -> bool {
+        let Some((floor, body)) = reply.resend.take() else { return false; };
+        if self.rounds >= self.policy.requests { return false; }
+        let jitter = codedive_retry::Clock::jitter_percent(&codedive_retry::RealClock::default());
+        let Some(ms) = self.policy.backoff.delay_ms(self.attempt, floor, jitter) else { return false; };
+        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(ms)) else { return false; };
+        // Keep the usage, never the abandoned draft. The normal assistant
+        // row still accounts for the final attempt, even if the cap stops it.
+        if let Err(error) = self.log.push_retry_usage(&self.settings.provider, &self.settings.model, reply.usage.as_deref()) {
+            if !self.log.needs_flush() {
+                reply.error = Some(format!("cannot record failed request: {}", error));
+                return false;
+            }
+            self.warn(&error.to_string());
+        }
+        self.backoff = Some(Backoff { deadline, body });
+        self.attempt += 1;
+        self.emit("retry", self.current, &format!(",\"attempt\":{},\"delayMs\":{}", self.attempt, ms));
+        true
+    }
+
+    // The failed attempt already has a usage receipt. An unsent retry
+    // owns no text. Active-stream cancellation still keeps visible text.
+    fn close_unsent(&mut self, reason: &str) {
+        if !self.text.is_empty() || !self.thinking.is_empty() {
+            self.text.clear();
+            self.thinking.clear();
+            self.emit("retry_reset", self.current, "");
+        }
+        self.saving = Some(unsent(reason));
+    }
+
+    pub fn resume_provider(&mut self) {
+        if !self.backoff.as_ref().is_some_and(|wait| wait.deadline <= Instant::now()) { return; }
+        // A failed sync owns the pending row. Do not append it twice or
+        // spend another send before the original append is confirmed.
+        if let Err(error) = self.log.flush() {
+            if let Some(wait) = &mut self.backoff { wait.deadline = Instant::now() + RETRY; }
+            self.retry = Some(Instant::now() + RETRY);
+            self.warn(&error.to_string());
+            return;
+        }
+        let Some(wait) = self.backoff.take() else { return; };
+        if let Err(e) = self.log.reset_draft().and_then(|_| self.log.dispatch_retry()) {
+            self.close_unsent(&e.to_string());
+            return;
+        }
+        self.text.clear();
+        self.thinking.clear();
+        self.emit("retry_reset", self.current, "");
+        self.post(wait.body);
+    }
+
+    fn post(&mut self, body: Arc<String>) {
         self.rounds += 1;
         match Feed::start(self.settings.clone(), body, if self.foreground { 16384 } else { 1 }, self.first_answer) {
             Ok(feed) => self.feed = Some(feed),
@@ -815,6 +911,7 @@ impl Chat {
             .unwrap_or_else(|| format!("{} {}", call.name, outcome.text));
         let fields = format!(",\"id\":{},\"name\":{},\"text\":{},\"isError\":{}",
                              quote(&call.id), quote(&call.name), quote(&outcome.text), outcome.error);
+        self.completed_calls.insert(action_key(call));
         batch.result = None;
         batch.queue.pop_front();
         self.tools.push('\n');
@@ -962,8 +1059,16 @@ impl Chat {
                     }
                 }
             }
-            Update::End(reply) => {
+            Update::End(mut reply) => {
                 self.feed = None;
+                if self.schedule_retry(&mut reply) { return Ok(()); }
+                if self.attempt > 0 && reply.calls.list.iter().any(|call| self.completed_calls.contains(&action_key(call))) {
+                    // A complete new batch that repeats a committed operation
+                    // after a resend is ambiguous. Execute none of it.
+                    self.saving = Some(Reply { usage: reply.usage,
+                        ..Reply::failed("retried response repeated a completed tool call") });
+                    return Ok(());
+                }
                 if reply.overflow && self.text.is_empty() && self.thinking.is_empty() && !self.recovered_length {
                     self.recovered_length = true;
                     if self.start_summary(Trigger::Overflow)? { return Ok(()); }
