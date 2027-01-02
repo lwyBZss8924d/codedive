@@ -134,16 +134,14 @@ try {
   for (const [index, code] of [400, 401, 404, 413, 422, 429, 500, 503].entries()) {
     const notice = "Synthetic provider refusal";
     const prior = readFileSync(errorPath, "utf8");
-    // A structured 413 is itself a size rejection. Disable recovery for this
-    // one request to exercise the original error row and its continuation.
-    // compact.ts checks recovery with both an empty and a nonempty body.
+    // Persist the first terminal response. compact.ts and retry.ts exercise recovery.
     const settings = join(home, "settings.json");
-    if (code === 413) writeFileSync(settings, JSON.stringify({ compaction: { enabled: false } }),
+    writeFileSync(settings, JSON.stringify({ retry: { enabled: false }, compaction: { enabled: false } }),
       { flag: "wx", mode: 0o600 });
     const result = await run(errors, "Failed fixture turn " + index, () => new Response(
       JSON.stringify({ error: { message: notice } }), { status: code, headers: { "content-type": "application/json" } }),
       { flags: ["--continue"] });
-    if (code === 413) unlinkSync(settings);
+    unlinkSync(settings);
     assert(!result.signal && result.code !== 0 && result.stdout === "");
     const statusCode = new RegExp("\\b" + code + "\\b");
     assert(statusCode.test(result.stderr) && result.stderr.includes(notice));

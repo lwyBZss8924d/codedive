@@ -332,3 +332,93 @@ fn a_refused_or_cut_answer_is_an_error_with_its_reason() {
     let reason = match refused.push(&error) { Err(reason) => reason, Ok(_) => refused.finish().err().unwrap() };
     assert!(reason.contains("busy now"), "{}", reason);
 }
+
+#[test]
+fn responses_rejection_preserves_only_reported_counts() {
+    let c = codec("openai-responses", "https://h.example", "", &[]);
+    let count = |raw| rejection_usage(Some(&c), Document::parse(raw).unwrap().root());
+    let valid = r#"{"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":1}}}"#;
+    assert_eq!(count(valid).as_deref(), Some(r#"{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}"#));
+    assert_eq!(count(r#"{"usage":{"input_tokens":4,"total_tokens":6}}"#).as_deref(),
+               Some(r#"{"total_tokens":6}"#));
+    assert_eq!(count(r#"{"usage":{"input_tokens":4,"output_tokens":2,"input_tokens_details":{"cached_tokens":5}}}"#), None);
+    assert_eq!(count(r#"{"usage":{"input_tokens":4,"output_tokens":null}}"#), None);
+    assert_eq!(count(r#"{"usage":{"input_tokens":18446744073709551615,"output_tokens":1}}"#), None);
+    assert_eq!(count(r#"{"error":{"message":"busy"}}"#), None);
+    let chat = Document::parse(r#"{"usage":{"prompt_tokens":1,"completion_tokens":2}}"#).unwrap();
+    assert_eq!(rejection_usage(None, chat.root()).as_deref(), Some(r#"{"prompt_tokens":1,"completion_tokens":2}"#));
+}
+
+#[test]
+fn a_failed_native_answer_preserves_its_report_without_becoming_a_success() {
+    let c = codec("openai-responses", "https://h.example", "", &[]);
+    let mut reported = None;
+    for (usage, expected) in [
+        (r#","usage":{"input_tokens":12,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}"#,
+         Some(r#"{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}"#)),
+        ("", None),
+    ] {
+        let mut reader = c.reader("k");
+        let failed = format!(r#"{{"type":"response.failed","response":{{"status":"failed","error":{{"code":"server_error"}}{}}}}}"#, usage);
+        assert!(reader.push(&events(&[&failed])).unwrap());
+        assert!(reader.finish_with_usage(&mut reported).is_err());
+        assert_eq!(reported.as_deref(), expected);
+    }
+}
+
+#[test]
+fn responses_keep_a_failure_bill_across_any_transfer_boundary() {
+    let c = codec("openai-responses", "https://h.example", "", &[]);
+    let error = r#"{"type":"error","code":"server_error","message":"temporary"}"#;
+    let failed = r#"{"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"server_error"},"usage":{"input_tokens":12,"output_tokens":2}}}"#;
+    let wire = events(&[error, failed]);
+    for split in 0..wire.len() {
+        let mut reader = c.reader("k");
+        assert!(!reader.push(&wire[..split]).unwrap());
+        assert!(reader.push(&wire[split..]).unwrap());
+        let mut usage = None;
+        assert!(reader.finish_with_usage(&mut usage).is_err());
+        assert_eq!(usage.as_deref(), Some(r#"{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}"#));
+    }
+    // A standalone error can also finish at a marker or clean HTTP EOF.
+    for marked in [false, true] {
+        let mut reader = c.reader("k");
+        assert!(!reader.push(&events(&[error])).unwrap());
+        if marked { assert!(reader.push(b"data: [DONE]\n\n").unwrap()); }
+        let mut usage = Some("stale".to_string());
+        assert!(reader.finish_with_usage(&mut usage).is_err());
+        assert!(usage.is_none());
+    }
+}
+
+#[test]
+fn failed_messages_keep_a_cumulative_bill_without_accepting_new_content() {
+    let c = codec("anthropic-messages", "https://h.example", "", &[]);
+    let wire = events(&[
+        r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":8,"cache_read_input_tokens":4,"output_tokens":0}}}"#,
+        r#"{"type":"error","error":{"type":"api_error","message":"first fault"}}"#,
+        r#"{"type":"message_delta","usage":{"output_tokens":2}}"#,
+        r#"{"type":"message_delta","usage":{"input_tokens":8,"output_tokens":-1}}"#,
+        r#"{"type":"message_stop"}"#,
+        r#"{"type":"message_delta","usage":{"output_tokens":99}}"#,
+    ]);
+    let mut reader = c.reader("fixture");
+    for byte in wire.chunks(1) { if reader.push(byte).unwrap() { break; } }
+    let mut cost = None;
+    assert!(reader.finish_with_usage(&mut cost).err().unwrap().contains("first fault"));
+    assert_eq!(cost.as_deref(), Some(r#"{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}"#));
+}
+
+#[test]
+fn a_report_cannot_invent_a_split_or_wrap_a_sum() {
+    let c = codec("google-generative-ai", "https://h.example", "", &[]);
+    let count = |raw| rejection_usage(Some(&c), Document::parse(raw).unwrap().root());
+    assert_eq!(count(r#"{"usageMetadata":{"totalTokenCount":0}}"#).as_deref(), Some(r#"{"total_tokens":0}"#));
+    assert_eq!(count(r#"{"usageMetadata":{"promptTokenCount":10,"toolUsePromptTokenCount":2,"candidatesTokenCount":1,"thoughtsTokenCount":1}}"#).as_deref(),
+        Some(r#"{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}"#));
+    for raw in [
+        r#"{"usageMetadata":{"promptTokenCount":18446744073709551615,"candidatesTokenCount":1}}"#,
+        r#"{"usageMetadata":{"promptTokenCount":1,"cachedContentTokenCount":2,"candidatesTokenCount":1}}"#,
+        r#"{"usageMetadata":{"totalTokenCount":1,"totalTokenCount":2}}"#,
+    ] { assert!(count(raw).is_none()); }
+}

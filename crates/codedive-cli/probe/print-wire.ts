@@ -89,7 +89,7 @@ try {
   writeFileSync(join(root, "models.json"), JSON.stringify({
     providers: { parity: { apiKey: marker, baseUrl: "http://127.0.0.1:1" } },
   }));
-  writeFileSync(join(root, "settings.json"), '{"defaultProvider":"parity","defaultModel":"other"}');
+  writeFileSync(join(root, "settings.json"), '{"defaultProvider":"parity","defaultModel":"other","retry":{"enabled":false}}');
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
   writeFileSync(join(root, "img.png"), Buffer.from(png, "base64"));
   answer(await run((s, body) => {

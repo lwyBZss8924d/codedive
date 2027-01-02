@@ -1,0 +1,469 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+//! Prime Agent v0.10.10 (f607828c). Feed one LF-terminated record to
+//! Bridge::receive. Only Execute authorizes a handler. Keep the bridge across
+//! reconnects for the same authenticated client and finish before writing.
+//! All output records include LF. No sockets, filesystem or handler effects.
+
+mod schema;
+mod inbound;
+mod outbound;
+
+pub use inbound::{Action, Bridge, Decision, Endpoint, Request};
+pub use outbound::{Failure, Stream, event, hello, read_event};
+pub use schema::{Arguments, Command, COMMANDS};
+use codedive_json::{Document, Kind, Value, quote};
+use schema::ACTIONS;
+
+pub const PROTOCOL: &str = "prime-agent.daemon";
+pub const VERSION: u64 = 7;
+pub const SCHEMA: u64 = 31;
+pub const SCHEMA_ID: &str = "protocol-7-schema-31-8a8a7105aeeb";
+pub const LIMIT: usize = 131072;
+
+ghost { from native.List use get_elem? as at };
+
+/// The caller consumes only the first line. Zero needs more bytes, LIMIT+1
+/// closes the connection. The Codedive 128 KiB limit includes the LF.
+#[total]
+pub fn frame(bytes: &[u8]) -> usize
+    ensures bound { result ≤ 131073 }
+    ensures pending { result ≡ 0 → length bytes.now < 131072 }
+    ensures large { result ≡ 131073 → 131072 ≤ length bytes.now }
+    ensures end { 0 < result → result ≤ 131072 → at bytes.now (result - 1) ≡ Some 10 }
+    ensures first { (j : ℕ) → j + 1 < result → at bytes.now j ≢ Some 10 }
+    ensures partial { result ≡ 0 → (j : ℕ) → j < length bytes.now → at bytes.now j ≢ Some 10 }
+{
+    let mut i = 0;
+    while i < bytes.len() && i < LIMIT {
+        if bytes[i] == 10 { return i + 1; }
+        i += 1;
+    }
+    if i == LIMIT { LIMIT + 1 } else { 0 }
+}
+
+#[total]
+pub fn negotiate(protocol_version: u64, schema_version: u64) -> Option<(u64, u64)>
+    ensures roundtrip { (result ≡ Some (protocol_version, schema_version)) ↔ ((protocol_version ≡ 7) × (schema_version ≡ 31)) }
+    ensures reject { (result ≡ None) ↔ ((protocol_version ≢ 7) ⊎ (schema_version ≢ 31)) }
+{
+    if protocol_version == VERSION && schema_version == SCHEMA {
+        Some((VERSION, SCHEMA))
+    } else {
+        None
+    }
+}
+
+/// First match, or the length. Together with spelling this gives exact
+/// tag -> slot -> tag and rules out assigning an unknown tag a valid slot.
+#[total]
+pub fn lookup(names: &[&str], tag: &str) -> usize
+    ensures bound { result ≤ length names.now }
+    ensures equal { (v : _) → at names.now result ≡ Some v → v.now ≡ tag.now }
+    ensures first { (j : ℕ) → j < result → (v : _) → at names.now j ≡ Some v → v.now ≢ tag.now }
+{
+    let mut i = 0;
+    while i < names.len() {
+        if names[i].cmp(tag).is_eq() { return i; }
+        i += 1;
+    }
+    i
+}
+
+#[total]
+pub fn spelling<'a>(names: &[&'a str], slot: usize) -> Option<&'a str>
+    ensures inverse { result ≡ at names.now slot }
+{
+    if slot < names.len() { Some(names[slot]) } else { None }
+}
+
+/// The fixed arrays share one declaration per wire tag. Never cast a
+/// discriminant or infer the plane from a user-supplied session identifier.
+#[total]
+fn dispatch(actions: &[Command; 128], slot: usize, valid: bool, enabled: bool, direct: bool) -> Option<Command>
+    ensures routed { (result ≢ None) ↔ ((slot < 128) × (valid ≡ true) × (enabled ≡ true) × ((direct ≡ false) ⊎ (slot < 78))) }
+    ensures exact { result ≢ None → result ≡ at actions.now slot }
+    ensures malformed { valid ≡ false → result ≡ None }
+    ensures unknown { 128 ≤ slot → result ≡ None }
+{
+    if slot >= 128 || !valid || !enabled || (direct && slot >= 78) { return None; }
+    Some(actions[slot])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Response,
+    SessionListProgress,
+    SessionListItem,
+    DaemonHello,
+    DaemonClosing,
+    HeartbeatsChanged,
+    ModelCatalogChanged,
+    RosterUpdate,
+    SessionEvent,
+    SideQuestionEvent,
+    SessionReplaced,
+    SessionResynced,
+    SessionAttached,
+    SessionSnapshotBegin,
+    SessionSnapshotChunk,
+    SessionSnapshotEnd,
+    SessionSnapshotFailed,
+    SessionDetached,
+    SessionBinding,
+    SessionClosed,
+}
+
+pub const EVENTS: [&str; 20] = [
+    "response",
+    "session_list_progress",
+    "session_list_item",
+    "daemon_hello",
+    "daemon_closing",
+    "heartbeats_changed",
+    "model_catalog_changed",
+    "roster_update",
+    "session_event",
+    "side_question_event",
+    "session_replaced",
+    "session_resynced",
+    "session_attached",
+    "session_snapshot_begin",
+    "session_snapshot_chunk",
+    "session_snapshot_end",
+    "session_snapshot_failed",
+    "session_detached",
+    "session_binding",
+    "session_closed",
+];
+
+#[total]
+pub fn event_slot(kind: Event) -> usize
+    ensures valid { result < 20 }
+    ensures response { (kind ≡ types.Response) ↔ (result ≡ 0) }
+    ensures session_list_progress { (kind ≡ types.SessionListProgress) ↔ (result ≡ 1) }
+    ensures session_list_item { (kind ≡ types.SessionListItem) ↔ (result ≡ 2) }
+    ensures daemon_hello { (kind ≡ types.DaemonHello) ↔ (result ≡ 3) }
+    ensures daemon_closing { (kind ≡ types.DaemonClosing) ↔ (result ≡ 4) }
+    ensures heartbeats_changed { (kind ≡ types.HeartbeatsChanged) ↔ (result ≡ 5) }
+    ensures model_catalog_changed { (kind ≡ types.ModelCatalogChanged) ↔ (result ≡ 6) }
+    ensures roster_update { (kind ≡ types.RosterUpdate) ↔ (result ≡ 7) }
+    ensures session_event { (kind ≡ types.SessionEvent) ↔ (result ≡ 8) }
+    ensures side_question_event { (kind ≡ types.SideQuestionEvent) ↔ (result ≡ 9) }
+    ensures session_replaced { (kind ≡ types.SessionReplaced) ↔ (result ≡ 10) }
+    ensures session_resynced { (kind ≡ types.SessionResynced) ↔ (result ≡ 11) }
+    ensures session_attached { (kind ≡ types.SessionAttached) ↔ (result ≡ 12) }
+    ensures session_snapshot_begin { (kind ≡ types.SessionSnapshotBegin) ↔ (result ≡ 13) }
+    ensures session_snapshot_chunk { (kind ≡ types.SessionSnapshotChunk) ↔ (result ≡ 14) }
+    ensures session_snapshot_end { (kind ≡ types.SessionSnapshotEnd) ↔ (result ≡ 15) }
+    ensures session_snapshot_failed { (kind ≡ types.SessionSnapshotFailed) ↔ (result ≡ 16) }
+    ensures session_detached { (kind ≡ types.SessionDetached) ↔ (result ≡ 17) }
+    ensures session_binding { (kind ≡ types.SessionBinding) ↔ (result ≡ 18) }
+    ensures session_closed { (kind ≡ types.SessionClosed) ↔ (result ≡ 19) }
+{
+    match kind {
+        Event::Response => 0,
+        Event::SessionListProgress => 1,
+        Event::SessionListItem => 2,
+        Event::DaemonHello => 3,
+        Event::DaemonClosing => 4,
+        Event::HeartbeatsChanged => 5,
+        Event::ModelCatalogChanged => 6,
+        Event::RosterUpdate => 7,
+        Event::SessionEvent => 8,
+        Event::SideQuestionEvent => 9,
+        Event::SessionReplaced => 10,
+        Event::SessionResynced => 11,
+        Event::SessionAttached => 12,
+        Event::SessionSnapshotBegin => 13,
+        Event::SessionSnapshotChunk => 14,
+        Event::SessionSnapshotEnd => 15,
+        Event::SessionSnapshotFailed => 16,
+        Event::SessionDetached => 17,
+        Event::SessionBinding => 18,
+        Event::SessionClosed => 19,
+    }
+}
+
+#[total]
+pub fn outbound_kind(slot: usize, valid: bool) -> Option<Event>
+    ensures accepted { (result ≢ None) ↔ ((slot < 20) × (valid ≡ true)) }
+    ensures response { (result ≡ Some types.Response) ↔ ((slot ≡ 0) × (valid ≡ true)) }
+    ensures session_list_progress { (result ≡ Some types.SessionListProgress) ↔ ((slot ≡ 1) × (valid ≡ true)) }
+    ensures session_list_item { (result ≡ Some types.SessionListItem) ↔ ((slot ≡ 2) × (valid ≡ true)) }
+    ensures daemon_hello { (result ≡ Some types.DaemonHello) ↔ ((slot ≡ 3) × (valid ≡ true)) }
+    ensures daemon_closing { (result ≡ Some types.DaemonClosing) ↔ ((slot ≡ 4) × (valid ≡ true)) }
+    ensures heartbeats_changed { (result ≡ Some types.HeartbeatsChanged) ↔ ((slot ≡ 5) × (valid ≡ true)) }
+    ensures model_catalog_changed { (result ≡ Some types.ModelCatalogChanged) ↔ ((slot ≡ 6) × (valid ≡ true)) }
+    ensures roster_update { (result ≡ Some types.RosterUpdate) ↔ ((slot ≡ 7) × (valid ≡ true)) }
+    ensures session_event { (result ≡ Some types.SessionEvent) ↔ ((slot ≡ 8) × (valid ≡ true)) }
+    ensures side_question_event { (result ≡ Some types.SideQuestionEvent) ↔ ((slot ≡ 9) × (valid ≡ true)) }
+    ensures session_replaced { (result ≡ Some types.SessionReplaced) ↔ ((slot ≡ 10) × (valid ≡ true)) }
+    ensures session_resynced { (result ≡ Some types.SessionResynced) ↔ ((slot ≡ 11) × (valid ≡ true)) }
+    ensures session_attached { (result ≡ Some types.SessionAttached) ↔ ((slot ≡ 12) × (valid ≡ true)) }
+    ensures session_snapshot_begin { (result ≡ Some types.SessionSnapshotBegin) ↔ ((slot ≡ 13) × (valid ≡ true)) }
+    ensures session_snapshot_chunk { (result ≡ Some types.SessionSnapshotChunk) ↔ ((slot ≡ 14) × (valid ≡ true)) }
+    ensures session_snapshot_end { (result ≡ Some types.SessionSnapshotEnd) ↔ ((slot ≡ 15) × (valid ≡ true)) }
+    ensures session_snapshot_failed { (result ≡ Some types.SessionSnapshotFailed) ↔ ((slot ≡ 16) × (valid ≡ true)) }
+    ensures session_detached { (result ≡ Some types.SessionDetached) ↔ ((slot ≡ 17) × (valid ≡ true)) }
+    ensures session_binding { (result ≡ Some types.SessionBinding) ↔ ((slot ≡ 18) × (valid ≡ true)) }
+    ensures session_closed { (result ≡ Some types.SessionClosed) ↔ ((slot ≡ 19) × (valid ≡ true)) }
+{
+    if !valid { return None; }
+    match slot {
+        0 => Some(Event::Response),
+        1 => Some(Event::SessionListProgress),
+        2 => Some(Event::SessionListItem),
+        3 => Some(Event::DaemonHello),
+        4 => Some(Event::DaemonClosing),
+        5 => Some(Event::HeartbeatsChanged),
+        6 => Some(Event::ModelCatalogChanged),
+        7 => Some(Event::RosterUpdate),
+        8 => Some(Event::SessionEvent),
+        9 => Some(Event::SideQuestionEvent),
+        10 => Some(Event::SessionReplaced),
+        11 => Some(Event::SessionResynced),
+        12 => Some(Event::SessionAttached),
+        13 => Some(Event::SessionSnapshotBegin),
+        14 => Some(Event::SessionSnapshotChunk),
+        15 => Some(Event::SessionSnapshotEnd),
+        16 => Some(Event::SessionSnapshotFailed),
+        17 => Some(Event::SessionDetached),
+        18 => Some(Event::SessionBinding),
+        19 => Some(Event::SessionClosed),
+        _ => None,
+    }
+}
+
+/// Never schedule a second effect while an earlier response is uncertain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Admission { Start, Replay, PendingReply, Conflict, Full }
+
+#[total]
+pub fn admission(found: bool, same: bool, completed: bool, space: bool) -> Admission
+    ensures start { (result ≡ types.Start) ↔ ((found ≡ false) × (space ≡ true)) }
+    ensures replay { (result ≡ types.Replay) ↔ ((found ≡ true) × (same ≡ true) × (completed ≡ true)) }
+    ensures conflict { (result ≡ types.Conflict) ↔ ((found ≡ true) × (same ≡ false)) }
+    ensures pending { (result ≡ types.PendingReply) ↔ ((found ≡ true) × (same ≡ true) × (completed ≡ false)) }
+    ensures full { (result ≡ types.Full) ↔ ((found ≡ false) × (space ≡ false)) }
+{
+    if !found { return if space { Admission::Start } else { Admission::Full }; }
+    if !same { return Admission::Conflict; }
+    if completed { Admission::Replay } else { Admission::PendingReply }
+}
+
+#[total]
+pub fn advance(last: u64, next: u64, bound: bool) -> Option<u64>
+    ensures contiguous { (result ≡ Some next) ↔ ((bound ≡ true) × (next ≡ last + 1)) }
+    ensures monotone { (n : ℕ) → result ≡ Some n → (last < n) × (n ≡ next) }
+    ensures closed { (result ≡ None) ↔ ((bound ≡ false) ⊎ (next ≢ last + 1)) }
+{
+    if bound && next as u128 == last as u128 + 1 { Some(next) } else { None }
+}
+
+#[total]
+pub fn retryable(slot: usize) -> bool
+    ensures transient { (result ≡ true) ↔ ((slot ≡ 3) ⊎ (slot ≡ 4) ⊎ (slot ≡ 5) ⊎ (slot ≡ 9)) }
+    ensures certain { result ≡ true → slot < 11 }
+{
+    (slot >= 3 && slot <= 5) || slot == 9
+}
+
+#[total]
+pub fn correlated(saved_id: &str, id: &str, saved: &str, request: &str) -> bool
+    ensures same { (result ≡ true) ↔ ((saved_id.now ≡ id.now) × (saved.now ≡ request.now)) }
+{
+    saved_id.cmp(id).is_eq() && saved.cmp(request).is_eq()
+}
+
+pub const ERRORS: [&str; 11] = [
+    "missing_session_cwd",
+    "session_import_file_not_found",
+    "session_already_active",
+    "session_recovering",
+    "update_restarting",
+    "supervisor_shutting_down",
+    "command_result_uncertain",
+    "update_prepare_refused",
+    "model_provider_unauthenticated",
+    "worker_overloaded",
+    "unknown",
+];
+
+// Order is the wire's closed set. Only the final category absorbs future codes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    MissingSessionCwd,
+    SessionImportFileNotFound,
+    SessionAlreadyActive,
+    SessionRecovering,
+    UpdateRestarting,
+    SupervisorShuttingDown,
+    CommandResultUncertain,
+    UpdatePrepareRefused,
+    ModelProviderUnauthenticated,
+    WorkerOverloaded,
+    Unknown,
+}
+
+#[total]
+pub fn reason(slot: usize) -> Reason
+    ensures missing_session_cwd { (result ≡ types.MissingSessionCwd) ↔ (slot ≡ 0) }
+    ensures session_import_file_not_found { (result ≡ types.SessionImportFileNotFound) ↔ (slot ≡ 1) }
+    ensures session_already_active { (result ≡ types.SessionAlreadyActive) ↔ (slot ≡ 2) }
+    ensures session_recovering { (result ≡ types.SessionRecovering) ↔ (slot ≡ 3) }
+    ensures update_restarting { (result ≡ types.UpdateRestarting) ↔ (slot ≡ 4) }
+    ensures supervisor_shutting_down { (result ≡ types.SupervisorShuttingDown) ↔ (slot ≡ 5) }
+    ensures command_result_uncertain { (result ≡ types.CommandResultUncertain) ↔ (slot ≡ 6) }
+    ensures update_prepare_refused { (result ≡ types.UpdatePrepareRefused) ↔ (slot ≡ 7) }
+    ensures model_provider_unauthenticated { (result ≡ types.ModelProviderUnauthenticated) ↔ (slot ≡ 8) }
+    ensures worker_overloaded { (result ≡ types.WorkerOverloaded) ↔ (slot ≡ 9) }
+    ensures unknown { (result ≡ types.Unknown) ↔ (10 ≤ slot) }
+{
+    match slot {
+        0 => Reason::MissingSessionCwd,
+        1 => Reason::SessionImportFileNotFound,
+        2 => Reason::SessionAlreadyActive,
+        3 => Reason::SessionRecovering,
+        4 => Reason::UpdateRestarting,
+        5 => Reason::SupervisorShuttingDown,
+        6 => Reason::CommandResultUncertain,
+        7 => Reason::UpdatePrepareRefused,
+        8 => Reason::ModelProviderUnauthenticated,
+        9 => Reason::WorkerOverloaded,
+        _ => Reason::Unknown,
+    }
+}
+
+#[total]
+pub fn error_slot(code: Reason) -> usize
+    ensures valid { result < 11 }
+    ensures missing_session_cwd { (code ≡ types.MissingSessionCwd) ↔ (result ≡ 0) }
+    ensures session_import_file_not_found { (code ≡ types.SessionImportFileNotFound) ↔ (result ≡ 1) }
+    ensures session_already_active { (code ≡ types.SessionAlreadyActive) ↔ (result ≡ 2) }
+    ensures session_recovering { (code ≡ types.SessionRecovering) ↔ (result ≡ 3) }
+    ensures update_restarting { (code ≡ types.UpdateRestarting) ↔ (result ≡ 4) }
+    ensures supervisor_shutting_down { (code ≡ types.SupervisorShuttingDown) ↔ (result ≡ 5) }
+    ensures command_result_uncertain { (code ≡ types.CommandResultUncertain) ↔ (result ≡ 6) }
+    ensures update_prepare_refused { (code ≡ types.UpdatePrepareRefused) ↔ (result ≡ 7) }
+    ensures model_provider_unauthenticated { (code ≡ types.ModelProviderUnauthenticated) ↔ (result ≡ 8) }
+    ensures worker_overloaded { (code ≡ types.WorkerOverloaded) ↔ (result ≡ 9) }
+    ensures unknown { (code ≡ types.Unknown) ↔ (result ≡ 10) }
+{
+    match code {
+        Reason::MissingSessionCwd => 0,
+        Reason::SessionImportFileNotFound => 1,
+        Reason::SessionAlreadyActive => 2,
+        Reason::SessionRecovering => 3,
+        Reason::UpdateRestarting => 4,
+        Reason::SupervisorShuttingDown => 5,
+        Reason::CommandResultUncertain => 6,
+        Reason::UpdatePrepareRefused => 7,
+        Reason::ModelProviderUnauthenticated => 8,
+        Reason::WorkerOverloaded => 9,
+        Reason::Unknown => 10,
+    }
+}
+
+/// Reject duplicate decoded keys even inside nested payloads. The shared
+/// parser retains both occurrences, while ordinary get() takes the last.
+fn clean(root: Value<'_>) -> bool {
+    use std::collections::BTreeSet;
+    if !paired(root.raw()) { return false; }
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v.kind() {
+            Kind::Object => {
+                let mut seen = BTreeSet::new();
+                for (name, child) in v.members() {
+                    if !seen.insert(name) { return false; }
+                    stack.push(child);
+                }
+            }
+            Kind::Array => stack.extend(v.items()),
+            Kind::Number => {
+                if !v.raw().parse::<f64>().is_ok_and(|n| n.is_finite()) { return false; }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn record(line: &[u8]) -> Option<Document> {
+    if line.is_empty() || line.len() > LIMIT || frame(line) != line.len() { return None; }
+    let doc = Document::parse_bytes(line).ok()?;
+    if doc.root().kind() != Kind::Object || !clean(doc.root()) { return None; }
+    Some(doc)
+}
+
+fn text(v: Value<'_>, key: &str) -> Option<String> {
+    v.get(key)?.text()
+}
+
+// A literal line feed or carriage return in parsed JSON is always whitespace.
+fn raw(v: Value<'_>) -> String {
+    v.raw().replace('\n', " ").replace('\r', " ")
+}
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod tests;
+
+#[total]
+pub fn error_name<'a>(code: Reason, names: &[&'a str; 11]) -> (usize, &'a str)
+    ensures valid { result.0 < 11 }
+    ensures lossless { at names.now result.0 ≡ Some result.1 }
+{
+    let slot = error_slot(code);
+    (slot, names[slot])
+}
+
+#[total]
+pub fn canonical_error(slot: usize) -> usize
+    ensures bounded { result < 11 }
+    ensures roundtrip { slot < 11 → result ≡ slot }
+    ensures future { 11 ≤ slot → result ≡ 10 }
+{
+    error_slot(reason(slot))
+}
+
+/// Preserve the exact decoded spelling on a hit and return no spelling
+/// on a miss. In particular an unsuccessful lookup cannot alias slot zero.
+#[total]
+pub fn decode<'a>(names: &[&'a str], tag: &str) -> (usize, Option<&'a str>)
+    ensures bound { result.0 ≤ length names.now }
+    ensures inverse { result.1 ≡ at names.now result.0 }
+    ensures roundtrip { (v : _) → result.1 ≡ Some v → v.now ≡ tag.now }
+    ensures absent { (j : ℕ) → j < result.0 → (v : _) → at names.now j ≡ Some v → v.now ≢ tag.now }
+{
+    let slot = lookup(names, tag);
+    (slot, spelling(names, slot))
+}
+
+// The shared parser replaces lone UTF-16 units. Refuse them before decoding
+// keys or ids, so two different inputs cannot acquire the same identity.
+fn paired(s: &str) -> bool {
+    let mut bytes = s.as_bytes().iter().copied();
+    let mut high = false;
+    while let Some(b) = bytes.next() {
+        if b != b'\\' {
+            if high { return false; }
+            continue;
+        }
+        if bytes.next() != Some(b'u') {
+            if high { return false; }
+            continue;
+        }
+        let d = matches!(bytes.next(), Some(b'd' | b'D'));
+        let digit = bytes.next();
+        bytes.next();
+        bytes.next();
+        let low = d && matches!(digit, Some(b'c'..=b'f' | b'C'..=b'F'));
+        if high != low { return false; }
+        high = d && matches!(digit, Some(b'8' | b'9' | b'a' | b'A' | b'b' | b'B'));
+    }
+    !high
+}

@@ -275,6 +275,129 @@ fn live_history_follows_the_workers_filename_not_an_id_copy() -> io::Result<()> 
 }
 
 #[test]
+fn verification_needs_every_record_and_a_finished_last_answer() {
+    let row = |id: &str, parent: &str, message: &str| {
+        format!(r#"{{"type":"message","id":"{}","parentId":{},"message":{}}}"#, id, parent, message) + "\n"
+    };
+    let reply = |stop: &str| format!(r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}],"stopReason":"{}"}}"#, stop);
+    let check = |rows: &[String]| {
+        let text = String::from("{\"type\":\"session\",\"version\":3,\"id\":\"one\",\"cwd\":\"/p\"}\n") + &rows.concat();
+        rows::finished(Path::new("one.jsonl"), text.as_bytes())
+    };
+    let ask = row("a", "null", r#"{"role":"user","content":"hi"}"#);
+    let done = row("b", "\"a\"", &reply("stop"));
+    let shell = row("c", "\"b\"", r#"{"role":"bashExecution","command":"ls","output":"","exitCode":0}"#);
+    assert_eq!(check(&[ask.clone(), done.clone()]).unwrap(), "done");
+    assert_eq!(check(&[ask.clone(), done.clone(), shell]).unwrap(), "done");
+    // A branch that returns to the question and answers it again.
+    assert_eq!(check(&[ask.clone(), row("x", "\"a\"", &reply("error")), done.clone()]).unwrap(), "done");
+    for stop in ["error", "aborted", "length", "toolUse"] {
+        assert!(check(&[ask.clone(), row("b", "\"a\"", &reply(stop))]).is_err(), "{}", stop);
+    }
+    // A prompt is no answer, whatever it says about itself.
+    let prompt = r#"{"role":"user","content":"more","stopReason":"stop"}"#;
+    assert_eq!(check(&[ask.clone(), row("c", "\"a\"", prompt), row("b", "\"c\"", &reply("stop"))]).unwrap(), "done");
+    for rows in [vec![], vec![ask.clone()], vec![row("a", "null", prompt)], vec![ask.clone(), done.clone(), row("c", "\"b\"", prompt)],
+                 vec![ask.clone(), done.clone(), row("c", "\"b\"", r#"{"role":"user","content":"more"}"#)],
+                 vec![ask.clone(), row("b", "\"a\"", &reply("stop").replace("done", ""))], vec![ask.clone(), done.trim_end().into()],
+                 vec![ask.clone(), done.clone(), done.clone()]] {
+        assert!(check(&rows).is_err(), "{:?}", rows);
+    }
+    // A resume skips these records of its own branch. The chat must not pass without them.
+    let call = r#"{"role":"assistant","content":[{"type":"toolCall","id":"k","name":"echo","arguments":{}}],"stopReason":"toolUse"}"#;
+    let result = r#"{"role":"toolResult","toolCallId":"k","toolName":"echo","content":[{"type":"text","text":"ok"}]}"#;
+    let note = r#"{"type":"compaction","id":"c","parentId":"b","summary":"old","firstKeptEntryId":"a"}"#;
+    assert_eq!(check(&[ask.clone(), row("p", "\"a\"", call), row("q", "\"p\"", result), row("b", "\"q\"", &reply("stop"))]).unwrap(), "done");
+    for (kind, whole) in [(note, true), (r#"{"type":"model_change","id":"c","parentId":"b"}"#, true), (r#"{"id":"c","parentId":"b"}"#, false),
+                          (r#"{"type":"message","id":"c","parentId":"b"}"#, false), (r#"{"type":"compaction","id":"c","parentId":"b"}"#, false),
+                          (r#"{"type":"compaction","id":"c","parentId":"b","summary":"old"}"#, false),
+                          (r#"{"type":"branch_summary","id":"c","parentId":"b","summary":"old"}"#, true), (r#"{"type":"branch_summary","id":"c","parentId":"b"}"#, false),
+                          (r#"{"type":"compaction","id":"c","parentId":"b","summary":5,"firstKeptEntryId":"a"}"#, false),
+                          (r#"{"type":"compaction","id":"c","parentId":"b","summary":"old","firstKeptEntryId":"c"}"#, true),
+                          (r#"{"type":"compaction","id":"c","parentId":"b","summary":"old","firstKeptEntryId":"lost"}"#, false),
+                          (r#"{"type":"compaction","id":"c","parentId":"b","summary":"old","firstKeptEntryId":"c","harnessDigest":"known"}"#, true),
+                          (r#"{"type":"compaction","id":"c","parentId":"b","summary":"old","firstKeptEntryId":"c","harnessDigest":["known"]}"#, false),
+                          (r#"{"type":"message","id":"c","parentId":"b","message":{"role":"bashExecution","command":"x","output":""}}"#, true),
+                          (r#"{"type":"message","id":"c","parentId":"b","message":{"role":"bashExecution","command":"x","output":""},"message":{"role":"bashExecution","command":"x","output":""}}"#, false),
+                          (r#"{"type":"custom","type":"custom","id":"c","parentId":"b"}"#, false), (r#"{"type":"bashExecution","id":"c","parentId":"b"}"#, true)] {
+        assert_eq!(check(&[ask.clone(), done.clone(), format!("{}\n", kind)]).is_ok(), whole, "last {}", kind);
+        let inner = kind.replace(r#""parentId":"b""#, r#""parentId":"a""#) + "\n";
+        assert_eq!(check(&[ask.clone(), inner, row("b", "\"c\"", &reply("stop"))]).is_ok(), whole, "inner {}", kind);
+    }
+    // The kind of a record decides how a resume reads it. A role that it also names does not.
+    for (fields, whole) in [(r#""content":"note""#, true), (r#""content":"note","customType":"x""#, true), (r#""content":[{"type":"text","text":"note"}]"#, true),
+                            (r#""content":[{"type":"image","data":"","mimeType":"image/png"}]"#, true), (r#""display":true"#, false), (r#""content":5"#, false),
+                            (r#""content":"note","customType":5"#, false), (r#""content":"old","content":"note""#, false), (r#""content":[{"type":"text"}]"#, false),
+                            (r#""content":[{"type":"toolCall","id":"k","name":"echo","arguments":{}}]"#, false)] {
+        for role in ["", r#","role":"user""#, r#","role":"assistant","stopReason":"toolUse""#, r#","role":"toolResult""#, r#","role":"bashExecution""#, r#","role":5"#] {
+            let note = |parent: &str| format!(r#"{{"type":"custom_message","id":"c","parentId":"{}",{}{}}}"#, parent, fields, role) + "\n";
+            assert_eq!(check(&[ask.clone(), done.clone(), note("b")]).is_ok(), whole, "last {}{}", fields, role);
+            assert_eq!(check(&[ask.clone(), note("a"), row("b", "\"c\"", &reply("stop"))]).is_ok(), whole, "inner {}{}", fields, role);
+        }
+    }
+    // A shell entry needs its command, its output and a status that the model can read, whatever else it holds.
+    for (fields, whole) in [("", true), (r#","exitCode":null"#, true), (r#","exitCode":1"#, true), (r#","exitCode":"1""#, false), (r#","exitCode":1.5"#, false),
+                            (r#","exitCode":0,"exitCode":1"#, false), (r#","cancelled":"yes""#, false), (r#","truncated":1"#, false), (r#","excludeFromContext":"no""#, false),
+                            (r#","cancelled":false,"cancelled":true"#, false), (r#","truncated":false,"truncated":true"#, false),
+                            (r#","excludeFromContext":false,"excludeFromContext":true"#, false), (r#","fullOutputPath":"/x""#, true), (r#","fullOutputPath":5"#, false),
+                            (r#","command":"ls""#, false), (r#","output":"""#, false)] {
+        for content in ["", r#","content":"x""#, r#","content":[]"#, r#","content":[{"type":"other"}]"#, r#","content":5"#] {
+            let shell = format!(r#"{{"role":"bashExecution","command":"pwd","output":"here"{}{}}}"#, fields, content);
+            assert_eq!(check(&[ask.clone(), done.clone(), row("c", "\"b\"", &shell)]).is_ok(), whole, "last {}", shell);
+            assert_eq!(check(&[ask.clone(), row("c", "\"a\"", &shell), row("b", "\"c\"", &reply("stop"))]).is_ok(), whole, "inner {}", shell);
+        }
+    }
+    for message in ["null", "{}", "[]", r#"{"role":5}"#, r#"{"role":"user"}"#, r#"{"role":"user","content":[{"type":"image"}]}"#,
+                    r#"{"role":"assistant","stopReason":"stop"}"#, r#"{"role":"bashExecution","output":"x"}"#, result,
+                    r#"{"role":"bashExecution","command":"x","content":"x"}"#, r#"{"role":"other","content":"x"}"#, r#"{"role":"user","role":"user","content":"x"}"#,
+                    r#"{"role":"custom","content":"x"}"#, r#"{"role":"assistant","content":[{"type":"text","text":"x"}]}"#, &reply("paused")] {
+        assert!(check(&[ask.clone(), done.clone(), row("c", "\"b\"", message)]).is_err(), "last {}", message);
+        assert!(check(&[ask.clone(), row("c", "\"a\"", message), row("b", "\"c\"", &reply("stop"))]).is_err(), "inner {}", message);
+    }
+    // Only the readable part of these answers would return to the model.
+    let answer = |blocks: &str, stop: &str| row("b", "\"a\"", &format!(r#"{{"role":"assistant","content":[{{"type":"text","text":"done"}}{}],"stopReason":"{}"}}"#, blocks, stop));
+    let wanted = r#",{"type":"toolCall","id":"k","name":"echo","arguments":{}}"#;
+    for (blocks, whole) in [("", true), (r#",{"type":"text","text":"."}"#, true), (r#",{"type":"thinking","thinking":""}"#, true), (r#",{"type":"text"}"#, false),
+                            (r#",{"type":"text","text":5}"#, false), (r#",{"type":"thinking"}"#, false), (r#",{"type":"other"}"#, false), (",{}", false), (",5", false),
+                            (r#",{"type":"image","data":"","mimeType":"image/png"}"#, false), (r#",{"type":"toolCall","id":"k","name":"echo"}"#, false),
+                            (r#",{"type":"toolCall","id":"k","arguments":{}}"#, false), (r#",{"type":"toolCall","name":"echo","arguments":{}}"#, false), (wanted, false),
+                            (r#",{"type":"text","text":".","textSignature":"s"}"#, true), (r#",{"type":"text","text":".","textSignature":null}"#, true),
+                            (r#",{"type":"text","text":".","textSignature":5}"#, false), (r#",{"type":"text","text":"a","text":"b"}"#, false),
+                            (r#",{"type":"thinking","thinking":"","redacted":"no"}"#, false), (r#",{"type":"thinking","thinking":"","thinkingSignature":{}}"#, false),
+                            (r#",{"type":"toolCall","id":"k","name":"echo","arguments":{},"rawArguments":5}"#, false),
+                            (r#",{"type":"toolCall","id":"k","name":"echo","arguments":{},"thoughtSignature":5}"#, false)] {
+        assert_eq!(check(&[ask.clone(), answer(blocks, "stop")]).is_ok(), whole, "{}", blocks);
+        let more = row("c", "\"b\"", &reply("stop"));
+        // An interrupted answer may still hold its call. The last answer may not.
+        assert_eq!(check(&[ask.clone(), answer(blocks, "aborted"), more]).is_ok(), whole || blocks == wanted, "inner {}", blocks);
+    }
+    // An answer whose model is not readable would lose its signatures, as if another model had written it.
+    for (fields, whole) in [(r#""api":"x","provider":"p","model":"m""#, true), (r#""model":null"#, true), (r#""api":5"#, false), (r#""provider":{}"#, false),
+                            (r#""model":["m"]"#, false), (r#""model":"m","model":"m""#, false)] {
+        let named = row("b", "\"a\"", &reply("stop").replace(r#""content""#, &format!(r#"{},"content""#, fields)));
+        assert_eq!(check(&[ask.clone(), named.clone()]).is_ok(), whole, "last {}", fields);
+        assert_eq!(check(&[ask.clone(), named, row("c", "\"b\"", &reply("stop"))]).is_ok(), whole, "inner {}", fields);
+    }
+    let image = r#"{"role":"user","content":[{"type":"text","text":"see"},{"type":"image","data":"","mimeType":"image/png"}]}"#;
+    assert_eq!(check(&[row("a", "null", image), done.clone()]).unwrap(), "done");
+    let shown = |block: &str| [row("p", "\"a\"", call), row("q", "\"p\"", &result.replace(r#"{"type":"text","text":"ok"}"#, block)), row("b", "\"q\"", &reply("stop"))].concat();
+    assert!(check(&[ask.clone(), shown(r#"{"type":"image","data":"","mimeType":"image/png"}"#)]).is_ok());
+    for block in [r#"{"type":"image","data":""}"#, r#"{"type":"image","mimeType":"image/png"}"#, r#"{"type":"text"}"#, r#"{"type":"thinking","thinking":""}"#, r#"{"type":"other"}"#] {
+        assert!(check(&[ask.clone(), shown(block)]).is_err(), "result {}", block);
+    }
+    // Without a readable flag the model would take a failed tool for a working one.
+    for (field, whole) in [(r#""isError":true"#, true), (r#""isError":null"#, true), (r#""isError":"true""#, false), (r#""isError":1"#, false),
+                           (r#""toolName":"echo""#, false), (r#""toolCallId":"k""#, false)] {
+        let failed = result.replace(r#""toolName""#, &format!(r#"{},"toolName""#, field));
+        assert_eq!(check(&[ask.clone(), row("p", "\"a\"", call), row("q", "\"p\"", &failed), row("b", "\"q\"", &reply("stop"))]).is_ok(), whole, "{}", failed);
+    }
+    // A screen would skip these records and show the answer.
+    for bad in ["{\n".into(), row("", "\"a\"", "{}"), row("z", "\"lost\"", "{}"), row("z", "5", "{}"), row("z\",\"id\":\"y", "\"a\"", "{}")] {
+        assert!(check(&[ask.clone(), bad.clone(), done.clone()]).is_err(), "{}", bad);
+    }
+}
+
+#[test]
 fn tail_reads_only_the_last_fifty_of_five_thousand() -> io::Result<()> {
     let temp = std::env::temp_dir().join(format!("codedive-tail-{}", nonce()?));
     let mut file = OpenOptions::new().create_new(true).read(true).write(true).mode(0o600).open(&temp)?;
@@ -494,4 +617,87 @@ fn tool_appends_retry_and_reopen_preserve_confirmed_results() -> io::Result<()> 
         Ok(())
     })();
     checked.and(fs::remove_dir_all(&dir))
+}
+
+#[test]
+fn retry_charges_are_separate_from_the_answer_and_never_enter_the_prompt() -> io::Result<()> {
+    let mut log = Transcript::new(None);
+    log.admit(r#""work""#, None)?;
+    let before = log.context().to_string();
+    for report in [
+        Some(r#"{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,"discard":"private-draft"}"#),
+        None,
+        Some(r#"{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}"#),
+    ] { log.push_retry_usage("provider", "model", report)?; }
+    assert_eq!(log.context(), before);
+    assert_eq!(log.stats().last_tokens, None);
+    assert_eq!((log.stats().answers, log.stats().total_tokens, log.stats().unknown), (0,11,1));
+    assert!(log.committed()?.iter().all(|r| !r.raw().contains("private-draft")));
+    let done = Assistant { provider: "provider", model: "model", text: "finished", thinking: "",
+        usage: Some(r#"{"prompt_tokens":6,"completion_tokens":1,"total_tokens":7}"#), truncated: false, error: None };
+    log.push_answer(&done)?;
+    assert_eq!((log.stats().answers, log.stats().total_tokens, log.stats().unknown), (1,18,1));
+    assert_eq!(log.stats().last_tokens, Some(7));
+    assert!(!log.context().contains("retry_attempt"));
+    Ok(())
+}
+
+#[test]
+fn retry_recovery_needs_an_explicit_wait_on_the_selected_branch() -> io::Result<()> {
+    let path = Path::new("fixture.jsonl");
+    let mut log = Transcript::new(None);
+    log.admit(r#""once""#, Some("/do once"))?;
+    log.push_retry_usage("p", "m", Some(r#"{"total_tokens":11}"#))?;
+    let receipt = log.memory.parent.clone().unwrap();
+    let side = format!(concat!(
+        "{{\"type\":\"custom\",\"id\":\"side\",\"parentId\":{},\"customType\":\"model_usage\",",
+        "\"data\":{{\"source\":\"side_question\",\"usage\":{{\"totalTokens\":9}}}}}}\n"), quote(&receipt));
+    let waiting = format!("{}{}", log.lines, side);
+    let replay = |s: &str| rows::history(path, 0, s.as_bytes());
+    let saved = replay(&waiting);
+    assert_eq!(saved.retry_waiting.as_deref(), Some(receipt.as_str()));
+    let (_, prompt) = saved.retryable.as_ref().unwrap();
+    assert_eq!(prompt.shown, "/do once");
+    assert_eq!(prompt.text, "once");
+    assert!(!saved.context.contains("/do once"));
+    assert_eq!((saved.stats.total_tokens, saved.stats.side_tokens), (11, 9));
+    assert!(replay(&waiting.replace("\"retryPending\":true,", "")).retry_waiting.is_none());
+    let sent = format!("{}{}", waiting,
+        "{\"type\":\"custom\",\"id\":\"sent\",\"parentId\":\"side\",\"customType\":\"retry_dispatch\",\"data\":{}}\n");
+    assert!(replay(&sent).retry_waiting.is_none());
+    let other = rows::name_row(Some("side"), "waiting branch")?;
+    assert_eq!(replay(&(sent + &other.data)).retry_waiting.as_deref(), Some(receipt.as_str()));
+    let next = rows::user(Some("side"), r#""next""#)?;
+    assert!(replay(&(waiting + &next.data)).retry_waiting.is_none());
+    Ok(())
+}
+
+#[test]
+fn missing_retry_totals_remain_unknown_on_reopen() -> io::Result<()> {
+    let mut log = Transcript::new(None);
+    log.admit(r#""run""#, None)?;
+    log.push_retry_usage("p", "m", Some(r#"{"total_tokens":0}"#))?;
+    let path = Path::new("fixture.jsonl");
+    for (value, unknown) in [("0", 0), ("null", 1), ("-1", 1), ("1.5", 1), ("false", 1)] {
+        let rows = log.lines.replace("\"totalTokens\":0", &format!("\"totalTokens\":{value}"));
+        let replay = rows::history(path, 0, rows.as_bytes());
+        assert_eq!(replay.stats.unknown, unknown, "{value}");
+        assert_eq!((replay.stats.retry_attempts, replay.stats.total_tokens), (1, 0));
+        assert_eq!(replay.retry_waiting, log.memory.parent);
+        assert_eq!(replay.context, log.context());
+    }
+    let rows = log.lines.replace("\"usageKnown\":true", "\"usageKnown\":false");
+    assert_eq!(rows::history(path, 0, rows.as_bytes()).stats.unknown, 1);
+    Ok(())
+}
+
+#[test]
+fn explicit_totals_win_and_sums_never_wrap() {
+    let counts = |raw: &str| token_counts(codedive_json::Document::parse(raw).unwrap().root());
+    assert_eq!(counts(r#"{"total_tokens":0,"prompt_tokens":13,"completion_tokens":1}"#), (Some(13), Some(1), Some(0)));
+    assert_eq!(counts(r#"{"prompt_tokens":12,"completion_tokens":2}"#), (Some(12), Some(2), Some(14)));
+    assert_eq!(counts(r#"{"total_tokens":14}"#), (None, None, Some(14)));
+    assert_eq!(counts(r#"{"prompt_tokens":14}"#), (Some(14), None, None));
+    assert_eq!(counts(r#"{"prompt_tokens":18446744073709551615,"completion_tokens":1}"#).2, None);
+    assert_eq!(counts(r#"{"total_tokens":11,"total\u005ftokens":1}"#).2, None);
 }
