@@ -1,0 +1,411 @@
+use crate::door::*;
+
+fn words(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| String::from(*s)).collect()
+}
+
+#[test]
+fn defaults_consume_exact_pairs_and_keep_opaque_values() {
+    use DefaultArgs::*;
+    assert_eq!(options(&[]), ServiceArgs(Vec::new()));
+    for option in ["--model", "--provider", "--base-url", "--thinking", "--system-prompt"] {
+        for value in ["", "--offline", "--local", "--model", "🦀"] {
+            let args = words(&["--offline", option, value]);
+            assert_eq!(options(&args), ServiceArgs(args));
+        }
+        assert_eq!(options(&words(&[option])), BadServiceOption);
+    }
+    for invalid in ["--", "--resume", "--local=", "", "--Model", "--socket"] {
+        assert_eq!(options(&words(&[invalid, "1"])), BadServiceOption);
+    }
+    assert_eq!(options(&words(&["--local"])), BadServicePort);
+    assert_eq!(options(&words(&["--local", "-1", "--bad"])), BadServicePort);
+}
+
+#[test]
+fn loopback_boundaries_and_leading_plus() {
+    use DefaultArgs::*;
+    for bad in ["", "0", "+", "+0", "000", "-1", "65536", "1 ", "0+1", " 1", "++8",
+                "09.0", "２", "99999999999999999999", "1\n"] {
+        assert_eq!(options(&words(&["--local", bad])), BadServicePort);
+    }
+    for (text, url) in [("+01", "http://127.0.0.1:1/v1"),
+                        ("00000000000002020", "http://127.0.0.1:2020/v1"),
+                        ("65535", "http://127.0.0.1:65535/v1")] {
+        let input = words(&["--provider", "test", "--local", text, "--thinking", "on"]);
+        assert_eq!(options(&input), ServiceArgs(words(&[
+            "--provider", "test", "--offline", "--base-url", url, "--thinking", "on",
+        ])));
+    }
+}
+
+#[test]
+fn startup_arguments_keep_reserved_identity_and_resume_last() {
+    use WorkerMode::*;
+    let defaults = words(&["--model", "λ", "--offline"]);
+    assert_eq!(manager_args("/socket", "/state", &defaults),
+               words(&["--socket", "/socket", "serve", "/state", "--model", "λ", "--offline"]));
+    assert_eq!(manager_args("/s", "/r", &[]), words(&["--socket", "/s", "serve", "/r"]));
+    assert_eq!(worker_args(NewWriter, "/door", "abc:7", &[]),
+               words(&["worker", "--managed-by", "/door", "abc:7"]));
+    assert_eq!(worker_args(ResumeWriter("id", None, "/log"), "/door", "", &[]),
+               words(&["worker", "--opening-id", "id", "--managed-by", "/door", "", "--resume", "/log"]));
+    assert_eq!(worker_args(ResumeWriter("id", Some("key"), "/log"), "/door", "", &defaults),
+               words(&["worker", "--opening-id", "id", "--select-bind", "key", "--managed-by",
+                       "/door", "", "--model", "λ", "--offline", "--resume", "/log"]));
+    assert_eq!(worker_args(RestartWriter("key", "/log"), "/door", "abc:7", &defaults),
+               words(&["worker", "--reopen-bind", "key", "--managed-by", "/door",
+                       "abc:7", "--model", "λ", "--offline", "--resume", "/log"]));
+}
+
+#[test]
+fn only_the_started_pid_can_end_the_diagnostic_stream() {
+    use StartRead::*;
+    for mask in 0..32 {
+        let failed = mask & 1 != 0;
+        let diagnostic = mask & 2 != 0;
+        let line = mask & 4 != 0;
+        let session = mask & 8 != 0;
+        let ready = mask & 16 != 0;
+        for pid in [None, Some(7), Some(8)] {
+            let expected = match (failed, diagnostic, line) {
+                (true, true, _) => PriorDiagnostic,
+                (true, false, _) => OriginalError,
+                (_, _, false) => ReadPending,
+                _ if pid == Some(7) && (session || ready) => ReadyRecord,
+                _ => SaveDiagnostic,
+            };
+            assert_eq!(start_read(failed, diagnostic, line, pid, 7, session, ready), expected);
+        }
+    }
+}
+
+#[test]
+fn independent_owner_never_renews_the_launch_deadline() {
+    use ConnectEvent::*;
+    use ConnectPlan::*;
+    for ns in [0, 1, 4_999_999, 5_000_000, 9_999_999, 10_000_000, 10_000_001, u64::MAX] {
+        assert_eq!(connect(LaunchLock(true), ns), ProbeAgain);
+        assert_eq!(connect(LaunchLock(false), ns), if ns == 0 { LockTimeout } else { SleepNanos(5_000_000) });
+        assert_eq!(connect(StartupLine(true), ns), FinishManager);
+        assert_eq!(connect(StartupLine(false), ns), if ns == 0 { StartupTimeout } else { WaitPipe(ns) });
+        assert_eq!(connect(OwnerProbe(true, false), ns), KeepSocket);
+        assert_eq!(connect(OwnerProbe(true, true), ns), KeepSocket);
+        assert_eq!(connect(OwnerProbe(false, true), ns), FailLaunch);
+        assert_eq!(connect(OwnerProbe(false, false), ns),
+                   if ns == 0 { FailLaunch } else { SleepNanos(ns.min(10_000_000)) });
+    }
+}
+
+#[test]
+fn roster_validation_keeps_original_errors_and_worker_pids() {
+    use DoorReply::*;
+    for op in ["open", "list", "attach", "join", "shutdown", "stop"] {
+        for pid in [None, Some(1), Some(2)] {
+            assert_eq!(response(op, false, true, true, pid, 1), RejectJson);
+            assert_eq!(response(op, true, true, true, pid, 1), ReportMessage);
+            assert_eq!(response(op, true, true, false, pid, 1), MissingMessage);
+            let expected = if op == "list" && pid != Some(1) { WrongManager } else { AcceptReply };
+            assert_eq!(response(op, true, false, false, pid, 1), expected);
+        }
+    }
+}
+
+#[test]
+fn only_one_complete_command_can_create_an_attachment() {
+    use DoorAction::*;
+    for op in ["list", "join", "open", "attach", "stop", "shutdown", "", "OPEN"] {
+        assert_eq!(dispatch(0, false, false, op, true, 0, false), (WaitForInput, false));
+        assert_eq!(dispatch(0, true, true, op, true, 0, false), (MissingRequest, false));
+        assert_eq!(dispatch(2, true, true, op, true, 0, false), (TooManyRequests, false));
+        assert_eq!(dispatch(1, false, false, op, true, 0, false), (BadDoorJson, false));
+        for mask in 0..16 {
+            let id = mask & 1 != 0;
+            let starting = (mask >> 1) & 1;
+            let opening = mask & 4 != 0;
+            let closed = mask & 8 != 0;
+            let expected = match op {
+                "list" => ListRooms,
+                "join" | "stop" if !id => NeedSession,
+                "join" => JoinLive,
+                "open" => OpenRoom,
+                "attach" => AttachRoom,
+                "stop" => StopSession,
+                "shutdown" if starting > 0 || opening => DeferShutdown,
+                "shutdown" => ShutdownRooms,
+                _ => UnknownOperation,
+            };
+            assert_eq!(dispatch(1, closed, true, op, id, starting, opening),
+                       (expected, matches!(op, "attach" | "join")));
+        }
+    }
+}
+
+#[test]
+fn family_binding_is_exclusive_with_resume() {
+    use OpenAction::*;
+    for family in [None, Some(false), Some(true)] {
+        assert_eq!(open_request(true, family, false), RejectOpen);
+        assert_eq!(open_request(false, family, false), RejectOpen);
+        assert_eq!(open_request(true, family, true), if family.is_none() { FindSaved } else { RejectOpen });
+        assert_eq!(open_request(false, family, true), if family == Some(false) { RejectOpen } else { StartNew });
+    }
+}
+
+#[test]
+fn only_unselected_attach_follows_a_matching_recovery() {
+    use ResumeAction::*;
+    for attach in [false, true] {
+        for selected in [None, Some(false), Some(true)] {
+            for recovering in [None, Some(false), Some(true)] {
+                let plan = match (attach, selected, recovering) {
+                    (_, Some(false), _) => StaleSelection,
+                    (true, None, Some(true)) => FollowRecovery,
+                    (true, None, Some(false)) => StaleRecovery,
+                    _ => ScanRooms,
+                };
+                assert_eq!(resolve_saved(attach, selected, recovering), plan);
+            }
+        }
+    }
+}
+
+#[test]
+fn identity_conflicts_take_precedence_over_pending_owners() {
+    use ResumeAction::*;
+    for selected in [true, false] {
+        for pending in [true, false] {
+            assert_eq!(resolve_room(selected, Some((true, true)), pending),
+                       if selected { ReselectChat } else { UseActive });
+            assert_eq!(resolve_room(selected, Some((false, false)), pending), ScanRooms);
+            assert_eq!(resolve_room(selected, Some((false, true)), pending), IdentityCollision);
+            assert_eq!(resolve_room(selected, Some((true, false)), pending), IdentityCollision);
+            assert_eq!(resolve_room(selected, None, pending),
+                       if pending { RestartInProgress } else { ReserveWriter });
+        }
+    }
+}
+
+#[test]
+fn retries_are_charged_once_per_due_attempt_and_reset_after_thirty_seconds() {
+    use WorkerAction::*;
+    use WorkerEvent::*;
+    let delays = [250, 1000, 2000, 4000, 8000];
+    for index in [0, 1, 2, 3, 4, 5, usize::MAX] {
+        let retry = if index < 5 { RestartIn(index, delays[index]) } else { LimitReached };
+        assert_eq!(advance(StillLive, index), HoldWorker);
+        assert_eq!(advance(Retired, index), ForgetWorker);
+        assert_eq!(advance(AbnormalExit(29), index), retry);
+        assert_eq!(advance(AbnormalExit(30), index), RestartIn(0, 250));
+        assert_eq!(advance(PauseElapsed(false), index), HoldWorker);
+        assert_eq!(advance(PauseElapsed(true), index),
+                   if index < 5 { StartAttempt(index + 1) } else { LimitReached });
+        assert_eq!(advance(Spawned, index), MonitorLaunch);
+        assert_eq!(advance(LaunchFailed, index), retry);
+        let reason = if index < 5 {
+            format!("err (restart {} of 5 in {} ms)", index + 1, delays[index])
+        } else { String::from("err (restart limit reached)") };
+        assert_eq!(restart_message("err", index), reason);
+    }
+}
+
+#[test]
+fn an_ambiguous_deadline_or_changed_identity_never_restarts_a_writer() {
+    use WorkerAction::*;
+    use WorkerEvent::*;
+    assert_eq!(advance(AwaitingLine(false), 2), HoldWorker);
+    assert_eq!(advance(AwaitingLine(true), 2), ReconcileList);
+    assert_eq!(advance(GotLine, 2), FinishLaunch);
+    for same_id in [false, true] {
+        for same_file in [false, true] {
+            assert_eq!(advance(Bound(same_id, same_file), 2),
+                       if same_id && same_file { PublishWorker } else { ForgetWorker });
+        }
+    }
+}
+
+#[test]
+fn only_unwatchable_live_workers_need_the_poll_cap() {
+    for wait in [0, 1, 249_999_999, 250_000_000, 250_000_001, u64::MAX] {
+        assert_eq!(worker_wait(wait, None, false), wait.min(250_000_000));
+        assert_eq!(worker_wait(wait, None, true), wait);
+        for watchable in [true, false] {
+            assert_eq!(worker_wait(wait, Some(0), watchable), 0);
+            assert_eq!(worker_wait(wait, Some(300_000_000), watchable), wait.min(300_000_000));
+        }
+    }
+}
+
+#[test]
+fn the_first_recovery_reply_and_a_drained_watcher_have_different_lifetimes() {
+    use ClientPhase::*;
+    use ClientAction::*;
+    for mask in 0..32 {
+        let attached = mask & 1 != 0;
+        let sending = mask & 2 != 0;
+        let buffered = mask & 4 != 0;
+        let awaiting = mask & 8 != 0;
+        let launch = mask & 16 != 0;
+        let phase = client_phase(attached, sending, buffered, awaiting, launch);
+        let watching = attached && sending && !awaiting && !buffered;
+        let expected = if watching { Observing } else if awaiting { WaitingForWorker }
+            else if launch { ReadingLaunch } else if sending { SendingReply } else { ReadingCommand };
+        assert_eq!(phase, expected);
+        for active in [false, true] {
+            for expired in [false, true] {
+                assert_eq!(poll(phase, true, active, expired),
+                           if watching { AnnounceShutdown } else { DisposePeer });
+                let action = if watching && !active { RetainPeer }
+                    else if watching || (awaiting && (expired || active)) { DisposePeer }
+                    else if awaiting || (!expired && !active) { RetainPeer }
+                    else if expired && phase == SendingReply { DisposePeer }
+                    else if expired { SendTimeout }
+                    else if launch { AdvanceLaunch }
+                    else if sending { FlushPeer } else { PullRequest };
+                assert_eq!(poll(phase, false, active, expired), action);
+            }
+        }
+    }
+}
+
+#[test]
+fn manager_command_offsets_are_relative_to_the_original_argv() {
+    use ManagerCall::*;
+    for args in [&[][..], &["--socket"], &["--daemon-socket", "s"], &["--mode", "daemon", "--daemon-socket"],
+                 &["--mode", "daemon", "--socket", "/s"], &["join", "id"], &["attach"], &["stopper"]] {
+        assert_eq!(command(&words(args)), OtherCommand);
+    }
+    assert_eq!(command(&words(&["serve"])), ServeAt(None, None, 1));
+    assert_eq!(command(&words(&["serve", ""])), ServeAt(None, Some(1), 2));
+    assert_eq!(command(&words(&["--mode", "daemon", "--daemon-socket", "s"])),
+               ServeAt(Some(3), None, 4));
+    assert_eq!(command(&words(&["--mode", "daemon", "--daemon-socket", "s", "/root", "--local", "4"])),
+               ServeAt(Some(3), Some(4), 5));
+    assert_eq!(command(&words(&["shutdown", "-", "--force"])), ExchangeAt(None, None, 0, 1));
+    assert_eq!(command(&words(&["shutdown", "relative"])), ExchangeAt(None, Some(1), 0, 2));
+    for prefix in ["--socket", "--daemon-socket"] {
+        assert_eq!(command(&words(&[prefix, "s", "serve", "--provider", "p"])),
+                   ServeAt(Some(1), None, 3));
+        assert_eq!(command(&words(&[prefix, "s", "serve", "/root"])),
+                   ServeAt(Some(1), Some(3), 4));
+        assert_eq!(command(&words(&[prefix, "s", "shutdown", "/root", "--force"])),
+                   ExchangeAt(Some(1), Some(3), 2, 4));
+        for op in ["open", "stop", "list"] {
+            assert_eq!(command(&words(&[op])), ExchangeAt(None, None, 0, 1));
+            assert_eq!(command(&words(&[prefix, "s", op, "/root"])), ExchangeAt(Some(1), None, 2, 3));
+        }
+    }
+}
+
+#[test]
+fn json_flags_are_removed_before_resolving_ids_or_force() {
+    use Target::*;
+    for state in [false, true] {
+        for op in ["open", "list"] {
+            assert_eq!(operand(op, &words(&["--json", "--json"]), state), NoOperand);
+            assert_eq!(operand(op, &words(&["id"]), state), BadOperand);
+        }
+        assert_eq!(operand("open", &words(&["--json", "--resume", "--json", "id"]), state),
+                   SessionOperand(String::from("id")));
+        assert_eq!(operand("open", &words(&["--resume", ""]), state), BadOperand);
+        assert_eq!(operand("open", &words(&["--resume", "--json"]), state), BadOperand);
+        assert_eq!(operand("stop", &words(&["--json", "λ", "--json"]), state),
+                   SessionOperand(String::from("λ")));
+        assert_eq!(operand("stop", &words(&[""]), state), BadOperand);
+        assert_eq!(operand("stop", &words(&["1", "2"]), state), BadOperand);
+        assert_eq!(operand("shutdown", &words(&["--json", "--force"]), state), NoOperand);
+        assert_eq!(operand("shutdown", &words(&["--force", "--force"]), state), NeedForce);
+        assert_eq!(operand("shutdown", &[], state), if state { NoOperand } else { NeedForce });
+        assert_eq!(operand("serve", &[], state), BadOperand);
+    }
+}
+
+#[test]
+fn stop_only_contacts_a_unique_live_owner() {
+    use StopDecision::*;
+    for owners in [None, Some(0), Some(1), Some(2)] {
+        assert_eq!(stop(true, false, owners), (RemovePause, String::new()));
+        assert_eq!(stop(false, true, owners), (RefuseStop, String::from("session startup in progress")));
+    }
+    assert_eq!(stop(false, false, None), (InspectOwners, String::new()));
+    assert_eq!(stop(false, false, Some(0)), (RefuseStop, String::from("no live session with this ID")));
+    assert_eq!(stop(false, false, Some(1)), (StopUnique, String::new()));
+    assert_eq!(stop(false, false, Some(2)), (RefuseStop, String::from("several live sessions share this ID")));
+}
+
+#[test]
+fn an_acknowledgement_follows_only_the_attached_process_and_session() {
+    use Progress::*;
+    use ClientUpdate::*;
+    for mask in 0..8 {
+        let attached = mask & 1 != 0;
+        let pid = mask & 2 != 0;
+        let id = mask & 4 != 0;
+        assert_eq!(progress(Incomplete, attached, pid, id), WaitForMore);
+        assert_eq!(progress(StartedWriter, attached, pid, id), KeepLaunch);
+        assert_eq!(progress(JoinedRestart, attached, pid, id), AwaitRecovery);
+        assert_eq!(progress(RejectedRequest, attached, pid, id), ReplyWithError);
+        assert_eq!(progress(CompletedRequest, attached, pid, id),
+                   if mask == 7 { FollowWriter } else { ReplyOnce });
+    }
+}
+
+#[test]
+fn dropped_and_failed_clients_release_a_start_exactly_once() {
+    for count in [0_usize, 1, 64, usize::MAX] {
+        for outcome in [None, Some(false), Some(true)] {
+            for mask in 0..8 {
+                let before = mask & 1 != 0;
+                let launch = mask & 2 != 0;
+                let closing = mask & 4 != 0;
+                let keep = outcome == Some(true);
+                let next = match (before, keep && launch) {
+                    (false, true) => count.checked_add(1),
+                    (true, false) => count.checked_sub(1),
+                    _ => Some(count),
+                };
+                assert_eq!(after_poll(count, before, outcome, launch, closing), (keep, closing, next));
+            }
+        }
+    }
+}
+
+#[test]
+fn admission_requires_a_peer_before_sending_capacity_errors() {
+    use Admission::*;
+    for clients in [0, 63, 64] {
+        for init in [false, true] {
+            for prepared in [None, Some(false), Some(true)] {
+                assert_eq!(accept(false, init, prepared, clients), IgnorePeer);
+            }
+            assert_eq!(accept(true, init, None, clients), if init { WatchIssuer } else { PreparePeer });
+            assert_eq!(accept(true, init, Some(false), clients), IgnorePeer);
+            assert_eq!(accept(true, init, Some(true), clients),
+                       if clients == 64 { RejectCapacity } else { RegisterClient });
+        }
+    }
+}
+
+#[test]
+fn init_waits_for_the_issuer_then_checks_reaps_until_the_shared_deadline() {
+    use InitAction::*;
+    for remaining in [0, 1, 2_000_000_000] {
+        assert_eq!(init_wait(2, true, true, remaining, None), FinishDoor);
+        assert_eq!(init_wait(1, true, true, remaining, None), WaitForIssuer(remaining));
+        assert_eq!(init_wait(1, true, false, remaining, None), SleepBeforeExit(100_000_000));
+        assert_eq!(init_wait(1, false, false, remaining, None),
+                   if remaining == 0 { FinishDoor } else { ReapWorkers });
+        assert_eq!(init_wait(1, false, false, remaining, Some(false)), FinishDoor);
+        assert_eq!(init_wait(1, false, false, remaining, Some(true)), SleepBeforeExit(5_000_000));
+    }
+}
+
+#[test]
+fn recovery_warnings_cannot_replace_the_first_direct_reply() {
+    assert_eq!(notify(false, true, true), (false, true, false));
+    assert_eq!(notify(false, false, true), (false, false, false));
+    assert_eq!(notify(true, true, false), (false, true, false));
+    assert_eq!(notify(true, true, true), (true, false, true));
+    assert_eq!(notify(true, false, false), (true, false, true));
+    assert_eq!(notify(true, false, true), (true, false, true));
+}

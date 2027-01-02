@@ -1,0 +1,671 @@
+//! Manager and worker decisions on decoded arguments, records and poll observations.
+//! The caller owns every descriptor, clock sample, process handle and reservation.
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DefaultArgs { BadServiceOption, BadServicePort, ServiceArgs(Vec<String>) }
+
+/// Match the nonzero u16 parser used by --local, including a leading plus.
+/// Checking the accumulator before narrowing also handles arbitrarily many zeros.
+#[total]
+fn port(text: &str) -> Option<u16>
+    ensures parsed { result ≡ specs.doorPort text.now }
+{
+    let mut first = true;
+    let mut value = 0_u16;
+    for &b in text.as_bytes() {
+        if !first | (b != b'+') {
+            if (b < 48) | (b > 57) { return None; }
+            let next = value as u32 * 10 + (b - 48) as u32;
+            if next > 65535 { return None; }
+            value = next as u16;
+        }
+        first = false;
+    }
+    if value == 0 { None } else { Some(value) }
+}
+
+/// Normalize the defaults before the caller's provider-specific Options::parse.
+/// The word after a paired flag is opaque even when it looks like another flag.
+#[total]
+pub fn options(args: &[String]) -> DefaultArgs
+    ensures normalized { result ≡ specs.doorOptions false false [] args.now }
+{
+    let mut local = false;
+    let mut paired = false;
+    let mut out = Vec::new();
+    for arg in args {
+        let word = arg.as_str();
+        if local {
+            let Some(n) = port(word) else { return DefaultArgs::BadServicePort; };
+            let mut address = String::from("http://127.0.0.1:");
+            address.push_str(n.to_string().as_str());
+            address.push_str("/v1");
+            out.push(String::from("--offline"));
+            out.push(String::from("--base-url"));
+            out.push(address);
+            local = false;
+        } else if paired {
+            out.push(String::from(word));
+            paired = false;
+        } else if word.cmp("--local").is_eq() {
+            local = true;
+        } else {
+            paired = word.cmp("--model").is_eq() | word.cmp("--provider").is_eq() |
+                word.cmp("--base-url").is_eq() | word.cmp("--thinking").is_eq() |
+                word.cmp("--system-prompt").is_eq();
+            if !paired & !word.cmp("--offline").is_eq() { return DefaultArgs::BadServiceOption; }
+            out.push(String::from(word));
+        }
+    }
+    if local { DefaultArgs::BadServicePort }
+    else if paired { DefaultArgs::BadServiceOption }
+    else { DefaultArgs::ServiceArgs(out) }
+}
+
+#[total]
+pub fn manager_args(socket: &str, root: &str, defaults: &[String]) -> Vec<String>
+    ensures command { result ≡ specs.doorManager socket.now root.now defaults.now }
+{
+    let mut args = Vec::new();
+    args.push(String::from("--socket"));
+    args.push(String::from(socket));
+    args.push(String::from("serve"));
+    args.push(String::from(root));
+    for word in defaults { args.push(String::from(word.as_str())); }
+    args
+}
+
+/// Fresh, reserved resume (id, optional selection key, path) and supervised
+/// restart (recovery key, path). Only the initial resume holds an opening id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerMode<'a> {
+    NewWriter,
+    ResumeWriter(&'a str, Option<&'a str>, &'a str),
+    RestartWriter(&'a str, &'a str),
+}
+
+#[total]
+pub fn worker_args(mode: WorkerMode<'_>, manager: &str, family: &str, defaults: &[String]) -> Vec<String>
+    ensures command { result ≡ specs.doorWorker mode manager.now family.now defaults.now }
+{
+    let mut args = Vec::new();
+    args.push(String::from("worker"));
+    match mode {
+        WorkerMode::NewWriter => {}
+        WorkerMode::ResumeWriter(id, selection, _) => {
+            args.push(String::from("--opening-id"));
+            args.push(String::from(id));
+            if let Some(key) = selection {
+                args.push(String::from("--select-bind"));
+                args.push(String::from(key));
+            }
+        }
+        WorkerMode::RestartWriter(key, _) => {
+            args.push(String::from("--reopen-bind"));
+            args.push(String::from(key));
+        }
+    }
+    args.push(String::from("--managed-by"));
+    args.push(String::from(manager));
+    args.push(String::from(family));
+    for word in defaults { args.push(String::from(word.as_str())); }
+    match mode {
+        WorkerMode::NewWriter => {}
+        WorkerMode::ResumeWriter(_, _, path) | WorkerMode::RestartWriter(_, path) => {
+            args.push(String::from("--resume"));
+            args.push(String::from(path));
+        }
+    }
+    args
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartRead {
+    ReadPending, PriorDiagnostic, OriginalError, SaveDiagnostic, ReadyRecord,
+}
+
+/// An error can be replaced only by a nonempty diagnostic. Empty reads
+/// leave that diagnostic intact. Invalid JSON is a line with no pid.
+#[total]
+pub fn start_read(failed: bool, diagnostic: bool, line: bool, pid: Option<u64>,
+                  child: u64, session: bool, ready: bool) -> StartRead
+    ensures prior { failed ≡ true → diagnostic ≡ true → result ≡ types.PriorDiagnostic }
+    ensures original { failed ≡ true → diagnostic ≡ false → result ≡ types.OriginalError }
+    ensures pending { failed ≡ false → line ≡ false → result ≡ types.ReadPending }
+    ensures accept { (result ≡ types.ReadyRecord) ↔ ((failed ≡ false) × (line ≡ true) × (pid ≡ Some child) × ((session ≡ true) ⊎ (ready ≡ true))) }
+    ensures warning { failed ≡ false → line ≡ true → result ≢ types.ReadyRecord → result ≡ types.SaveDiagnostic }
+{
+    if failed {
+        if diagnostic { StartRead::PriorDiagnostic } else { StartRead::OriginalError }
+    } else if !line {
+        StartRead::ReadPending
+    } else if let Some(actual) = pid {
+        if (actual == child) & (session | ready) { StartRead::ReadyRecord }
+        else { StartRead::SaveDiagnostic }
+    } else {
+        StartRead::SaveDiagnostic
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectEvent {
+    LaunchLock(bool), StartupLine(bool), OwnerProbe(bool, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectPlan {
+    ProbeAgain, LockTimeout, FinishManager, StartupTimeout, KeepSocket, FailLaunch,
+    WaitPipe(u64), SleepNanos(u64),
+}
+
+/// Use the same absolute deadline throughout. Lock and listener failures
+/// propagate in the adapter. OwnerProbe carries (connected, lock acquired)
+/// after a failed launch, with the listener checked before taking that lock.
+#[total]
+pub fn connect(event: ConnectEvent, remaining_ns: u64) -> ConnectPlan
+    ensures action { result ≡ specs.doorConnect event remaining_ns }
+{
+    match event {
+        ConnectEvent::LaunchLock(acquired) => {
+            if acquired { ConnectPlan::ProbeAgain }
+            else if remaining_ns == 0 { ConnectPlan::LockTimeout }
+            else { ConnectPlan::SleepNanos(5_000_000) }
+        }
+        ConnectEvent::StartupLine(ready) => {
+            if ready { ConnectPlan::FinishManager }
+            else if remaining_ns == 0 { ConnectPlan::StartupTimeout }
+            else { ConnectPlan::WaitPipe(remaining_ns) }
+        }
+        ConnectEvent::OwnerProbe(connected, acquired) => {
+            if connected { ConnectPlan::KeepSocket }
+            else if acquired | (remaining_ns == 0) { ConnectPlan::FailLaunch }
+            else if remaining_ns < 10_000_000 { ConnectPlan::SleepNanos(remaining_ns) }
+            else { ConnectPlan::SleepNanos(10_000_000) }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorReply { AcceptReply, RejectJson, ReportMessage, MissingMessage, WrongManager }
+
+/// Only the roster binds its response to the manager's own pid. Worker
+/// replies carry a different pid and an error reply takes precedence.
+#[total]
+pub fn response(operation: &str, parsed: bool, error: bool, message: bool,
+                pid: Option<u64>, peer: u64) -> DoorReply
+    ensures exact { result ≡ specs.doorResponse operation.now parsed error message pid peer }
+{
+    if !parsed { return DoorReply::RejectJson; }
+    if error {
+        return if message { DoorReply::ReportMessage } else { DoorReply::MissingMessage };
+    }
+    if operation.cmp("list").is_eq() {
+        match pid {
+            Some(actual) if actual == peer => {}
+            _ => return DoorReply::WrongManager,
+        }
+    }
+    DoorReply::AcceptReply
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoorAction {
+    WaitForInput, MissingRequest, TooManyRequests, BadDoorJson, UnknownOperation, NeedSession,
+    ListRooms, JoinLive, OpenRoom, AttachRoom, StopSession, DeferShutdown, ShutdownRooms,
+}
+
+/// Inputs describe the first decoded command, if any. The attachment bit
+/// survives a rejected join, matching the client's state before executing it.
+#[total]
+pub fn dispatch(count: usize, closed: bool, parsed: bool, op: &str, id: bool,
+                starting: usize, opening: bool) -> (DoorAction, bool)
+    ensures route { result ≡ specs.doorDispatch count closed parsed op.now id starting opening }
+    ensures pipeline { 1 < count → result ≡ (types.TooManyRequests, false) }
+    ensures empty { count ≡ 0 → closed ≡ true → result ≡ (types.MissingRequest, false) }
+{
+    if count == 0 {
+        if closed { return (DoorAction::MissingRequest, false); }
+        return (DoorAction::WaitForInput, false);
+    }
+    if count > 1 { return (DoorAction::TooManyRequests, false); }
+    if !parsed { return (DoorAction::BadDoorJson, false); }
+    if op.cmp("list").is_eq() { return (DoorAction::ListRooms, false); }
+    if op.cmp("join").is_eq() {
+        if !id { return (DoorAction::NeedSession, true); }
+        return (DoorAction::JoinLive, true);
+    }
+    if op.cmp("open").is_eq() { return (DoorAction::OpenRoom, false); }
+    if op.cmp("attach").is_eq() { return (DoorAction::AttachRoom, true); }
+    if op.cmp("stop").is_eq() {
+        if !id { return (DoorAction::NeedSession, false); }
+        return (DoorAction::StopSession, false);
+    }
+    if op.cmp("shutdown").is_eq() {
+        if (starting != 0) | opening { return (DoorAction::DeferShutdown, false); }
+        return (DoorAction::ShutdownRooms, false);
+    }
+    (DoorAction::UnknownOperation, false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAction { RejectOpen, StartNew, FindSaved }
+
+/// Invoke after requested-route validation. A supplied family must be a
+/// unique, valid binding for a fresh worker, never a resume.
+#[total]
+pub fn open_request(id: bool, family: Option<bool>, absolute_cwd: bool) -> OpenAction
+    ensures saved { (result ≡ types.FindSaved) ↔ ((absolute_cwd ≡ true) × (id ≡ true) × (family ≡ None)) }
+    ensures fresh { (result ≡ types.StartNew) ↔ ((absolute_cwd ≡ true) × (id ≡ false) × ((family ≡ None) ⊎ (family ≡ Some true))) }
+    ensures other { result ≢ types.FindSaved → result ≢ types.StartNew → result ≡ types.RejectOpen }
+{
+    if !absolute_cwd { return OpenAction::RejectOpen; }
+    match family {
+        Some(valid) => {
+            if id | !valid { OpenAction::RejectOpen } else { OpenAction::StartNew }
+        }
+        None => if id { OpenAction::FindSaved } else { OpenAction::StartNew },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeAction {
+    ScanRooms, StaleSelection, StaleRecovery, FollowRecovery, ReselectChat,
+    UseActive, IdentityCollision, RestartInProgress, ReserveWriter,
+}
+
+/// Check the selection against the saved key before consulting recovery.
+/// Only an unselected attach may follow a non-live worker on the same path.
+/// The recovery observation says whether that worker's saved key still matches.
+#[total]
+pub fn resolve_saved(attach: bool, selection: Option<bool>, recovery: Option<bool>) -> ResumeAction
+    ensures route { result ≡ specs.doorSaved attach selection recovery }
+    ensures observer { (result ≡ types.FollowRecovery) ↔ ((attach ≡ true) × (selection ≡ None) × (recovery ≡ Some true)) }
+{
+    match selection {
+        Some(false) => ResumeAction::StaleSelection,
+        Some(true) => ResumeAction::ScanRooms,
+        None => {
+            if !attach { return ResumeAction::ScanRooms; }
+            match recovery {
+                Some(false) => ResumeAction::StaleRecovery,
+                Some(true) => ResumeAction::FollowRecovery,
+                None => ResumeAction::ScanRooms,
+            }
+        }
+    }
+}
+
+/// Apply in roster order. Stop on the first matching id OR socket, even if
+/// a later room matches both. Pass None only at the end of the roster and
+/// then check pending workers by either id or path before taking a lease.
+#[total]
+pub fn resolve_room(selected: bool, room: Option<(bool, bool)>, pending: bool) -> ResumeAction
+    ensures decision { result ≡ specs.doorRoom selected room pending }
+    ensures exclusive { (result ≡ types.ReserveWriter) ↔ ((room ≡ None) × (pending ≡ false)) }
+{
+    match room {
+        Some((true, true)) => {
+            if selected { ResumeAction::ReselectChat } else { ResumeAction::UseActive }
+        }
+        Some((false, false)) => ResumeAction::ScanRooms,
+        Some(_) => ResumeAction::IdentityCollision,
+        None => if pending { ResumeAction::RestartInProgress } else { ResumeAction::ReserveWriter },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerEvent {
+    StillLive, Retired, AbnormalExit(u64), PauseElapsed(bool), Spawned, LaunchFailed,
+    AwaitingLine(bool), GotLine, Bound(bool, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerAction {
+    HoldWorker, ForgetWorker, StartAttempt(usize), MonitorLaunch, FinishLaunch,
+    RestartIn(usize, u64), LimitReached, ReconcileList, PublishWorker,
+}
+
+/// The pause stores the number already consumed and its delay in milliseconds.
+/// Attempts are charged immediately before starting, even for a failed chdir.
+#[total]
+fn restart(attempts: usize) -> WorkerAction
+    ensures schedule { result ≡ specs.doorRestart attempts }
+{
+    match attempts {
+        0 => WorkerAction::RestartIn(0, 250),
+        1 => WorkerAction::RestartIn(1, 1000),
+        2 => WorkerAction::RestartIn(2, 2000),
+        3 => WorkerAction::RestartIn(3, 4000),
+        4 => WorkerAction::RestartIn(4, 8000),
+        _ => WorkerAction::LimitReached,
+    }
+}
+
+/// Send Retired for a clean exit or a lost status observation. AbnormalExit
+/// carries whole seconds since the most recent successful bind. A pending
+/// read at expiry is ambiguous and must never schedule another writer.
+/// A completed bind needs both the saved id and the original socket basename.
+#[total]
+pub fn advance(event: WorkerEvent, attempts: usize) -> WorkerAction
+    ensures transition { result ≡ specs.doorAdvance event attempts }
+    ensures timeout { event ≡ types.AwaitingLine true → result ≡ types.ReconcileList }
+    ensures publish { (result ≡ types.PublishWorker) ↔ (event ≡ types.Bound true true) }
+{
+    match event {
+        WorkerEvent::StillLive => WorkerAction::HoldWorker,
+        WorkerEvent::Retired => WorkerAction::ForgetWorker,
+        WorkerEvent::AbnormalExit(seconds) => {
+            if seconds >= 30 { restart(0) } else { restart(attempts) }
+        }
+        WorkerEvent::PauseElapsed(due) => {
+            if !due { WorkerAction::HoldWorker }
+            else if attempts < 5 { WorkerAction::StartAttempt(attempts + 1) }
+            else { WorkerAction::LimitReached }
+        }
+        WorkerEvent::Spawned => WorkerAction::MonitorLaunch,
+        WorkerEvent::LaunchFailed => restart(attempts),
+        WorkerEvent::AwaitingLine(expired) => {
+            if expired { WorkerAction::ReconcileList } else { WorkerAction::HoldWorker }
+        }
+        WorkerEvent::GotLine => WorkerAction::FinishLaunch,
+        WorkerEvent::Bound(id, socket) => {
+            if id & socket { WorkerAction::PublishWorker } else { WorkerAction::ForgetWorker }
+        }
+    }
+}
+
+/// Format the diagnostic before JSON quoting. Use the post-reset retry
+/// index for a long-lived worker. No further timer follows the limit.
+#[total]
+pub fn restart_message(why: &str, attempts: usize) -> String
+    ensures message { result ≡ specs.doorMessage why.now attempts }
+{
+    let mut message = String::from(why);
+    if let WorkerAction::RestartIn(index, ms) = restart(attempts) {
+        message.push_str(" (restart ");
+        message.push_str((index + 1).to_string().as_str());
+        message.push_str(" of 5 in ");
+        message.push_str(ms.to_string().as_str());
+        message.push_str(" ms)");
+    } else {
+        message.push_str(" (restart limit reached)");
+    }
+    message
+}
+
+/// None is the live phase. A pause has a deadline but no descriptor.
+/// A live child without a watchable handle must be polled every 250 ms.
+#[total]
+pub fn worker_wait(wait_ns: u64, remaining_ns: Option<u64>, watchable: bool) -> u64
+    ensures timed { (ns : ℕ) → remaining_ns ≡ Some ns → result ≡ cond (ltb ns wait_ns) ns wait_ns }
+    ensures child { remaining_ns ≡ None → watchable ≡ true → result ≡ wait_ns }
+    ensures fallback { remaining_ns ≡ None → watchable ≡ false → result ≡ cond (ltb wait_ns 250000000) wait_ns 250000000 }
+    ensures deadline { result ≤ wait_ns }
+{
+    match remaining_ns {
+        Some(ns) => if ns < wait_ns { ns } else { wait_ns },
+        None => if !watchable & (wait_ns > 250_000_000) { 250_000_000 } else { wait_ns },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientPhase { ReadingCommand, ReadingLaunch, SendingReply, WaitingForWorker, Observing }
+
+/// The observation socket has no request deadline after the last byte
+/// drains. Waiting for a replacement's first reply still has a deadline.
+#[total]
+pub fn client_phase(attached: bool, sending: bool, buffered: bool, awaiting: bool, launch: bool) -> ClientPhase
+    ensures phase { result ≡ specs.doorPhase attached sending buffered awaiting launch }
+    ensures watcher { (result ≡ types.Observing) ↔ ((attached ≡ true) × (sending ≡ true) × (buffered ≡ false) × (awaiting ≡ false)) }
+{
+    if awaiting { ClientPhase::WaitingForWorker }
+    else if attached & sending & !buffered { ClientPhase::Observing }
+    else if launch { ClientPhase::ReadingLaunch }
+    else if sending { ClientPhase::SendingReply }
+    else { ClientPhase::ReadingCommand }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAction {
+    RetainPeer, DisposePeer, AdvanceLaunch, PullRequest, SendTimeout, FlushPeer, AnnounceShutdown,
+}
+
+/// A manager closing during this poll retains only watchers to receive the
+/// shutdown record. An active watcher is otherwise a lost connection.
+#[total]
+pub fn poll(phase: ClientPhase, closing: bool, active: bool, expired: bool) -> ClientAction
+    ensures next { result ≡ specs.doorPoll phase closing active expired }
+    ensures shutdown { (result ≡ types.AnnounceShutdown) ↔ ((closing ≡ true) × (phase ≡ types.Observing)) }
+{
+    if closing {
+        return match phase {
+            ClientPhase::Observing => ClientAction::AnnounceShutdown,
+            _ => ClientAction::DisposePeer,
+        };
+    }
+    match phase {
+        ClientPhase::Observing => {
+            if active { ClientAction::DisposePeer } else { ClientAction::RetainPeer }
+        }
+        ClientPhase::WaitingForWorker => {
+            if active | expired { ClientAction::DisposePeer } else { ClientAction::RetainPeer }
+        }
+        ClientPhase::SendingReply => {
+            if expired { ClientAction::DisposePeer }
+            else if active { ClientAction::FlushPeer }
+            else { ClientAction::RetainPeer }
+        }
+        ClientPhase::ReadingCommand | ClientPhase::ReadingLaunch => {
+            if expired { ClientAction::SendTimeout }
+            else if !active { ClientAction::RetainPeer }
+            else if matches!(phase, ClientPhase::ReadingLaunch) { ClientAction::AdvanceLaunch }
+            else { ClientAction::PullRequest }
+        }
+    }
+}
+
+/// Indexes into the original UTF-8 argv. ServeAt carries the optional socket,
+/// optional explicit state directory and the first provider option. ExchangeAt
+/// additionally identifies the verb. Resolve default paths only for these two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagerCall {
+    OtherCommand,
+    ServeAt(Option<usize>, Option<usize>, usize),
+    ExchangeAt(Option<usize>, Option<usize>, usize, usize),
+}
+
+#[total]
+fn word(args: &[String], at: usize) -> &str
+    ensures value { result.now ≡ specs.doorWord args.now at }
+{
+    if at < args.len() { args[at].as_str() } else { "" }
+}
+
+/// The daemon spelling inserts serve after the socket, with no intermediate
+/// argv allocation. A leading '-' prevents the next word becoming a path.
+#[total]
+pub fn command(args: &[String]) -> ManagerCall
+    ensures parsed { result ≡ specs.doorCall args.now }
+{
+    let first = word(args, 0);
+    let daemon = (args.len() >= 4) & first.cmp("--mode").is_eq() &
+        word(args, 1).cmp("daemon").is_eq() & word(args, 2).cmp("--daemon-socket").is_eq();
+    let global = (args.len() >= 2) &
+        (first.cmp("--socket").is_eq() | first.cmp("--daemon-socket").is_eq());
+    let socket = if daemon { Some(3) } else if global { Some(1) } else { None };
+    let at = if global { 2 } else { 0 };
+    let op = word(args, at);
+    let serve = daemon | op.cmp("serve").is_eq();
+    let shutdown = op.cmp("shutdown").is_eq();
+    if !(serve | shutdown | op.cmp("open").is_eq() | op.cmp("stop").is_eq() | op.cmp("list").is_eq()) {
+        return ManagerCall::OtherCommand;
+    }
+    let tail = if daemon { 4 } else { at + 1 };
+    let bytes = word(args, tail).as_bytes();
+    let explicit = (serve | shutdown) & (tail < args.len()) & (bytes.is_empty() || bytes[0] != b'-');
+    let state = if explicit { Some(tail) } else { None };
+    let rest = if explicit { tail + 1 } else { tail };
+    if serve { ManagerCall::ServeAt(socket, state, rest) }
+    else { ManagerCall::ExchangeAt(socket, state, at, rest) }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target { BadOperand, NeedForce, NoOperand, SessionOperand(String) }
+
+/// Apply only to ExchangeAt after the absolute state and socket checks.
+/// --json is ignored everywhere, including between --resume and its id.
+#[total]
+pub fn operand(op: &str, rest: &[String], explicit: bool) -> Target
+    ensures value { result ≡ specs.doorOperand op.now (specs.doorClean rest.now) explicit }
+{
+    let mut clean = Vec::new();
+    for arg in rest {
+        if !arg.as_str().cmp("--json").is_eq() { clean.push(String::from(arg.as_str())); }
+    }
+    let first = word(&clean, 0);
+    let second = word(&clean, 1);
+    if op.cmp("shutdown").is_eq() {
+        if (explicit & clean.is_empty()) | ((clean.len() == 1) & first.cmp("--force").is_eq()) {
+            return Target::NoOperand;
+        }
+        return Target::NeedForce;
+    }
+    if (op.cmp("list").is_eq() | op.cmp("open").is_eq()) & clean.is_empty() {
+        return Target::NoOperand;
+    }
+    if op.cmp("stop").is_eq() & (clean.len() == 1) & !first.is_empty() {
+        return Target::SessionOperand(String::from(first));
+    }
+    if op.cmp("open").is_eq() & (clean.len() == 2) & first.cmp("--resume").is_eq() & !second.is_empty() {
+        return Target::SessionOperand(String::from(second));
+    }
+    Target::BadOperand
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopDecision { RemovePause, InspectOwners, StopUnique, RefuseStop }
+
+/// Use the first matching worker. A pause can be cancelled locally and
+/// an opening cannot be stopped yet. Otherwise inspect at most two rooms
+/// with the requested id. Only StopUnique permits sending a stop command.
+#[total]
+pub fn stop(paused: bool, opening: bool, owners: Option<usize>) -> (StopDecision, String)
+    ensures decision { result ≡ specs.doorStop paused opening owners }
+    ensures unique { (result.0 ≡ types.StopUnique) ↔ ((paused ≡ false) × (opening ≡ false) × (owners ≡ Some 1)) }
+{
+    if paused { return (StopDecision::RemovePause, String::new()); }
+    if opening {
+        return (StopDecision::RefuseStop, String::from("session startup in progress"));
+    }
+    match owners {
+        None => (StopDecision::InspectOwners, String::new()),
+        Some(0) => (StopDecision::RefuseStop, String::from("no live session with this ID")),
+        Some(1) => (StopDecision::StopUnique, String::new()),
+        Some(_) => (StopDecision::RefuseStop, String::from("several live sessions share this ID")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Incomplete, StartedWriter, JoinedRestart, CompletedRequest, RejectedRequest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientUpdate {
+    WaitForMore, KeepLaunch, AwaitRecovery, ReplyWithError, ReplyOnce, FollowWriter,
+}
+
+/// A pending launch retains its reservation. A rejected request or timeout
+/// clears the launch before queueing a single error. For a successful reply,
+/// follow the observer allocation only on a match of both pid and session id.
+#[total]
+pub fn progress(event: Progress, attached: bool, pid_matches: bool, id_matches: bool) -> ClientUpdate
+    ensures update { result ≡ specs.doorProgress event attached pid_matches id_matches }
+    ensures identity { result ≡ types.FollowWriter → (pid_matches ≡ true) × (id_matches ≡ true) }
+{
+    match event {
+        Progress::Incomplete => ClientUpdate::WaitForMore,
+        Progress::StartedWriter => ClientUpdate::KeepLaunch,
+        Progress::JoinedRestart => ClientUpdate::AwaitRecovery,
+        Progress::RejectedRequest => ClientUpdate::ReplyWithError,
+        Progress::CompletedRequest => {
+            if attached & pid_matches & id_matches { ClientUpdate::FollowWriter }
+            else { ClientUpdate::ReplyOnce }
+        }
+    }
+}
+
+/// Run once per polled client. A poll error discards the peer, including
+/// any outstanding launch. Return (retain, take issuer, new launch count).
+/// Reject inconsistent counters rather than wrapping either boundary.
+#[total]
+pub fn after_poll(count: usize, was_starting: bool, outcome: Option<bool>,
+                  launching: bool, closing: bool) -> (bool, bool, Option<usize>)
+    ensures keep { (result.0 ≡ true) ↔ (outcome ≡ Some true) }
+    ensures issuer { result.1 ≡ closing }
+    ensures count { result.2 ≡ specs.doorCount count was_starting outcome launching }
+{
+    let keep = matches!(outcome, Some(true));
+    let pending = keep & launching;
+    let next = if was_starting == pending { Some(count) }
+        else if was_starting {
+            if count == 0 { None } else { Some(count - 1) }
+        } else if count == usize::MAX { None }
+        else { Some(count + 1) };
+    (keep, closing, next)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission { IgnorePeer, PreparePeer, WatchIssuer, RejectCapacity, RegisterClient }
+
+/// Call before and after Peer construction. PID 1 obtains a watch on the
+/// issuer before building the peer. Only a prepared peer can receive an
+/// overload response, even if the listener was full when it accepted.
+#[total]
+pub fn accept(identified: bool, init: bool, prepared: Option<bool>, clients: usize) -> Admission
+    ensures decision { result ≡ specs.doorAccept identified init prepared clients }
+    ensures known { identified ≡ false → result ≡ types.IgnorePeer }
+    ensures full { identified ≡ true → prepared ≡ Some true → clients ≡ 64 → result ≡ types.RejectCapacity }
+{
+    if !identified { return Admission::IgnorePeer; }
+    match prepared {
+        None => if init { Admission::WatchIssuer } else { Admission::PreparePeer },
+        Some(false) => Admission::IgnorePeer,
+        Some(true) => if clients == 64 { Admission::RejectCapacity } else { Admission::RegisterClient },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitAction { FinishDoor, WaitForIssuer(u64), SleepBeforeExit(u64), ReapWorkers }
+
+/// Use a two-second shared deadline in PID 1. The first call waits on the
+/// issuer or uses the legacy 100 ms grace. Later calls initiate a reap
+/// pass, then sleep 5 ms only when that pass found a live worker.
+#[total]
+pub fn init_wait(pid: u32, initial: bool, issuer: bool, left_ns: u64, live: Option<bool>) -> InitAction
+    ensures next { result ≡ specs.doorExit pid initial issuer left_ns live }
+    ensures ordinary { pid ≢ 1 → result ≡ types.FinishDoor }
+{
+    if pid != 1 { return InitAction::FinishDoor; }
+    if initial {
+        if issuer { return InitAction::WaitForIssuer(left_ns); }
+        return InitAction::SleepBeforeExit(100_000_000);
+    }
+    match live {
+        None => if left_ns == 0 { InitAction::FinishDoor } else { InitAction::ReapWorkers },
+        Some(false) => InitAction::FinishDoor,
+        Some(true) => InitAction::SleepBeforeExit(5_000_000),
+    }
+}
+
+/// Use observer allocation identity, even if a replacement reuses a PID.
+/// Return (enqueue, still awaiting recovery, restart the send deadline).
+#[total]
+pub fn notify(same_observers: bool, awaiting: bool, ready: bool) -> (bool, bool, bool)
+    ensures enqueue { (result.0 ≡ true) ↔ ((same_observers ≡ true) × ((awaiting ≡ false) ⊎ (ready ≡ true))) }
+    ensures pending { (result.1 ≡ true) ↔ ((awaiting ≡ true) × ((same_observers ≡ false) ⊎ (ready ≡ false))) }
+    ensures reset { result.2 ≡ result.0 }
+{
+    if !same_observers | (awaiting & !ready) { (false, awaiting, false) }
+    else { (true, false, true) }
+}

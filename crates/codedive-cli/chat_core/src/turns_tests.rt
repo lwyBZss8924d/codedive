@@ -1,0 +1,354 @@
+use crate::turns::*;
+
+#[test]
+fn validation_precedes_admission_in_both_queue_states() {
+    for bits in 0..64 {
+        for queued in [0, 1, 30, 31, 32, usize::MAX] {
+            let s = PromptState {
+                closing: bits & 1 != 0, warning: bits & 2 != 0, parked: bits & 4 != 0,
+                idle: bits & 8 != 0, queued, detached: bits & 16 != 0,
+                next: if bits & 32 != 0 { u64::MAX } else { 11 },
+            };
+            for (text, key, found) in [
+                ("", "", false), ("match", "", false), ("match", "match", true),
+                ("prefix Ωx suffix", "Ωx", true), ("prefix Ωx", "ωx", false),
+                ("key tail", "key", true), ("end key", "key", true),
+            ] {
+                for admit in [true, false] {
+                    let expected = if s.closing { PromptPlan::SessionClosing }
+                        else if found { PromptPlan::ContainsCredential }
+                        else if s.warning && !s.parked { PromptPlan::CurrentWarning }
+                        else if !admit { PromptPlan::ContentAccepted }
+                        else if queued >= 32 || (s.detached && queued == 31) { PromptPlan::NoTicketSpace }
+                        else if s.next == u64::MAX { PromptPlan::NoTurnNumber }
+                        else if s.idle && queued == 0 { PromptPlan::StartPrompt }
+                        else { PromptPlan::QueuePrompt };
+                    assert_eq!(prompt(s, text, key, admit), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_waiting_ticket_precedes_group_and_foreground_owners() {
+    for bits in 0..256 {
+        let s = StopState {
+            current: 11, grouped: bits & 1 != 0, waiting: bits & 2 != 0,
+            shell: bits & 4 != 0, exited: bits & 8 != 0, feed: bits & 16 != 0,
+            summary: bits & 32 != 0, batch: bits & 64 != 0, cell: bits & 128 != 0,
+        };
+        for target in [None, Some(11), Some(0), Some(u64::MAX)] {
+            let id = target.unwrap_or(11);
+            for mode in [StopMode::CancelTurn, StopMode::AbortTurn, StopMode::SendWaiting] {
+                let expected = if mode == StopMode::CancelTurn && s.waiting { StopEffect::ForgetWaiting }
+                    else if id != 11 && !s.grouped { StopEffect::NoSuchTurn }
+                    else if s.shell && s.exited { StopEffect::ShellExited }
+                    else if s.shell { StopEffect::SignalShell }
+                    else if s.feed && s.summary { StopEffect::CancelSummary }
+                    else if s.feed { StopEffect::CancelProvider }
+                    else if s.batch { StopEffect::CancelBatch }
+                    else if s.cell { StopEffect::InterruptCell }
+                    else { StopEffect::NoSuchTurn };
+                assert_eq!(stop(mode, target, s), (id, expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn send_cutoff_and_layout_commit_are_distinct() {
+    for parked in [false, true] {
+        for queued in [0, 2] {
+            for idle in [false, true] {
+                for mode in [StopMode::CancelTurn, StopMode::AbortTurn, StopMode::SendWaiting] {
+                    let mut next = parked;
+                    let mut cutoff = None;
+                    match mode {
+                        StopMode::CancelTurn => {}
+                        StopMode::AbortTurn => next = queued > 0,
+                        StopMode::SendWaiting => {
+                            next = false;
+                            cutoff = Some(89);
+                        }
+                    }
+                    let write = if next != parked { Some(next) } else { None };
+                    assert_eq!(stopped(mode, 89, parked, queued, idle), (cutoff, write, parked && !next && idle));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn all_lane_edits_compare_to_a_real_remove_and_insert() {
+    for n in 0..=32 {
+        for prefix in 0..=n {
+            let lanes: Vec<_> = (0..n).map(|i| i < prefix).collect();
+            assert_eq!(edit(Revision::DeleteTicket, n, prefix, n, true), EditPlan::RejectEdit);
+            for i in 0..n {
+                for direction in [Revision::Earlier, Revision::Later] {
+                    let j = if direction == Revision::Earlier { i.checked_sub(1) } else { Some(i + 1) };
+                    let expected = match j {
+                        Some(at) if lanes.get(at) == lanes.get(i) => EditPlan::SwapWith(at),
+                        _ => EditPlan::RejectEdit,
+                    };
+                    assert_eq!(edit(direction, i, prefix, n, true), expected);
+                }
+                for parked in [false, true] {
+                    let deletion = if n == 1 && parked { EditPlan::ForgetAndUnpark } else { EditPlan::ForgetTicket };
+                    assert_eq!(edit(Revision::DeleteTicket, i, prefix, n, parked), deletion);
+                }
+                for (change, steering) in [(Revision::SetSteering, true), (Revision::SetFollowUp, false)] {
+                    let mut rest = lanes.clone();
+                    let same = rest.remove(i) == steering;
+                    let expected = if same { EditPlan::ReviseHere }
+                        else if steering { EditPlan::ReviseAt(rest.iter().take_while(|v| **v).count()) }
+                        else { EditPlan::ReviseAt(rest.len()) };
+                    assert_eq!(edit(change, i, prefix, n, false), expected);
+                }
+            }
+        }
+    }
+    assert_eq!(edit(Revision::Earlier, 1, 3, 2, false), EditPlan::RejectEdit);
+    assert_eq!(edit(Revision::Later, usize::MAX, 0, usize::MAX, true), EditPlan::RejectEdit);
+    assert_eq!(edit(Revision::Later, usize::MAX - 1, 0, usize::MAX, true), EditPlan::RejectEdit);
+}
+
+#[test]
+fn joined_display_preserves_every_follower_identity() {
+    let items = [
+        Ticket { turn: 17, text: "" }, Ticket { turn: 4, text: "λ\n" },
+        Ticket { turn: 29, text: "λ\n" }, Ticket { turn: 1, text: "end" },
+    ];
+    assert_eq!(group_display(&[]), (String::new(), vec![]));
+    assert_eq!(group_display(&items[..1]), (String::new(), vec![]));
+    assert_eq!(group_display(&items), ("\nλ\n\nλ\n\nend".to_string(), vec![4, 29, 1]));
+    for n in [0usize, 1, 2, 32, usize::MAX] {
+        assert_eq!(begin_group(n), (n.saturating_sub(1), n > 0, n > 1));
+    }
+}
+
+#[test]
+fn manual_summaries_spend_their_own_identity_and_never_resume() {
+    for rounds in [0usize, 3, 4, usize::MAX] {
+        for limit in [0usize, 4, usize::MAX] {
+            let remaining = limit.saturating_sub(rounds);
+            assert_eq!(summary_start(false, 91, u64::MAX, rounds, limit), Some((91, u64::MAX, remaining)));
+            assert_eq!(summary_start(true, 91, u64::MAX, rounds, limit), None);
+            assert_eq!(summary_start(true, 91, 100, rounds, limit), Some((100, 101, remaining)));
+            assert_eq!(summary_saved(true, true, rounds, limit), SummaryStep::CompleteManual);
+            assert_eq!(summary_saved(true, false, rounds, limit), SummaryStep::ReportManualError);
+            assert_eq!(summary_saved(false, false, rounds, limit), SummaryStep::SaveSummaryError);
+            let expected = if remaining == 0 { SummaryStep::ProviderExhausted } else { SummaryStep::ResumeProvider };
+            assert_eq!(summary_saved(false, true, rounds, limit), expected);
+        }
+    }
+    for first in [false, true] {
+        assert_eq!(feed_options(false, false, first), (1, first));
+        assert_eq!(feed_options(false, true, first), (16384, first));
+        assert_eq!(feed_options(true, false, first), (16384, true));
+        assert_eq!(feed_options(true, true, first), (16384, true));
+    }
+}
+
+#[test]
+fn pending_outcomes_can_only_be_synced_and_steering_waits_for_durability() {
+    for bits in 0..512 {
+        let b = ToolBatch {
+            waiting: bits & 1 != 0, pending: bits & 2, outcome: bits & 4 != 0,
+            flush: bits & 8 != 0, recovery: bits & 16 != 0, cancelled: bits & 32 != 0,
+            parked: bits & 64 != 0, steering: bits & 128 != 0, rounds: bits & 256, limit: 256,
+        };
+        let expected = if b.waiting { ToolAction::WaitForTool }
+            else if b.pending > 0 && !b.outcome { ToolAction::StartTool }
+            else if b.pending > 0 && b.flush { ToolAction::FlushResult }
+            else if b.pending > 0 { ToolAction::AppendResult }
+            else if b.cancelled { ToolAction::SaveCancelled }
+            else if b.steering && !b.parked { ToolAction::StartSteering }
+            else if b.rounds == b.limit { ToolAction::ToolExhausted }
+            else { ToolAction::ContinueAnswer };
+        assert_eq!(tool(b), (b.recovery && !b.waiting && b.pending == 0, expected));
+    }
+}
+
+#[test]
+fn detached_cell_completion_owns_its_slot_before_the_next_detach() {
+    for bits in 0..8 {
+        let detached = bits & 1 != 0;
+        let matching = bits & 2 != 0;
+        let batch = bits & 4 != 0;
+        let route = if detached && matching { CellRoute::CaptureDetached }
+            else if batch { CellRoute::PassToBatch } else { CellRoute::EmitCell };
+        assert_eq!(cell_route(detached, matching, batch), route);
+        for n in [0, 31, 32, 33] {
+            for next in [10, u64::MAX] {
+                let expected = if !detached && n < 32 { BackgroundStep::AllowDetach }
+                    else if !detached { BackgroundStep::DenyDetach }
+                    else if !matching || !batch { BackgroundStep::HoldNotice }
+                    else if n < 32 && next != u64::MAX { BackgroundStep::SaveNotice }
+                    else { BackgroundStep::RejectNotice };
+                assert_eq!(background(detached, matching, batch, n, next), expected);
+            }
+        }
+    }
+    assert_eq!(background(true, true, true, 31, 1), BackgroundStep::SaveNotice);
+    assert_eq!(background(false, false, false, 32, 2), BackgroundStep::DenyDetach);
+}
+
+#[test]
+fn notices_reconcile_even_when_a_child_has_started_work() {
+    for bits in 0..128 {
+        let child = bits & 1 != 0;
+        let due = bits & 2 != 0;
+        let idle = bits & 4 == 0;
+        let parked = bits & 8 != 0;
+        let closing = bits & 16 != 0;
+        let queued = bits & 32;
+        let detached = bits & 64 != 0;
+        let expected = match (due, child, bits < 4) {
+            (false, _, _) | (true, true, false) => DeliveryStep::SkipNotice,
+            (true, true, true) => DeliveryStep::TickChild,
+            (true, false, true) => DeliveryStep::CollectJobs,
+            (true, false, false) => DeliveryStep::ReconcileJobs,
+        };
+        assert_eq!(delivery(child, due, idle, parked, closing, queued, detached), expected);
+    }
+    for bits in 0..32 {
+        let child = bits & 1 != 0;
+        let success = bits & 2 != 0;
+        let retry = bits & 4 != 0;
+        let ours = bits & 8 != 0;
+        let duplicate = bits & 16 != 0;
+        let expected = match (child, success) {
+            (true, true) => (ours, false, false),
+            (false, true) => (retry && ours, false, false),
+            (_, false) => (false, !child, !duplicate),
+        };
+        assert_eq!(delivery_result(child, success, retry, ours, duplicate), expected);
+    }
+}
+
+#[test]
+fn failed_groups_keep_their_cutoff_and_recover_only_on_storage_errors() {
+    assert_eq!(promotion(false, None), Promotion::RestoreAndPark);
+    assert_eq!(promotion(true, None), Promotion::CommitGroup);
+    for code in -128..=128 {
+        let failed = if [28, 30, 122].contains(&code) { Promotion::RestoreAndRetry }
+            else { Promotion::RestoreAndPark };
+        assert_eq!(promotion(false, Some(code)), failed);
+        assert_eq!(promotion(true, Some(code)), Promotion::CommitGroup);
+    }
+}
+
+#[test]
+fn flush_wins_and_error_discards_the_native_row_and_calls() {
+    for bits in 0..16 {
+        let flush = bits & 1 != 0;
+        let saving = bits & 2 != 0;
+        let error = bits & 4 != 0;
+        let native = bits & 8 != 0;
+        let expected = match (flush, saving, error, native) {
+            (true, _, _, _) => PersistStep::FlushAnswer,
+            (_, false, _, _) => PersistStep::NoAnswer,
+            (_, _, true, _) => PersistStep::RecordError,
+            (_, _, _, true) => PersistStep::RecordNative,
+            _ => PersistStep::RecordAnswer,
+        };
+        assert_eq!(persist(flush, saving, error, native), expected);
+    }
+    for bits in 0..32 {
+        let error = bits & 1 != 0;
+        let calls = bits & 2;
+        let recursive = bits & 4 != 0;
+        let rounds = bits & 8;
+        let cut = bits & 16 != 0;
+        let batch = !error && calls > 0;
+        let completion = if batch { None } else { Some(cut) };
+        assert_eq!(persisted(error, calls, recursive, rounds, 8, cut), (batch && rounds == 8, batch && recursive, completion));
+    }
+}
+
+#[test]
+fn summary_frames_stay_private_and_overflow_can_retry_once() {
+    for bits in 0..128 {
+        let summary = bits & 1 != 0;
+        let empty = bits & 2 != 0;
+        let warning = bits & 4 != 0;
+        let overflow = bits & 8 != 0;
+        let text = if bits & 16 != 0 { "a" } else { "" };
+        let thinking = if bits & 32 != 0 { "b" } else { "" };
+        let recovered = bits & 64 != 0;
+        for frame in [FeedFrame::PendingFrame, FeedFrame::TextFrame, FeedFrame::ThinkingFrame, FeedFrame::EndingFrame] {
+            let expected = match (summary, frame) {
+                (true, FeedFrame::EndingFrame) => ConsumeStep::NextSummary,
+                (true, _) | (_, FeedFrame::PendingFrame) => ConsumeStep::SkipFrame,
+                (_, FeedFrame::TextFrame) if empty => ConsumeStep::SkipFrame,
+                (_, FeedFrame::TextFrame) if warning => ConsumeStep::AppendDelta,
+                (_, FeedFrame::TextFrame) => ConsumeStep::AppendAndDraft,
+                (_, FeedFrame::ThinkingFrame) => ConsumeStep::AppendThinking,
+                (_, FeedFrame::EndingFrame) if bits & 120 == 8 => ConsumeStep::TryOverflowSummary,
+                _ => ConsumeStep::SaveReply,
+            };
+            assert_eq!(consume(frame, summary, empty, warning, overflow, text, thinking, recovered), expected);
+        }
+    }
+}
+
+#[test]
+fn provider_corrections_are_display_only_and_first_tool_has_no_separator() {
+    assert_eq!(correction(true, "partial", "answer"), None);
+    assert_eq!(correction(false, "same", "same"), None);
+    assert_eq!(correction(false, "A", "λ"), Some("\n\n[replaced by the provider]\nλ".to_string()));
+    assert_eq!(correction(false, "A", ""), Some("\n\n[replaced by the provider]\n".to_string()));
+    assert_eq!(tool_text(true, "", "λ"), "λ");
+    assert_eq!(tool_text(true, "call", "next"), "\nnext");
+    assert_eq!(tool_text(true, "old", ""), "");
+    assert_eq!(tool_text(false, "", "file"), "\nfile");
+    assert_eq!(tool_text(false, "old", ""), "\n");
+}
+
+#[test]
+fn poll_resamples_durable_owners_in_order_without_replaying_a_batch() {
+    use PollStep::*;
+    for bits in 0..4096 {
+        let s = PollState {
+            delayed: bits & 1 != 0, writing: bits & 2 != 0, dirty: bits & 4 != 0,
+            idle: bits & 8 != 0, checkpoint: bits & 16 != 0, shell: bits & 32 != 0,
+            parked: bits & 64 != 0, queued: bits & 128, retry: bits & 256 != 0,
+            batch: bits & 512 != 0, saving: bits & 1024 != 0, job_due: bits & 2048 != 0,
+        };
+        let jobs = if s.job_due { CheckJobs } else { EndPoll };
+        let save = if s.saving { PersistReply } else { CheckChildren };
+        let tools = if s.batch { StepBatch } else { save };
+        let advance = s.idle && ((!s.parked && s.queued != 0) || s.retry);
+        let queue = if s.shell { PollShell } else if advance { AdvanceQueue } else { tools };
+        let checkpoint = if s.checkpoint { SaveCheckpoint } else { queue };
+        let side = if s.writing || (s.idle && s.dirty) { SaveSide } else { checkpoint };
+        assert_eq!(poll_after(AfterInput, s), if s.delayed { EndPoll } else { side });
+        assert_eq!(poll_after(SaveSide, s), checkpoint);
+        assert_eq!(poll_after(SaveCheckpoint, s), queue);
+        assert_eq!(poll_after(PollShell, s), EndPoll);
+        assert_eq!(poll_after(AdvanceQueue, s), tools);
+        assert_eq!(poll_after(StepBatch, s), save);
+        assert_eq!(poll_after(PersistReply, s), if s.batch { EndPoll } else { save });
+        assert_eq!(poll_after(CheckChildren, s), jobs);
+        assert_eq!(poll_after(CheckJobs, s), EndPoll);
+        assert_eq!(poll_after(EndPoll, s), EndPoll);
+    }
+}
+
+#[test]
+fn failed_writes_retry_without_clearing_the_warning() {
+    use PollStep::*;
+    for step in [SaveSide, SaveCheckpoint, StepBatch, PersistReply] {
+        assert_eq!(write_result(step, false), (true, false));
+        assert_eq!(write_result(step, true), (false, true));
+    }
+    assert_eq!(write_result(PollShell, false), (true, false));
+    assert_eq!(write_result(PollShell, true), (false, false));
+    for step in [AfterInput, AdvanceQueue, CheckChildren, CheckJobs, EndPoll] {
+        assert_eq!(write_result(step, true), (false, false));
+        assert_eq!(write_result(step, false), (false, false));
+    }
+}

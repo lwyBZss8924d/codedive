@@ -1,0 +1,209 @@
+use crate::requests::*;
+
+#[test]
+fn recovery_obeys_persistence_and_checkpoint_precedence() {
+    for flags in 0..16 {
+        let recovering = flags & 1 != 0;
+        let checkpoint = flags & 2 != 0;
+        let persistent = flags & 4 != 0;
+        let answered = flags & 8 != 0;
+        let actual = opening(recovering, checkpoint, persistent, if answered { 1 } else { 0 });
+        let expected = match (recovering, checkpoint, persistent, answered) {
+            (true, true, _, _) => Opening::LoadCheckpoint,
+            (_, _, true, true) => Opening::RestoreLast,
+            _ => Opening::StartFresh,
+        };
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn child_schema_preserves_the_current_entry_point() {
+    assert_eq!(manage(None, "family"), None);
+    assert_eq!(manage(None, ""), Some(false));
+    assert_eq!(manage(Some(0), ""), Some(true));
+    assert_eq!(manage(Some(4), "family"), Some(true));
+    assert_eq!(append_child("[", "{\"name\":\"child\"}"), "[{\"name\":\"child\"}]");
+    assert_eq!(append_child("[{\"first\":1}", "{}"), "[{\"first\":1},{}]");
+}
+
+#[test]
+fn side_writes_and_cell_commands_have_distinct_gates() {
+    for name in ["btw", "btw_cancel", "btw_close"] {
+        assert_eq!(dispatch(name, false, true, false), Dispatch::SideControl);
+        assert_eq!(dispatch(name, true, false, true), Dispatch::SideClosing);
+    }
+    for name in ["btw_", "", "Cell", "cell ", "prompt"] {
+        assert_eq!(dispatch(name, true, true, false), Dispatch::ParseCommand);
+    }
+    assert_eq!(dispatch("cell", true, false, false), Dispatch::SessionBusy);
+    assert_eq!(dispatch("cell", false, true, true), Dispatch::SessionBusy);
+    assert_eq!(dispatch("cell", false, false, false), Dispatch::CellDenied);
+    assert_eq!(dispatch("cell", false, false, true), Dispatch::RunCell);
+}
+
+#[test]
+fn busy_only_decline_precedes_conflict_and_shutdown_observes_both_channels() {
+    use Command::*;
+    use Permission::*;
+    for mask in 0..128 {
+        let idle = mask & 1 != 0;
+        let parked = mask & 2 != 0;
+        let n = if mask & 4 != 0 { 1 } else { 0 };
+        let background = mask & 8 != 0;
+        let sides = mask & 16 != 0;
+        let required = mask & 32 != 0;
+        let queue = mask & 64 != 0;
+        let prompt = if required && (idle || parked) { DeclinePrompt }
+            else if !queue && (!idle || n != 0) { RequireIdle }
+            else { SubmitPrompt };
+        let close = if !idle || n > 0 || background || !sides { PendingWork } else { StartClosing };
+        assert_eq!(permission(NewPrompt(required, queue), idle, parked, n, background, sides), prompt);
+        assert_eq!(permission(ShutDown, idle, parked, n, background, sides), close);
+        assert_eq!(permission(RunShell, idle, parked, n, background, sides),
+            if !idle || n != 0 { RequireIdle } else { StartShell });
+        assert_eq!(permission(CompactNow, idle, parked, n, background, sides),
+            if !idle || n != 0 { RequireIdle } else { StartCompact });
+    }
+}
+
+#[test]
+fn retry_requires_exact_id_even_while_parked() {
+    use Command::*;
+    use Permission::*;
+    assert_eq!(permission(RetryRow(false), true, true, 0, false, true), NoInterruptedRow);
+    assert_eq!(permission(RetryRow(true), true, true, 0, false, true), ResumeFirst);
+    assert_eq!(permission(RetryRow(true), false, false, 1, false, true), SubmitRetry);
+    assert_eq!(permission(ResumeQueue, true, false, 0, false, true), ResumeOnly);
+    assert_eq!(permission(ResumeQueue, true, true, 0, false, true), ClearWarning);
+    assert_eq!(permission(SwitchModel(true), true, false, 0, false, true), ReportModel);
+    assert_eq!(permission(SwitchModel(false), true, false, 0, false, true), UnknownModel);
+}
+
+#[test]
+fn shell_retry_keeps_the_original_row() {
+    assert_eq!(shell_progress(false, true, true, true), ShellStep::NoShell);
+    assert_eq!(shell_progress(true, false, false, true), ShellStep::AwaitExit);
+    assert_eq!(shell_progress(true, true, false, true), ShellStep::FlushRow);
+    assert_eq!(shell_progress(true, false, true, false), ShellStep::SaveRow);
+}
+
+#[test]
+fn info_arguments_do_not_cross_command_boundaries() {
+    use Information::*;
+    assert_eq!(information("session", "", false, true, true), SessionDetails);
+    assert_eq!(information("system-prompt", "", false, true, true), SystemText);
+    assert_eq!(information("copy", "", false, true, true), CopyAnswer);
+    for command in ["copy", "session", "system-prompt", "unknown"] {
+        assert_eq!(information(command, "all", true, false, true), InvalidInfo);
+    }
+    assert_eq!(information("context", "All", true, false, true), InvalidInfo);
+    assert_eq!(information("context", "all", true, false, true), IncludeChildren);
+    assert_eq!(information("context", "", true, false, true), ContextOnly);
+    assert_eq!(information("context", "all", true, false, false), ContextOnly);
+    assert_eq!(information("name", "x", true, false, false), RenameSession);
+    assert_eq!(information("name", "x", false, false, false), RefuseRename);
+    assert_eq!(information("name", "x", true, true, false), RefuseRename);
+    assert_eq!(information("preference", "next", false, false, false), PlanPreference);
+}
+
+#[test]
+fn check_cleartext_before_quoting() {
+    assert!(disclosable("name", ""));
+    assert!(!disclosable("a\n雪b", "\n雪"));
+    assert!(disclosable("a\\n雪b", "\n雪"));
+    assert!(!disclosable("s", "s"));
+}
+
+#[test]
+fn session_and_context_preserve_missing_values() {
+    assert_eq!(session("i", None, None, 7, 9, 2),
+        "ID  i\nName  untitled\nFile  in memory\nUser messages  7\nAssistant messages  9\nTool results  2");
+    assert_eq!(session("x", Some(""), Some("p"), 1, 0, 3),
+        "ID  x\nName  \nFile  p\nUser messages  1\nAssistant messages  0\nTool results  3");
+    let mut c = Context { id: "i", model: "m", latest: None, answers: 0, unknown: 0, total: 0,
+        sides: "", side_tokens: 3, summary_tokens: 4, children: "" };
+    assert_eq!(context(c), "Current session  i\nModel  m\nLast response  unknown tokens\nTotal tokens  unknown\nSaved side tokens  3\nSaved summary tokens  4\nCost  unavailable");
+    c.answers = 4;
+    c.total = 100;
+    c.latest = Some(6);
+    c.sides = "\nSide";
+    c.children = "\nChild";
+    assert_eq!(context(c), "Current session  i\nModel  m\nLast response  6 tokens\nTotal tokens  100\nSide\nSaved side tokens  3\nSaved summary tokens  4\nChild\nCost  unavailable");
+    c.unknown = 1;
+    assert!(context(c).contains("Total tokens  100 reported, 1 missing\n"));
+    c.unknown = 4;
+    assert!(context(c).contains("Total tokens  unknown\n"));
+}
+
+#[test]
+fn notice_timers_obey_admission_but_usage_can_wake_a_busy_chat() {
+    let mut t = Timers { now: 20, retry: Some(40), batch: Some(30), notice: None, job_retry: Some(25),
+        job: Some(9), child: Some(26), usage: Some(50) };
+    // Wake for the retry even though a batch timer and immediate work exist.
+    assert_eq!(deadline(t, true, false, false, false, false, false, 0, false, false), Some(40));
+    t.retry = None;
+    assert_eq!(deadline(t, false, false, true, false, false, false, 0, false, false), Some(30));
+    t.batch = None;
+    assert_eq!(deadline(t, false, false, false, true, false, false, 0, false, false), Some(25));
+    t.job_retry = Some(29);
+    assert_eq!(deadline(t, false, false, false, true, false, false, 0, false, false), Some(26));
+    t.job_retry = None;
+    assert_eq!(deadline(t, false, false, false, true, false, false, 0, false, false), Some(9));
+    assert_eq!(deadline(t, false, false, false, true, false, true, 1, false, false), Some(50));
+    assert_eq!(deadline(t, false, false, false, true, false, false, 1, false, false), Some(20));
+    t.notice = Some(8);
+    assert_eq!(deadline(t, false, false, false, true, false, true, 1, false, false), Some(8));
+    t.usage = Some(3);
+    assert_eq!(deadline(t, true, false, false, false, false, true, 1, true, true), Some(3));
+}
+
+#[test]
+fn immediate_work_and_no_timers_are_distinct() {
+    let t = Timers { now: 1, retry: None, batch: None, notice: None, job_retry: None,
+        job: None, child: None, usage: None };
+    for mask in 0..128 {
+        let saving = mask & 1 != 0;
+        let checkpoint = mask & 2 != 0;
+        let batch = mask & 4 != 0;
+        let idle = mask & 8 != 0;
+        let dirty = mask & 16 != 0;
+        let parked = mask & 32 != 0;
+        let count = if mask & 64 != 0 { 2 } else { 0 };
+        let work = saving || checkpoint || batch || (idle && (dirty || (!parked && count > 0)));
+        assert_eq!(deadline(t, saving, checkpoint, batch, idle, dirty, parked, count, true, true),
+            if work { Some(1) } else { None });
+    }
+}
+
+#[test]
+fn failed_layout_discards_the_plan_and_publishing_is_once_per_burst() {
+    use QueueAction::*;
+    assert_eq!(queue(SetParked(true), false, false, true, true), (false, false, false, false, false));
+    let proposal = queue(SetParked(true), false, false, false, true);
+    assert_eq!(proposal, (true, true, true, false, false));
+    assert_eq!(queue(PublishQueue, false, false, false, true), (false, false, false, false, false));
+    assert_eq!(queue(QueueChange, true, true, true, true), (false, true, false, false, false));
+    assert_eq!(queue(QueueChange, true, true, false, true), (true, true, false, false, false));
+    assert_eq!(queue(SetParked(false), true, false, false, true), (false, true, true, true, false));
+    assert_eq!(queue(SetParked(false), true, false, false, false), (false, true, true, false, false));
+    assert_eq!(queue(PublishQueue, true, true, false, true), (true, false, false, false, true));
+    assert_eq!(queue(PublishQueue, true, false, false, true), (true, false, false, false, false));
+}
+
+#[test]
+fn print_refuses_waiting_turns_unconfirmed_writes_and_failed_answers() {
+    use PrintStep::*;
+    assert_eq!(print_step(true, 1, false, true, false, false), ResumeLive);
+    assert_eq!(print_step(true, 0, false, true, false, false), StartPrint);
+    assert_eq!(print_step(false, 0, true, true, true, false), UnsavedReply);
+    assert_eq!(print_step(false, 0, false, false, true, true), PollPrint);
+    assert_eq!(print_step(false, 0, false, true, true, true), FailedReply);
+    assert_eq!(print_step(false, 0, false, true, false, true), LengthStop);
+    assert_eq!(print_step(false, 0, false, true, false, false), NormalStop);
+    for a in [None, Some(0), Some(42), Some(60_000_000_000), Some(u64::MAX)] {
+        for b in [None, Some(1), Some(41), Some(60_000_000_001)] {
+            assert_eq!(print_delay(a, b), a.unwrap_or(u64::MAX).min(b.unwrap_or(u64::MAX)).min(60_000_000_000));
+        }
+    }
+}
