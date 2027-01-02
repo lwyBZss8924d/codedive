@@ -14,8 +14,8 @@ type Adapter = {
   kernel: string; oracle: string; oracleCheck?: string; maxLoc: number; ffiModules?: string[];
 };
 type KernelTrace = {
-  family: string; kernel: string; consumer: string | null; oracle: string;
-  calls: Record<string, string[]>; scope?: string;
+  family: string; kernel: string; consumer: string; oracle: string;
+  calls: Record<string, string[]>; cli?: { consumer: string; calls: Record<string, string[]> }; scope?: string;
 };
 type GlueCounts = { glueLoc: number; nonTestLoc: number };
 export type Inventory = {
@@ -605,7 +605,7 @@ function traceKernels(files: Sources, inventory: Inventory, targets: Map<string,
   const expected = new Set(mandatory.map(c => c.kernel));
   const kernelTraces = inventory.kernelTraces.map(trace => {
     const { family, kernel, consumer, oracle, calls } = trace;
-    const policy = targets.get(kernel), caller = consumer ? targets.get(consumer) : undefined;
+    const policy = targets.get(kernel);
     const contracts = mandatory.filter(c => c.kernel === kernel && c.family === family).map(c => c.fn);
     if (!expected.delete(kernel) || !contracts.length || !policy?.proved || policy.defaulted ||
         policy.kind !== "rattle_library") throw Error("invalid mandatory kernel " + kernel);
@@ -615,14 +615,11 @@ function traceKernels(files: Sources, inventory: Inventory, targets: Map<string,
       if (!new RegExp("^" + total + "(?:pub )?fn " + fn + "(?:<'[a-z]+>)?\\(", "m").test(source))
         throw Error("missing total contract " + kernel + "::" + fn);
     }
-    const test = targets.get(oracle), oraclePath = paths(oracle).get(consumer ?? kernel);
+    const test = targets.get(oracle), oraclePath = paths(oracle).get(consumer);
     if (!test || !(test.crate || isProbe(test)) || !oraclePath)
       throw Error("unrelated kernel oracle " + oracle);
-    if (consumer === null) {
-      if (cli.has(kernel) || Object.keys(calls).length || !trace.scope ||
-          [...targets.values()].some(t => t.root && !isProbe(t) && t.deps.includes(kernel)))
-        throw Error("invalid detached policy " + kernel);
-    } else {
+    function checkCalls(consumer: string, calls: KernelTrace["calls"]) {
+      const caller = targets.get(consumer);
       if (!caller || !caller.root || isProbe(caller) || !Object.keys(calls).length ||
           (consumer !== kernel && !caller.deps.includes(kernel))) throw Error("invalid consumer " + kernel);
       for (const [path, names] of Object.entries(calls)) {
@@ -640,8 +637,14 @@ function traceKernels(files: Sources, inventory: Inventory, targets: Map<string,
         }
       }
     }
-    if (consumer && consumer !== kernel) oraclePath.push(kernel);
-    return { ...trace, contracts, cliPath: cli.get(kernel) ?? null, oraclePath };
+    checkCalls(consumer, calls);
+    if (consumer !== kernel) oraclePath.push(kernel);
+    const via = trace.cli?.consumer ?? consumer;
+    if (trace.cli) checkCalls(via, trace.cli.calls);
+    const path = cli.get(via);
+    if (!path) throw Error("mandatory consumer outside CLI closure " + via);
+    const cliPath = via === kernel ? path : [...path, kernel];
+    return { ...trace, contracts, cliPath, oraclePath };
   });
   if (expected.size || new Set(kernelTraces.map(t => t.family)).size !== 8)
     throw Error("incomplete mandatory kernels " + [...expected].join(", "));
@@ -652,7 +655,7 @@ function traceKernels(files: Sources, inventory: Inventory, targets: Map<string,
     const trace = kernelTraces.find(t => t.kernel === kernel);
     if (trace?.family === "K6") {
       const test = targets.get(oracle)!;
-      if (!path.includes(trace.consumer!) || !oraclePath.includes(trace.consumer!) ||
+      if (!path.includes(trace.consumer) || !oraclePath.includes(trace.consumer) ||
           !oracleCheck || !/^\w+(?:::\w+)?$/.test(oracleCheck) ||
           !test.files.some(f => codeOnly(files.get(f)!).includes(
             (test.crate ? "#[test]\nfn " : "") + oracleCheck + "(")))

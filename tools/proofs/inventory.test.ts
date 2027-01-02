@@ -593,7 +593,8 @@ test("both startup record boundaries and the separate offline route guard have e
     expect(() => validate(bypass, inventory)).toThrow("missing production call");
   }
   const https = files.get("crates/codedive-cli/src/https.rt")!;
-  expect(https).toContain("!offline || ip.is_loopback()");
+  expect(https).toContain("endpoint.literal_routes(offline)");
+  expect(files.get("crates/codedive-http/src/endpoint.rt")).toContain("offline && classify(ip) != Route::Loopback");
   expect(https).toContain("fn offline_rejects_before_dns()");
   expect(files.get("crates/codedive-tls/src/origin.rt")).toContain("offline.identity(peer), Err(ConnectError::Unsupported)");
 });
@@ -603,10 +604,9 @@ test("critical families use the mutation plan, distinguish CLI linkage and cover
   expect([...new Set(traces.map(t => t.family))].sort()).toEqual(["K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8"]);
   expect(traces.flatMap(t => t.contracts)).toHaveLength(baseline.mandatoryContracts);
   expect(baseline.mandatoryContracts).toBeGreaterThanOrEqual(81);
-  expect(traces.find(t => t.family === "K1")).toMatchObject({ consumer: null, cliPath: null });
   expect(traces.find(t => t.kernel.endsWith(":mcp_auth_policy"))!.contracts).not.toContain("callback");
-  for (const name of ["codedive_sys_policy", "codedive_tls_policy", "codedive_json", "tui_policy"]) {
-    const trace = traces.find(t => t.kernel.endsWith(":" + name))!;
+  for (const trace of traces) {
+    expect(trace.cliPath[0]).toBe("//crates/codedive-cli:codedive");
     expect(trace.cliPath?.at(-1)).toBe(trace.kernel);
     const missing = structuredClone(inventory);
     missing.kernelTraces = missing.kernelTraces.filter(t => t.kernel !== trace.kernel);
@@ -615,6 +615,15 @@ test("critical families use the mutation plan, distinguish CLI linkage and cover
   const wrong = structuredClone(inventory);
   wrong.kernelTraces.find(t => t.kernel.endsWith(":codedive_json"))!.family = "K6";
   expect(() => validate(files, wrong)).toThrow("invalid mandatory kernel");
+});
+
+test("each CLI delegation has a production call on its own dependency path", () => {
+  const edits = readFileSync(root + "/crates/codedive-cli/probe/kernel-delegation.tsv", "utf8").trim().split("\n");
+  expect(edits).toHaveLength(6);
+  for (const row of edits) {
+    const [, , path, from, to] = row.split("\t");
+    expect(() => validate(changed(path, from, to), inventory)).toThrow("missing production call");
+  }
 });
 
 test("lossless JSON and CLI tool dispatch retain their separate refusal boundaries", () => {
