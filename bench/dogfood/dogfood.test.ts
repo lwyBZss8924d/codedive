@@ -14,7 +14,7 @@ const dir = join(repo, "bench/dogfood");
 mkdirSync(dir, { recursive: true });
 for (const name of ["dogfood.ts", "verify-receipt.ts"])
   copyFileSync(join(import.meta.dir, name), join(dir, name));
-const { verifyDogfoodPair }: typeof import("./verify-receipt") = await import(join(dir, "verify-receipt.ts"));
+const { verifyDogfoodPair: verifyPair }: typeof import("./verify-receipt") = await import(join(dir, "verify-receipt.ts"));
 function git(...args: string[]) {
   const result = Bun.spawnSync(["git", ...args], { cwd: repo, env: {
     PATH: process.env.PATH, HOME: repo, GIT_CONFIG_NOSYSTEM: "1",
@@ -31,22 +31,104 @@ const digest = sha256("fixture");
 const other = sha256("other");
 const third = sha256("third");
 
+
+const binary = join(repo, "fixture.bin");
+writeFileSync(binary, "fixture");
+const pins = { candidate_sha: candidate, binary_sha256: digest,
+  builder: join(repo, "builder"), verifier: join(repo, "verifier") };
+for (const root of [pins.builder, pins.verifier]) mkdirSync(root);
+const flags = ["--candidate-sha", candidate, "--codedive-bin", binary,
+  "--builder-evidence", pins.builder, "--verifier-evidence", pins.verifier];
+const verifyDogfoodPair = (a: unknown, b: unknown) => verifyPair(a, b, pins);
+
+// Private test repository only. Every positive case passes the same archive checks as the CLI.
+function archive(r: Data, row: Data, inventory?: Data[]) {
+  const e = row.evidence, id = r.role, root = r.scratch + "/" + row.id;
+  const answer = "half written and finished";
+  const room = { activeSessionId: id, pid: 8 };
+  const command = (args: string[], stdout = "") => ({ args, output: { code: 0, drained: true, stdout, stderr: "" } });
+  const commands = [command(["serve"]), command(["open"], JSON.stringify(room))];
+  const displays: Data[] = [], rows: Data[] = [{ type: "session", id, version: 3, cwd: root + "/repo" }];
+  const done = { type: "done", saved: true };
+  const client = (pid: number, turns: number) => ({
+    frames: [{ type: "snapshot", id, pid }, ...Array(turns).fill(done)],
+  });
+  let clients = [client(8, row.completed_turns)];
+  const requests = Array.from({ length: row.posts }, (_, index) =>
+    ({ path: "/v1/chat/completions", body: JSON.stringify({ index }) }));
+  const message = (content: string) => rows.push({ id: String(rows.length), parentId: rows.at(-1).id === id ? null : rows.at(-1).id,
+    type: "message", message: { role: "assistant", content } });
+  if (row.id <= 2) {
+    const names = row.id === 1 ? ["bash", "python_repl"] : ["python_repl", "bash", "python_repl", "bash"];
+    for (const name of names) clients[0].frames.push({ type: "toolResult", name } as any);
+  }
+  if (row.id === 3) {
+    for (const part of ["Identify this run.", "Reconnect trial", "Stream a result.", answer]) message(part);
+    commands.push(command(["resume", "--state-dir", root + "/state", "--task", id, "--verify"],
+      JSON.stringify({ result: answer, sha256: sha256(answer) }) + "\n"));
+    displays.push(...Array(2).fill({ args: ["attach", id, "--sync"], exit: 0, frames: ["half written", answer] }));
+  }
+  if (row.id === 4) {
+    displays.push({ exit: 0, frames: ["fixture", "other", "third"] });
+    for (let i = 0; i < 100; i++) message("x".repeat(i ? 1500 : 1501));
+    rows.push({ type: "compaction", parentId: "100", id: "101" });
+    message("The early requests.");
+  }
+  if (row.id === 5) {
+    clients = [client(8, 1), client(24, 1)];
+    clients[0].frames.push({ ...done, error: "cancelled" } as any);
+    message("Recovered once.");
+  }
+  if (row.id === 6) {
+    const events = inventory ?? ["mcp.list_tools", "bash", "bash", "echo"].flatMap((name, i) => [
+      { type: "toolResult", seq: 2 * i + 1, name, id: "tool-" + (2 * i + 1), isError: i !== 3,
+        text: i === 0 ? local : i === 3 ? '{"text":"healthy"}' : JSON.stringify({ error: "invalid tool arguments",
+          raw: i === 1 ? '{"command":' : JSON.stringify({ INVALID_JSON: '{"command":' }) }) },
+      { ...done, seq: 2 * i + 2 },
+    ]);
+    const hash = sha256(JSON.stringify(events));
+    e.clients = [hash, hash];
+    clients = Array(2).fill({ frames: [{ type: "snapshot", id, pid: 8 }, ...events] });
+    events.filter(t => t.type === "toolResult").forEach((t, i) => {
+      requests[2 * i + 1].body = JSON.stringify({ messages: [{ role: "tool", content: t.text, tool_call_id: t.id }] });
+      rows.push({ id: String(i + 1), parentId: i ? String(i) : null, type: "message", message: { role: "toolResult",
+        toolCallId: t.id, toolName: t.name, isError: t.isError, content: [{ text: t.text }] } });
+    });
+    requests.splice(1, 0, ...["initialize", "notifications/initialized", "tools/list"]
+      .map(method => ({ path: "/mcp", body: JSON.stringify({ method }) })));
+  }
+  if (rows.length === 1) rows.push({ type: "message", id: "1", parentId: null });
+  commands.push(command(["shutdown"]));
+  row.pipe_ms = commands.map((_, i) => i === 0 ? 100 : 0);
+  const journal = Buffer.from(rows.map(s => JSON.stringify(s)).join("\n") + "\n");
+  e.journal_sha256 = sha256(journal);
+  if (row.id === 3) e.before_sha256 = e.journal_sha256;
+  const { passed, ...observations } = row;
+  delete e.archive_sha256;
+  const bytes = JSON.stringify({ run_id: r.run_id, task: row.id, observations, clients, commands, requests, displays,
+    journal_base64: journal.toString("base64"), files: { "invoice.py": row.id === 1 ? "price + count" : "price * count",
+      "test_invoice.py": row.id === 1 ? "test_three" : "test_empty" } });
+  writeFileSync(join(r.role === "builder" ? pins.builder : pins.verifier, "task-" + row.id + ".json"), bytes);
+  e.archive_sha256 = sha256(bytes);
+}
+
 function receipt(role: "builder" | "verifier") {
   const date = role === "builder" ? "2000-01-01" : "2000-01-02";
   const evidence = [
     { diagnosis: "invoice.py:2 adds price and count instead of multiplying. test_invoice.py:6 expected 12, got 7.",
       failing_test: "test_three" },
     { regression: "test_empty", tests_passed: 2, red: true, green: true },
-    { detached: true, same_worker: true, journal_intact: true, verified: true, verify_exit: 0 },
+    { detached: true, same_worker: true, journal_intact: true, verified: true, verify_exit: 0,
+      active_id_sha256: sha256(role), before_sha256: sha256(role + 2), verify_sha256: sha256("half written and finished") },
     { cols: 120, rows: 36, turns: 100, transcript_bytes: 150001,
       frames: { top: digest, middle: other, tail: third, return: third },
       manual_compact: true, summary_reused: true, summary_posts: 2 },
     { tree: [20, 21, 22], surviving_pids: [], killed_worker: 8, replacement: 24, recovered: true },
     { clients: [digest, digest], invalid_json: true, inventory_requests: 1, mcp_errors: 1,
-      mcp_rpc_error: true, mcp_remote_text: false, recovered: true },
+      mcp_rpc_error: true, mcp_code: -32603, mcp_remote_text: false, recovered: true },
   ];
-  return seal({
-    schema: "dogfood.v1", run_id: crypto.randomUUID(), role, platform: "linux-x64",
+  const body = {
+    schema: "dogfood.v2", run_id: crypto.randomUUID(), role, platform: "linux-x64",
     seat_sha256: sha256(role + "-seat"),
     evidence_dir: "/tmp/dogfood-evidence-" + role,
     scratch: "/tmp/dogfood-" + role, started_at: date + "T00:00:00.000Z", finished_at: date + "T00:01:00.000Z",
@@ -58,10 +140,12 @@ function receipt(role: "builder" | "verifier") {
     leaked_pids: [], daemon_panics: 0, duplicate_posts: 0, pipe_holds_over_100ms: 0,
     tasks: evidence.map((e, i) => ({
       id: i + 1, completed_turns: [2, 2, 2, 101, 2, 4][i], posts: [4, 6, 2, 103, 4, 8][i],
-      evidence: { ...e, journal_sha256: sha256(role + i), archive_sha256: sha256(role + "archive" + i) }, passed: true, failures: [], daemon_panics: 0,
+      evidence: { ...e, candidate_sha: candidate, binary_sha256: digest }, passed: true, failures: [], daemon_panics: 0,
       leaked_pids: [], duplicate_posts: 0, pipe_ms: [0, 1, 100], max_pipe_ms: 100,
     })),
-  });
+  };
+  for (const row of body.tasks) archive(body, row);
+  return seal(body);
 }
 
 test("retain private, byte-verifiable failure evidence and refuse overwrites", () => {
@@ -77,10 +161,29 @@ test("retain private, byte-verifiable failure evidence and refuse overwrites", (
 test("only a matching clean pair can supply the manifest boolean", () => {
   const a = receipt("builder"), b = receipt("verifier");
   expect(verifyDogfoodPair(a, b)).toMatchObject({ dogfood_passed: true, passed: 12 });
+  expect(verifyPair(a, b).dogfood_passed).toBe(false);
+  expect(verifyPair(a, b, { ...pins, candidate_sha: "1".repeat(40) }).dogfood_passed).toBe(false);
+  expect(verifyPair(a, b, { ...pins, binary_sha256: other }).dogfood_passed).toBe(false);
   for (const pair of [[a], [a, a], [b, a], [null, b], [a, {}], [undefined, b]])
     expect(verifyDogfoodPair(pair[0], pair[1]).dogfood_passed).toBe(false);
   b.tasks[0].pipe_ms[0] = 1;
   expect(verifyDogfoodPair(a, b).dogfood_passed).toBe(false);
+});
+
+test("reject missing or substituted archives, including a resealed wrong live ID", () => {
+  const a = receipt("builder"), b = receipt("verifier");
+  const file = join(pins.verifier, "task-3.json");
+  const original = readFileSync(file);
+  rmSync(file);
+  expect(verifyDogfoodPair(a, b).dogfood_passed).toBe(false);
+  copyFileSync(join(pins.builder, "task-3.json"), file);
+  expect(verifyDogfoodPair(a, b).dogfood_passed).toBe(false);
+  const changed = JSON.parse(original.toString());
+  changed.commands[2].args[4] = "init03-smoke";
+  const bytes = JSON.stringify(changed);
+  writeFileSync(file, bytes);
+  b.tasks[2].evidence.archive_sha256 = sha256(bytes);
+  expect(verifyDogfoodPair(a, seal(b)).dogfood_passed).toBe(false);
 });
 
 test("normalize the seat before hashing and reject missing or blank CLI identity", () => {
@@ -109,7 +212,7 @@ function checkSeats(builder: unknown, verifier: unknown, reason?: string) {
     writeFileSync(path, JSON.stringify(r));
     return path;
   });
-  const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files]);
+  const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files, ...flags]);
   expect(run.exitCode).toBe(reason ? 1 : 0);
   expect(JSON.parse(run.stdout.toString())).toMatchObject(expected);
 }
@@ -143,7 +246,8 @@ for (const [i, founder] of founders.entries()) {
 }
 
 type Data = Record<string, any>;
-const remote = "fixture inventory unavailable", local = "MCP RPC error";
+const remote = "fixture inventory unavailable";
+const local = JSON.stringify({ error: "MCP RPC error", raw: '{"server":"fixture"}' });
 
 async function exerciseInventory({ text = local, isError = true, saved = text, model = text,
   lists = [1], event, statusOn, lateNotification }: {
@@ -156,19 +260,23 @@ async function exerciseInventory({ text = local, isError = true, saved = text, m
     const invalid = (raw: string) => ({ isError: true, text: JSON.stringify({ error: "invalid tool arguments", raw }) });
     const replies = [{ text, isError }, invalid(bad), invalid(JSON.stringify({ INVALID_JSON: bad })), { text: "healthy" }];
     const log = replies.map(tool => ({ message: { role: "toolResult", ...tool } }));
-    log[0].message = { role: "toolResult", isError: true, text: saved };
+    Object.assign(log[0].message, { isError: true, toolName: "mcp.list_tools", toolCallId: "tool-1", content: saved });
     const frames: Data[] = [], peer: Data[] = [];
     if (statusOn) (statusOn === "client" ? frames : peer).push({ type: "status", detail: { error: remote } });
     const emit = (row: Data) => { frames.push(row); peer.push({ ...row }); };
     const rpc = (method: string, id?: number) => provider.server.fetch(new Request(new URL("/mcp", provider.server.url), {
-      method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id, method }),
+      method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id, method, params: { protocolVersion: "2025-06-18" } }),
     }));
     let seq = 0;
     const client = { frames, send() {}, async until() {
       const turn = trial.completed + 1;
       for (const at of lists) {
         if (at !== turn) continue;
-        const response = await rpc("tools/list", turn);
+        if (!provider.inventoryRequests) {
+          await rpc("initialize", 1);
+          await rpc("notifications/initialized");
+        }
+        const response = await rpc("tools/list", turn + 1);
         expect(await response.json()).toMatchObject({ error: { code: -32603, message: remote } });
       }
       if (lateNotification && turn === 2) expect((await rpc("notifications/initialized")).status).toBe(202);
@@ -194,9 +302,10 @@ async function exerciseInventory({ text = local, isError = true, saved = text, m
     await tasks[5](trial as unknown as Trial);
     expect(trial.evidence).toMatchObject({ invalid_json: true, recovered: true });
     const { journal_sha256, archive_sha256 } = row.evidence;
-    row.evidence = { journal_sha256, archive_sha256, ...trial.evidence };
+    row.evidence = { candidate_sha: candidate, binary_sha256: digest, journal_sha256, archive_sha256, ...trial.evidence };
     row.completed_turns = trial.completed;
     row.posts = provider.posts.length;
+    archive(verifier, row, frames.filter(r => r.seq !== undefined));
     row.passed = taskPassed(row);
     verifier.passed = verifier.tasks.filter((t: Data) => t.passed).length;
     return seal(verifier);
@@ -239,7 +348,7 @@ for (const [name, options, expected] of [
       writeFileSync(path, JSON.stringify(r));
       return path;
     });
-    const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files]);
+    const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files, ...flags]);
     expect({
       task: row.passed, clean: row.failures.length === 0, pair: verifyDogfoodPair(builder, verifier).dogfood_passed,
       cli: JSON.parse(run.stdout.toString()).dogfood_passed, exit: run.exitCode,
@@ -263,6 +372,12 @@ const mutations: Record<string, (b: Data, a: Data) => void> = {
   "invalid digest": b => b.binary_sha256 = "invalid",
   bridge: b => b.cells_sha256 = other,
   harness: b => b.harness_sha256 = other,
+  "mixed task build": b => b.tasks[4].evidence.binary_sha256 = other,
+  "mixed task revision": b => b.tasks[2].evidence.candidate_sha = "1".repeat(40),
+  "synthetic result": b => b.synthetic = true,
+  "skipped task": b => b.tasks[2].skipped = true,
+  "waived task": b => b.tasks[5].evidence.waived = true,
+  "waived defect": b => b.defects[1].waiver = "manual",
   "wrong count": b => b.passed = 5,
   "missing task": b => b.tasks.pop(),
   "repeated task": b => b.tasks[5] = b.tasks[4],
@@ -277,6 +392,9 @@ const mutations: Record<string, (b: Data, a: Data) => void> = {
   "no diagnosis": b => delete b.tasks[0].evidence.diagnosis,
   "green without red": b => b.tasks[1].evidence.red = false,
   "different worker": b => b.tasks[2].evidence.same_worker = false,
+  "wrong live answer": b => b.tasks[2].evidence.verify_sha256 = other,
+  "journal changed": b => b.tasks[2].evidence.before_sha256 = other,
+  "different RPC code": b => b.tasks[5].evidence.mcp_code = -32602,
   "failed verify": b => b.tasks[2].evidence.verify_exit = 1,
   "99 turns": b => Object.assign(b.tasks[3].evidence, { turns: 99 }),
   "150000 bytes": b => b.tasks[3].evidence.transcript_bytes = 150000,
@@ -320,7 +438,7 @@ test("CLI prints one fail-closed JSON verdict and exits 1 for missing, corrupt o
     const a = join(root, "a"), b = join(root, "b");
     writeFileSync(a, JSON.stringify(receipt("builder")));
     const invoke = (code: number, ...files: string[]) => {
-      const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files]);
+      const run = Bun.spawnSync([process.execPath, join(dir, "dogfood.ts"), "--verify-pair", ...files, ...flags]);
       expect(run.exitCode).toBe(code);
       expect(JSON.parse(run.stdout.toString()).dogfood_passed).toBe(code === 0);
     };
@@ -333,4 +451,39 @@ test("CLI prints one fail-closed JSON verdict and exits 1 for missing, corrupt o
     invoke(1, a, a);
     invoke(1, a, b, b);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("managed-session-verify requires the exact live answer and digest", async () => {
+  const id = crypto.randomUUID(), answer = "half written and finished";
+  const run = async (stdout: string, code = 0) => {
+    const trial = {
+      room: { pid: 41, activeSessionId: id, socket: "test" }, completed: 0,
+      home: "/trial/state", evidence: { journal_sha256: digest },
+      provider: { posts: [{}, {}], hold: () => () => {} },
+      client: { frames: [], until: async () => ({ saved: true }) },
+      turn: async () => {}, attach: async () => ({ send() {}, see: async () => {}, detach: async () => {} }),
+      roster: async () => trial.room,
+      journal: () => ["Identify this run.", "Reconnect trial", "Stream a result.", answer]
+        .map(content => ({ type: "message", message: { content } })),
+      cli: async (args: string[]) => {
+        expect(args).toEqual(["resume", "--state-dir", trial.home, "--task", id, "--verify"]);
+        return { code, stdout, stderr: "" };
+      },
+    };
+    await tasks[2](trial as unknown as Trial);
+    return trial.evidence;
+  };
+  const ok = JSON.stringify({ result: answer, sha256: sha256(answer) });
+  for (const text of [answer, JSON.stringify({ result: answer, sha256: other }), ok + "junk",
+    JSON.stringify({ result: "wrong " + answer, sha256: sha256("wrong " + answer) })])
+    await expect(run(text)).rejects.toThrow();
+  await expect(run(ok, 1)).rejects.toThrow();
+  expect(await run(ok + "\n")).toMatchObject({ verified: true, active_id_sha256: sha256(id), verify_sha256: sha256(answer) });
+});
+
+test("managed-mcp-inventory rejects unrelated errors containing the expected diagnostic", async () => {
+  for (const text of ["unrelated MCP RPC error", JSON.stringify({ error: "not MCP RPC error", raw: "{}" })]) {
+    const row = (await exerciseInventory({ text })).tasks[5];
+    expect(row.passed).toBe(false);
+  }
 });

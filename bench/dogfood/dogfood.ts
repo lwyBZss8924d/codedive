@@ -50,7 +50,7 @@ async function run(args: string[]) {
       defects.push({ ...issue, status: "open" });
   }
   const identity = {
-    schema: "dogfood.v1", role, seat_sha256, platform: "linux-x64", run_id: crypto.randomUUID(),
+    schema: "dogfood.v2", role, seat_sha256, platform: "linux-x64", run_id: crypto.randomUUID(),
     started_at: new Date().toISOString(), candidate_sha: candidate, binary_sha256: digest(options.binary),
     python_sha256: digest(options.python),
     cells_sha256: digest(options.library + "/sitecustomize.cpython-311-x86_64-linux-gnu.so"),
@@ -81,7 +81,8 @@ async function run(args: string[]) {
       cpSync(scratch + "/seed", root + "/repo", { recursive: true });
       const t = new runtime.Trial(options, root);
       try {
-        await t.start();
+        t.evidence.candidate_sha = candidate;
+        await t.start(identity.binary_sha256);
         await exercise(t);
         t.journal();
       } catch (error) {
@@ -91,6 +92,9 @@ async function run(args: string[]) {
         }
       }
       const row = await t.finish(id);
+      if (digest(options.binary) !== identity.binary_sha256 || digest(options.python) !== identity.python_sha256 ||
+          digest(options.library + "/sitecustomize.cpython-311-x86_64-linux-gnu.so") !== identity.cells_sha256)
+        row.failures.push("build changed during trial");
       row.evidence.archive_sha256 = saveEvidence(evidence_dir, id, {
         run_id: identity.run_id, task: id, ...t.archive(), observations: row,
       });
@@ -126,7 +130,14 @@ if (import.meta.main) {
   const args = Bun.argv.slice(2);
   try {
     if (args[0] === "--verify-pair") {
-      const result = args.length === 3 ? verifyDogfoodPair(json(args[1]), json(args[2])) : verifyDogfoodPair();
+      const { values } = parseArgs({ args: args.slice(3), options: {
+        "candidate-sha": { type: "string" }, "codedive-bin": { type: "string" },
+        "builder-evidence": { type: "string" }, "verifier-evidence": { type: "string" },
+      } });
+      const result = verifyDogfoodPair(json(args[1]), json(args[2]), {
+        candidate_sha: values["candidate-sha"]!, binary_sha256: digest(values["codedive-bin"]!),
+        builder: values["builder-evidence"]!, verifier: values["verifier-evidence"]!,
+      });
       console.log(JSON.stringify(result));
       if (!result.dogfood_passed) process.exitCode = 1;
     } else if (!await run(args)) process.exitCode = 1;

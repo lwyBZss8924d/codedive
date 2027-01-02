@@ -41,7 +41,7 @@ present after teardown, including any unrelated processes introduced during a
 trial. The exit-to-EOF samples cover the manager and piped CLI commands.
 Terminal attachments have their own detach and exit checks.
 
-One `dogfood.v1` receipt goes to stdout. Each task writes a short verdict to
+One `dogfood.v2` receipt goes to stdout. Each task writes a short verdict to
 stderr. A failed task or open defect makes the command exit 1. Keep that
 receipt. Every single receipt has `dogfood_passed: false`. The SHA-256 field
 covers the compact JSON serialization of the other fields in emitted key order.
@@ -53,8 +53,10 @@ container removal. The runner creates a unique directory there (default parent
 `task-6.json` for **both successes and failures**. If archiving fails it keeps
 scratch and reports its location on stderr. Each task's `evidence.archive_sha256`
 covers the exact file bytes. Check those digests and the embedded run and task
-IDs when reviewing the bundle. The pair verifier checks the receipt fields
-without following filesystem paths supplied by a receipt.
+IDs when reviewing the bundle. The pair verifier uses only operator-supplied evidence directories.
+Each task records the candidate SHA and checks the running manager and worker
+executables via procfs. The runner hashes the binary, interpreter and extension
+again after each trial.
 
 Each file preserves the available original journal bytes in `journal_base64`,
 the two final fixture files, command arguments and outputs, loopback request
@@ -76,18 +78,16 @@ The default path makes no external API calls.
 | --- | --- |
 | 1 | A failing shell test, then a native cell reading both files. The answer must identify the operator in `invoice.py` line 2 and the observed failure at `test_invoice.py` line 6. |
 | 2 | Native read and edit calls add `test_empty`. The test must fail with the original source, then both tests must pass after a second edit. Compare both files with the expected patch. |
-| 3 | Detach a PTY during a held stream. Reattach to the same live worker, observe both halves, compare the four journal messages and verify that same session with `resume --state-dir DIR --task ID --verify`. Exactly two provider POSTs are allowed. |
+| 3 | Detach a PTY during a held stream. Reattach to the same live worker, observe both halves, compare the four journal messages and verify that same session with `resume --state-dir DIR --task ID --verify`. Require the project, v3 journal header, unchanged bytes, exact last answer and its SHA-256. Exactly two provider POSTs are allowed. |
 | 4 | Send 100 turns with a 120 by 36 terminal attached. Count saved answer bytes only. Check the tail, middle, top and return frames using Page Up and Page Down. Type `/compact`, check the manual checkpoint, and inspect the next request for the summary and retained tail. A split turn can require a second summary. |
 | 5 | Validate the live shell, child and grandchild parentage. Cancel and check all three PIDs disappeared. Kill the streaming worker via its owned pidfd. Require automatic replacement under the same manager, retained history and a clean new turn. |
-| 6 | Two concurrent subscribers must agree on the entire sequenced history. The fixture must receive one `tools/list` and return JSON-RPC error `-32603`. Require `isError: true` and the local `MCP RPC error` diagnostic. Reject the remote message in the tool output, journal or model context. Check byte-preserving refusal of malformed JSON and the `INVALID_JSON` envelope, a subsequent successful tool call and durable journal entries. |
+| 6 | Two concurrent subscribers must agree on the entire sequenced history. The fixture must receive one `tools/list` and return JSON-RPC error `-32603`. Require `isError: true`, the exact local `MCP RPC error` diagnostic and original server argument in both subscribers, the journal and the next provider request. Reject the remote message in the tool output, journal or model context. Check byte-preserving refusal of malformed JSON and the `INVALID_JSON` envelope, a subsequent successful tool call and durable journal entries. |
 
-The initial candidate exposes two gaps. `managed-session-verify` tracks the
-rejection of a live ID by the smoke-only verification command.
-`managed-mcp-inventory` tracks an unrecognized `mcp.list_tools` before the
-configured HTTP server receives any inventory request. Running a separate
-smoke task or counting an unknown tool as an MCP failure cannot satisfy these
-checks. The tests in `tasks.ts` preserve the failing scenarios for subsequent
-candidate builds.
+The original failures were a smoke-only ID check (`managed-session-verify`)
+and a missing dispatch (`managed-mcp-inventory`). Keep both in the ledger.
+The corresponding negative controls in `dogfood.test.ts` reject substring
+matches. Run `bun crates/codedive-cli/probe/inventory.ts "$bin"` separately
+on Linux to check successful pagination, filtering, refusal and CLI output.
 
 ## Close defects and verify a pair
 
@@ -112,13 +112,22 @@ The three founding seats may build but cannot verify. Receipts without seat
 or inventory evidence must be rerun.
 
 ```sh
-bun bench/dogfood/dogfood.ts --verify-pair "$out/builder.json" "$out/verifier.json"
+bun bench/dogfood/dogfood.ts --verify-pair "$out/builder.json" "$out/verifier.json" \
+  --candidate-sha "$candidate" --codedive-bin "$bin" \
+  --builder-evidence "$builder_archive" --verifier-evidence "$verifier_archive"
 ```
 
-Only a clean, distinct 12/12 pair yields `dogfood_passed: true` for the
+Set each archive argument to its transferred directory containing the six
+original task files. Use the approved build revision and executable as the
+independent pin. The verifier checks all twelve archive digests, observations,
+journal chains, process identities and task evidence. Receipt-only and v1
+submissions fail closed. Only a clean, distinct 12/12 pair yields `dogfood_passed: true` for the
 [C01 manifest](../c01-scorer/score.ts). A missing, corrupt, mismatched or
 failed receipt yields false and exit 1. Code can import `verifyDogfoodPair`
-from `dogfood.ts` and pass the two parsed objects in builder-first order.
+from `dogfood.ts` and pass the two parsed objects in builder-first order plus
+a third argument `{candidate_sha, binary_sha256, builder, verifier}`. The last
+two fields are archive directories. A successful `dogfood.pair.v2` verdict
+includes the candidate SHA, binary digest, count and both receipt digests.
 The digest binds a declared ID to the receipt. Independent review must match
 it to the authenticated dispatch and check build provenance, the complete
 defect history and the actual red and green evidence before adopting the result.

@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { call, check, crashWorker, exists, owned, Trial, wait, type Row } from "./runtime";
-import { inventoryPassed, sha256 } from "./verify-receipt";
+import { inventoryPassed, inventoryReply, sha256, verifiedAnswer } from "./verify-receipt";
 
 const bug = "return price + count";
 const fix = "return price * count";
@@ -111,13 +111,17 @@ async function reconnect(t: Trial) {
   check(journal.length === 4 && journal.map(content).join("|") ===
     "Identify this run.|Reconnect trial|Stream a result.|half written and finished", "journal replay");
   t.evidence.journal_intact = true;
-  const before = t.evidence.journal_sha256;
-  const verify = await t.cli(["resume", "--state-dir", t.home, "--task", t.room.activeSessionId, "--verify"], true);
+  const before = t.evidence.before_sha256 = t.evidence.journal_sha256;
+  const id = t.room.activeSessionId;
+  check(typeof id === "string" && id.length > 0 && id !== "init03-smoke", "expected live ID");
+  t.evidence.active_id_sha256 = sha256(id);
+  const verify = await t.cli(["resume", "--state-dir", t.home, "--task", id, "--verify"], true);
   t.evidence.verify_exit = verify.code;
   t.journal();
   check(before === t.evidence.journal_sha256 && t.provider.posts.length === 2, "verify changed the session");
-  check(verify.code === 0 && verify.stdout.includes("half written and finished"),
+  check(verifiedAnswer(verify),
     "live resume --verify: " + verify.stderr.trim().slice(0, 180));
+  t.evidence.verify_sha256 = JSON.parse(verify.stdout).sha256;
   t.evidence.verified = true;
 }
 
@@ -226,15 +230,15 @@ async function recover(t: Trial) {
     call("mcp.list_tools", { server: "fixture" }), "The inventory failed.");
   t.provider.mcpClosed = true;
   const inventoryOnFirstTurn = t.provider.inventoryRequests === 1 && t.provider.mcpErrors === 1;
-  t.evidence.mcp_rpc_error = mcp.isError === true && typeof mcp.text === "string" &&
-    mcp.text.includes("MCP RPC error");
+  t.evidence.mcp_rpc_error = inventoryReply(mcp);
+  t.evidence.mcp_code = t.provider.inventoryCode;
   const bad = '{"command":';
   const [error] = await t.turn("Try the malformed tool call.", call("bash", bad), "Invalid arguments.");
   const [sentinel] = await t.turn("Retry with the invalid argument envelope.",
     call("bash", { INVALID_JSON: bad }), "Refused.");
   for (const [tool, raw] of [[error, bad], [sentinel, JSON.stringify({ INVALID_JSON: bad })]] as const) {
     const body = JSON.parse(tool.text);
-    check(tool.isError && body.raw === raw && body.error.includes("invalid tool arguments"),
+    check(tool.isError === true && body.raw === raw && body.error.includes("invalid tool arguments"),
       "INVALID_JSON was not preserved");
   }
   t.evidence.invalid_json = true;
@@ -243,7 +247,10 @@ async function recover(t: Trial) {
   await wait("peer completion", () => peer.frames.filter(r => r.type === "done").length === 4);
   const log = t.journal();
   t.provider.recordInventory(t.evidence, mcp, log, t.client.frames, peer.frames);
-  if (!inventoryOnFirstTurn || t.provider.unexpected || !inventoryPassed(t.evidence))
+  const saved = log.find(r => r.message?.role === "toolResult")?.message;
+  if (!inventoryOnFirstTurn || t.provider.unexpected || !inventoryPassed(t.evidence) ||
+      saved?.toolCallId !== mcp.id || saved?.toolName !== mcp.name || saved?.isError !== true ||
+      content({ message: saved }) !== mcp.text || t.provider.posts[1].messages.at(-1).content !== mcp.text)
     t.failures.push("expected one inventory request on turn one and a sanitized MCP RPC error");
   const histories = [t.client, peer].map(c => {
     const rows = c.frames.filter(r => r.seq !== undefined);

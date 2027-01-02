@@ -103,6 +103,7 @@ export class Provider {
   duplicates = 0;
   unexpected = 0;
   inventoryRequests = 0;
+  inventoryCode?: number;
   mcpErrors = 0;
   mcpClosed = false;
   summaries: string[] = [];
@@ -116,15 +117,23 @@ export class Provider {
         if (req.method !== "POST") return new Response(null, { status: 405 });
         const body = await req.text();
         this.requests.push({ path, body });
-        const { method, id, params } = JSON.parse(body);
+        const { jsonrpc, method, id, params } = JSON.parse(body);
+        const methods = ["initialize", "notifications/initialized", "tools/list"];
+        const index = this.requests.filter(r => r.path === "/mcp").length - 1;
+        if (jsonrpc !== "2.0" || method !== methods[index] ||
+            (index === 1 ? id !== undefined : !Number.isSafeInteger(id))) this.unexpected++;
         if (method === "notifications/initialized") return new Response(null, { status: 202 });
         if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
           protocolVersion: params.protocolVersion, capabilities: { tools: {} },
           serverInfo: { name: "fixture", version: "1" },
         } });
-        if (method === "tools/list") this.inventoryRequests++;
+        const error = { code: -32603, message: inventoryError };
+        if (method === "tools/list") {
+          this.inventoryRequests++;
+          this.inventoryCode = error.code;
+        }
         this.mcpErrors++;
-        return Response.json({ jsonrpc: "2.0", id, error: { code: -32603, message: inventoryError } });
+        return Response.json({ jsonrpc: "2.0", id, error });
       }
       if (path !== "/v1/chat/completions" || req.method !== "POST") {
         this.unexpected++;
@@ -271,7 +280,7 @@ export class Trial {
     return output;
   }
 
-  async start() {
+  async start(expected: string) {
     const manager = this.manager = this.launch(["serve", "--local", String(this.provider.server.port),
       "--model", "mock"]);
     await wait("serve", () => manager.output.stdout.includes("\n") || manager.output.code !== null);
@@ -279,6 +288,10 @@ export class Trial {
     const ready = JSON.parse(manager.output.stdout);
     check(ready.ready && ready.pid === manager.child.pid, "unverified manager");
     this.room = JSON.parse((await this.cli(["open", "--json"])).stdout);
+    const binary = sha256(readFileSync(proc(manager.child.pid) + "/exe"));
+    check(binary === expected && sha256(readFileSync(proc(this.room.pid) + "/exe")) === binary,
+      "manager or worker binary changed");
+    this.evidence.binary_sha256 = binary;
     this.client = await this.connect();
   }
 
@@ -331,7 +344,8 @@ export class Trial {
     const bytes = this.journalBytes = readFileSync(path);
     this.evidence.journal_sha256 = sha256(bytes);
     const [header, ...rows] = bytes.toString().trimEnd().split("\n").map(line => JSON.parse(line));
-    check(header.type === "session" && header.id === this.room.activeSessionId, "journal identity");
+    check(header.type === "session" && header.version === 3 && header.cwd === this.repo &&
+      header.id === this.room.activeSessionId, "journal identity");
     let parent = null;
     for (const row of rows) {
       check(row.id && row.parentId === parent, "journal chain");
