@@ -30,7 +30,7 @@ cli_core() {
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
 rustc "+$toolchain" --version
 for unit in json subagents jobs message retry session compact edit tui files http tls \
-            anthropic responses google-mistral bedrock providers prompt skills cli; do
+            anthropic responses google-mistral bedrock providers prompt packages skills cli; do
     src=crates/codedive-$unit/src
     mkdir -p "$scratch/$unit"
     root=lib
@@ -40,7 +40,7 @@ for unit in json subagents jobs message retry session compact edit tui files htt
         module=${path#"$src"/}
         mkdir -p "$scratch/$unit/$(dirname "$module")"
         filter=('1{/^#!\[dialect(Rust)\]$/d;}')
-        if [[ $unit/$module == subagents/lib.rt || $unit/$module == subagents/policy.rt || $unit == skills ]]; then
+        if [[ $unit/$module == subagents/lib.rt || $unit/$module == subagents/policy.rt || $unit == packages || $unit == skills ]]; then
             filter+=(-e '/^#!\[targets("x86_64-linux")\]$/d' -e '/^#!\[total\]$/d'
                      -e '/^ *ensures [a-z_]* { .* }$/d')
         fi
@@ -70,11 +70,12 @@ for unit in json subagents jobs message retry session compact edit tui files htt
     fi
     name=codedive_${unit//-/_}
     args=(--edition 2024 --crate-name "$name" -D warnings "$scratch/$unit/$root.rs")
-    if [[ $unit == session || $unit == tui || $unit == providers || $unit == skills ]]; then
+    if [[ $unit == session || $unit == tui || $unit == providers || $unit == packages || $unit == skills ]]; then
         policy=${unit}_policy
         policy_src=crates/codedive-$unit/policy/src/lib.rt
         case $unit in
             providers) policy_src=$src/policy.rt ;;
+            packages) policy=package_policy policy_src=$src/policy.rt ;;
             skills) policy=skill_policy policy_src=$src/policy.rt ;;
         esac
         # Typecheck the executable subset here. Stage-5 consumes the original
@@ -116,7 +117,7 @@ for unit in json subagents jobs message retry session compact edit tui files htt
     fi
     if [[ $unit == skills ]]; then
         bash tools/ci/preferences-dialect.sh "$scratch" "$toolchain"
-        args+=(--extern "codedive_http=$scratch/libcodedive_http.rlib"
+        args+=(--extern "codedive_http=$scratch/libcodedive_http.rlib" --extern "codedive_packages=$scratch/libcodedive_packages.rlib"
                --extern "codedive_settings_core=$scratch/libcodedive_settings_core.rlib" -L "dependency=$scratch")
     fi
     if [[ $unit == cli ]]; then

@@ -3,6 +3,7 @@
 use crate::{answer::Answer, cell::Cells, config, host, jobs, transport};
 use codedive_json::{Document, Kind, Value, quote};
 use codedive_session::ToolCall;
+use codedive_skills::search::{Choice, Search};
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::time::{Duration, Instant};
@@ -73,7 +74,7 @@ fn exclusions(section: Value<'_>, allow_cell_name: bool, deny: &mut Vec<String>)
 }
 
 impl Policy {
-    pub fn load(cells: &mut Cells, persistent: bool) -> io::Result<Self> {
+    pub fn load(cells: &mut Cells, persistent: bool, offline: bool) -> io::Result<Self> {
         // Stateless print can have a provider but no state directory.
         // A provider override never grants tools or selects a cell program.
         let file = if ["CODEDIVE_HOME", "CODEDIVE_STATE_DIR", "HOME"].iter()
@@ -113,8 +114,20 @@ impl Policy {
         if edit { cells.files.enable(&std::env::current_dir()?)?; }
         let configured = config::single(file.root(), "cell")?;
         if let Some(spec) = configured { exclusions(spec, false, &mut deny)?; }
+        let denied = deny.iter().any(|name| name == "websearch");
+        let mut choice = Choice::new(&std::env::current_exe()?);
+        choice.user(file.root()).map_err(io::Error::other)?;
+        // Without own skills those of Prime Agent are in use, and so are the rules for them.
+        if let Ok(dir) = config::user_dir() { choice.agent_dir(&dir); }
+        let key = |name: &str| std::env::var(name).ok();
+        let wanted = Search::select(&choice, offline, denied, key);
+        choice.project(&std::env::current_dir()?);
+        cells.search = Search::select(&choice, offline, denied, key).map(std::sync::Arc::new);
         let mut cell = configured.is_some() && !deny.iter().any(|s| s == "python_repl");
         if cell { cell = cells.configure(&mut deny, shell, persistent)?; }
+        // Nothing but Python can search.
+        let wanted = wanted.filter(|_| cell && cells.native());
+        if wanted.is_none() { cells.search = None; }
         if deny.iter().any(|s| matches!(s.as_str(), "spawn" | "rlm.run")) { children = None; }
         let mut schema = host::tools(&deny, shell, edit);
         let background = persistent && cell && cells.native();
@@ -133,6 +146,8 @@ impl Policy {
         if !config("retry").is_empty() {
             profile = codedive_session::checksum(&format!("{}:retry:{}", profile, config("retry")));
         }
+        // A child can run in another project, so the word of this one is not part of the profile.
+        if let Some(search) = wanted { profile = codedive_session::checksum(&format!("{}:{}", profile, search.pin())); }
         let modes = crate::steering::Modes::read(file.root())?;
         let inbox = crate::job_notices::Delays::parse(file.root())?;
         Ok(Self { schema, profile, modes, requests, backoff, compaction, inbox, children, cwd: std::env::current_dir()?, deny, cell, shell, background })

@@ -1,0 +1,77 @@
+//! A web search runs on its own thread, so the chat stays usable. Python gets the text and never the key.
+
+use crate::{https, turn::Control};
+use codedive_http::endpoint::Endpoint;
+use codedive_json::{Value, quote};
+use codedive_skills::search::{Https, Search, report};
+use std::io;
+use std::sync::{Arc, mpsc::{self, Receiver, TryRecvError}};
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(45);
+const POLL: Duration = Duration::from_millis(25);
+// A cell that runs out of time loses its interpreter. Leave it time for the last text.
+const MARGIN: Duration = Duration::from_secs(5);
+
+struct Web(Arc<Control>);
+
+impl Https for Web {
+    type Stream = https::Link;
+
+    fn connect(&self, host: &str, _: Duration) -> io::Result<https::Link> {
+        let endpoint = Endpoint::parse(&format!("https://{}", host)).ok_or_else(|| io::Error::other("invalid search address"))?;
+        https::connect(&endpoint, false, |socket| self.0.connect(socket))
+    }
+}
+
+pub struct Wait {
+    control: Arc<Control>,
+    query: String,
+    text: Receiver<String>,
+    next: Instant,
+    until: Instant,
+}
+
+/// When Python stops waiting. `end` is the time limit of its cell.
+fn until(now: Instant, end: Instant) -> Instant { end.checked_sub(MARGIN).unwrap_or(now).min(now + LIMIT) }
+
+impl Wait {
+    /// `end` is the time limit of the cell.
+    pub fn start(service: Option<Arc<Search>>, data: Value<'_>, secret: &str, end: Instant) -> io::Result<Self> {
+        let service = service.ok_or_else(|| io::Error::other("web search is not enabled"))?;
+        let query = Search::query(data, secret).map_err(io::Error::other)?;
+        let control = Arc::new(Control::default());
+        let (web, wanted) = (Web(control.clone()), query.clone());
+        let (send, text) = mpsc::sync_channel(1);
+        std::thread::Builder::new().spawn(move || send.send(service.run(&web, &wanted)))?;
+        let next = Instant::now();
+        Ok(Self { control, query, text, next, until: until(next, end) })
+    }
+
+    pub fn deadline(&self) -> Instant { self.next }
+
+    pub fn poll(&mut self) -> Option<String> {
+        let text = match self.text.try_recv() {
+            Ok(text) => text,
+            Err(TryRecvError::Empty) if Instant::now() < self.until => { self.next = Instant::now() + POLL; return None; }
+            Err(_) => report(&self.query, Err("no answer in time".to_string())),
+        };
+        Some(format!("{{\"text\":{}}}", quote(&text)))
+    }
+}
+
+// Nobody waits for the answer any more, for example after Esc.
+impl Drop for Wait { fn drop(&mut self) { self.control.cancel(); } }
+
+#[cfg(test)]
+#[test]
+fn a_search_ends_before_its_cell() {
+    let now = Instant::now();
+    let left = |seconds| until(now, now + Duration::from_secs(seconds)).saturating_duration_since(now).as_secs();
+    assert_eq!([300, 50, 20, 3].map(left), [45, 45, 15, 0]);
+    let (_silent, text) = mpsc::sync_channel(1);
+    let mut wait = Wait { control: Arc::default(), query: String::from("q"), text, next: now, until: now + LIMIT };
+    assert!(wait.poll().is_none() && wait.deadline() > now);
+    wait.until = now;
+    assert!(wait.poll().unwrap().contains("no answer in time"));
+}

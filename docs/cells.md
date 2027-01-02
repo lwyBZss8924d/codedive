@@ -44,6 +44,20 @@ A model result keeps 65,536 Unicode characters across the streams, result and er
 
 To disable Python, remove the `cell` entry and start a fresh session. After any existing sessions have stopped, remove both generated links and their empty directories. Keep user-installed Python intact.
 
+## Search the web
+
+Python gets `websearch(query)` when your environment holds a key for the search service. Use `SERPER_API_KEY` for [Serper](https://serper.dev). For [You.com](https://you.com/platform) use `YOU_API_KEY` and set `"webSearchProvider": "eco"` in the private `settings.json`.
+
+```python
+print(await websearch("Rattle language"))
+```
+
+The result is one text with up to five titles, addresses and excerpts, at most 8,192 characters. Serper can add facts and related questions. A failed search gives its reason as text. Searches run one after the other, and each ends after 45 seconds at the latest. Stopping the turn stops a search at once.
+
+Set `"bundledSkills": {"websearch": false}` or deny `websearch` to remove the function. With `true` it is there without a key and explains how to get one. The rules for skills count too, as in Prime Agent. `"enableBuiltinSkills": false` and exclusions such as `"skills": ["-websearch"]` or `["!web*"]` remove it. The settings of a project can say `false` for both switches, but they never add the function. An `--offline` session never has it. The query goes to the service, through your [proxy](../README.md#try-a-local-model) if you set one. Codedive passes the key neither to Python nor to shell commands, and the model sees `[redacted]` in its place. Both run with your permissions, so they can still read it from your files and processes. A running manager keeps the variables it was started with. After you add a key, end it and its live chats with `codedive shutdown --force`.
+
+A prompt that waits in a saved chat runs only with the same service, and never with a search that it did not have before. If you added a key since then, `"bundledSkills": {"websearch": false}` lets it run.
+
 ## Recover a running shell
 
 In a saved live chat with all shell tools enabled, start a [persistent Bash script](shell.md#persistent-scripts) with the keyword `persistent=True`.
@@ -185,6 +199,7 @@ bun crates/codedive-sys/cpython/probe/cell-print.ts "$bin" "$python_bin" "$libra
 bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/persistent.ts "$bin" "$python_bin" "$library" --boundary
 bun crates/codedive-sys/cpython/probe/functions.ts "$bin" "$python_bin" "$library"
+bun crates/codedive-sys/cpython/probe/search.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/spawn.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/groups.ts "$bin" "$python_bin" "$library"
 bun crates/codedive-sys/cpython/probe/groups.ts "$bin" "$python_bin" "$library" --distinct

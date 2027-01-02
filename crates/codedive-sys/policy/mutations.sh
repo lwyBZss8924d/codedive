@@ -17,7 +17,7 @@ name=codedive_${unit}_policy
 libs=core,os,access,global,alloc,heap,std
 case $unit in
     tls) dir+=/policy; expected=4 ;;
-    sys) dir+=/policy; expected=24 ;;
+    sys) dir+=/policy; expected=26 ;;
     json) name=codedive_json; expected=8 ;;
     *) exit 2 ;;
 esac

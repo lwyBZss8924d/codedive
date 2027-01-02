@@ -1,6 +1,6 @@
 # Stage-5 proof mutation gate
 
-Wave 3B checks 95 proved functions with two independent changes to each body. The [manifest](../tools/proofs/mutants.v1.json) gives a concrete input and expected results before and after each change. The Rust dialect control runs both witnesses. Stage 5 uses the original Rattle declarations, AnTT specifications and proofs.
+Wave 3B checks 96 proved functions with two independent changes to each body. The [manifest](../tools/proofs/mutants.v1.json) gives a concrete input and expected results before and after each change. The Rust dialect control runs both witnesses. Stage 5 uses the original Rattle declarations, AnTT specifications and proofs.
 
 ## Run offline
 
@@ -44,14 +44,14 @@ Use the obligation printed by the pinned compiler. For example, relaxing the str
 | K5 | Settings | label, model_api, supported, tier, scope, overlay | 12 |
 | K6 | TLS origin | pin, label | 4 |
 | K6 | Process | record_size, header, fits, stop, env_key | 10 |
-| K6 | Service environment | session_key, user_key, profile_key, tool_key, shell_key, git_key, azure_key, vertex_key, bedrock_key, proxy_key, service_key | 22 |
+| K6 | Service environment | session_key, user_key, profile_key, tool_key, shell_key, git_key, azure_key, vertex_key, bedrock_key, proxy_key, search_key, service_key | 24 |
 | K7a | JSON | whitespace, descend, frame, arguments | 8 |
 | K7b | TUI | boundary, clamp, advance, window | 8 |
 | K8 | Ultra swarm | edge, commit, wave_cancelled, fits, fallback, settle, predict | 14 |
 
-These 81 mandatory functions account for 162 mutations. Wave 1's 14 adjacent functions contribute another 28. They cover ACP, RPC, schedule, update, logs, keys, goals and MCP authentication's `callback` and `permit`. The two earlier authentication pairs retain their adjacent classification. The PKCE pair checks alphabet selection only.
+These 82 mandatory functions account for 164 mutations. Wave 1's 14 adjacent functions contribute another 28. They cover ACP, RPC, schedule, update, logs, keys, goals and MCP authentication's `callback` and `permit`. The two earlier authentication pairs retain their adjacent classification. The PKCE pair checks alphabet selection only.
 
-The TLS witnesses check offline refusal of a non-loopback route and the SNI decision for a DNS name. Each of the ten service key groups admits an extra name in one mutant and loses a permitted name in the other. Another pair changes the combined service decision. The unit tests compare all 61 case-sensitive names, including both spellings of the four proxy variables, with the bytes in the AnTT specification.
+The TLS witnesses check offline refusal of a non-loopback route and the SNI decision for a DNS name. Each of the eleven service key groups admits an extra name in one mutant and loses a permitted name in the other. Another pair changes the combined service decision. The unit tests compare all 63 case-sensitive names, including both spellings of the four proxy variables, with the bytes in the AnTT specification.
 
 The JSON witnesses check the whitespace set, the depth limit, a trailing byte, retention of outer whitespace and the exact `INVALID_JSON` marker and bytes. Dropping byte 255 from a refused input must fail even when the marker is unchanged.
 

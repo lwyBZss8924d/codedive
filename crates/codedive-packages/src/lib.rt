@@ -202,39 +202,157 @@ fn acquire(spec: &str, stage: &Path, run: Run) -> io::Result<()> {
     Ok(())
 }
 
-/// Match package-relative patterns without expanding a path outside the snapshot.
-fn matches_path(pattern: &str, path: &str) -> bool {
-    if !pattern.contains(['*', '?']) { return pattern == path; }
-    let mut rest = pattern.as_bytes();
-    let mut row = vec![false; path.len() + 1];
-    row[0] = true;
-    while let Some((&c, tail)) = rest.split_first() {
-        rest = tail;
-        if c == b'*' {
-            let deep = rest.first() == Some(&b'*');
-            if deep {
+/// One step of a pattern. Paths are read byte by byte, as in globset, which Prime Agent uses.
+enum Token {
+    Byte(u8),
+    Any,
+    Class(bool, Vec<(u8, u8)>),
+    Star,
+    // "**/", "/**/" and "/**" with their slashes.
+    Prefix,
+    Middle,
+    Suffix,
+    Open,
+    Comma,
+    Close,
+}
+
+// What follows "[", and the text after the class. None without an end or if a range runs backwards.
+fn class(text: &str) -> Option<(Token, &str)> {
+    let inverted = text.strip_prefix(['!', '^']);
+    let mut rest = inverted.unwrap_or(text);
+    let mut found: Vec<(char, char)> = Vec::new();
+    let mut range = false;
+    loop {
+        let c = rest.chars().next()?;
+        rest = &rest[c.len_utf8()..];
+        if !found.is_empty() {
+            if c == ']' { break; }
+            if c == '-' && !range { range = true; continue; }
+        }
+        if range {
+            let last = found.last_mut()?;
+            if c < last.0 { return None; }
+            last.1 = c;
+            range = false;
+        } else { found.push((c, c)); }
+    }
+    if range { found.push(('-', '-')); }
+    let mut bytes = Vec::new();
+    for (low, high) in found {
+        // A character outside ASCII stands for its bytes.
+        let (mut single, last) = (low.to_string().into_bytes(), high.to_string().into_bytes());
+        if low != high {
+            bytes.push((single[single.len() - 1], last[0]));
+            single.extend_from_slice(&last[1..]);
+        }
+        bytes.extend(single.iter().map(|&b| (b, b)));
+    }
+    Some((Token::Class(inverted.is_some(), bytes), rest))
+}
+
+// None if the pattern is malformed.
+fn tokens(pattern: &str) -> Option<Vec<Token>> {
+    let mut out = Vec::new();
+    let mut rest = pattern;
+    let mut depth = 0usize;
+    while let Some(c) = rest.chars().next() {
+        let before = &pattern[..pattern.len() - rest.len()];
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '?' => out.push(Token::Any),
+            '[' => {
+                let (token, tail) = class(rest)?;
+                out.push(token);
+                rest = tail;
+            }
+            '{' => { depth += 1; out.push(Token::Open); }
+            '}' => { depth = depth.checked_sub(1)?; out.push(Token::Close); }
+            ',' if depth > 0 => out.push(Token::Comma),
+            '*' if rest.starts_with('*') => {
                 rest = &rest[1..];
-                if rest.first() == Some(&b'/') {
-                    rest = &rest[1..];
-                    let mut reachable = false;
-                    for (i, b) in path.bytes().enumerate() {
-                        reachable |= row[i];
-                        row[i + 1] |= reachable && b == b'/';
-                    }
-                    continue;
+                let first = matches!(out.last(), None | Some(Token::Open | Token::Comma));
+                let slash = rest.starts_with('/');
+                let end = rest.is_empty() || (!first && depth > 0 && rest.starts_with([',', '}']));
+                // After a backslash "{" and "," are text, but globset takes them for the start of a branch.
+                let whole = first || before.ends_with('/') || (depth > 0 && before.ends_with(['{', ',']));
+                if !whole || !(slash || end) { out.push(Token::Star); continue; }
+                if slash { rest = &rest[1..]; }
+                if first { out.push(Token::Prefix); }
+                else if !matches!(out.last(), Some(Token::Prefix)) {
+                    out.pop();
+                    out.push(if slash { Token::Middle } else { Token::Suffix });
                 }
             }
-            for (i, b) in path.bytes().enumerate() {
-                row[i + 1] |= row[i] && (deep || b != b'/');
+            '*' => out.push(Token::Star),
+            _ => {
+                let mut c = c;
+                if c == '\\' {
+                    c = rest.chars().next()?;
+                    rest = &rest[c.len_utf8()..];
+                }
+                out.extend(c.to_string().bytes().map(Token::Byte));
             }
-        } else {
-            for (i, b) in path.bytes().enumerate().rev() {
-                row[i + 1] = row[i] && if c == b'?' { b != b'/' } else { c == b };
-            }
-            row[0] = false;
         }
     }
-    row[path.len()]
+    (depth == 0).then_some(out)
+}
+
+/// Whether the pattern describes the whole path, as in Prime Agent. A malformed pattern describes none.
+pub fn matches_path(pattern: &str, path: &str) -> bool {
+    let Some(tokens) = tokens(pattern) else { return false; };
+    if matches!(tokens.as_slice(), [Token::Prefix]) { return true; }
+    let path = path.as_bytes();
+    // ends[i]: what was read of the pattern can stop before byte i.
+    let none = vec![false; path.len() + 1];
+    let mut from = none.clone();
+    let mut ends = none.clone();
+    ends[0] = true;
+    // Open groups: their start, the ends of their branches, and whether their own branch had something before them.
+    let mut groups: Vec<(Vec<bool>, Option<Vec<bool>>, bool)> = Vec::new();
+    let mut filled = false;
+    for token in &tokens {
+        if matches!(token, Token::Open) {
+            groups.push((ends.clone(), None, filled));
+            filled = false;
+            continue;
+        }
+        if matches!(token, Token::Comma | Token::Close) {
+            let Some((start, mut found, before)) = groups.pop() else { return false; };
+            // An empty branch does not count.
+            if filled {
+                let mut all = found.unwrap_or_else(|| none.clone());
+                for (all, end) in all.iter_mut().zip(&ends) { *all |= *end; }
+                found = Some(all);
+            }
+            if matches!(token, Token::Comma) {
+                ends = start.clone();
+                filled = false;
+                groups.push((start, found, before));
+            } else {
+                filled = before || found.is_some();
+                ends = found.unwrap_or(start);
+            }
+            continue;
+        }
+        filled = true;
+        std::mem::swap(&mut from, &mut ends);
+        ends[0] = from[0] && matches!(token, Token::Star | Token::Prefix);
+        let mut reached = false;
+        for (i, &b) in path.iter().enumerate() {
+            let slash = b == b'/';
+            ends[i + 1] = match token {
+                Token::Byte(c) => from[i] && b == *c,
+                Token::Any => from[i] && !slash,
+                Token::Class(inverted, ranges) => from[i] && ranges.iter().any(|(low, high)| *low <= b && b <= *high) != *inverted,
+                Token::Star => from[i + 1] || (ends[i] && !slash),
+                Token::Prefix => { reached |= from[i]; from[i + 1] || (reached && slash) }
+                Token::Middle => { reached |= from[i] && slash; reached && slash }
+                _ => { reached |= from[i] && slash; reached }
+            };
+        }
+    }
+    ends[path.len()]
 }
 
 fn collect(root: &Path, here: &Path, rules: &mut Vec<String>, files: &mut BTreeSet<String>) -> io::Result<()> {
@@ -246,7 +364,8 @@ fn collect(root: &Path, here: &Path, rules: &mut Vec<String>, files: &mut BTreeS
                 if rules.len() >= 512 || line.len() > 512 { return Err(error("too many or too long ignore rules")); }
                 let (action, raw) = if let Some(p) = line.strip_prefix('!') { ("+", p) } else { ("-", line) };
                 let p = raw.trim_end_matches('/');
-                let parent = if base.is_empty() { String::new() } else { format!("{}/", base) };
+                // The name of the folder itself is no pattern.
+                let parent = if base.is_empty() { String::new() } else { format!("{}/", base.chars().flat_map(|c| ['\\', c]).collect::<String>()) };
                 let anchor = if p.contains('/') { "" } else { "**/" };
                 rules.push(format!("{}{}{}{}", action, parent, anchor, p.trim_start_matches('/')));
             }
@@ -299,11 +418,13 @@ fn selected(files: &BTreeSet<String>, kind: &str, patterns: &[String]) -> io::Re
         }
         if entry.starts_with('-') { off.insert(base); continue; }
         if entry.starts_with('!') { continue; }
+        // As in Prime Agent, an entry without "*" and "?" is a plain path.
+        let fits = |path: &str| if base.contains(['*', '?']) { matches_path(base, path) } else { base == path };
         for file in files {
             if !file.ends_with(ext) { continue; }
-            if matches_path(base, file) { result.insert(file.clone()); continue; }
+            if fits(file) { result.insert(file.clone()); continue; }
             let start = if root { Some(0) } else {
-                file.match_indices('/').find(|(end, _)| matches_path(base, &file[..*end])).map(|(i, _)| i + 1)
+                file.match_indices('/').find(|(end, _)| fits(&file[..*end])).map(|(i, _)| i + 1)
             };
             if start.is_some_and(|i| kind != "skills" || visible_skill(files, file, i)) {
                 result.insert(file.clone());
@@ -835,6 +956,38 @@ mod tests {
         assert!(matches_path("**/abc", "abc"));
         assert!(matches_path("**/abc", "foo/bar/abc"));
         assert!(!matches_path("a/*", "a/b/c"));
+    }
+
+    #[test]
+    fn a_plain_path_and_the_folder_of_an_ignore_file_are_no_patterns() {
+        let f = Fixture::new("plain");
+        f.put("a/package.json", r#"{"pi":{"prompts":["p/[a].md","p/{b}","p/[c-d]?.md","!p/**/{x,y}.md"],"skills":[],"themes":[]}}"#);
+        for file in ["[a].md", "a.md", "{b}/x.md", "{b}/[x].md", "{b}/old.md", "b/z.md", "c1.md", "[c-d]1.md"] { f.put(&format!("a/p/{}", file), "test"); }
+        f.put("a/p/{b}/.ignore", "o[k-m]d.md");
+        f.cmd(&["package", "install", "npm:./a"]);
+        let inv = f.store().inventory(false).unwrap();
+        assert_eq!(inv.components.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["p/[a].md", "p/c1.md", "p/{b}/[x].md"]);
+    }
+
+    // The expected answers come from globset 0.4.21 with literal separators, as Prime Agent uses it.
+    #[test]
+    fn patterns_fit_as_in_prime_agent() {
+        for (pattern, fits, misses) in [
+            ("*.md", "a.md", "b/a.md"), ("a/?", "a/b", "a//"), ("a**b", "axb", "a/b"), ("**", "a/b", ""),
+            ("**/a", "x/y/a", "xa"), ("a/**", "a/b/c", "a"), ("a/**/b", "a/b", "a/xb"), ("a/**/**/b", "a/x/y/b", "ab"), ("**/**/a", "a", "xa"), ("/**", "/a", "a"),
+            ("web[s]earch", "websearch", "webearch"), ("[a-cx-]", "-", "d"), ("[]a]", "]", "b"), ("[!a-c]b", "/b", "ab"), ("[^]]", "a", "]"),
+            ("{other,web*}", "websearch", "others"), ("{a,{b,c}d}/e", "cd/e", "b/e"), ("{a,b/**}", "b/c/d", "b"), ("x{**/,y}a", "xb/a", "xb"), ("{x,**/a}", "b/a", "xa"), ("{**,x}", "ab", "a/"), ("a**/b", "ax/b", "a/x/b"),
+            ("a{,b}", "ab", "a"), ("x{a,}", "xa", "x"), ("a{}", "a", "a{}"), ("x{{},b}", "xb", "x"), ("{a{,},b}", "a", ""),
+            ("a,b", "a,b", "a"), ("\\{a\\*", "{a*", "{ab"), ("{a\\{**,b}", "a/x", "a{x"),
+            // One step is one byte.
+            ("??", "é", "a"), ("[é][é]", "é", "e"), ("[a-é]?", "é", "é/"), ("?[ü-Ā]", "Ā", "é"), ("?[ü-Ā]", "ý", "é"),
+        ] {
+            assert!(matches_path(pattern, fits), "{pattern} {fits}");
+            assert!(pattern == "**" || !matches_path(pattern, misses), "{pattern} {misses}");
+        }
+        for pattern in ["[a", "{a,[b-a]}", "[]", "{a", "a}", "{a,{b}", "a\\"] {
+            assert!(!matches_path(pattern, "a") && !matches_path(pattern, pattern), "{pattern}");
+        }
     }
 
     #[test]

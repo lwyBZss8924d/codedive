@@ -56,8 +56,12 @@ Use up to 64 lowercase ASCII letters, digits and single internal hyphens.
 A hidden skill (`disable-model-invocation: true`) is still callable manually.
 In each agent directory, `settings.json` can disable individual resources,
 for example `{"skills":["-skills/review"],"prompts":["-prompts/summary.md"]}`.
-Exact exclusions take priority over inclusions. Refresh the catalog after
-changing settings or adding files. Invocations reread and validate the body.
+The rules are those of Prime Agent. `!` takes a pattern for the path or the
+name of a file or a skill folder, such as `!draft-*`, `!skills/**`,
+`!v[0-9]` or `!{old,draft}`. `+` and `-` name one file or skill folder by its
+path, either from this directory or in full. `-` wins over `+`, and `+` wins
+over `!`. A backslash counts as `/`. Refresh the catalog after changing
+settings or adding files. Invocations reread and validate the body.
 
 A prompt's filename supplies its command. In `prompts/summary.md`, for
 example, `Summarize $1 for ${@:2}` accepts `/summary "two files" the team`.
@@ -66,8 +70,8 @@ The `skill:` namespace is reserved.
 
 ## Host function
 
-`search::websearch(https, provider, key, query)` returns up to five
-`Hit { title, url, snippet }` values in provider order. Supply the selected
+`search::websearch(https, provider, key, query)` returns the reply as one text
+with up to five results, in the form of Prime Agent. Supply the selected
 user key at call time. The HTTPS adapter must verify the host and certificate
 before returning a stream. The probe implements `search::Https` with
 `codedive_tls::Connector`, including its private CA and deadline support.
@@ -80,7 +84,21 @@ before returning a stream. The probe implements `search::Https` with
 The probe defaults to Serper. Set `PRIME_AGENT_WEBSEARCH_PROVIDER=eco` to
 select You.com. Keys are never CLI arguments. Search refuses a query that
 contains the key, sends no redirects, and discards provider error bodies
-and transport error details. Replies are limited to 4 MiB.
+and a transport error that contains the key. Replies are limited to 4 MiB.
+
+`search::Search::select` decides whether a session offers the function. It
+follows the rules of Prime Agent for the built-in skill `websearch`. The
+switch `enableBuiltinSkills`, the exclusions in `skills` and the setting
+`bundledSkills.websearch` can each remove it. Without that setting it needs a
+key. Pass the private settings to `Choice::user` first. Then `Choice::agent_dir`
+reads those beside the skills of the user, and `Choice::project` those of the
+project, which can only say no. `webSearchProvider` is `serper` or `eco`.
+Paths in `skills` start at the folder of built-in skills, `skills` next to the
+program, although Codedive has no such file: `-websearch`, `!web*`.
+
+`Search::pin` names the service and whether it has a key. Bind waiting work to
+it. `Search::run` returns the text for the model with at most 8,192
+characters. A failure is text too.
 
 ## Build and exercise
 

@@ -79,8 +79,10 @@ as switch keys, including `AGENTS.md` and `python:skills/review/src`.
   supports plain and quoted scalars and simple folded or literal blocks.
   Invalid skills produce separate warnings and leave healthy entries usable.
 * Templates use Markdown and themes use JSON paths. Files are sorted.
-  Manifest patterns support `*`, `?`, `**`, `!` exclusions and exact
-  `+` and `-` overrides. The ignore reader accepts basic path patterns and
+  Manifest patterns support `*`, `?`, `**`, `[a-z]`, `{a,b}`, `!`
+  exclusions and exact `+` and `-` overrides. The syntax is that of Prime
+  Agent. A malformed pattern fits nothing, and an entry without `*` and `?`
+  is a plain path. The ignore reader accepts basic path patterns and
   negation in `.gitignore`, `.ignore` and `.fdignore`. Matching uses bytes.
 * `request` writes JSON containing system text, prompt paths, theme paths
   and a Python manifest. Warnings go to stderr. Use `request --python`

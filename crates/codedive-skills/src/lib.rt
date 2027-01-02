@@ -193,7 +193,10 @@ mod markdown {
 pub mod search {
     use codedive_http::response;
     use codedive_json::{Document, Kind, Value, quote};
+    pub use skill_policy::Service as Provider;
+    use skill_policy::{Refusal, Text, can_search, carries, host, kept, pin, refusal, sendable, service, switched, variable};
     use std::io::{self, Read, Write};
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     /// Connect to host:443 with certificate and DNS identity verification before returning.
@@ -202,14 +205,117 @@ pub mod search {
         fn connect(&self, host: &str, limit: Duration) -> io::Result<Self::Stream>;
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Provider { Serper, You }
+    // Name, header and the page that gives out keys.
+    fn parts(provider: Provider) -> [&'static str; 3] {
+        match provider {
+            Provider::Serper => ["Serper", "X-API-KEY", "https://serper.dev"],
+            Provider::You => ["You.com", "X-API-Key", "https://you.com/platform"],
+        }
+    }
 
-    #[derive(Debug, PartialEq, Eq)]
-    pub struct Hit {
-        pub title: String,
-        pub url: String,
-        pub snippet: String,
+    /// Only the host reads these. Python and the shell never get them.
+    pub fn variables() -> [&'static str; 2] { [variable(Provider::Serper), variable(Provider::You)] }
+
+    // A setting that says two things is refused.
+    fn single<'a>(object: Value<'a>, name: &str) -> Result<Option<Value<'a>>, &'static str> {
+        let mut found = object.members().filter(|(key, _)| key == name).map(|(_, value)| value);
+        let value = found.next();
+        if found.next().is_some() { Err("invalid settings: a name occurs twice") } else { Ok(value) }
+    }
+
+    fn flag(value: Option<Value<'_>>) -> Result<Option<bool>, &'static str> {
+        value.map(|value| value.boolean().ok_or("invalid settings: enableBuiltinSkills and bundledSkills.websearch are true or false")).transpose()
+    }
+
+    /// What the settings files say about the search.
+    #[derive(Default)]
+    pub struct Choice { builtin: PathBuf, skills: Option<bool>, search: Option<bool>, service: Option<String>, rules: Vec<String> }
+
+    impl Choice {
+        /// Rules with a full path take the folder with this name next to the program for the built-in skills.
+        pub fn new(program: &Path) -> Self { Self { builtin: program.with_file_name("skills"), ..Self::default() } }
+
+        fn read(&mut self, file: Value<'_>, user: bool) -> Result<(), &'static str> {
+            self.skills = switched(self.skills, flag(single(file, "enableBuiltinSkills")?)?, user);
+            let bundled = match single(file, "bundledSkills")? { Some(list) => single(list, "websearch")?, None => None };
+            self.search = switched(self.search, flag(bundled)?, user);
+            if !user { return Ok(()); }
+            let name = single(file, "webSearchProvider")?.and_then(Value::text);
+            self.service = self.service.take().or(name);
+            let rules = single(file, "skills")?.filter(|list| list.kind() == Kind::Array);
+            self.rules.extend(rules.into_iter().flat_map(Value::items).filter_map(Value::text));
+            Ok(())
+        }
+
+        /// A file of the user. The first one with a service decides about it.
+        pub fn user(&mut self, file: Value<'_>) -> Result<(), &'static str> { self.read(file, true) }
+
+        // The first file that exists counts. If nobody can tell what it says, there is no search.
+        fn first(&mut self, files: &[PathBuf], user: bool) {
+            let Some(path) = files.iter().find(|path| path.exists()) else { return };
+            let file = super::read(path).and_then(|text| super::document(path, &text, Text::Settings));
+            if !file.is_ok_and(|file| self.read(file.root(), user).is_ok()) { self.search = Some(false); }
+        }
+
+        /// The directory with the skills of the user. It can belong to Prime Agent, so its settings never stop a start.
+        pub fn agent_dir(&mut self, dir: &Path) { self.first(&[dir.join("settings.json")], true) }
+
+        /// A project can only switch the search off.
+        pub fn project(&mut self, cwd: &Path) {
+            self.first(&[".codedive", ".prime/agent"].map(|dir| cwd.join(dir).join("settings.json")), false)
+        }
+    }
+
+    /// The service of a session with the user's key.
+    pub struct Search { provider: Provider, key: String }
+
+    impl Search {
+        /// None if the session has no web search. Without a setting it depends on the key, as in Prime Agent.
+        pub fn select(choice: &Choice, offline: bool, denied: bool, read: impl Fn(&str) -> Option<String>) -> Option<Self> {
+            let provider = service(choice.service.as_deref().unwrap_or_default());
+            let key = read(variable(provider)).unwrap_or_default().trim().to_string();
+            // Prime Agent has the search as a skill with this path.
+            let excluded = super::disabled(&choice.rules, &choice.builtin.join("websearch/SKILL.md"), &choice.builtin);
+            can_search(offline, denied, choice.skills, excluded, choice.search, !key.is_empty()).then_some(Self { provider, key })
+        }
+
+        /// Waiting work runs only with the same service.
+        pub fn pin(&self) -> &'static str { pin(self.provider, !self.key.is_empty()) }
+
+        /// The query of a call. It leaves the machine, so it must not carry the key of the model's provider.
+        pub fn query(call: Value<'_>, secret: &str) -> Result<String, &'static str> {
+            let query = call.get("query").and_then(Value::text).filter(|_| call.len() == 2).ok_or("websearch takes one query")?;
+            if carries(&query, secret) { return Err("the query includes a configured credential"); }
+            Ok(query)
+        }
+
+        /// The text for the model.
+        pub fn run(&self, https: &impl Https, query: &str) -> String {
+            if self.key.is_empty() {
+                let [name, _, page] = parts(self.provider);
+                return format!("Web search is not set up yet. Tell the user to get a free {} API key at {} \
+                    and to start Codedive with the key in {}.", name, page, variable(self.provider));
+            }
+            report(query, websearch(https, self.provider, &self.key, query))
+        }
+    }
+
+    /// A failure is text too, so that the other searches of a cell go on.
+    pub fn report(query: &str, found: Result<String, String>) -> String {
+        let found = match found {
+            Ok(text) if text.is_empty() => format!("No results returned for query: {}", query),
+            Ok(text) => text,
+            Err(reason) => format!("Error searching for '{}': {}", query, reason),
+        };
+        shorten(format!("Results for query \"{}\":\n\n{}", query, found))
+    }
+
+    fn shorten(text: String) -> String {
+        let total = text.chars().count();
+        let marker = format!("\n... [output truncated, {} chars total] ...\n", total);
+        let Some(half) = kept(total, marker.len()) else { return text };
+        let (head, tail): (String, String) = (text.chars().take(half).collect(), text.chars().skip(total - half).collect());
+        head + &marker + &tail
     }
 
     fn encode(query: &str) -> String {
@@ -221,54 +327,64 @@ pub mod search {
         out
     }
 
-    fn field(item: Value<'_>, name: &str) -> Option<String> {
-        match item.get(name) {
-            None => Some(String::new()),
-            Some(v) if v.kind() == Kind::Null => Some(String::new()),
-            Some(v) => Some(v.text()?.trim().to_string()),
-        }
+    fn part(item: Value<'_>, name: &str) -> String {
+        item.get(name).and_then(Value::text).unwrap_or_default().trim().to_string()
     }
 
-    fn results(provider: Provider, body: &[u8], key: &str) -> Option<Vec<Hit>> {
-        let doc = Document::parse_bytes(body).ok()?;
-        let root = doc.root();
-        let (rows, link, text) = match provider {
-            Provider::Serper => (root.get("organic")?, "link", "snippet"),
-            Provider::You => (root.get("results")?.get("web")?, "url", "description"),
-        };
-        if rows.kind() != Kind::Array { return None; }
-        let mut hits = Vec::new();
-        for item in rows.items().take(5) {
-            if item.kind() != Kind::Object { return None; }
-            let mut title = field(item, "title")?;
-            let url = field(item, link)?;
-            let snippet = field(item, text)?;
-            if title.is_empty() && url.is_empty() && snippet.is_empty() { return None; }
-            if title.is_empty() { title = "Untitled".to_string(); }
-            if title.contains(key) || url.contains(key) || snippet.contains(key) { return None; }
-            hits.push(Hit { title, url, snippet });
+    fn labeled(label: &str, text: String) -> String {
+        if text.is_empty() { text } else { format!("{}{}", label, text) }
+    }
+
+    fn joined(mut parts: Vec<String>, between: &str) -> String {
+        parts.retain(|part| !part.is_empty());
+        parts.join(between)
+    }
+
+    /// The content, order and words are those of Prime Agent. Whatever is missing is left out.
+    fn sections(provider: Provider, reply: Value<'_>) -> String {
+        let serper = provider == Provider::Serper;
+        let (hits, link, excerpt) = if serper { (reply.get("organic"), "link", "snippet") }
+            else { (reply.get("results").and_then(|found| found.get("web")), "url", "description") };
+        let mut all = Vec::new();
+        if let Some(facts) = reply.get("knowledgeGraph").filter(|_| serper) {
+            let mut lines = vec![labeled("Knowledge Graph: ", part(facts, "title")), part(facts, "description")];
+            for (name, value) in facts.get("attributes").into_iter().flat_map(Value::members) {
+                let value = value.text().unwrap_or_else(|| value.raw().to_string());
+                lines.push(labeled(&format!("{}: ", name), value.trim().to_string()));
+            }
+            all.push(joined(lines, "\n"));
         }
-        Some(hits)
+        for (at, hit) in hits.into_iter().flat_map(Value::items).take(5).enumerate() {
+            let title = part(hit, "title");
+            let title = if title.is_empty() { "Untitled" } else { &title };
+            all.push(joined(vec![format!("Result {}: {}", at, title), labeled("URL: ", part(hit, link)), part(hit, excerpt)], "\n"));
+        }
+        let questions = reply.get("peopleAlsoAsk").filter(|_| serper).into_iter().flat_map(Value::items).take(3)
+            .filter(|item| !part(*item, "question").is_empty())
+            .map(|item| joined(vec![labeled("Q: ", part(item, "question")), labeled("A: ", part(item, "snippet"))], "\n")).collect();
+        all.push(labeled("People Also Ask:\n", joined(questions, "\n")));
+        joined(all, "\n\n---\n\n")
     }
 
     /// The host supplies the selected user's key per call. No redirects, retries or echoed errors.
-    pub fn websearch(https: &impl Https, provider: Provider, key: &str, query: &str) -> Result<Vec<Hit>, String> {
-        let (service, host, header) = match provider {
-            Provider::Serper => ("Serper", "google.serper.dev", "X-API-KEY"),
-            Provider::You => ("You.com", "ydc-index.io", "X-API-Key"),
-        };
+    pub fn websearch(https: &impl Https, provider: Provider, key: &str, query: &str) -> Result<String, String> {
+        let ([service, header, _], host) = (parts(provider), host(provider));
         if key.trim().is_empty() { return Err(format!("Web search: no {} API key configured", service)); }
-        if !key.bytes().all(|b| b.is_ascii_graphic()) { return Err(format!("Invalid {} API key", service)); }
-        if query.trim().is_empty() || query.len() > 8192 { return Err("Search query must be 1–8192 bytes".to_string()); }
+        if !sendable(key) { return Err(format!("Invalid {} API key", service)); }
         let (method, path, body) = match provider {
             Provider::Serper => ("POST", "/search".to_string(), format!("{{\"q\":{}}}", quote(query))),
             Provider::You => ("GET", format!("/v1/eco_search?query={}", encode(query)), String::new()),
         };
-        if query.contains(key) || path.contains(key) || body.contains(key) {
-            return Err("Refusing a search containing the configured credential".to_string());
+        let carried = [query, &path, &body].iter().any(|text| carries(text, key));
+        match refusal(query.len(), query.trim().is_empty(), carried) {
+            None => {}
+            Some(Refusal::Size) => return Err("Search query must be 1–8192 bytes".to_string()),
+            Some(Refusal::Key) => return Err("Refusing a search containing the configured credential".to_string()),
         }
-        let mut stream = https.connect(host, Duration::from_secs(45))
-            .map_err(|_| format!("{} search: HTTPS connection failed", service))?;
+        let mut stream = https.connect(host, Duration::from_secs(45)).map_err(|reason| {
+            let reason = reason.to_string();
+            format!("{} search: {}", service, if carries(&reason, key) { "HTTPS connection failed" } else { &reason })
+        })?;
         let mut request = format!("{} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n",
             method, path, host);
         if !body.is_empty() {
@@ -287,11 +403,14 @@ pub mod search {
             bytes.extend_from_slice(part);
             Ok(())
         }).map_err(|_| format!("{} search: incomplete or oversized response", service))?;
-        results(provider, &bytes, key).ok_or_else(|| format!("{} search: invalid result data", service))
+        let text = Document::parse_bytes(&bytes).ok().filter(|reply| reply.root().kind() == Kind::Object)
+            .map(|reply| sections(provider, reply.root()));
+        text.filter(|text| !carries(text, key)).ok_or_else(|| format!("{} search: invalid result data", service))
     }
 }
 
 use codedive_json::{Document, Kind, quote};
+use codedive_packages::matches_path;
 use markdown::Markdown;
 use skill_policy::Text;
 use std::collections::BTreeMap;
@@ -410,20 +529,30 @@ fn settings(path: &Path) -> Result<Rules, String> {
     Ok(rules)
 }
 
-fn disabled(rules: &[String], name: &str, path: &Path, base: &Path) -> bool {
-    let rel = path.strip_prefix(base).unwrap_or(path).to_string_lossy();
-    let package = rel.strip_suffix("/SKILL.md").unwrap_or(&rel);
-    let mut excluded = false;
-    let mut included = false;
-    for rule in rules {
-        let Some(pattern) = rule.strip_prefix(['-', '+', '!']) else { continue; };
-        if pattern == name || pattern == package || pattern == rel || pattern == "*" {
-            if rule.starts_with('-') { return true; }
-            if rule.starts_with('+') { included = true; }
-            if rule.starts_with('!') { excluded = true; }
-        }
+// The way from a folder to a file, with ".." where needed.
+fn relative(base: &Path, path: &Path) -> String {
+    let (base, path): (Vec<_>, Vec<_>) = (base.components().collect(), path.components().collect());
+    let shared = base.iter().zip(&path).take_while(|(a, b)| a == b).count();
+    let up = base[shared..].iter().map(|_| String::from(".."));
+    up.chain(path[shared..].iter().map(|part| part.as_os_str().to_string_lossy().into_owned())).collect::<Vec<_>>().join("/")
+}
+
+// The rules of Prime Agent for a file and, if it is a SKILL.md, its folder. "!" takes patterns.
+// "+" and "-" name one path, either relative to the base or in full.
+fn disabled(rules: &[String], path: &Path, base: &Path) -> bool {
+    let (mut paths, mut names) = (Vec::new(), Vec::new());
+    for path in [Some(path), path.parent().filter(|_| path.ends_with("SKILL.md"))].into_iter().flatten() {
+        paths.extend([relative(base, path), path.to_string_lossy().replace('\\', "/")]);
+        names.push(path.file_name().unwrap_or_default().to_string_lossy().into_owned());
     }
-    excluded && !included
+    let says = |sign: char| rules.iter().filter_map(|rule| rule.strip_prefix(sign)).any(|rule| {
+        if sign == '!' {
+            let rule = rule.replace('\\', "/");
+            return paths.iter().chain(&names).any(|path| matches_path(&rule, path));
+        }
+        paths.contains(&rule.strip_prefix("./").or_else(|| rule.strip_prefix(".\\")).unwrap_or(rule).replace('\\', "/"))
+    });
+    skill_policy::removed(says('-'), says('+'), says('!'))
 }
 
 fn xml(text: &str) -> String {
@@ -588,7 +717,7 @@ impl Catalog {
         if template {
             match parsed {
                 Ok(doc) => {
-                    if !disabled(&scope.rules.prompts, &doc.name, &path, &scope.base) {
+                    if !disabled(&scope.rules.prompts, &path, &scope.base) {
                         self.templates.entry(doc.name.clone()).or_insert(doc);
                     }
                 }
@@ -597,7 +726,7 @@ impl Catalog {
             return true;
         }
         let name = parsed.as_ref().map(|m| m.name.as_str()).unwrap_or(fallback);
-        let off = disabled(&scope.rules.skills, name, &path, &scope.base);
+        let off = disabled(&scope.rules.skills, &path, &scope.base);
         let winner = self.skills.iter().find(|s| s.name == name && s.loaded());
         let same = winner.is_some_and(|s| s.origin == scope.origin);
         let (load, claimed, invalid, disabled, shadowed) = skill_policy::admit(parsed.is_ok(), off, same);
@@ -893,7 +1022,7 @@ mod tests {
         t.put(".agents/skills/outside/SKILL.md", PACKAGE);
         t.put("repo/.agents/skills/parent/SKILL.md", PACKAGE);
         t.put("repo/sub/.codedive/skills/good/SKILL.md", GOOD);
-        t.put("repo/sub/.codedive/settings.json", r#"{"skills":["-good"]}"#);
+        t.put("repo/sub/.codedive/settings.json", r#"{"skills":["-skills/good"]}"#);
         t.put("home/.agents/skills/good/SKILL.md", PACKAGE);
         t.put("repo/sub/.codedive/skills/.hidden/SKILL.md", PACKAGE);
         t.put("repo/sub/.codedive/skills/node_modules/module/SKILL.md", PACKAGE);
@@ -996,6 +1125,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_takes_a_pattern_or_names_one_path() {
+        let off = |rules: &[&str], path: &str| disabled(&rules.iter().map(|rule| rule.to_string()).collect::<Vec<_>>(), Path::new(path), Path::new("/data/u/agent"));
+        let (skill, other, template) = ("/data/u/agent/skills/review/SKILL.md", "/data/u/.agents/skills/review/SKILL.md", "/data/u/agent/prompts/do.md");
+        assert!(off(&["-/data/u/agent/a/b.md"], "/data/u/agent/a\\b.md"));
+        for (rule, path) in [("-skills/review", skill), ("-./skills\\review\\SKILL.md", skill), ("-/data/u/agent/skills/review", skill), ("!review", skill), ("!skills/{review,test}/*", skill),
+                             ("-../.agents/skills/review", other), ("!/data/**", other), ("-prompts/do.md", template), ("!do.md", template)] {
+            assert!(off(&[rule], path), "{rule} {path}");
+        }
+        for (rule, path) in [("-review", skill), ("-skills/*", skill), ("-*", skill), ("!skills", skill), ("-skills/review", other), ("!prompts", template), ("-do.md", template)] {
+            assert!(!off(&[rule], path), "{rule} {path}");
+        }
+        assert!(!off(&["!review", "+skills/review"], skill));
+        assert!(off(&["!review", "+review"], skill) && off(&["+skills/review", "-skills/review"], skill));
+    }
+
+    #[test]
     fn ignores_follow_the_directory_stack() {
         let t = Tree::new("ignored");
         t.put("user/skills/.gitignore", "skip*/\n!skip-this\n*.md\n!SKILL.md");
@@ -1074,7 +1219,7 @@ mod tests {
         assert!(c.system_prompt().contains("<name>good</name>"));
     }
 
-    use search::{Hit, Https, Provider, websearch};
+    use search::{Choice, Https, Provider, Search, websearch};
     use std::io::{Cursor, Write};
     use std::time::Duration;
 
@@ -1127,23 +1272,149 @@ mod tests {
         }
     }
 
-    fn serper(reply: &str) -> Result<Vec<Hit>, String> {
+    fn serper(reply: &str) -> Result<String, String> {
         let peer = Peer { host: "google.serper.dev", reply: reply.to_string() };
         websearch(&peer, Provider::Serper, MARKER, "q\"62\n")
     }
 
     #[test]
     fn serper_header_and_structured_results() {
-        let hits = serper("HTTP/1.1 200 OK\r\n\r\n{\"organic\":[{\"title\":\"hi\",\"link\":\"https://example.test\",\"snippet\":\"\\u2603\"}]}").unwrap();
-        assert_eq!(hits, vec![Hit { title: "hi".to_string(), url: "https://example.test".to_string(), snippet: "☃".to_string() }]);
-        assert!(serper("HTTP/1.1 200 OK\r\n\r\n{\"organic\":[]}").unwrap().is_empty());
+        let all = r#"{"peopleAlsoAsk":[{"question":"why?","snippet":"so"},{"snippet":"x"},{"question":"how?"},{"question":"fourth?"}],
+            "organic":[{"title":"hi","link":"https://example.test","snippet":"\u2603"},{},{"link":null}],
+            "knowledgeGraph":{"title":"Topic","description":" About it ","attributes":{"Born":"1900","Size":3,"None":""}}}"#;
+        assert_eq!(serper(&format!("HTTP/1.1 200 OK\r\n\r\n{}", all)).unwrap(), ["Knowledge Graph: Topic\nAbout it\nBorn: 1900\nSize: 3",
+            "Result 0: hi\nURL: https://example.test\n☃", "Result 1: Untitled", "Result 2: Untitled",
+            "People Also Ask:\nQ: why?\nA: so\nQ: how?"].join("\n\n---\n\n"));
+        for nothing in [r#"{"organic":[]}"#, "{}", r#"{"organic":null,"knowledgeGraph":{}}"#] {
+            assert_eq!(serper(&format!("HTTP/1.1 200 OK\r\n\r\n{}", nothing)), Ok(String::new()));
+        }
+        let many = serper(&format!("HTTP/1.1 200 OK\r\n\r\n{{\"organic\":[{}]}}", ["{}"; 7].join(","))).unwrap();
+        assert!(many.ends_with("Result 4: Untitled") && many.matches("Result ").count() == 5);
     }
 
     #[test]
     fn eco_query_and_results() {
-        let peer = Peer { host: "ydc-index.io", reply: "HTTP/1.1 200 OK\r\n\r\n{\"results\":{\"web\":[{\"title\":\"Y\",\"url\":\"page\",\"description\":\"text\"}]}}".to_string() };
-        let hits = websearch(&peer, Provider::You, MARKER, "a & 雪").unwrap();
-        assert_eq!(hits, vec![Hit { title: "Y".to_string(), url: "page".to_string(), snippet: "text".to_string() }]);
+        let peer = Peer { host: "ydc-index.io", reply: "HTTP/1.1 200 OK\r\n\r\n{\"results\":{\"web\":[{\"title\":\"Y\",\"url\":\"page\",\"description\":\"text\"}]},\"knowledgeGraph\":{\"title\":\"x\"},\"peopleAlsoAsk\":[{\"question\":\"x\"}]}".to_string() };
+        assert_eq!(websearch(&peer, Provider::You, MARKER, "a & 雪").unwrap(), "Result 0: Y\nURL: page\ntext");
+    }
+
+    fn offered(files: &[&str], offline: bool, denied: bool, read: impl Fn(&str) -> Option<String>) -> Result<Option<Search>, &'static str> {
+        let mut choice = Choice::new(Path::new("/opt/bin/codedive"));
+        for file in files { choice.user(Document::parse(file).unwrap().root())?; }
+        Ok(Search::select(&choice, offline, denied, read))
+    }
+
+    #[test]
+    fn the_setting_or_a_key_offers_the_search() {
+        let select = |settings: &str, key: &'static str| {
+            let [open, offline, denied] = [(false, false), (true, false), (false, true)].map(|(offline, denied)|
+                offered(&[settings], offline, denied, |name| (name == "SERPER_API_KEY").then(|| key.to_string())).map(|search| search.is_some()));
+            assert_eq!((&offline, &denied), (&open.map(|_| false), &open.map(|_| false)));
+            open
+        };
+        assert_eq!((select("{}", ""), select("{}", " "), select("{}", MARKER)), (Ok(false), Ok(false), Ok(true)));
+        assert_eq!(select(r#"{"bundledSkills":{"websearch":false}}"#, MARKER), Ok(false));
+        assert_eq!(select(r#"{"bundledSkills":{"websearch":true}}"#, ""), Ok(true));
+        assert_eq!(select(r#"{"webSearchProvider":"eco"}"#, MARKER), Ok(false));
+        assert_eq!((select(r#"{"webSearchProvider":"other"}"#, MARKER), select(r#"{"webSearchProvider":1}"#, MARKER)), (Ok(true), Ok(true)));
+        for wrong in [r#"{"bundledSkills":{"websearch":"yes"}}"#, r#"{"enableBuiltinSkills":0}"#, r#"{"enableBuiltinSkills":true,"enableBuiltinSkills":false}"#,
+                      r#"{"bundledSkills":{"websearch":true,"websearch":true}}"#, r#"{"skills":[],"skills":["-websearch"]}"#] {
+            assert!(select(wrong, "").unwrap_err().starts_with("invalid settings"), "{wrong}");
+        }
+    }
+
+    // The search is a skill in Prime Agent, so the rules for skills count for it too.
+    #[test]
+    fn a_switch_or_a_rule_against_the_skill_removes_the_search() {
+        for service in ["serper", "eco"] {
+            let has = |more: &str| {
+                let own = format!(r#"{{"webSearchProvider":"{}","bundledSkills":{{"websearch":true}},{}}}"#, service, more);
+                offered(&[&own], false, false, |_| Some(MARKER.to_string())).unwrap().is_some()
+            };
+            for more in [r#""enableBuiltinSkills":true"#, r#""skills":["-other","!web"]"#, r#""skills":["!websearch","+websearch"]"#,
+                         r#""skills":["-web*","-SKILL.md","-*"]"#, r#""skills":["!websearch","+websearch/SKILL.md"]"#, r#""skills":["!{websearch","!web[x]*","!skills/**"]"#,
+                         r#""skills":["-/opt/skills/websearch"]"#, r#""skills":{"customDirectories":["a"]}"#] {
+                assert!(has(more), "{more}");
+            }
+            for more in [r#""enableBuiltinSkills":false"#, r#""skills":["-websearch/SKILL.md"]"#, r#""skills":["-./websearch"]"#, r#""skills":["+websearch","-websearch"]"#,
+                         r#""skills":["!websearch"]"#, r#""skills":["a","!web*"]"#, r#""skills":["!**/SKILL.md"]"#, r#""skills":["!*.md"]"#, r#""skills":["!*"]"#,
+                         r#""skills":["-websearch\\SKILL.md"]"#, r#""skills":["-.\\websearch"]"#, r#""skills":["!websearch\\SKILL.md"]"#, r#""skills":["!web[s]earch"]"#,
+                         r#""skills":["!{other,websearch}"]"#, r#""skills":["!websearch","+*"]"#, r#""skills":["!websearch","+websearch","-websearch"]"#,
+                         r#""skills":["-/opt/bin/skills/websearch"]"#, r#""skills":["!**/skills/**"]"#] {
+                assert!(!has(more), "{more}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_file_of_the_user_names_the_service_and_any_file_can_say_no() {
+        let pin = |files: &[&str]| offered(files, false, false, |_| Some(MARKER.to_string())).unwrap().map(|search| search.pin());
+        let (eco, serper) = (r#"{"webSearchProvider":"eco"}"#, r#"{"webSearchProvider":"serper"}"#);
+        assert_eq!([pin(&["{}", eco]), pin(&[serper, eco]), pin(&[eco, serper])], [Some("websearch eco"), Some("websearch serper"), Some("websearch eco")]);
+        let (on, off) = (r#"{"bundledSkills":{"websearch":true}}"#, r#"{"bundledSkills":{"websearch":false}}"#);
+        assert_eq!([pin(&[on, off]), pin(&[off, on]), pin(&["{}", r#"{"skills":["-websearch"]}"#])], [None; 3]);
+        assert_eq!(offered(&["{}", on], false, false, |_| None).unwrap().map(|search| search.pin()), Some("websearch serper without a key"));
+    }
+
+    #[test]
+    fn unclear_settings_of_prime_agent_mean_no_search() {
+        let t = Tree::new("agent");
+        for (text, found) in [("{}", true), ("// mine\n{}", true), (r#"{"enableBuiltinSkills":"no"}"#, false), ("not JSON", false), (r#"{"skills":["!web*"]}"#, false)] {
+            t.put("user/settings.json", text);
+            let mut choice = Choice::default();
+            choice.agent_dir(&t.0.join("user"));
+            assert_eq!(Search::select(&choice, false, false, |_| Some(MARKER.to_string())).is_some(), found, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_project_can_only_switch_the_search_off() {
+        let t = Tree::new("search");
+        let search = |key: &str| {
+            let mut choice = Choice::default();
+            choice.project(&t.0.join("repo"));
+            Search::select(&choice, false, false, |_| Some(key.to_string())).map(|search| search.pin())
+        };
+        assert_eq!(search(MARKER), Some("websearch serper"));
+        t.put("repo/.prime/agent/settings.json", r#"{"enableBuiltinSkills":false}"#);
+        assert_eq!(search(MARKER), None);
+        // As for other skills, the settings of Prime Agent count only without own ones.
+        t.put("repo/.codedive/settings.json", r#"{"webSearchProvider":"eco","skills":["-websearch"],"bundledSkills":{"websearch":true}}"#);
+        assert_eq!((search(MARKER), search("")), (Some("websearch serper"), None));
+        for off in ["{ // never\n\"bundledSkills\": {\"websearch\": false}}", "not JSON", r#"{"bundledSkills":{"websearch":"no"}}"#] {
+            t.put("repo/.codedive/settings.json", off);
+            assert_eq!(search(MARKER), None, "{off}");
+        }
+    }
+
+    #[test]
+    fn a_call_has_one_query_without_the_provider_key() {
+        let query = |call: &str, secret: &str| Search::query(Document::parse(call).unwrap().root(), secret);
+        assert_eq!(query(r#"{"type":"websearch","query":"a key"}"#, ""), Ok("a key".to_string()));
+        for call in [r#"{"type":"websearch"}"#, r#"{"type":"websearch","query":1}"#, r#"{"type":"websearch","query":"a","limit":3}"#] {
+            assert!(query(call, "").is_err(), "{call}");
+        }
+        assert!(query(r#"{"type":"websearch","query":"a \u006bey"}"#, "key").is_err());
+    }
+
+    #[test]
+    fn the_text_has_the_form_of_prime() {
+        let ask = |settings: &str, key: &str, body: &str| {
+            let peer = Peer { host: "google.serper.dev", reply: format!("HTTP/1.1 {}", body) };
+            offered(&[settings], false, false, |_| Some(key.to_string())).unwrap().unwrap().run(&peer, "q\"62\n")
+        };
+        let two = r#"200 OK
+
+{"organic":[{"title":"a","link":"b","snippet":"c"},{"link":"d"}]}"#.replace('\n', "\r\n");
+        assert_eq!(ask("{}", MARKER, &two), "Results for query \"q\"62\n\":\n\nResult 0: a\nURL: b\nc\n\n---\n\nResult 1: Untitled\nURL: d");
+        assert!(ask("{}", MARKER, "200 OK\r\n\r\n{\"organic\":[]}").ends_with("No results returned for query: q\"62\n"));
+        assert!(ask("{}", MARKER, "500 Broken\r\n\r\n").ends_with("': Serper search failed (HTTP 500)"));
+        let missing = ask(r#"{"bundledSkills":{"websearch":true}}"#, "", "");
+        assert!(missing.contains("https://serper.dev") && missing.contains("SERPER_API_KEY"));
+        let long = ask("{}", MARKER, &format!("200 OK\r\n\r\n{{\"organic\":[{{\"title\":\"{}end\"}}]}}", "é".repeat(9000)));
+        assert!(long.chars().count() <= 8192 && long.ends_with("éend"));
+        let (head, rest) = long.split_once("\n... [output truncated, 9").unwrap();
+        assert_eq!(head.chars().count(), rest.split_once("] ...\n").unwrap().1.chars().count());
     }
 
     #[test]
@@ -1157,6 +1428,9 @@ mod tests {
             assert!(websearch(&peer, provider, MARKER, MARKER).is_err());
             assert!(websearch(&peer, provider, MARKER, " ").is_err());
         }
+        // The key can also appear only in the encoded form of a query.
+        assert!(websearch(&peer, Provider::You, "a%20b", "a b").is_err());
+        assert!(websearch(&peer, Provider::Serper, r#"a\"b"#, "a\"b").is_err());
     }
 
     #[test]
@@ -1170,9 +1444,8 @@ mod tests {
     #[test]
     fn untrusted_diagnostics_and_result_echoes_are_suppressed() {
         for reply in ["", MARKER, "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\ntest-header-only",
-            "HTTP/1.1 200 OK\r\n\r\n{\"organic\":{}}",
             "HTTP/1.1 200 OK\r\n\r\n{\"organic\":[{\"title\":\"test-header-\\u006fnly\"}]}",
-            "HTTP/1.1 200 OK\r\n\r\n{\"organic\":[null]}", "HTTP/1.1 200 OK\r\n\r\nnot json"] {
+            "HTTP/1.1 200 OK\r\n\r\n[]", "HTTP/1.1 200 OK\r\n\r\nnot json"] {
             assert!(!serper(reply).unwrap_err().contains(MARKER));
         }
     }

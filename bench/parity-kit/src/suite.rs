@@ -949,6 +949,7 @@ pub(super) fn row62() -> Seen {
     verdict(
         content
             && requests == [true, true]
+            && bad.contains("Error searching for 'bad62'")
             && bad.contains("500")
             && !good.contains("marker62")
             && !bad.contains("marker62"),
