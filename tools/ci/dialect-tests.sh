@@ -182,6 +182,7 @@ bun crates/codedive-cli/probe/images.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/images-responses.ts "$scratch/print-control"
 if [[ $(ls -1 /sys/class/net) == lo ]]; then
     bun crates/codedive-cli/probe/image-switch.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/override.ts "$scratch/print-control"
 fi
 bun crates/codedive-cli/probe/compat.ts "$scratch/print-control"
 if [[ $(uname -s) == Linux ]]; then
