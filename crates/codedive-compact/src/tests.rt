@@ -11,6 +11,7 @@ struct Chat {
 }
 
 const TIME: &str = "2026-12-30T00:00:00.000Z";
+const IMAGE: &str = r#"{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}"#;
 
 fn row(kind: &str, id: &str, parent: Option<&str>, fields: &str) -> SessionRow {
     let parent = parent.map_or("null".to_string(), quote);
@@ -161,6 +162,58 @@ fn the_size_is_the_newest_count_and_an_estimate_for_later_rows() {
     // The count before a compaction says nothing about the chat after it.
     chat.add("compaction", r#""summary":"12345678","firstKeptEntryId":"r5""#);
     assert_eq!(context_tokens(&chat.rows, None, 100), 103);
+}
+
+#[test]
+fn image_policy_uses_only_measurements_from_a_text_only_prefix() {
+    let mut chat = Chat::new();
+    chat.user("seed");
+    chat.add("message", &reply("seen", "", "stop", 500));
+    let escaped = IMAGE.replace(r#""image""#, r#""\u0069mage""#);
+    chat.add("message", &format!(r#""message":{{"role":"user","content":[{escaped}]}}"#));
+    let omitted = "(image omitted: model does not support images)".len().div_ceil(4) as u64;
+    assert_eq!(context_tokens_for_model(&chat.rows, None, 100, false), 500 + omitted);
+    assert_eq!(context_tokens_for_model(&chat.rows, None, 100, true), 500 + 1_200);
+
+    // This later sample may have been earned under a different image policy.
+    chat.add("message", &reply("more", "", "stop", 14_000));
+    chat.user("next");
+    assert_eq!(context_tokens_for_model(&chat.rows, None, 100, false), 104 + omitted);
+    assert_eq!(context_tokens_for_model(&chat.rows, None, 100, true), 104 + 1_200);
+
+    // A retired image on the same branch does not taint newer text usage.
+    chat.add("compaction", r#""summary":"digest","firstKeptEntryId":"r5""#);
+    chat.add("message", &reply("new", "", "stop", 350));
+    chat.user("then");
+    for images in [false, true] {
+        assert_eq!(context_tokens_for_model(&chat.rows, None, 100, images), 351);
+    }
+}
+
+#[test]
+fn omitted_images_do_not_force_compaction_or_push_back_the_retained_cut() {
+    let mut chat = Chat::new();
+    chat.user("Earlier.");
+    chat.says("Done.");
+    let images = [IMAGE; 12].join(",");
+    chat.add("message", &format!(r#""message":{{"role":"user","content":[{{"type":"text","text":"Look at these twelve thumbnails."}},{images}]}}"#));
+    chat.says("Seen.");
+    chat.user("Next.");
+    let room = Room { window: 16_384, max_output: 512, overhead: 100 };
+    let settings = Settings { reserve_tokens: 1_024, ..keep(8) };
+
+    for (images, first_kept) in [(false, "r3"), (true, "r4")] {
+        let tokens = context_tokens_for_model(&chat.rows, None, room.overhead, images);
+        assert_eq!(is_due(tokens, &room, &settings), images);
+        let mut planned = plan_for_model(&chat.rows, None, &room, &settings, None, true, images).unwrap();
+        assert_eq!(planned.tokens_before, tokens);
+        for i in 0..planned.requests().len() {
+            assert_eq!(planned.answer(i, &answer("digest")), Ok(true));
+        }
+        let done = planned.finish(&chat.rows, None, "checkpoint", TIME).unwrap();
+        assert_eq!(done.row.value().get("firstKeptEntryId").unwrap().text().as_deref(), Some(first_kept));
+    }
+    assert_eq!(chat.rows[2].raw().matches(IMAGE).count(), 12);
 }
 
 /// Two turns: one with tools and one without. The text is that of the reference program for

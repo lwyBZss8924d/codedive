@@ -51,6 +51,15 @@ inputs fail without resizing or re-encoding the image.
 ## Routing and persistence
 
 `Model::from_metadata` reads input modalities or an explicit image flag.
+Use `Model::for_profile` when the provider also has `modelOverrides`.
+It looks up the exact listed ID. An explicit `input` array replaces the
+listed modalities. A missing or null `input` inherits them unless the
+override supplies an image flag. Conflicting declarations in one layer
+reject an attachment. An image flag alone cannot lift a canonical text
+restriction. These rules also apply when switching models and replaying
+saved images. Text requests can use a vision model without configuring a
+valid fallback. User and project blocks still apply.
+
 The host supplies credential availability separately. For fresh attachments
 the active vision model wins. Otherwise `imageModel` must resolve to one
 configured vision model using a qualified provider/model ID or a unique

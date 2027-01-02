@@ -82,9 +82,11 @@ pub struct Settings {
     pub model: String,
     pub window: u64,
     pub max_tokens: u64,
+    pub images: bool,
     pub base: String,
     pub key: String,
     placeholder: bool,
+    source_guard: Option<String>,
     pub thinking: codedive_cli_preferences::Inference,
     pub wire: codedive_settings::Wire,
     pub prompt: Vec<String>,
@@ -109,7 +111,9 @@ impl Settings {
             inference: &self.thinking, offline: self.offline, keyless: self.key.is_empty() }
     }
 
-    pub fn apply(&mut self, next: codedive_cli_preferences::Update) {
+    pub fn apply(&mut self, next: codedive_cli_preferences::Update, images: bool) {
+        self.images = images;
+        if let Some(codec) = &mut self.codec { codec.set_image_input(images); }
         self.wire = next.described.wire(next.inference.as_deref().unwrap_or("off"));
         self.model = next.model;
         self.thinking = next.inference;
@@ -123,6 +127,19 @@ impl Settings {
     }
 
     pub fn api(&self) -> &str { self.codec.as_ref().map_or("openai-completions", Codec::api) }
+
+    /// An image override must check both providers' credentials. Only the
+    /// selected key is available to the request header writer.
+    pub fn contains_credential(&self, body: &str) -> bool {
+        let contains = |key: &str| {
+            if key.is_empty() { return false; }
+            if body.contains(key) { return true; }
+            if !key.contains(['"', '\\']) { return false; }
+            let encoded = codedive_json::quote(key);
+            body.contains(&encoded[1..encoded.len() - 1])
+        };
+        contains(self.secret()) || self.source_guard.as_deref().is_some_and(contains)
+    }
 
     /// Only explicit local placeholders can be ordinary prompt words.
     pub fn secret(&self) -> &str { if self.placeholder { "" } else { &self.key } }
@@ -147,11 +164,12 @@ pub(super) fn config(dir: &Path, filename: &str) -> io::Result<Document> {
     jsonc(&data)
 }
 
-pub(super) fn preference_source() -> io::Result<(PathBuf, codedive_settings::Catalog, Document)> {
+pub(super) fn preference_source() -> io::Result<(PathBuf, codedive_settings::Catalog, Document, Document)> {
     let dir = config_dir()?;
-    let catalog = codedive_settings::Catalog::new(Vec::new())?.with_custom(&config(&dir, "models.json")?)?;
+    let models = config(&dir, "models.json")?;
+    let catalog = codedive_settings::Catalog::new(Vec::new())?.with_custom(&models)?;
     let user = config(&dir, "settings.json")?;
-    Ok((dir, catalog, user))
+    Ok((dir, catalog, user, models))
 }
 
 pub fn preferred_provider(root: &Path) -> io::Result<Option<String>> {
@@ -262,7 +280,14 @@ pub fn service_profile(root: &Path, args: &[String], vars: &mut Vec<(String, Str
     Ok(())
 }
 
-fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>, read: impl Fn(&str) -> Option<String>) -> io::Result<Settings> {
+fn read_env(name: &str) -> Option<String> { env::var(name).ok() }
+
+fn resolve(options: Options, settings: Value<'_>, models: Value<'_>, read: impl Fn(&str) -> Option<String>) -> io::Result<Settings> {
+    resolve_route(options, settings, models, read, None, false)
+}
+
+fn resolve_route(mut options: Options, settings: Value<'_>, models: Value<'_>,
+                 read: impl Fn(&str) -> Option<String>, source: Option<&Settings>, image_turn: bool) -> io::Result<Settings> {
     let provider = options.provider.or(field(settings, "defaultProvider")?);
     let model = options.model.or(field(settings, "defaultModel")?)
         .ok_or_else(|| io::Error::other("select --model or set defaultModel"))?;
@@ -276,6 +301,8 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>, read: i
     let mut thinking = codedive_cli_preferences::Inference::new(asked, provider.as_deref(), settings, options.base.is_some());
     let mut placeholder = false;
     let mut codec = None;
+    // An explicit endpoint has no catalog. Keep its direct image wire format.
+    let mut images = options.base.is_some();
     let (mut server, mut listed) = (None, None);
     // An explicit URL does not inherit credentials from another origin.
     let (base, provider) = if let Some(base) = options.base {
@@ -296,9 +323,27 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>, read: i
                 listed = Some(item);
                 // As in Prime, a model can have its own address.
                 url = field(item, "baseUrl")?.or(url);
+                // Invalid modality metadata cannot grant image access. A
+                // text-only request still uses its ordinary model fields.
+                images = match codedive_images::Model::for_profile(&selected, profile, item, true) {
+                    Ok(model) => model.supports_images,
+                    Err(_) if !image_turn => false,
+                    Err(error) => return Err(io::Error::other(error)),
+                };
             }
         }
         let url = url.ok_or_else(bad)?;
+        codec = Codec::select(models, &selected, &model, &url, read).map_err(io::Error::other)?;
+        // A profile can span multiple addresses and authentication schemes.
+        // A command-line override is only for the original route. Cloud
+        // credentials must come from the destination codec itself.
+        if let Some(origin) = source {
+            let api = codec.as_ref().map_or("openai-completions", Codec::api);
+            if origin.provider == selected && origin.base == url && origin.api() == api &&
+                !matches!(api, "bedrock-converse-stream" | "google-vertex") && !origin.secret().is_empty() {
+                options.key = Some(origin.key.clone());
+            }
+        }
         if options.key.is_none() {
             // As in Prime, the value names an environment variable or is the key itself.
             if let Some(key) = field(profile, "apiKey")? {
@@ -320,7 +365,6 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>, read: i
                 });
             }
         }
-        codec = Codec::select(models, &selected, &model, &url, read).map_err(io::Error::other)?;
         if let Some(codec) = &codec {
             if let Some(key) = codec.credential(options.key.as_deref().unwrap_or("")).map_err(io::Error::other)? {
                 // The profile can name a local placeholder. This key is a real one.
@@ -339,24 +383,154 @@ fn resolve(mut options: Options, settings: Value<'_>, models: Value<'_>, read: i
     if chosen.thinks() { thinking.level = Some(thinking.next(false, thinking.asked.as_deref(), saved.as_deref())); }
     let wire = if codec.is_some() { codedive_settings::Wire::native(thinking.as_deref()) }
         else { chosen.wire(thinking.as_deref().unwrap_or("off")) };
-    Ok(Settings { provider, model, window: chosen.context, max_tokens: chosen.max_tokens, base, key, placeholder, prompt: options.prompt, system: String::new(),
+    Ok(Settings { provider, model, window: chosen.context, max_tokens: chosen.max_tokens, images, base, key, placeholder, source_guard: None,
+                  prompt: options.prompt, system: String::new(),
                   thinking, wire, offline: options.offline, codec })
 }
 
-pub fn load(options: Options) -> io::Result<Settings> {
-    let read = |name: &str| env::var(name).ok();
-    if options.base.is_some() && options.model.is_some() {
-        let empty = jsonc("{}")?;
-        return resolve(options, empty.root(), empty.root(), read);
+// Match catalog references before reading any destination credential. Never
+// synthesize a model name or inspect an unrelated profile's credentials.
+fn image_candidates(models: Value<'_>, reference: &str) -> io::Result<Vec<codedive_images::Model>> {
+    let mut choices = Vec::new();
+    let providers = single(models, "providers")?.ok_or_else(bad)?;
+    for (provider, profile) in providers.members() {
+        let Some(list) = profile.get("models") else { continue; };
+        for item in list.items() {
+            let Some(id) = item.get("id").and_then(Value::text) else { continue; };
+            if !id.eq_ignore_ascii_case(reference) &&
+                !format!("{provider}/{id}").eq_ignore_ascii_case(reference) { continue; }
+            let endpoint = field(item, "baseUrl")?.or(field(profile, "baseUrl")?).is_some_and(|url| !url.trim().is_empty());
+            let candidate = codedive_images::Model::for_profile(&provider, profile, item, endpoint)
+                .map_err(io::Error::other)?;
+            choices.push(candidate);
+        }
     }
-    let dir = config_dir()?;
-    resolve(options, config(&dir, "settings.json")?.root(), config(&dir, "models.json")?.root(), read)
+    Ok(choices)
+}
+
+/// Resolve capabilities from the same snapshot as the live selection.
+/// A switch never redirects a saved conversation to an image override.
+pub(super) fn selected_images(reference: &str, user: &Document, models: &Document) -> io::Result<bool> {
+    let choices = image_candidates(models.root(), reference)?;
+    let mut exact = choices.iter().filter(|m| format!("{}/{}", m.provider, m.id) == reference);
+    let selected = exact.next().ok_or_else(bad)?;
+    if exact.next().is_some() { return Err(bad()); }
+    Ok(selected.supports_images && !image_policy(user.root(), false)?.1)
+}
+
+fn select_images(mut active: Settings, fresh: bool, prefs: (Option<String>, bool),
+                 settings: Value<'_>, models: Value<'_>) -> io::Result<Settings> {
+    let (name, blocked) = prefs;
+    if !fresh {
+        active.images &= !blocked;
+        return Ok(active);
+    }
+    let current = codedive_images::Model {
+        id: active.model.clone(), provider: active.provider.clone(),
+        supports_images: active.images, configured: true,
+    };
+    let candidates = match name.as_deref() {
+        Some(reference) if !active.images && !blocked => image_candidates(models, reference)?,
+        _ => Vec::new(),
+    };
+    let router = codedive_images::Router { active: &current, available: &candidates,
+        image_model: name.as_deref(), block_images: blocked };
+    let selected = router.select(true).map_err(io::Error::other)?;
+    if active.images { return Ok(active); }
+    let next = Options {
+        provider: Some(selected.provider.clone()), model: Some(selected.id.clone()),
+        offline: active.offline, thinking: active.thinking.level.clone(), prompt: std::mem::take(&mut active.prompt),
+        ..Options::default()
+    };
+    let mut destination = resolve_route(next, settings, models, read_env, Some(&active), true).map_err(|_| io::Error::other(
+        "ImageModelUnusable. Check imageModel credentials and endpoint or use /model and resend."))?;
+    if !active.secret().is_empty() && active.secret() != destination.secret() {
+        destination.source_guard = Some(active.key);
+    }
+    Ok(destination)
+}
+
+fn image_policy(settings: Value<'_>, needs_fallback: bool) -> io::Result<(Option<String>, bool)> {
+    // A workspace can disable images but cannot change their recipient.
+    let project = codedive_settings::Store::project_settings(&env::current_dir()?);
+    if project.diagnostics.iter().any(|issue| !matches!(issue.issue, codedive_settings::Issue::BlockedProjectKey(_))) {
+        return Err(io::Error::other("cannot validate image settings"));
+    }
+    let blocked = project.settings.root().get("images").and_then(|v| v.get("blockImages"))
+        .and_then(Value::boolean) == Some(true);
+    let (name, user_block) = if needs_fallback {
+        codedive_images::image_settings(settings.raw(), "{}").map_err(io::Error::other)?
+    } else {
+        (None, codedive_images::image_blocked(settings).map_err(io::Error::other)?)
+    };
+    Ok((name, user_block || blocked))
+}
+
+pub fn load(options: Options) -> io::Result<Settings> { load_turn(options, false) }
+
+pub fn load_turn(options: Options, fresh: bool) -> io::Result<Settings> {
+    let direct = options.base.is_some() && options.model.is_some();
+    let without_home = ["CODEDIVE_HOME", "CODEDIVE_STATE_DIR", "HOME", "PRIME_AGENT_CODING_AGENT_DIR"]
+        .iter().all(|key| env::var_os(key).is_none());
+    // Direct URLs replace routing, not the selected user's image restrictions.
+    let dir = if direct && without_home { None } else { Some(config_dir()?) };
+    let empty = jsonc("{}")?;
+    let user = dir.as_ref().map(|path| config(path, "settings.json")).transpose()?;
+    let settings = user.as_ref().unwrap_or(&empty).root();
+    let loaded = if direct { None } else { Some(config(dir.as_ref().ok_or_else(bad)?, "models.json")?) };
+    let models = loaded.as_ref().unwrap_or(&empty);
+    let profile = if direct { empty.root() } else { settings };
+    let active = if fresh {
+        resolve_route(options, profile, models.root(), read_env, None, true)?
+    } else {
+        resolve(options, profile, models.root(), read_env)?
+    };
+    let mut selected = if fresh || active.images {
+        let policy = image_policy(settings, fresh && !active.images)?;
+        select_images(active, fresh, policy, settings, models.root())?
+    } else { active };
+    // The router recognizes capability aliases beyond the codecs' native input field.
+    if let Some(codec) = &mut selected.codec { codec.set_image_input(selected.images); }
+    Ok(selected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transport;
+
+    #[test]
+    fn image_policy_follows_live_selection_in_both_directions() -> io::Result<()> {
+        let models = jsonc(r#"{"providers":{"lab":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-completions","models":[
+            {"id":"text","input":["text"]},{"id":"vision","supportsImages":true}]}}}"#)?;
+        let catalog = codedive_settings::Catalog::new(Vec::new())?.with_custom(&models)?;
+        let user = jsonc(r#"{"defaultProvider":"lab","defaultModel":"text"}"#)?;
+        let mut active = resolve(Options { offline: true, ..Options::default() }, user.root(), models.root(), |_| None)?;
+        let blocked = jsonc(r#"{"images":{"blockImages":true}}"#)?;
+        assert!(!selected_images("lab/vision", &blocked, &models)?);
+        assert!(selected_images("lab/missing", &user, &models).is_err());
+        for (line, expected) in [("/select lab/vision", true), ("/model next", false)] {
+            let (_, next) = active.active().plan(&catalog, &user, line)?;
+            let images = selected_images(&next.reference, &user, &models)?;
+            active.apply(next, images);
+            assert_eq!(active.images, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_modalities_allow_text_but_never_grant_or_redirect_images() -> io::Result<()> {
+        let user = jsonc(r#"{"defaultProvider":"p","defaultModel":"m","imageModel":"p/vision"}"#)?;
+        let models = jsonc(r#"{"providers":{"p":{"baseUrl":"http://127.0.0.1:1/v1","models":[
+            {"id":"m","input":"image","maxTokens":9},{"id":"vision","input":["image"]}]}}}"#)?;
+        let text = resolve(Options::default(), user.root(), models.root(), |_| None)?;
+        assert!(!text.images);
+        assert_eq!(text.max_tokens, 9);
+        let image = resolve_route(Options::default(), user.root(), models.root(), |_| None, None, true);
+        assert_eq!(image.err().unwrap().to_string(), "Invalid model input modalities");
+        assert!(selected_images("p/m", &user, &models).is_err());
+        Ok(())
+    }
 
     #[test]
     fn comments_are_not_string_content_or_token_splices() {

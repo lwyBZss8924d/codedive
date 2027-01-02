@@ -9,15 +9,15 @@ trap 'rm -rf -- "$scratch"' EXIT
 toolchain=nightly-2025-09-03
 
 # Build and test the executable subset. Stage 5 checks the original contracts.
-cli_core() {
-    local core=$1 lib=codedive_cli_$1 path dep
-    shift
+cli_library() {
+    local core=$1 src=$2 root=$3 lib=codedive_$1 path dep
+    shift 3
     mkdir "$scratch/$core"
-    for path in "crates/codedive-cli/$core/src/"*.rt; do
+    for path in "crates/$src/src/"*.rt; do
         sed -e '1{/^#!\[dialect(Rust)\]$/d;}' -e '/^#\[total\]$/d' \
-            -e '/^    ensures [a-z][a-z]* { .* }$/d' "$path" > "$scratch/$core/$(basename "$path" .rt).rs"
+            -e '/^    ensures [a-z][a-z]* { .* }$/d' -e '/^    ensures { .* }$/d' "$path" > "$scratch/$core/$(basename "$path" .rt).rs"
     done
-    local flags=(--edition 2024 --crate-name "$lib" -D warnings -L "dependency=$scratch" "$scratch/$core/lib.rs")
+    local flags=(--edition 2024 --crate-name "$lib" -D warnings -L "dependency=$scratch" "$scratch/$core/$root.rs")
     for dep in "$@"; do
         flags+=(--extern "codedive_$dep=$scratch/libcodedive_$dep.rlib")
     done
@@ -30,6 +30,12 @@ cli_core() {
     rustc "+$toolchain" "${flags[@]}" --test -o "$scratch/test-$lib"
     "$scratch/test-$lib" --nocapture
     args+=(--extern "$lib=$scratch/lib$lib.rlib")
+}
+
+cli_core() {
+    local core=$1
+    shift
+    cli_library "cli_$core" "codedive-cli/$core" lib "$@"
 }
 
 bash crates/codedive-sys/probe/dialect.sh "$scratch" "$toolchain"
@@ -139,9 +145,11 @@ for unit in json subagents jobs message retry session compact edit tui files htt
                --extern "codedive_session=$scratch/libcodedive_session.rlib"
                --extern "codedive_sys=$scratch/libcodedive_sys.rlib"
                --extern "codedive_tls=$scratch/libcodedive_tls.rlib" -L "dependency=$scratch")
+        cli_library images_policy codedive-images/policy lib
+        cli_library images codedive-images lib json message images_policy
         cli_core core json
         cli_core render_core compact json message session tui
-        cli_core session_core compact files http json message session tui
+        cli_core session_core compact files http images json message session tui
         cli_core state_core json session tui
         cli_core ui_core tui
     fi
@@ -174,6 +182,13 @@ if [[ $(uname -sm) != "Linux x86_64" ]]; then
 fi
 bun crates/codedive-cli/probe/print.ts "$scratch/print-control"
 bun crates/codedive-cli/probe/print-wire.ts "$scratch/print-control"
+bun crates/codedive-cli/probe/image-admission.ts "$scratch/print-control"
+bun crates/codedive-cli/probe/images.ts "$scratch/print-control"
+bun crates/codedive-cli/probe/images-responses.ts "$scratch/print-control"
+if [[ $(ls -1 /sys/class/net) == lo ]]; then
+    bun crates/codedive-cli/probe/image-switch.ts "$scratch/print-control"
+    bun crates/codedive-cli/probe/override.ts "$scratch/print-control"
+fi
 bun crates/codedive-cli/probe/compat.ts "$scratch/print-control"
 if [[ $(uname -s) == Linux ]]; then
     bun crates/codedive-cli/probe/session.ts "$scratch/print-control"

@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use crate::{Result, field, object};
-use codedive_json::{Document, Kind};
+use codedive_json::{Document, Kind, Value};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Model {
@@ -15,25 +15,62 @@ impl Model {
     /// The host has already checked credentials. Model metadata never supplies that decision.
     pub fn from_metadata(provider: &str, json: &str, configured: bool) -> Result<Self> {
         let doc = Document::parse(json).map_err(|_| "Invalid model metadata".to_string())?;
-        let root = doc.root();
+        Self::from_entry(provider, doc.root(), None, configured)
+    }
+
+    /// Only the exact listed ID in this provider may override its modalities.
+    /// Read both layers from the same snapshot as the request field resolver.
+    pub fn for_profile(provider: &str, profile: Value<'_>, item: Value<'_>, configured: bool) -> Result<Self> {
+        object(profile)?;
+        let overrides = profile.get("modelOverrides").filter(|v| v.kind() != Kind::Null);
+        if let Some(map) = overrides { object(map)?; }
+        Self::from_entry(provider, item, overrides, configured)
+    }
+
+    fn from_entry(provider: &str, root: Value<'_>, overrides: Option<Value<'_>>, configured: bool) -> Result<Self> {
         object(root)?;
         let id = field(root, "id")?;
         if id.trim().is_empty() || provider.trim().is_empty() {
             return Err("Expected a model provider and id".to_string());
         }
+        let listed = Self::declared(root)?.unwrap_or(false);
+        let mut change = None;
+        if let Some(patch) = overrides.and_then(|map| map.get(&id)).filter(|v| v.kind() != Kind::Null) {
+            object(patch)?;
+            change = Self::declared(patch)?;
+            // A legacy flag alone cannot grant access over a canonical text restriction.
+            if change == Some(true) && !listed && root.get("input").is_some_and(|v| v.kind() != Kind::Null)
+                && !patch.get("input").is_some_and(|v| v.kind() != Kind::Null) {
+                return Err("Conflicting model image capabilities".to_string());
+            }
+        }
+        let supports_images = codedive_images_policy::effective(listed, change.is_some(), change.unwrap_or(false));
+        Ok(Self { provider: provider.to_string(), id, supports_images, configured })
+    }
+
+    fn declared(root: Value<'_>) -> Result<Option<bool>> {
         let mut images = None;
         for key in ["supports_images", "supportsImages", "input", "inputModalities"] {
             let Some(value) = root.get(key) else { continue; };
             let flag = if key.starts_with("input") {
-                if value.kind() != Kind::Array || value.items().any(|v| v.kind() != Kind::String) {
+                if key == "input" && value.kind() == Kind::Null { continue; }
+                if value.kind() != Kind::Array || value.is_empty() {
                     return Err("Invalid model input modalities".to_string());
                 }
-                value.items().any(|v| v.text().as_deref() == Some("image"))
+                let mut supported = false;
+                for input in value.items() {
+                    match input.text().as_deref() {
+                        Some("image") => supported = true,
+                        Some("text") | Some("video") => {}
+                        _ => return Err("Invalid model input modalities".to_string()),
+                    }
+                }
+                supported
             } else { value.boolean().ok_or("Invalid image capability")? };
             if images.is_some_and(|v| v != flag) { return Err("Conflicting model image capabilities".to_string()); }
             images = Some(flag);
         }
-        Ok(Self { provider: provider.to_string(), id, supports_images: images.unwrap_or(false), configured })
+        Ok(images)
     }
 }
 
@@ -42,19 +79,24 @@ pub fn image_setting(user: &str, project: &str) -> Result<Option<String>> {
     Ok(image_settings(user, project)?.0)
 }
 
+/// History and text turns never consult the fallback recipient.
+pub fn image_blocked(root: Value<'_>) -> Result<bool> {
+    object(root)?;
+    let Some(images) = root.get("images") else { return Ok(false); };
+    object(images)?;
+    match images.get("blockImages") {
+        Some(flag) => flag.boolean().ok_or_else(|| "Set images.blockImages to true or false".to_string()),
+        None => Ok(false),
+    }
+}
+
 /// Project settings may restrict image use further, never clear a user block.
 pub fn image_settings(user: &str, project: &str) -> Result<(Option<String>, bool)> {
     let mut setting = None;
     let mut blocked = false;
     for input in [user, project] {
         let doc = Document::parse(input).map_err(|_| "Invalid model settings JSON".to_string())?;
-        object(doc.root())?;
-        if let Some(images) = doc.root().get("images") {
-            object(images)?;
-            if let Some(flag) = images.get("blockImages") {
-                blocked |= flag.boolean().ok_or("Set images.blockImages to true or false")?;
-            }
-        }
+        blocked |= image_blocked(doc.root())?;
         if let Some(v) = doc.root().get("imageModel") {
             setting = match v.kind() {
                 Kind::Null => None,
