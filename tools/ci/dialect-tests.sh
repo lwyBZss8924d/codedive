@@ -155,7 +155,7 @@ for unit in json subagents jobs message retry session compact edit tui files htt
         cli_core core json
         cli_core render_core compact json message session tui
         cli_core session_core compact files http json message session tui
-        cli_core state_core json session tui mcp_http_core
+        cli_core state_core json session tui mcp_core mcp_http_core
         cli_core ui_core tui
     fi
     if [[ $unit == cli ]]; then

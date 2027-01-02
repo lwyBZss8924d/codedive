@@ -54,7 +54,7 @@ async function run(args: string[]) {
     started_at: new Date().toISOString(), candidate_sha: candidate, binary_sha256: digest(options.binary),
     python_sha256: digest(options.python),
     cells_sha256: digest(options.library + "/sitecustomize.cpython-311-x86_64-linux-gnu.so"),
-    harness_sha256: sha256(["dogfood.ts", "runtime.ts", "tasks.ts", "verify-receipt.ts", "../c01-runner/pty.ts"]
+    harness_sha256: sha256(["dogfood.ts", "runtime.ts", "tasks.ts", "fixtures.ts", "verify-receipt.ts", "../c01-runner/pty.ts"]
       .map(file => digest(import.meta.dir + "/" + file)).join("")),
   };
   const evidence_dir = mkdtempSync(realpathSync(flags["evidence-dir"]!) + "/dogfood-evidence-");

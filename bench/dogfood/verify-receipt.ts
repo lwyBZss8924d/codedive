@@ -1,3 +1,4 @@
+import { added, bug, fix, marker, output, regression, source, summary, tests } from "./fixtures";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
@@ -25,7 +26,20 @@ const hex = (s: unknown, n = 64) => typeof s === "string" &&
   s.length === n && /^[a-f0-9]+$/.test(s) && !/^0+$/.test(s);
 const pid = (n: unknown) => Number.isSafeInteger(n) && Number(n) > 1;
 const empty = (v: unknown) => Array.isArray(v) && v.length === 0;
-const excluded = (v: RecordData) => ["skipped", "waived", "waiver", "synthetic"].some(key => key in v);
+// Only traverse structured evidence. File contents, terminal text and tool output are opaque.
+function excluded(v: unknown): boolean {
+  return v !== null && typeof v === "object" && Object.entries(v).some(([key, child]) =>
+    ["skipped", "waived", "waiver", "synthetic"].includes(key) || excluded(child));
+}
+
+export function inventoryRequest(body: RecordData, index: number) {
+  const methods = ["initialize", "notifications/initialized", "tools/list"];
+  return index < methods.length && body.jsonrpc === "2.0" && body.method === methods[index] &&
+    (index === 1 ? body.id === undefined : Number.isSafeInteger(body.id)) &&
+    !("result" in body || "error" in body) && !excluded(body) &&
+    (index === 0 ? typeof body.params?.protocolVersion === "string" && body.params.protocolVersion.length > 0 :
+      body.params === undefined || isDeepStrictEqual(body.params, {}));
+}
 const validSeat = (s: unknown) => hex(s) && s !== sha256("");
 
 export function seal(body: RecordData): RecordData {
@@ -54,7 +68,7 @@ export function inventoryPassed(e: RecordData) {
 
 export function taskPassed(row: RecordData) {
   const { id, evidence: e, completed_turns: turns, posts, pipe_ms: pipes } = row;
-  if (!e || excluded(row) || excluded(e) || !empty(row.failures) || !empty(row.leaked_pids) || row.daemon_panics !== 0 ||
+  if (!e || excluded(row) || !empty(row.failures) || !empty(row.leaked_pids) || row.daemon_panics !== 0 ||
       row.duplicate_posts !== 0 || !Array.isArray(pipes) || pipes.length < 3 ||
       !pipes.every(ms => Number.isSafeInteger(ms) && ms >= 0 && ms <= 100) ||
       row.max_pipe_ms !== Math.max(...pipes) || !Number.isSafeInteger(turns) || turns < 2 ||
@@ -188,7 +202,7 @@ function archiveMatches(r: RecordData, row: RecordData, directory: string) {
   const [header, ...rows] = journal.toString("utf8").trimEnd().split("\n").map(s => JSON.parse(s));
   const root = r.scratch + "/" + row.id;
   const id = header.id;
-  if (header.type !== "session" || header.version !== 3 || header.cwd !== root + "/repo" ||
+  if (excluded(header) || excluded(rows) || header.type !== "session" || header.version !== 3 || header.cwd !== root + "/repo" ||
       !id || id === "init03-smoke" || !rows.length) return false;
   let parent = null;
   for (const item of rows) {
@@ -196,71 +210,172 @@ function archiveMatches(r: RecordData, row: RecordData, directory: string) {
     parent = item.id;
   }
   const { commands, clients, requests, displays } = a;
-  const room = JSON.parse(commands[1].output.stdout);
-  if (commands[0].args[0] !== "serve" || commands[1].args[0] !== "open" ||
-      commands.at(-1).args[0] !== "shutdown" || commands.length !== row.pipe_ms.length ||
-      commands.some((c: RecordData) => c.output.code !== 0 || c.output.drained !== true) ||
-      room.activeSessionId !== id || !pid(room.pid) || clients.length !== (row.id >= 5 ? 2 : 1) ||
-      clients.some((c: RecordData) => c.frames[0].type !== "snapshot" || c.frames[0].id !== id) ||
-      clients[0].frames[0].pid !== room.pid) return false;
-  const done = (c: RecordData) => c.frames.filter((f: RecordData) => f.type === "done" && f.saved && !f.error).length;
-  const posts = requests.filter((q: RecordData) => q.path === "/v1/chat/completions");
-  if (posts.length !== row.posts || new Set(posts.map((p: RecordData) => p.body)).size !== row.posts ||
-      done(clients[0]) + (row.id === 5 ? done(clients[1]) : 0) !== row.completed_turns) return false;
+  const stdout = (c: RecordData) => {
+    const value = JSON.parse(c.output.stdout);
+    if (excluded(value)) throw Error("excluded command");
+    return value;
+  };
+  const manager = stdout(commands[0]), room = stdout(commands[1]);
+  if (commands[0].args[0] !== "serve" || manager.ready !== true || !pid(manager.pid) ||
+      !isDeepStrictEqual(commands[1].args, ["open", "--json"]) || !isDeepStrictEqual(commands.at(-1).args, ["shutdown", "--force"]) ||
+      commands.length !== row.pipe_ms.length || commands.some((c: RecordData) => c.output.code !== 0 || c.output.drained !== true) ||
+      room.activeSessionId !== id || !pid(room.pid) || typeof room.socket !== "string" || !room.socket ||
+      !Array.isArray(clients) || clients.length !== (row.id >= 5 ? 2 : 1) ||
+      clients.some((c: RecordData) => !Array.isArray(c.sent) || !Array.isArray(c.frames) ||
+        c.frames[0].type !== "snapshot" || c.frames[0].id !== id) || clients[0].frames[0].pid !== room.pid) return false;
+  const roster = (c: RecordData, worker: number) => {
+    if (!isDeepStrictEqual(c.args, ["list", "--json"])) return false;
+    const list = stdout(c);
+    const [live] = list.sessions;
+    return list.pid === manager.pid && list.sessions.length === 1 && live.activeSessionId === id &&
+      live.pid === worker && live.socket === room.socket;
+  };
+  if (!roster(commands.at(-2), row.id === 5 ? observed.replacement : room.pid)) return false;
 
+  const frames: RecordData[] = clients[0].frames;
+  const done = (c: RecordData) => c.frames.filter((f: RecordData) => f.type === "done" &&
+    f.saved === true && !f.error && !f.truncated).length;
+  const posts = requests.filter((q: RecordData) => q.path === "/v1/chat/completions");
+  if (posts.length !== row.posts || requests.length !== row.posts + (row.id === 6 ? 3 : 0) ||
+      new Set(posts.map((p: RecordData) => p.body)).size !== row.posts ||
+      done(clients[0]) + (row.id === 5 ? done(clients[1]) : 0) !== row.completed_turns) return false;
+  const bodies = posts.map((p: RecordData) => JSON.parse(p.body));
+  if (bodies.some(({ tools, ...meta }: RecordData) => excluded(meta) || !Array.isArray(meta.messages))) return false;
+  const last = (index: number) => bodies[index].messages.at(-1);
   const messages = rows.filter(r => r.type === "message").map(r => r.message);
   const text = (m: RecordData) => typeof m.content === "string" ? m.content :
     m.content.map((part: RecordData) => part.text).join("");
+  const user = (m: RecordData, expected: string) => m.role === "user" && text(m) === expected;
+  const answer = (m: RecordData, expected: string) => m.role === "assistant" && m.stopReason === "stop" &&
+    !m.errorMessage && (typeof m.content === "string" || m.content.every((p: RecordData) => p.type === "text")) &&
+    text(m) === expected;
+  const attached = (d: RecordData) => d.exit === 0 && isDeepStrictEqual(d.args, ["attach", id, "--sync"]);
   if (row.id === 3) {
-    if (!isDeepStrictEqual(messages.map(text), ["Identify this run.", "Reconnect trial", "Stream a result.",
-      "half written and finished"])) return false;
-    const verify = commands.filter((c: RecordData) => c.args[0] === "resume");
-    return observed.active_id_sha256 === sha256(id) && verify.length === 1 &&
-      isDeepStrictEqual(verify[0].args, ["resume", "--state-dir", root + "/state", "--task", id, "--verify"]) &&
-      verifiedAnswer(verify[0].output) && displays.length === 2 &&
-      displays.every((d: RecordData) => d.exit === 0 && isDeepStrictEqual(d.args, ["attach", id, "--sync"]) &&
-        d.frames.some((s: string) => s.includes("half written"))) &&
-      displays[1].frames.some((s: string) => s.includes("half written and finished"));
+    const result = "half written and finished";
+    const [first, next] = displays;
+    const partial = (s: string) => s.split("\n").includes("half written") && !s.includes(result);
+    const finished = (s: string) => s.split("\n").includes(result);
+    const verify = commands[3];
+    return commands.length === 6 && roster(commands[2], room.pid) && observed.active_id_sha256 === sha256(id) &&
+      isDeepStrictEqual(verify.args, ["resume", "--state-dir", root + "/state", "--task", id, "--verify"]) &&
+      verifiedAnswer(verify.output) && messages.length === 4 && user(messages[0], "Identify this run.") &&
+      isDeepStrictEqual(clients[0].sent, [{ type: "prompt", text: "Identify this run." }]) &&
+      user(last(0), "Identify this run.") && answer(messages[1], "Reconnect trial") &&
+      user(messages[2], "Stream a result.") && user(last(1), "Stream a result.") && answer(messages[3], result) &&
+      displays.length === 2 && displays.every(attached) &&
+      isDeepStrictEqual(first.input, ["Stream a result.\r", "\x04"]) && isDeepStrictEqual(next.input, ["\x04"]) &&
+      first.frames.some(partial) && !first.frames.some(finished) && next.frames.some(finished) &&
+      next.frames.slice(0, next.frames.findIndex(finished)).some(partial);
   }
   if (row.id === 4) {
-    const answers = messages.filter(m => m.role === "assistant").map(text);
-    if (answers.length !== observed.turns + 1 ||
-        answers.slice(0, -1).reduce((n, s) => n + Buffer.byteLength(s), 0) !== observed.transcript_bytes) return false;
-    const frames = new Set(displays[0].frames.map(sha256));
-    return displays[0].exit === 0 && Object.values(observed.frames).every(h => frames.has(h)) &&
-      rows.filter(r => r.type === "compaction").length === 1;
+    const [display] = displays;
+    const turns = observed.turns;
+    const keys = display.input;
+    if (turns !== 100 || displays.length !== 1 || !attached(display) ||
+        !Array.isArray(keys) || !isDeepStrictEqual(keys.slice(-2), ["/compact\r", "\x04"]) ||
+        !/^u{2,}d+$/.test(keys.slice(0, -2).map(k => k === "\x1b[5~" ? "u" : k === "\x1b[6~" ? "d" : "?").join("")) ||
+        messages.length !== 2 * (turns + 1) || !user(messages.at(-2), "What was archived?") ||
+        !answer(messages.at(-1), "The early requests.")) return false;
+    let bytes = 0;
+    for (let n = 1; n <= turns; n++) {
+      const expected = output(n);
+      if (!user(messages[2 * n - 2], "Request " + n) || !user(last(n - 1), "Request " + n) ||
+          !answer(messages[2 * n - 1], expected)) return false;
+      bytes += Buffer.byteLength(expected);
+    }
+    if (bytes !== observed.transcript_bytes) return false;
+    let at = -1;
+    for (const [label, page, edge] of [["tail", 100, /\b0 below\b/], ["middle", 50, /./],
+      ["top", 1, /\b0 above\b/], ["return", 100, /\b0 below\b/]] as const) {
+      at = display.frames.findIndex((s: string, i: number) => i > at && s.includes(marker(page)) &&
+        edge.test(s) && sha256(s) === observed.frames[label]);
+      if (at < 0) return false;
+    }
+    const compacted = frames.filter(f => f.type === "compacted");
+    const checkpoint = rows.filter(r => r.type === "compaction");
+    const summaries = bodies.slice(turns, -1);
+    const context = JSON.stringify(bodies.at(-1).messages);
+    return compacted.length === 1 && compacted[0].manual === true && compacted[0].turn === turns + 1 &&
+      checkpoint.length === 1 && checkpoint[0].summary.includes(summary) && rows.at(-3) === checkpoint[0] &&
+      summaries.length === observed.summary_posts && summaries.every((q: RecordData) => !q.tools?.length) &&
+      JSON.stringify(summaries[0].messages).includes(marker(1)) &&
+      (summaries.length === 1 || last(turns + 1).content.includes("beginning of one turn")) &&
+      user(last(posts.length - 1), "What was archived?") && context.includes(summary) &&
+      context.includes(marker(100)) && !context.includes(marker(1));
   }
-  if (row.id === 5) return room.pid === observed.killed_worker && clients[1].frames[0].pid === observed.replacement &&
-    clients[0].frames.some((f: RecordData) => f.type === "done" && f.saved && f.error === "cancelled") &&
-    text(messages.at(-1)) === "Recovered once.";
+  if (row.id === 5) {
+    const [original, replacement] = clients;
+    const prompt = (text: string) => ({ type: "prompt", text });
+    const cancelled = frames.filter(f => f.type === "done" && f.error === "cancelled");
+    const turn = cancelled[0]?.turn;
+    const accepted = frames.findIndex(f => f.type === "accepted" && f.turn === turn);
+    const cancelling = frames.findIndex(f => f.type === "cancelling" && f.turn === turn);
+    return room.pid === observed.killed_worker && replacement.frames[0].pid === observed.replacement &&
+      commands.length >= 5 && roster(commands.at(-3), observed.replacement) && done(original) === 1 && done(replacement) === 1 &&
+      cancelled.length === 1 && cancelled[0].saved === true && turn === 2 && accepted >= 0 &&
+      accepted < cancelling && cancelling < frames.indexOf(cancelled[0]) &&
+      frames.slice(frames.indexOf(cancelled[0]) + 1).some(f => f.turn === 3 && f.type === "delta" && f.text === "uncommitted worker output") &&
+      isDeepStrictEqual(original.sent, [prompt("Prepare an interruptible job."), prompt("Start the long job."),
+        { type: "cancel", turn }, prompt("Begin an interruptible response.")]) &&
+      isDeepStrictEqual(replacement.sent, [prompt("Confirm recovery.")]) && answer(messages[1], "Ready.") &&
+      messages.at(-5).role === "assistant" && messages.at(-5).stopReason === "aborted" && messages.at(-5).errorMessage === "cancelled" &&
+      user(messages.at(-4), "Begin an interruptible response.") && messages.at(-3).role === "assistant" && messages.at(-3).stopReason === "error" &&
+      user(messages.at(-2), "Confirm recovery.") && answer(messages.at(-1), "Recovered once.");
+  }
+  // An observed result must be durable and must feed the very next provider request.
+  const tools = frames.filter(f => f.type === "toolResult");
+  const names = row.id === 1 ? ["bash", "python_repl"] :
+    row.id === 2 ? ["python_repl", "bash", "python_repl", "bash"] : ["mcp.list_tools", "bash", "bash", "echo"];
+  if (!isDeepStrictEqual(tools.map(t => t.name), names) ||
+      new Set(tools.map(t => t.id)).size !== tools.length) return false;
+  const replies = row.id === 1 ? ["The test failed.", observed.diagnosis] :
+    row.id === 2 ? ["Empty orders also fail.", "Both tests pass."] :
+    ["The inventory failed.", "Invalid arguments.", "Refused.", "Both clients recovered."];
+  let post = 0, message = 0, tool = 0;
+  for (let turn = 1; turn <= row.completed_turns; turn++) {
+    const question = messages[message++];
+    if (question.role !== "user" || !user(last(post++), text(question)) ||
+        clients[0].sent[turn - 1]?.type !== "prompt" || clients[0].sent[turn - 1].text !== text(question)) return false;
+    for (let count = 0; count < (row.id === 2 ? 2 : 1); count++) {
+      const t = tools[tool++], call = messages[message++], record = messages[message++], reply = last(post++);
+      if (t.turn !== turn || !t.id || call.role !== "assistant" || call.stopReason !== "toolUse" ||
+          call.content[0].type !== "toolCall" || call.content[0].id !== t.id || call.content[0].name !== t.name ||
+          reply.role !== "tool" || reply.tool_call_id !== t.id || reply.content !== t.text ||
+          record.role !== "toolResult" || record.toolCallId !== t.id || record.toolName !== t.name ||
+          record.isError !== t.isError || record.content.length !== 1 || record.content[0].type !== "text" || text(record) !== t.text) return false;
+    }
+    if (!answer(messages[message++], replies[turn - 1])) return false;
+  }
+  if (message !== messages.length) return false;
   if (row.id === 6) {
-    const methods = requests.filter((q: RecordData) => q.path === "/mcp").map((q: RecordData) => JSON.parse(q.body).method);
-    const saved = messages.filter(m => m.role === "toolResult");
-    if (!isDeepStrictEqual(methods, ["initialize", "notifications/initialized", "tools/list"]) ||
-        requests[0] !== posts[0] || requests[4] !== posts[1] || saved.length !== 4 ||
-        JSON.stringify([clients, posts, rows]).includes("fixture inventory unavailable")) return false;
+    if (requests[0] !== posts[0] || requests[4] !== posts[1] ||
+        !requests.slice(1, 4).every((q: RecordData, i: number) => q.path === "/mcp" && inventoryRequest(JSON.parse(q.body), i)) ||
+        JSON.parse(requests[1].body).id === JSON.parse(requests[3].body).id ||
+        JSON.stringify([clients, posts, rows]).includes("fixture inventory unavailable") ||
+        !inventoryReply(tools[0]) || tools[3].isError !== false ||
+        !isDeepStrictEqual(JSON.parse(tools[3].text), { text: "healthy" })) return false;
+    const bad = '{"command":';
+    for (const [i, raw] of [[1, bad], [2, JSON.stringify({ INVALID_JSON: bad })]] as const) {
+      const refusal = JSON.parse(tools[i].text);
+      if (tools[i].isError !== true || refusal.raw !== raw || !refusal.error.includes("invalid tool arguments")) return false;
+    }
     return clients.every((c: RecordData, index: number) => {
       const events = c.frames.filter((f: RecordData) => f.seq !== undefined);
-      const tools = events.filter((f: RecordData) => f.type === "toolResult");
-      const bad = '{"command":';
-      if (!isDeepStrictEqual(tools.map((t: RecordData) => t.name), ["mcp.list_tools", "bash", "bash", "echo"]) ||
-          !events.every((f: RecordData, i: number) => f.seq === events[0].seq + i) ||
-          tools[3].isError || !tools[3].text.includes("healthy")) return false;
-      for (const [i, raw] of [[1, bad], [2, JSON.stringify({ INVALID_JSON: bad })]] as const) {
-        const refusal = JSON.parse(tools[i].text);
-        if (!tools[i].isError || refusal.raw !== raw || !refusal.error.includes("invalid tool arguments")) return false;
-      }
-      return c.frames[0].pid === room.pid && done(c) === 4 && tools.length === 4 && inventoryReply(tools[0]) &&
-        sha256(JSON.stringify(events)) === observed.clients[index] &&
-        tools.every((t: RecordData, i: number) => {
-          const reply = JSON.parse(posts[2 * i + 1].body).messages.at(-1);
-          return reply.tool_call_id === t.id && reply.content === t.text && saved[i].toolCallId === t.id &&
-            saved[i].toolName === t.name && saved[i].isError === t.isError && saved[i].content[0].text === t.text;
-        });
+      return c.frames[0].pid === room.pid && done(c) === 4 &&
+        isDeepStrictEqual(events.filter((f: RecordData) => f.type === "toolResult"), tools) &&
+        events.every((f: RecordData, i: number) => f.seq === events[0].seq + i) &&
+        sha256(JSON.stringify(events)) === observed.clients[index];
     });
   }
-  const names = clients[0].frames.filter((f: RecordData) => f.type === "toolResult").map((f: RecordData) => f.name);
-  const expected = row.id === 1 ? ["bash", "python_repl"] : ["python_repl", "bash", "python_repl", "bash"];
-  return isDeepStrictEqual(names, expected) && a.files["invoice.py"].includes(row.id === 1 ? "price + count" : "price * count") &&
-    a.files["test_invoice.py"].includes("test_empty") === (row.id === 2);
+  if (tools.some(t => t.isError !== false) || a.files["invoice.py"] !== (row.id === 1 ? source : source.replace(bug, fix)) ||
+      a.files["test_invoice.py"] !== (row.id === 1 ? tests : tests + added)) return false;
+  const red = JSON.parse(tools[row.id === 1 ? 0 : 1].text);
+  if (red.exit_code !== 1 || red.running !== false) return false;
+  if (row.id === 1) return red.output.includes("FAIL: test_three") && red.output.includes('test_invoice.py", line 6') &&
+    red.output.includes("AssertionError: 7 != 12") && tools[1].text.includes(bug) && tools[1].text.includes("total(4, 3)");
+  const green = JSON.parse(tools[3].text);
+  return tools[0].text.includes(regression) && red.output.includes("FAIL: test_empty") &&
+    red.output.includes("AssertionError: 4 != 0") && tools[2].text.includes(fix) &&
+    green.exit_code === 0 && green.running === false && green.output.includes("test_empty") &&
+    green.output.includes("test_three") && green.output.includes("Ran 2 tests") && green.output.trimEnd().endsWith("OK");
 }

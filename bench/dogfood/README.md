@@ -87,7 +87,14 @@ The original failures were a smoke-only ID check (`managed-session-verify`)
 and a missing dispatch (`managed-mcp-inventory`). Keep both in the ledger.
 The corresponding negative controls in `dogfood.test.ts` reject substring
 matches. Run `bun crates/codedive-cli/probe/inventory.ts "$bin"` separately
-on Linux to check successful pagination, filtering, refusal and CLI output.
+on Linux to check pagination, filtering, explicit stdio environment mappings,
+missing sources and isolation from unrelated inputs.
+
+The pair verifier compares the archived actions with their outcomes, including
+worker rosters, ordered terminal evidence, provider messages and saved roles.
+Skip, waiver and synthetic markers anywhere in structured evidence disqualify
+the run. Quoted tool output remains content. Resealed negative fixtures exercise
+these checks independently of digest mismatches.
 
 ## Close defects and verify a pair
 

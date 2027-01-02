@@ -2,7 +2,7 @@ import { createConnection } from "node:net";
 import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
 import { dlopen } from "bun:ffi";
 import { TerminalScreen } from "../c01-runner/pty";
-import { sha256 } from "./verify-receipt";
+import { inventoryRequest, sha256 } from "./verify-receipt";
 
 export type Options = { binary: string; python: string; library: string };
 export type Row = Record<string, any>;
@@ -118,11 +118,10 @@ export class Provider {
         if (req.method !== "POST") return new Response(null, { status: 405 });
         const body = await req.text();
         this.requests.push({ path, body });
-        const { jsonrpc, method, id, params } = JSON.parse(body);
-        const methods = ["initialize", "notifications/initialized", "tools/list"];
+        const rpc = JSON.parse(body);
+        const { method, id, params } = rpc;
         const index = this.requests.filter(r => r.path === "/mcp").length - 1;
-        if (jsonrpc !== "2.0" || method !== methods[index] ||
-            (index === 1 ? id !== undefined : !Number.isSafeInteger(id))) this.unexpected++;
+        if (!inventoryRequest(rpc, index)) this.unexpected++;
         if (method === "notifications/initialized") return new Response(null, { status: 202 });
         if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
           protocolVersion: params.protocolVersion, capabilities: { tools: {} },

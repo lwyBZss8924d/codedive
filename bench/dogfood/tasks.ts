@@ -2,18 +2,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { call, check, crashWorker, exists, owned, Trial, wait, type Row } from "./runtime";
 import { inventoryPassed, inventoryReply, sha256, verifiedAnswer } from "./verify-receipt";
 
-const bug = "return price + count";
-const fix = "return price * count";
-const regression = "self.assertEqual(total(4, 0), 0)";
-const source = "def total(price, count):\n    " + bug + "\n";
-const tests = `import unittest
-from invoice import total
+import { added, bug, fix, marker, output, regression, source, summary, tests } from "./fixtures";
 
-class Tests(unittest.TestCase):
-    def test_three(self):
-        self.assertEqual(total(4, 3), 12)
-`;
-const added = "\n    def test_empty(self):\n        " + regression + "\n";
 const run = call("bash", { command: "python3 -B -m unittest -v" });
 const python = (code: string) => call("python_repl", { code });
 
@@ -128,8 +118,6 @@ async function reconnect(t: Trial) {
 // Use completed session messages for the threshold. JSON envelopes, prompts and repaints add no bytes.
 async function scroll(t: Trial) {
   const display = await t.attach();
-  const marker = (n: number) => `page-${String(n).padStart(3, "0")}!`;
-  const output = (n: number) => (marker(n) + " " + "abcdef".repeat(16) + "\n").repeat(16);
   for (let n = 1; n <= 100; n++) await t.turn("Request " + n, output(n));
   const rows = t.journal().filter(r => r.message?.role === "assistant");
   check(rows.length === 100 && rows.every((r, i) => content(r) === output(i + 1)), "journal transcript");
@@ -149,7 +137,6 @@ async function scroll(t: Trial) {
     await display.see(label, visible);
     frames[label] = sha256(display.text);
   }
-  const summary = "The archive begins with request one.";
   const start = t.client.frames.length;
   // The planner can request a separate summary of the beginning of a split turn.
   t.provider.summaries = [summary, "The last split turn begins here."];
