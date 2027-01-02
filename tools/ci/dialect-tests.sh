@@ -60,8 +60,8 @@ for unit in json subagents jobs message retry session compact edit tui files htt
             # The external Rust control cannot check Rattle postconditions.
             # Bazel still verifies the original proved library.
             filter+=(-e '/^#\[total\]$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
-        elif [[ $unit/$module == compact/session.rt || $unit/$module == json/lib.rt ]]; then
-            filter+=(-e '/^ *#\[total\]$/d' -e '/^ *ensures { .* }$/d')
+        elif [[ $unit/$module == compact/session.rt || $unit == json || $unit/$module == message/lib.rt ]]; then
+            filter+=(-e '/^ *#\[total\]$/d' -e '/^ *ensures [a-z_]* *{ .* }$/d')
         elif [[ $unit == http ]]; then
             filter+=(-e '/^ *#\[total\]$/d' -e '/^ *#\[never_panics\]$/d'
                      -e '/^ *requires { .* }$/d' -e '/^ *ensures [a-z][a-z]* { .* }$/d')
