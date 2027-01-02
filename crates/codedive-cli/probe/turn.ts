@@ -2,14 +2,16 @@
 // failure, all through a live local session. All credentials are synthetic.
 import assert from "node:assert/strict";
 import { createConnection } from "node:net";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, truncateSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 
 const binary = Bun.argv[2];
 assert(isAbsolute(binary));
 process.umask(0o077);
 const root = mkdtempSync("/tmp/codedive-turn-");
-const marker = "x-" + crypto.randomUUID().slice(0, 12);
+// The final "ok" answer is a possible credential prefix until completion.
+const marker = "ok-" + crypto.randomUUID().slice(0, 12);
+let pending = "", savedBytes = 0;
 let posts = 0, fault: unknown;
 const data = (value: object) => "data: " + JSON.stringify(value) + "\n\n";
 const fragment = (content: string) => data({ choices: [{ delta: { content } }] });
@@ -29,12 +31,15 @@ const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request
       assert.equal(prompt, "again");
       const history = messages.slice(1).map((m: any) => m.content);
       assert.deepEqual(history, ["first", "reply Ω [redacted]", "second", "again"]);
+      // A conflicting tail forces the journal's normal retry path.
+      savedBytes = readFileSync(pending).length;
+      appendFileSync(pending, "!");
       frames = [fragment("ok")];
     }
     return new Response(new ReadableStream({ async start(out) {
       for (const frame of [...frames, end]) {
         out.enqueue(new TextEncoder().encode(frame));
-        if (frame !== end) await Bun.sleep(35);
+        if (frame !== end && !(token === "test" && frame === frames.at(-1))) await Bun.sleep(35);
       }
       out.close();
     } }), { headers: { "content-type": "text/event-stream" } });
@@ -60,6 +65,7 @@ async function check(local: boolean) {
     }
     const { socket, id } = JSON.parse(info);
     start.releaseLock();
+    pending = join(home, "sessions", id + ".jsonl");
     const rows: any[] = [];
     let buffer = "";
     client = createConnection({ path: socket }).setEncoding("utf8");
@@ -67,7 +73,17 @@ async function check(local: boolean) {
     client.on("data", chunk => {
       const lines = (buffer + chunk).split("\n");
       buffer = lines.pop()!;
-      for (const line of lines) rows.push(JSON.parse(line));
+      for (const line of lines) {
+        const row = JSON.parse(line);
+        // Both a burst ending with DONE and a redacted tail arrive with their journal row.
+        if (row.type === "delta" && (row.text === "ok" || row.text.endsWith(" passed"))) {
+          const journal = readFileSync(join(home, "sessions", id + ".jsonl"), "utf8");
+          const last = JSON.parse(journal.trimEnd().split("\n").at(-1)!).message;
+          assert.equal(last.role, "assistant");
+          assert.equal(last.content[0].text, local ? "test passed" : "ok");
+        }
+        rows.push(row);
+      }
     });
     async function until(kind: string, after: number) {
       const stop = Date.now() + 4000;
@@ -88,7 +104,19 @@ async function check(local: boolean) {
     for (const prompt of local ? ["run the test suite"] : ["first", "second", "again"]) {
       const at = rows.length;
       client.write(JSON.stringify({ type: "prompt", text: prompt }) + "\n");
+      if (prompt === "again") {
+        const warning = await until("warning", at);
+        assert.match(warning.message, /unexpected concurrent write/);
+        assert.equal(readFileSync(pending).length, savedBytes + 1);
+        assert(!rows.slice(at).some(row => row.type === "delta" || row.type === "done"));
+        truncateSync(pending, savedBytes);
+      }
       const done = await until("done", at);
+      if (prompt === "again") {
+        assert.deepEqual(rows.slice(at).filter(row => row.type === "delta").map(row => row.text), ["ok"]);
+        assert.equal(readFileSync(pending, "utf8").trimEnd().split("\n")
+          .filter(line => JSON.parse(line).message?.content?.[0]?.text === "ok").length, 1);
+      }
       assert(done.saved);
       const text = rows.slice(at).filter(row => row.type === "delta").map(row => row.text).join("");
       assert(!text.includes(marker) && !JSON.stringify(rows).includes(marker));

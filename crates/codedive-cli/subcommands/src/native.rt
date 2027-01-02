@@ -1,0 +1,445 @@
+#![dialect(Rust)]
+
+//! The binary supplies the provider driver and authenticated Unix connections.
+//! Opening a command must not implicitly launch a manager or resume a chat.
+use super::{Context, Host, Local, Machines, Options, Subcommand, dispatch, local, parse};
+use codedive_factory_runner::{Child, Dispatcher};
+use codedive_fork::Tree;
+use codedive_json::{Document, Value, quote};
+use codedive_logs::LivenessProbe;
+use codedive_message::SessionRow;
+use codedive_rpc::{Command, Delta, Event, Poll};
+use codedive_session::{Session, Shelf};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Error, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Clone, Copy)]
+pub struct Services {
+    pub home: fn() -> io::Result<PathBuf>,
+    pub selected: fn(&Path) -> io::Result<PathBuf>,
+    pub peer: fn(&Path) -> io::Result<u32>,
+    pub connect: fn(&Path, &str) -> io::Result<UnixStream>,
+    pub turn: fn(Option<Session>, Options, &str, &dyn Fn() -> bool) -> io::Result<String>,
+}
+
+fn usage(message: &str) -> io::Result<Option<i32>> {
+    writeln!(io::stderr(), "{message}")?;
+    Ok(Some(2))
+}
+
+fn rename(rest: &[String]) -> Option<(&String, &String, bool)> {
+    let (id, title, json) = match rest {
+        [id, sep, title] if sep == "--" => (id, title, false),
+        [id, title] if !title.starts_with('-') => (id, title, false),
+        [id, title, flag] if !title.starts_with('-') && flag == "--json" => (id, title, true),
+        _ => return None,
+    };
+    if id.trim().is_empty() || id.starts_with('-') || title.trim().is_empty()
+        || title.len() > 512 || title.chars().any(char::is_control) { return None; }
+    Some((id, title, json))
+}
+
+impl Services {
+    pub fn run(self, args: &[String]) -> io::Result<Option<i32>> {
+        let (socket, words) = match args {
+            [flag, path, tail @ ..] if matches!(flag.as_str(), "--socket" | "--daemon-socket") =>
+                (Some(Path::new(path)), tail),
+            _ => (None, args),
+        };
+        let Some((head, rest)) = words.split_first() else { return Ok(None); };
+        let action = local(head, rest.first().map_or("", String::as_str));
+        if matches!(action, Local::Inventory | Local::Rename) && socket.is_some_and(|s| !s.is_absolute()) {
+            return usage("expected an absolute socket path");
+        }
+        let root = || match socket {
+            Some(path) => (self.selected)(path),
+            None => (self.home)(),
+        };
+        match action {
+            Local::Inventory => {
+                if !matches!(rest, [_, json] if json == "--json") {
+                    return usage("expected list --all --json");
+                }
+                let (items, _) = Shelf::default().scan(&root()?)?;
+                let rows = items.iter().map(|item| format!(
+                    r#"{{"activeSessionId":{},"name":{},"path":{},"cwd":{}}}"#, quote(&item.saved.id),
+                    quote(&item.title), quote(&item.saved.path.to_string_lossy()), quote(item.saved.project())));
+                writeln!(io::stdout(), r#"{{"sessions":[{}]}}"#, rows.collect::<Vec<_>>().join(","))?;
+                return Ok(Some(0));
+            }
+            Local::Rename => {
+                let Some((id, title, json)) = rename(rest) else {
+                    return usage("expected rename ID NAME [--json] or rename ID -- NAME");
+                };
+                let mut stream = (self.connect)(&root()?, id)?;
+                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+                let mut input = BufReader::new(stream.try_clone()?);
+                let mut line = String::new();
+                let mut read = || {
+                    line.clear();
+                    input.by_ref().take(8 * 1024 * 1024).read_line(&mut line)?;
+                    if !line.ends_with('\n') { return Err(Error::other("incomplete worker reply")); }
+                    Document::parse(&line).map_err(Error::other)
+                };
+                let snapshot = read()?;
+                if snapshot.root().get("type").and_then(Value::text).as_deref() != Some("snapshot")
+                    || snapshot.root().get("id").and_then(Value::text).as_ref() != Some(id) {
+                    return Err(Error::other("session changed"));
+                }
+                writeln!(stream, r#"{{"type":"info","command":"name","argument":{}}}"#, quote(title))?;
+                for _ in 0..256 {
+                    let reply = read()?;
+                    let row = reply.root();
+                    match row.get("type").and_then(Value::text).as_deref() {
+                        Some("error") => return Err(Error::other(row.get("message").and_then(Value::text).unwrap_or_default())),
+                        Some("info") if row.get("command").and_then(Value::text).as_deref() == Some("name") => {
+                            if json { writeln!(io::stdout(), "{}", row.raw())?; }
+                            else { writeln!(io::stdout(), "{}", title)?; }
+                            return Ok(Some(0));
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(Error::other("rename reply not received, check the session list"));
+            }
+            _ => {}
+        }
+        let command = parse(args);
+        if matches!(command, Subcommand::None) { return Ok(None); }
+        let home = (self.home)()?;
+        let project = std::env::current_dir()?;
+        let runtime = socket.and_then(Path::parent).filter(|p| p.is_absolute()).unwrap_or(&home);
+        let token = if matches!(command, Subcommand::A2a(_)) {
+            std::env::var_os("CODEDIVE_A2A_TOKEN").map(|v| v.into_string()
+                .map_err(|_| Error::other("invalid token encoding"))).transpose()?
+        } else { None };
+        let mut client = Client { services: self, state: State::default() };
+        let mut ctx = Context {
+            home: &home, project: &project, install: &home, runtime,
+            now_ms: UNIX_EPOCH.elapsed().map_err(Error::other)?.as_millis() as u64,
+            stop: &AtomicBool::new(false), token: token.as_deref(),
+            package_run: |_, _, _| Err(Error::other("external package tools unavailable")),
+            owner: "local", machines: &[], viewport: (80, 24), runs: &home.join("runs"),
+            run_id: "local", factory: &mut Machines::default(),
+        };
+        let input = io::stdin();
+        let flags = if matches!(command, Subcommand::Rpc | Subcommand::Acp) {
+            let fd = UnixStream::from(input.as_fd().try_clone_to_owned()?);
+            fd.set_nonblocking(true)?;
+            Some(fd)
+        } else { None };
+        let result = dispatch(args, &mut ctx, &mut client, input, io::stdout(), io::stderr());
+        if let Some(fd) = flags { fd.set_nonblocking(false)?; }
+        if let Some(worker) = client.state.bridge.take() {
+            worker.join().map_err(|_| Error::other("ACP bridge stopped"))??;
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct State {
+    journal: Option<Session>,
+    options: Option<Options>,
+    request: Option<Document>,
+    id: Option<String>,
+    pending: VecDeque<Poll>,
+    seq: u64,
+    running: Option<JoinHandle<io::Result<String>>>,
+    cancel: Arc<AtomicBool>,
+    bridge: Option<JoinHandle<io::Result<()>>>,
+}
+
+struct Client {
+    services: Services,
+    state: State,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(worker) = self.running.take() { let _ = worker.join(); }
+    }
+}
+
+fn content(data: Value<'_>) -> io::Result<String> {
+    let invalid = || Error::other("invalid prompt image");
+    let text = data.get("message").and_then(Value::text).ok_or_else(|| Error::other("expected message"))?;
+    let Some(images) = data.get("images") else { return Ok(quote(&text)); };
+    if images.kind() != codedive_json::Kind::Array { return Err(invalid()); }
+    if images.is_empty() { return Ok(quote(&text)); }
+    let mut turn = codedive_images::Turn::new(&text);
+    for image in images.items() {
+        if image.get("type").and_then(Value::text).as_deref() != Some("image") { return Err(invalid()); }
+        let mime = image.get("mimeType").and_then(Value::text).ok_or_else(invalid)?;
+        let bytes = image.get("data").and_then(Value::text).ok_or_else(invalid)?;
+        turn.attach(codedive_images::Image::from_base64(&bytes, Some(&mime)).map_err(Error::other)?)
+            .map_err(Error::other)?;
+    }
+    let mut parts = Vec::new();
+    if !text.is_empty() { parts.push(format!(r#"{{"type":"text","text":{}}}"#, quote(&text))); }
+    for image in turn.images() {
+        parts.push(format!(r#"{{"type":"image_url","image_url":{{"url":{}}}}}"#, quote(&image.data_uri())));
+    }
+    Ok(format!("[{}]", parts.join(",")))
+}
+
+impl codedive_rpc::Session for Client {
+    fn submit(&mut self, command: Command) -> io::Result<()> {
+        let state = &mut self.state;
+        let mut admit = || -> io::Result<Option<Document>> {
+            if command.operation() == "abort" {
+                state.cancel.store(true, Ordering::Release);
+                return Ok(None);
+            }
+            if state.running.is_some() { return Err(Error::other("session busy")); }
+            let root = (self.services.home)()?;
+            let data = command.payload();
+            if matches!(command.operation(), "new_session" | "switch_session") {
+                if data.get("cwd").and_then(Value::text).is_some_and(|s| Some(Path::new(&s)) != std::env::current_dir().ok().as_deref()) {
+                    return Err(Error::other("different project"));
+                }
+                let key = data.get("sessionPath").and_then(Value::text);
+                let journal = Session::open(&root, key.as_deref(), false)?;
+                let messages = Tree::resume(journal.path())?.active().filter_map(|r| r.message())
+                    .map(|m| m.value().raw().to_string()).collect::<Vec<_>>().join(",");
+                let result = format!(r#"{{"sessionId":{},"lease":"exclusive","messages":[{}]}}"#, quote(journal.id()), messages);
+                state.id = Some(journal.id().into());
+                state.journal = Some(journal);
+                return Document::parse(&result).map(Some).map_err(Error::other);
+            }
+            if command.operation() != "prompt" { return Err(Error::other("unsupported session command")); }
+            let prompt = content(data)?;
+            let options = match state.options.take() {
+                Some(options) => options,
+                None => super::print_options(&[])?,
+            };
+            let journal = if options.no_session { None } else {
+                let session = match state.journal.take() {
+                    Some(s) => s,
+                    None => Session::open(&root, state.id.as_deref(), false)?,
+                };
+                state.id = Some(session.id().into());
+                Some(session)
+            };
+            state.cancel.store(false, Ordering::Release);
+            let cancel = state.cancel.clone();
+            let turn = self.services.turn;
+            state.request = command.id().map(|v| Document::parse(v.raw())).transpose().map_err(Error::other)?;
+            state.running = Some(thread::Builder::new().spawn(move || turn(journal, options, &prompt, &|| cancel.load(Ordering::Acquire)))?);
+            Ok(None)
+        };
+        let reply = admit().map_err(|e| e.to_string());
+        state.pending.push_back(Poll::Response(command, reply));
+        Ok(())
+    }
+
+    fn poll(&mut self) -> io::Result<Poll> {
+        let state = &mut self.state;
+        if let Some(reply) = state.pending.pop_front() { return Ok(reply); }
+        let Some(worker) = &state.running else { return Ok(Poll::Idle); };
+        if !worker.is_finished() { return Ok(Poll::Busy); }
+        let result = state.running.take().unwrap().join().unwrap_or_else(|_| Err(Error::other("turn stopped")));
+        let request = state.request.take();
+        let id = request.as_ref().map(Document::root);
+        let mut emit = |event| {
+            state.seq += 1;
+            state.pending.push_back(Poll::Event(state.seq, event));
+        };
+        emit(Event::agent_start()?);
+        if state.cancel.load(Ordering::Acquire) {
+            emit(Event::agent_end_for(&[], true, id)?);
+        } else {
+            let fields = match &result {
+                Ok(text) => format!(r#""content":[{{"type":"text","text":{}}}]"#, quote(text)),
+                Err(error) => format!(r#""content":[],"stopReason":"error","errorMessage":{}"#, quote(&error.to_string())),
+            };
+            let row = SessionRow::parse(&format!(
+                r#"{{"type":"message","message":{{"role":"assistant",{fields}}}}}"#)).map_err(Error::other)?;
+            let message = row.message().ok_or_else(|| Error::other("invalid assistant reply"))?;
+            emit(Event::message_start(message)?);
+            if let Ok(text) = result {
+                emit(Event::update(message, 0, Delta::TextStart)?);
+                emit(Event::update(message, 0, Delta::Text(&text))?);
+                emit(Event::update(message, 0, Delta::TextEnd(&text))?);
+            }
+            emit(Event::message_end(message)?);
+            emit(Event::agent_end_for(&[message], false, id)?);
+        }
+        Ok(Poll::Busy)
+    }
+}
+
+impl codedive_a2a::Agent for Services {
+    type Session = Option<String>;
+    fn open(&self, _: &str) -> io::Result<Self::Session> { Ok(None) }
+    fn run(&self, id: &mut Self::Session, turn: &codedive_a2a::Turn) -> io::Result<()> {
+        let session = Session::open(&(self.home)()?, id.as_deref(), false)?;
+        *id = Some(session.id().into());
+        turn.emit(&(self.turn)(Some(session), super::print_options(&[])?, &quote(&turn.prompt), &|| turn.cancelled())?)
+    }
+}
+
+impl LivenessProbe for Client {
+    fn process_alive(&self, pid: u32, start: Option<u64>) -> io::Result<bool> {
+        codedive_logs::Local.process_alive(pid, start)
+    }
+    fn socket_alive(&self, path: &Path) -> io::Result<bool> { codedive_logs::Local.socket_alive(path) }
+}
+
+impl Dispatcher for Client {
+    fn submit(&mut self, _: &Child<'_>) -> io::Result<()> { Err(Error::other("no child dispatcher in standalone mode")) }
+    fn collect(&mut self, _: &str) -> io::Result<String> { Err(Error::other("no child in standalone mode")) }
+}
+
+impl Host for Client {
+    type Agent = Services;
+    type Events = UnixStream;
+    type Commands = UnixStream;
+    fn agent(&mut self) -> io::Result<Services> { Ok(self.services) }
+    fn bridge(&mut self) -> io::Result<(UnixStream, UnixStream, bool)> {
+        let (events, output) = UnixStream::pair()?;
+        let (input, commands) = UnixStream::pair()?;
+        events.set_nonblocking(true)?;
+        input.set_nonblocking(true)?;
+        let mut rpc = Client { services: self.services, state: State::default() };
+        self.state.bridge = Some(thread::Builder::new().spawn(move || codedive_rpc::rpc(input, output, &mut rpc))?);
+        Ok((events, commands, false))
+    }
+    fn peer_pid(&self, socket: &Path) -> io::Result<u32> { (self.services.peer)(socket) }
+    fn prepare_json(&mut self, options: Options) -> io::Result<SessionRow> {
+        let header = if options.no_session {
+            let cwd = std::env::current_dir()?;
+            SessionRow::parse(&format!(r#"{{"type":"session","version":3,"id":"ephemeral","timestamp":{},"cwd":{}}}"#,
+                quote(&codedive_session::stamp()?), quote(&cwd.to_string_lossy()))).map_err(Error::other)?
+        } else {
+            let journal = Session::open(&(self.services.home)()?, options.resume.as_deref(), options.continuing)?;
+            let row = SessionRow::parse(Tree::resume(journal.path())?.header().raw()).map_err(Error::other)?;
+            self.state.journal = Some(journal);
+            row
+        };
+        self.state.options = Some(options);
+        Ok(header)
+    }
+    fn snapshot(&self, source: Option<&str>) -> io::Result<(PathBuf, Vec<u8>)> {
+        let path = Path::new(source.ok_or_else(|| Error::other("expected a session path"))?);
+        let tree = Tree::resume(path)?;
+        let mut data = String::new();
+        for row in std::iter::once(tree.header()).chain(tree.entries().map(|p| p.0)) {
+            row.write(&mut data);
+            data.push('\n');
+        }
+        Ok((tree.path().to_path_buf(), data.into_bytes()))
+    }
+}
+
+#[cfg(test)]
+fn fixture() -> Client {
+    let services = Services {
+        home: || Ok(std::env::temp_dir()),
+        selected: |_| panic!("unexpected manager query"),
+        peer: |_| panic!("unexpected peer lookup"),
+        connect: |_, _| panic!("unexpected worker connection"),
+        turn: |session, options, value, _| {
+            assert!(session.is_none() && options.no_session);
+            if value == "\"fail\"" { return Err(Error::other("provider refused")); }
+            Ok(value.to_string())
+        },
+    };
+    Client { services, state: State::default() }
+}
+
+#[cfg(test)]
+#[test]
+fn rename_requires_a_name_before_format_and_escapes_literal_flags() {
+    let service = fixture().services;
+    for args in [
+        &["rename", "s1"][..], &["rename", "s1", "--json"], &["rename", "s1", "--"],
+        &["rename", "s1", " "], &["rename", "s1", "-bad", "--json"], &["list", "--all"],
+        &["--socket", "--bad", "rename", "s1", "x"], &["--daemon-socket", "relative", "list", "--all", "--json"],
+    ] {
+        let words = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(service.run(&words).unwrap(), Some(2));
+    }
+    let args = ["s1".into(), "--".into(), "--json".into()];
+    let (_, title, json) = rename(&args).unwrap();
+    assert_eq!(title, "--json");
+    assert!(!json);
+}
+
+#[cfg(test)]
+#[test]
+fn json_routes_options_and_terminator_before_session_admission() {
+    let mut client = fixture();
+    client.services.turn = |session, o, content, _| {
+        assert!(session.is_none() && o.no_session && o.offline);
+        assert_eq!(o.model.as_deref(), Some("dev"));
+        assert_eq!(o.prompt, ["--no-context-files", "--append-system-prompt", "system"]);
+        assert_eq!(content, "\"hello -leading\"");
+        Ok(String::from("accepted"))
+    };
+    let words = ["hello", "--model", "dev", "--no-session", "--offline", "-nc",
+                 "--append-system-prompt", "system", "--", "-leading"]
+        .map(String::from);
+    let options = Options::json(&words, |_| None).unwrap();
+    let prompt = options.words.join(" ");
+    let header = client.prepare_json(options).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(codedive_rpc::json(&mut out, &mut client, &header, &prompt, || false).unwrap(), 0);
+    assert!(String::from_utf8(out).unwrap().contains("accepted"));
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_images_reach_the_provider_content_with_or_without_text() {
+    let gif = "R0lGODlhAwACAPAAAAAAgAAAACH5BAAAAAAALAAAAAADAAIAAAIChF8AOw==";
+    for text in ["describe", ""] {
+        let command = format!(r#"{{"type":"prompt","message":{},"images":[{{"type":"image","mimeType":"image/gif","data":"{gif}"}}]}}"#, quote(text));
+        let data = Document::parse(&command).unwrap();
+        let body = Document::parse(&content(data.root()).unwrap()).unwrap();
+        let index = usize::from(!text.is_empty());
+        assert_eq!(body.root().len(), index + 1);
+        if index == 1 { assert_eq!(body.root().at(0).unwrap().get("text").unwrap().text().unwrap(), text); }
+        let image = body.root().at(index).unwrap().get("image_url").unwrap();
+        assert_eq!(image.get("url").unwrap().text().unwrap(), format!("data:image/gif;base64,{gif}"));
+    }
+    let bad = Document::parse(r#"{"message":"describe","images":[{}]}"#).unwrap();
+    assert!(content(bad.root()).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn admitted_error_cancel_and_next_success_have_one_correlated_end() {
+    let mut client = fixture();
+    for (id, text, control) in [("q1", "fail", ""), ("q2", "wait", "{\"type\":\"abort\",\"id\":4}\n"), ("q3", "ok", "")] {
+        client.state.options = Some(Options { no_session: true, ..Options::default() });
+        let input = format!("{{\"type\":\"prompt\",\"id\":\"{id}\",\"message\":\"{text}\"}}\n{control}");
+        let mut out = Vec::new();
+        codedive_rpc::rpc(input.as_bytes(), &mut out, &mut client).unwrap();
+        let lines = String::from_utf8(out).unwrap();
+        let rows: Vec<_> = lines.lines().map(|s| Document::parse(s).unwrap()).collect();
+        let first = rows[0].root();
+        assert_eq!(first.get("id").unwrap().text().unwrap(), id);
+        assert_eq!(first.get("success").unwrap().boolean(), Some(true));
+        assert_eq!(lines.matches("\"agent_start\"").count(), 1);
+        assert_eq!(lines.matches("\"agent_end\"").count(), 1);
+        let last = rows.last().unwrap().root();
+        assert_eq!(last.get("type").unwrap().text().unwrap(), "agent_end");
+        assert_eq!(last.get("id").unwrap().text().unwrap(), id);
+        match text {
+            "fail" => {
+                assert!(last.raw().contains("\"stopReason\":\"error\""));
+                assert!(last.raw().contains("provider refused"));
+            }
+            "wait" => assert_eq!(last.get("aborted").unwrap().boolean(), Some(true)),
+            _ => assert!(last.raw().contains("ok") && !last.raw().contains("error")),
+        }
+    }
+}

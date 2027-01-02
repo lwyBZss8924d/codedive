@@ -107,7 +107,7 @@ pub fn options(args: &[String]) -> io::Result<Vec<String>> {
             _ => return Err(usage()),
         }
     }
-    config::Options::parse(&out)?;
+    config::parse(&out)?;
     Ok(out)
 }
 
@@ -213,6 +213,14 @@ fn connect(path: &Path, root: &Path, defaults: &[String]) -> io::Result<UnixStre
     }
 }
 
+/// An explicit manager may serve a state directory unrelated to its socket.
+pub fn selected(path: &Path) -> io::Result<PathBuf> {
+    let reply = request(path, path, "state_root", None)?;
+    let doc = Document::parse(&reply).map_err(|_| usage())?;
+    doc.root().get("root").and_then(|v| v.text()).map(PathBuf::from)
+        .filter(|root| root.is_absolute()).ok_or_else(|| io::Error::other("unknown manager state root"))
+}
+
 pub fn request(path: &Path, root: &Path, operation: &str, id: Option<&str>) -> io::Result<String> {
     exchange(path, root, operation, id, &[]).map(|r| r.0)
 }
@@ -228,7 +236,7 @@ pub fn exchange_at(path: &Path, root: &Path, operation: &str, id: Option<&str>,
                    defaults: &[String], cwd: &Path, selection: Option<&str>)
                    -> io::Result<(String, BufReader<UnixStream>)> {
     let cwd = string(cwd)?;
-    let mut socket = connect(path, root, defaults)?;
+    let mut socket = if operation == "state_root" { registry::address(path)? } else { connect(path, root, defaults)? };
     let pid = service::peer_pid(&socket)?;
     let timeout = Some(STARTUP + Duration::from_secs(2));
     socket.set_read_timeout(timeout)?;
@@ -236,7 +244,7 @@ pub fn exchange_at(path: &Path, root: &Path, operation: &str, id: Option<&str>,
     let mut extra = id.map_or_else(String::new, |s| format!(",\"id\":{}", quote(s)));
     if operation == "attach" {
         extra.push_str(",\"route\":");
-        extra.push_str(&config::Options::parse(defaults)?.requested_route());
+        extra.push_str(&config::requested_route(&config::parse(defaults)?));
     }
     if let Some(binding) = selection {
         extra.push_str(",\"selection\":");
@@ -259,7 +267,7 @@ pub fn exchange_at(path: &Path, root: &Path, operation: &str, id: Option<&str>,
         return Err(io::Error::other(record.get("message").and_then(|v| v.text())
                                      .unwrap_or_else(|| String::from("invalid error record"))));
     }
-    if operation == "list" && record.get("pid").and_then(|v| v.unsigned()) != Some(pid as u64) {
+    if matches!(operation, "list" | "state_root") && record.get("pid").and_then(|v| v.unsigned()) != Some(pid as u64) {
         return Err(io::Error::other("door PID changed"));
     }
     Ok((text, socket))
@@ -438,6 +446,8 @@ impl Door {
         let request = doc.root();
         let id = request.get("id").and_then(|v| v.text());
         match request.get("op").and_then(|v| v.text()).as_deref() {
+            Some("state_root") => Ok(Response::Text(format!(r#"{{"pid":{},"root":{}}}"#,
+                std::process::id(), quote(&string(&self.root)?)))),
             Some("list") => {
                 let rows = registry::rooms(&self.root)?.iter().map(|r| r.json()).collect::<Vec<_>>();
                 Ok(Response::Text(format!("{{\"pid\":{},\"sessions\":[{}]}}", std::process::id(), rows.join(","))))
@@ -448,7 +458,7 @@ impl Door {
             }
             Some("open" | "attach") => {
                 if let Some(required) = request.get("route") {
-                    let defaults = config::Options::parse(&self.defaults)?.requested_route();
+                    let defaults = config::requested_route(&config::parse(&self.defaults)?);
                     let current = Document::parse(&defaults).map_err(|_| usage())?;
                     config::require_route(required, current.root(), false)?;
                 }
